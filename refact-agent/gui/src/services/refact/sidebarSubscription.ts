@@ -1,8 +1,9 @@
 import { debugRefact } from "../../debugConfig";
 import type { TrajectoryMeta, TrajectoryEvent } from "./trajectories";
-import type { TaskMeta, TaskBoard } from "./tasks";
+import { normalizeTaskBoard, type TaskMeta, type TaskBoard } from "./tasks";
 import type { BuddySnapshot, BuddySSEEvent } from "../../features/Buddy/types";
 import { buildApiUrl, type EngineApiConfig } from "./apiUrl";
+import { subscribeGuiSlot, usesGuiSubscription } from "./guiSubscription";
 
 export type { TrajectoryMeta, TrajectoryEvent };
 
@@ -132,12 +133,14 @@ function isValidTaskEvent(obj: Record<string, unknown>): boolean {
       return typeof obj.task_id === "string" && obj.meta !== undefined;
     case "task_deleted":
       return typeof obj.task_id === "string";
-    case "board_changed":
-      return (
-        typeof obj.task_id === "string" &&
-        typeof obj.rev === "number" &&
-        obj.board !== undefined
-      );
+    case "board_changed": {
+      if (typeof obj.task_id !== "string" || typeof obj.rev !== "number")
+        return false;
+      const board = normalizeTaskBoard(obj.board);
+      if (!board) return false;
+      obj.board = board;
+      return true;
+    }
     case "task_comments_changed":
       return typeof obj.task_id === "string" && typeof obj.card_id === "string";
     case "task_document_changed":
@@ -413,6 +416,20 @@ export function subscribeToSidebarEvents(
   apiKey: string | null,
   callbacks: SidebarSubscriptionCallbacks,
 ): () => void {
+  if (usesGuiSubscription(config)) {
+    return subscribeGuiSlot(apiKey, { source: "sidebar" }, (read) =>
+      openSidebar(config, apiKey, callbacks, read),
+    );
+  }
+  return openSidebar(config, apiKey, callbacks);
+}
+
+function openSidebar(
+  config: EngineApiConfig,
+  apiKey: string | null,
+  callbacks: SidebarSubscriptionCallbacks,
+  read?: (signal: AbortSignal) => Promise<Response>,
+): () => void {
   const url = buildApiUrl(config, "/v1/sidebar/subscribe");
   const abortController = new AbortController();
   const state = { connected: false, lastSeq: -1, aborted: false };
@@ -471,12 +488,16 @@ export function subscribeToSidebarEvents(
     }
   };
 
-  void fetch(url, {
-    method: "GET",
-    headers,
-    signal: abortController.signal,
-  })
+  const response = read
+    ? read(abortController.signal)
+    : fetch(url, {
+        method: "GET",
+        headers,
+        signal: abortController.signal,
+      });
+  void response
     .then(async (response) => {
+      if (state.aborted) return;
       if (!response.ok) {
         throw new Error(`SSE connection failed: ${response.status}`);
       }
@@ -500,6 +521,7 @@ export function subscribeToSidebarEvents(
       try {
         for (;;) {
           const { done, value } = await reader.read();
+          if (abortController.signal.aborted) return;
           if (done) break;
 
           resetIdleTimer();
@@ -548,6 +570,7 @@ export function subscribeToSidebarEvents(
       cleanup();
     })
     .catch((err: unknown) => {
+      if (state.aborted) return;
       const error = err as Error;
       if (error.name === "AbortError" && connectTimedOut) {
         callbacks.onError(new Error("sse_connect_timeout"));
@@ -557,5 +580,9 @@ export function subscribeToSidebarEvents(
       cleanup();
     });
 
-  return cleanup;
+  return () => {
+    // A page transport reconfiguration opens a fresh sidebar immediately.
+    if (read) state.connected = false;
+    cleanup();
+  };
 }

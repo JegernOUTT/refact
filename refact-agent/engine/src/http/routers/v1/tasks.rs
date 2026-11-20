@@ -29,9 +29,10 @@ use crate::tools::tool_task_documents::{
 };
 use crate::tools::tool_task_memory::{
     MemoryKind, MemoryNamespace, TaskMemoriesApiResponse, TaskMemoryArchiveApiResponse,
-    TaskMemoryFacetsResponse, TaskMemoryListFilters, TaskMemoryPinApiResponse,
-    TaskMemoryTriageApiResponse, archive_task_memory_for_api, list_task_memories_for_api,
-    mark_task_memories_triaged_for_api, set_task_memory_pinned_for_api, task_memory_facets_for_api,
+    TaskMemoryFacetsResponse, TaskMemoryListFilters, TaskMemoryMutationError,
+    TaskMemoryPinApiResponse, TaskMemoryTriageApiResponse, archive_task_memory_for_api,
+    list_task_memories_for_api, mark_task_memories_triaged_for_api, set_task_memory_pinned_for_api,
+    task_memory_facets_for_api,
 };
 
 #[derive(Deserialize)]
@@ -333,7 +334,7 @@ pub async fn handle_pin_task_memory(
 ) -> Result<Json<TaskMemoryPinApiResponse>, (StatusCode, String)> {
     let result = set_task_memory_pinned_for_api(app.gcx.clone(), &task_id, &filename, req.pinned)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(map_memory_mutation_error)?;
     Ok(Json(result))
 }
 
@@ -343,8 +344,17 @@ pub async fn handle_archive_task_memory(
 ) -> Result<Json<TaskMemoryArchiveApiResponse>, (StatusCode, String)> {
     let result = archive_task_memory_for_api(app.gcx.clone(), &task_id, &filename)
         .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .map_err(map_memory_mutation_error)?;
     Ok(Json(result))
+}
+
+fn map_memory_mutation_error(error: TaskMemoryMutationError) -> (StatusCode, String) {
+    match error {
+        TaskMemoryMutationError::InvalidInput(message) => (StatusCode::BAD_REQUEST, message),
+        TaskMemoryMutationError::NotFound(message) => (StatusCode::NOT_FOUND, message),
+        TaskMemoryMutationError::Conflict(message) => (StatusCode::CONFLICT, message),
+        TaskMemoryMutationError::Other(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
 }
 
 pub async fn handle_task_memories_triage_done(
@@ -431,11 +441,28 @@ fn map_patch_board_error(error: String) -> (StatusCode, String) {
     if error.starts_with("Board rev mismatch:") || error.starts_with("active agent card:") {
         return (StatusCode::CONFLICT, error);
     }
-    if error.contains(" not found") {
+    if error.starts_with('{') {
+        let envelope: Result<Value, _> = serde_json::from_str(&error);
+        match envelope
+            .as_ref()
+            .ok()
+            .and_then(|value| value["code"].as_str())
+        {
+            Some("dependency_unsatisfied") => return (StatusCode::CONFLICT, error),
+            Some("not_found_or_not_visible") => return (StatusCode::NOT_FOUND, error),
+            _ => {}
+        }
+    }
+    if error.starts_with("Task not found:")
+        || (error.starts_with("Card ") && error.ends_with(" not found"))
+        || error == "card not found"
+    {
         return (StatusCode::NOT_FOUND, error);
     }
     if error.starts_with("Card ")
         || error.starts_with("Invalid column:")
+        || error.starts_with("Invalid priority:")
+        || error.starts_with("Dependency cycle includes ")
         || error == "comment body is empty"
         || error == "invalid author_role"
         || error == "reply_to references unknown comment"
@@ -443,6 +470,15 @@ fn map_patch_board_error(error: String) -> (StatusCode, String) {
         return (StatusCode::BAD_REQUEST, error);
     }
     (StatusCode::INTERNAL_SERVER_ERROR, error)
+}
+
+fn validate_card_priority(priority: &str) -> Result<(), String> {
+    match priority {
+        "P0" | "P1" | "P2" => Ok(()),
+        _ => Err(format!(
+            "Invalid priority: {priority:?}; expected P0, P1, or P2"
+        )),
+    }
 }
 
 pub async fn handle_patch_board(
@@ -482,11 +518,13 @@ pub async fn handle_patch_board(
                 if board.cards.iter().any(|c| c.id == id) {
                     return Err(format!("Card {} already exists", id));
                 }
+                let priority = priority.unwrap_or_else(|| "P1".into());
+                validate_card_priority(&priority)?;
                 board.cards.push(BoardCard {
                     id,
                     title,
                     column: "planned".into(),
-                    priority: priority.unwrap_or_else(|| "P1".into()),
+                    priority,
                     depends_on,
                     instructions,
                     assignee: None,
@@ -527,6 +565,9 @@ pub async fn handle_patch_board(
                 let card = board
                     .get_card_mut(&id)
                     .ok_or_else(|| format!("Card {} not found", id))?;
+                if let Some(p) = &priority {
+                    validate_card_priority(p)?;
+                }
                 if let Some(t) = title {
                     card.title = t;
                 }
@@ -957,6 +998,15 @@ fn delete_error(status: StatusCode, error: impl Into<String>) -> (StatusCode, Js
     (status, Json(json!({ "error": error.into() })))
 }
 
+fn forbid_owner_delete(board: &TaskBoard, chat_id: &str) -> Result<(), (StatusCode, Json<Value>)> {
+    crate::tasks::custody::ensure_planner_deletable(board, chat_id).map_err(|error| {
+        (
+            StatusCode::CONFLICT,
+            Json(json!({"code": "board_owner_delete_blocked", "error": error})),
+        )
+    })
+}
+
 async fn scan_persisted_agent_trajectory(
     path: &std::path::Path,
     task_id: &str,
@@ -1125,6 +1175,10 @@ pub async fn handle_delete_planner_chat(
     storage::load_task_meta(gcx.clone(), &task_id)
         .await
         .map_err(|e| delete_error(StatusCode::NOT_FOUND, e))?;
+    let board = storage::load_board(gcx.clone(), &task_id)
+        .await
+        .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    forbid_owner_delete(&board, &chat_id)?;
     let task_dir = storage::find_task_dir(gcx.clone(), &task_id)
         .await
         .map_err(|e| delete_error(StatusCode::NOT_FOUND, e))?;
@@ -1184,20 +1238,36 @@ pub async fn handle_delete_planner_chat(
         ));
     }
 
-    if !agent_refs.is_empty() {
-        tracing::warn!(
-            ?agent_refs,
-            "Force deleting planner chat {} while task agents still reference it",
-            chat_id
-        );
-        add_planner_deleted_status_updates(gcx.clone(), &task_id, &chat_id, &agent_refs)
-            .await
-            .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let (locked_dir, board_guard) = storage::locked_task_dir(gcx.clone(), &task_id)
+        .await
+        .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let board = storage::load_board_locked(gcx.clone(), &task_id, &board_guard)
+        .await
+        .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    forbid_owner_delete(&board, &chat_id)?;
+    if dunce::canonicalize(&task_dir).ok().as_ref() != Some(&locked_dir)
+        || tokio::fs::canonicalize(&file_path).await.ok().as_ref() != Some(&canon_file)
+    {
+        return Err(delete_error(
+            StatusCode::CONFLICT,
+            "Planner trajectory changed while awaiting its board lock",
+        ));
     }
-
+    crate::tasks::custody::revoke_recovery_target(&locked_dir, &chat_id)
+        .await
+        .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     tokio::fs::remove_file(&file_path)
         .await
         .map_err(|e| delete_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    drop(board_guard);
+    if !agent_refs.is_empty() {
+        tracing::warn!(?agent_refs, %chat_id, "Force deleted planner chat referenced by task agents");
+        if let Err(error) =
+            add_planner_deleted_status_updates(gcx.clone(), &task_id, &chat_id, &agent_refs).await
+        {
+            tracing::warn!(%error, %chat_id, "Could not record status notes after forced planner deletion");
+        }
+    }
     if let Some(dir) = file_path.parent() {
         if let Err(e) = crate::chat::trajectory_index::remove_trajectory_index_entry_with_rollout(
             &app.chat.trajectory_index_coordinator,
@@ -1443,8 +1513,6 @@ pub async fn handle_update_task_document(
     Path((task_id, slug)): Path<(String, String)>,
     Json(req): Json<UpdateTaskDocumentRequest>,
 ) -> Result<Json<TaskDocumentDetail>, axum::response::Response> {
-    use axum::response::IntoResponse;
-
     let result = update_task_document_for_api_with_version(
         app.gcx.clone(),
         &task_id,
@@ -1454,7 +1522,14 @@ pub async fn handle_update_task_document(
         req.expected_version,
     )
     .await
-    .map_err(|error| match error {
+    .map_err(map_doc_mutation_error)?;
+    Ok(Json(result))
+}
+
+fn map_doc_mutation_error(error: TaskDocumentUpdateError) -> axum::response::Response {
+    use axum::response::IntoResponse;
+
+    match error {
         TaskDocumentUpdateError::VersionConflict {
             expected_version,
             actual_version,
@@ -1467,19 +1542,26 @@ pub async fn handle_update_task_document(
             })),
         )
             .into_response(),
-        TaskDocumentUpdateError::Other(error) => map_doc_error(error).into_response(),
-    })?;
-    Ok(Json(result))
+        TaskDocumentUpdateError::InvalidInput(message) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
+        TaskDocumentUpdateError::NotFound(message) => {
+            (StatusCode::NOT_FOUND, message).into_response()
+        }
+        TaskDocumentUpdateError::Other(message) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
+        }
+    }
 }
 
 pub async fn handle_append_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
     Json(req): Json<AppendTaskDocumentRequest>,
-) -> Result<Json<TaskDocumentDetail>, (StatusCode, String)> {
+) -> Result<Json<TaskDocumentDetail>, axum::response::Response> {
     let result = append_task_document_for_api(app.gcx.clone(), &task_id, &slug, req.section)
         .await
-        .map_err(map_doc_error)?;
+        .map_err(map_doc_mutation_error)?;
     Ok(Json(result))
 }
 
@@ -1497,10 +1579,10 @@ pub async fn handle_pin_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
     Json(req): Json<PinTaskDocumentRequest>,
-) -> Result<Json<TaskDocumentDetail>, (StatusCode, String)> {
+) -> Result<Json<TaskDocumentDetail>, axum::response::Response> {
     let result = pin_task_document_for_api(app.gcx.clone(), &task_id, &slug, req.pinned)
         .await
-        .map_err(map_doc_error)?;
+        .map_err(map_doc_mutation_error)?;
     Ok(Json(result))
 }
 
@@ -2121,6 +2203,174 @@ mod tests {
                 target_files: Vec::new(),
             },
         }
+    }
+
+    async fn patch_for_test(
+        gcx: &Arc<GlobalContext>,
+        task_id: &str,
+        patch: Value,
+    ) -> Result<TaskBoard, (StatusCode, String)> {
+        handle_patch_board(
+            State(app(gcx.clone())),
+            Path(task_id.to_string()),
+            Json(serde_json::from_value(patch).unwrap()),
+        )
+        .await
+        .map(|Json(board)| board)
+    }
+
+    #[tokio::test]
+    async fn board_priority_validation_preserves_legacy_cards_and_rejected_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_id = "priority-validation";
+        let gcx = setup_task(temp.path(), task_id).await;
+        let board_path = temp
+            .path()
+            .join(".refact/tasks")
+            .join(task_id)
+            .join("board.yaml");
+        let legacy = "rev: 7\ncards:\n- id: legacy\n  title: Old title\n  column: planned\n  priority: P3\n  created_at: '2026-01-01T00:00:00Z'\n";
+        std::fs::write(&board_path, legacy).unwrap();
+        let Json(board) = handle_get_board(State(app(gcx.clone())), Path(task_id.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(board.rev, 7);
+        assert_eq!(board.cards[0].priority, "P3");
+        assert_eq!(
+            serde_json::to_value(&board).unwrap()["cards"][0]["target_files"],
+            json!([])
+        );
+        assert_eq!(std::fs::read_to_string(&board_path).unwrap(), legacy);
+
+        for action in ["create_card", "update_card"] {
+            let id = if action == "create_card" {
+                "new"
+            } else {
+                "legacy"
+            };
+            for priority in ["P3", "", "p1"] {
+                let error = patch_for_test(
+                    &gcx,
+                    task_id,
+                    json!({
+                        "rev": 7, "action": action, "id": id,
+                        "title": "Must not persist", "priority": priority,
+                    }),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error.0, StatusCode::BAD_REQUEST, "{action}: {priority:?}");
+                assert_eq!(std::fs::read_to_string(&board_path).unwrap(), legacy);
+            }
+        }
+
+        let board = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": 7, "action": "update_card", "id": "legacy", "title": "New title",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(board.rev, 8);
+        assert_eq!(board.cards[0].title, "New title");
+        assert_eq!(board.cards[0].priority, "P3");
+        let mut rev = board.rev;
+        for priority in ["P0", "P1", "P2"] {
+            for (action, id) in [("create_card", priority), ("update_card", "legacy")] {
+                let board = patch_for_test(
+                    &gcx,
+                    task_id,
+                    json!({
+                        "rev": rev, "action": action, "id": id,
+                        "title": "Valid priority", "priority": priority,
+                    }),
+                )
+                .await
+                .unwrap();
+                rev += 1;
+                assert_eq!(board.rev, rev);
+                assert_eq!(board.get_card(id).unwrap().priority, priority);
+            }
+        }
+        let saved = storage::load_board(gcx, task_id).await.unwrap();
+        assert_eq!(saved.rev, rev);
+        assert_eq!(saved.get_card("legacy").unwrap().priority, "P2");
+    }
+
+    #[tokio::test]
+    async fn board_graph_refusals_distinguish_invalid_input_and_state_conflict() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_id = "graph-status";
+        let gcx = setup_task(temp.path(), task_id).await;
+        let first = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": 0, "action": "create_card", "id": "A", "title": "Prerequisite",
+            }),
+        )
+        .await
+        .unwrap();
+        let board = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": first.rev, "action": "create_card", "id": "B", "title": "Dependent",
+                "depends_on": ["A"],
+            }),
+        )
+        .await
+        .unwrap();
+        let board_path = temp
+            .path()
+            .join(".refact/tasks")
+            .join(task_id)
+            .join("board.yaml");
+        let before = std::fs::read(&board_path).unwrap();
+        let cycle = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": board.rev, "action": "update_card", "id": "A", "depends_on": ["B"],
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cycle.0, StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read(&board_path).unwrap(), before);
+        let blocked = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": board.rev, "action": "move_card", "id": "B", "column": "doing",
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocked.0, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_str::<Value>(&blocked.1).unwrap()["code"],
+            "dependency_unsatisfied"
+        );
+        assert_eq!(std::fs::read(&board_path).unwrap(), before);
+
+        std::fs::write(&board_path, "cards: invalid\n").unwrap();
+        let corrupt = patch_for_test(
+            &gcx,
+            task_id,
+            json!({
+                "rev": board.rev, "action": "move_card", "id": "B", "column": "doing",
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(corrupt.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            std::fs::read_to_string(board_path).unwrap(),
+            "cards: invalid\n"
+        );
     }
 
     #[tokio::test]
@@ -2923,6 +3173,135 @@ mod tests {
         .await;
 
         assert_eq!(delete_status(result), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn document_mutations_refuse_missing_files_but_surface_read_faults() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_id = "doc-mutation-status";
+        let gcx = setup_task(temp.path(), task_id).await;
+        let documents = temp
+            .path()
+            .join(".refact/tasks")
+            .join(task_id)
+            .join("documents");
+        let broken = documents.join("broken.md");
+        std::fs::create_dir_all(&broken).unwrap();
+
+        for (task, slug, status) in [
+            ("absent-task", "missing", StatusCode::NOT_FOUND),
+            (task_id, "missing", StatusCode::NOT_FOUND),
+            (task_id, "broken", StatusCode::INTERNAL_SERVER_ERROR),
+        ] {
+            let state = State(app(gcx.clone()));
+            let path = Path((task.to_string(), slug.to_string()));
+            let append = handle_append_task_document(
+                state.clone(),
+                Path(path.0.clone()),
+                Json(AppendTaskDocumentRequest {
+                    section: "Change".into(),
+                }),
+            )
+            .await
+            .unwrap_err();
+            let pin = handle_pin_task_document(
+                state,
+                path,
+                Json(PinTaskDocumentRequest {
+                    pinned: true,
+                }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(append.status(), status, "append {task}/{slug}");
+            assert_eq!(pin.status(), status, "pin {task}/{slug}");
+        }
+        assert!(!documents.join("missing.md").exists());
+        assert!(broken.is_dir());
+    }
+
+    #[tokio::test]
+    async fn memory_mutations_only_resolve_active_files_and_preserve_io_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let task_id = "memory-mutation-status";
+        let gcx = setup_task(temp.path(), task_id).await;
+        let memories = temp
+            .path()
+            .join(".refact/tasks")
+            .join(task_id)
+            .join("memories");
+        std::fs::create_dir_all(&memories).unwrap();
+        let path = |name: &str| Path((task_id.to_string(), name.to_string()));
+        let state = State(app(gcx));
+        let pin = |name| {
+            handle_pin_task_memory(
+                state.clone(),
+                path(name),
+                Json(PinTaskMemoryRequest {
+                    pinned: true,
+                }),
+            )
+        };
+        let archive = |name| handle_archive_task_memory(state.clone(), path(name));
+        assert_eq!(pin("absent.md").await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            archive("absent.md").await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        let missing = || Path(("absent-task".to_string(), "absent.md".to_string()));
+        assert_eq!(
+            handle_pin_task_memory(
+                state.clone(),
+                missing(),
+                Json(PinTaskMemoryRequest {
+                    pinned: true
+                })
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::NOT_FOUND,
+        );
+        assert_eq!(
+            handle_archive_task_memory(state.clone(), missing())
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND,
+        );
+
+        let filename = "fixture.md";
+        std::fs::write(
+            memories.join(filename),
+            "---\nrole: agents\n---\n\nA memory.\n",
+        )
+        .unwrap();
+        let archived = archive(filename).await.unwrap().0;
+        assert_eq!(archived.archived_filename, filename);
+        let archived_path = memories.join("archived").join(filename);
+        let archived_bytes = std::fs::read(&archived_path).unwrap();
+        assert_eq!(
+            archive(filename).await.unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(pin(filename).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        assert!(!memories.join(filename).exists());
+        assert_eq!(std::fs::read(&archived_path).unwrap(), archived_bytes);
+
+        std::fs::rename(&memories, memories.with_extension("saved")).unwrap();
+        std::fs::write(&memories, "not a directory").unwrap();
+        assert_eq!(
+            pin(filename).await.unwrap_err().0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            archive(filename).await.unwrap_err().0,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            std::fs::read_to_string(memories).unwrap(),
+            "not a directory"
+        );
     }
 
     #[tokio::test]

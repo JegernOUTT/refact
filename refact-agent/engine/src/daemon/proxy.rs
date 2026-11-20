@@ -25,6 +25,77 @@ const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const PROXY_STREAM_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const PROJECT_HEADER: &str = "x-refact-project-id";
+pub(crate) const RECOVERY_OPERATOR_HEADER: &str = "x-refact-owner-recovery-operator";
+struct RecoveryOperatorRequest {
+    daemon: std::sync::Weak<DaemonState>,
+    project: String,
+    operation: String,
+    expires: std::time::Instant,
+}
+
+type RecoveryRequests = std::collections::HashMap<uuid::Uuid, RecoveryOperatorRequest>;
+static RECOVERY_REQUESTS: std::sync::LazyLock<std::sync::Mutex<RecoveryRequests>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[derive(Deserialize, serde::Serialize)]
+pub(crate) struct RecoveryOperatorCheck {
+    pub receipt: uuid::Uuid,
+    pub project: String,
+    pub operation: String,
+}
+
+pub(super) fn consume_recovery_operator_request(
+    state: &Arc<DaemonState>,
+    check: RecoveryOperatorCheck,
+) -> bool {
+    let Ok(mut pending) = RECOVERY_REQUESTS.lock() else {
+        return false;
+    };
+    let valid = pending.get(&check.receipt).is_some_and(|entry| {
+        entry.daemon.ptr_eq(&Arc::downgrade(state))
+            && entry.project == check.project
+            && entry.operation == check.operation
+            && entry.expires > std::time::Instant::now()
+    });
+    if valid {
+        pending.remove(&check.receipt);
+    }
+    valid
+}
+
+struct RecoveryOperatorLease(uuid::Uuid);
+
+impl Drop for RecoveryOperatorLease {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = RECOVERY_REQUESTS.lock() {
+            pending.remove(&self.0);
+        }
+    }
+}
+
+fn recovery_operator_lease(
+    state: &Arc<DaemonState>,
+    project: String,
+    operation: String,
+) -> Option<RecoveryOperatorLease> {
+    let mut pending = RECOVERY_REQUESTS.lock().ok()?;
+    let now = std::time::Instant::now();
+    pending.retain(|_, entry| entry.expires > now);
+    if pending.len() >= 256 {
+        return None;
+    }
+    let receipt = uuid::Uuid::new_v4();
+    pending.insert(
+        receipt,
+        RecoveryOperatorRequest {
+            daemon: Arc::downgrade(state),
+            project,
+            operation,
+            expires: now + Duration::from_secs(30),
+        },
+    );
+    Some(RecoveryOperatorLease(receipt))
+}
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
     "keep-alive",
@@ -56,6 +127,18 @@ async fn proxy_to_worker(
     worker_path: String,
     request: Request<Body>,
 ) -> Response<Body> {
+    let recovery = board_owner_recovery_endpoint(&worker_path);
+    if recovery && !super::server::buddy_user_authorized(&state, request.headers()) {
+        let mut response = json_response(
+            StatusCode::UNAUTHORIZED,
+            json!({"code":"operator_required", "error":"Sign in with daemon operator credentials for board owner recovery"}),
+        );
+        response.headers_mut().insert(
+            axum::http::header::WWW_AUTHENTICATE,
+            HeaderValue::from_static("Basic realm=\"Refact\""),
+        );
+        return response;
+    }
     if is_upgrade_request(&request) {
         return json_response(
             StatusCode::NOT_IMPLEMENTED,
@@ -105,17 +188,37 @@ async fn proxy_to_worker(
     } else {
         &state.proxy_client
     };
-    let request = match worker_request(
+    let mut request = match worker_request(
         client,
         &project_id,
         worker.http_port,
         &worker_path,
         &parts,
         body,
-        crate::daemon::hooks::worker_forward_token(&state),
+        if recovery {
+            state.auth_token.as_deref()
+        } else {
+            crate::daemon::hooks::worker_forward_token(&state)
+        },
     ) {
         Ok(request) => request,
         Err(response) => return response,
+    };
+    let _operator_lease = if recovery {
+        let operation = format!("{} {worker_path}", parts.method);
+        let Some(lease) = recovery_operator_lease(&state, project_id.clone(), operation) else {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"code":"operator_required", "error":"Operator transport is unavailable"}),
+            );
+        };
+        let mut receipt = reqwest::header::HeaderValue::from_str(&lease.0.to_string())
+            .expect("UUID is a valid header");
+        receipt.set_sensitive(true);
+        request = request.header(RECOVERY_OPERATOR_HEADER, receipt);
+        Some(lease)
+    } else {
+        None
     };
     let response = send_worker_request(request, use_stream_client).await;
 
@@ -164,7 +267,11 @@ fn worker_request(
                 json!({"error": "invalid worker request URL"}),
             )
         })?;
-    let protected = requires_worker_authorization(&method, url.path());
+    let protected = if board_owner_recovery_endpoint(url.path()) {
+        board_owner_recovery_endpoint(worker_path)
+    } else {
+        requires_worker_authorization(&method, url.path())
+    };
     let request = client
         .request(method, url)
         .headers(request_headers(&parts.headers, project_id))
@@ -173,6 +280,18 @@ fn worker_request(
         Some(token) => request.bearer_auth(token),
         None => request,
     })
+}
+
+fn board_owner_recovery_endpoint(path: &str) -> bool {
+    path.strip_prefix("/v1/tasks/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(task, tail)| {
+            !task.is_empty()
+                && matches!(
+                    tail,
+                    "board/owner-recovery" | "board/owner-recovery/preview"
+                )
+        })
 }
 
 fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
@@ -475,7 +594,7 @@ fn request_headers(headers: &HeaderMap, project_id: &str) -> reqwest::header::He
         if should_strip_header(name.as_str(), &connection_tokens) {
             continue;
         }
-        if name == axum::http::header::AUTHORIZATION {
+        if name == axum::http::header::AUTHORIZATION || name.as_str() == RECOVERY_OPERATOR_HEADER {
             continue;
         }
         if name == COOKIE {

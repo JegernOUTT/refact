@@ -1,6 +1,10 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
-import { buildApiUrlFromState } from "./apiUrl";
+import {
+  buildApiUrl,
+  buildApiUrlFromState,
+  type EngineApiConfig,
+} from "./apiUrl";
 import type { GoalSnapshot } from "./types";
 import { isRecord } from "../../utils/isRecord";
 
@@ -391,6 +395,18 @@ export function normalizeTaskBoard(value: unknown): TaskBoard | null {
   };
 }
 
+function boardResponse(value: unknown) {
+  const board = normalizeTaskBoard(value);
+  return board
+    ? { data: board }
+    : {
+        error: {
+          status: "CUSTOM_ERROR" as const,
+          error: "Invalid TaskBoard shape",
+        },
+      };
+}
+
 export interface StatusUpdate {
   timestamp: string;
   message: string;
@@ -458,6 +474,7 @@ export interface TaskBoard {
   columns: BoardColumn[];
   cards: BoardCard[];
   owner_chat_id?: string;
+  owner_epoch?: number;
   reviewer_chat_ids?: string[];
   review_policy?: "owner_allowed" | "independent_required";
   card_claims?: Record<string, CardClaimView>;
@@ -504,6 +521,98 @@ export type BoardPatch =
   | { action: "delete_card"; card_id: string; force?: boolean };
 
 export type UpdateBoardRequest = { rev: number } & BoardPatch;
+
+export interface OwnerRecoveryIdentity {
+  expected_owner_chat_id: string;
+  expected_owner_epoch: number;
+  target_chat_id: string;
+}
+
+export interface BoardOwnerStatus {
+  owner_chat_id: string | null;
+  owner_epoch: number;
+  owner_state: "available" | "missing" | "invalid" | "unowned";
+}
+
+export class OwnerRecoveryError extends Error {
+  constructor(readonly status: number) {
+    super(`Board owner request failed (HTTP ${status})`);
+  }
+}
+
+// Keep single-use confirmations out of Redux actions, caches and persistence.
+export function boardOwnerRequests(config: EngineApiConfig, taskId: string) {
+  const path = `/v1/tasks/${encodeURIComponent(taskId)}/board/owner-recovery`;
+  async function request(suffix: string, body?: object): Promise<unknown> {
+    const response = await fetch(buildApiUrl(config, path + suffix), {
+      method: body ? "POST" : "GET",
+      cache: "no-store",
+      redirect: "error",
+      // The daemon authenticates the operator's browser; a general API key
+      // is not an operator grant and must not override its Basic credential.
+      credentials: "same-origin",
+      headers: body ? { "Content-Type": "application/json" } : undefined,
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!response.ok) throw new OwnerRecoveryError(response.status);
+    return response.json() as Promise<unknown>;
+  }
+  return {
+    async status(): Promise<BoardOwnerStatus> {
+      const data = await request("");
+      if (
+        !isRecord(data) ||
+        typeof data.owner_epoch !== "number" ||
+        !Number.isSafeInteger(data.owner_epoch) ||
+        data.owner_epoch < 0 ||
+        !(
+          (data.owner_chat_id === null && data.owner_state === "unowned") ||
+          (typeof data.owner_chat_id === "string" &&
+            data.owner_chat_id.trim() &&
+            (data.owner_state === "available" ||
+              data.owner_state === "missing" ||
+              data.owner_state === "invalid"))
+        )
+      ) {
+        throw new Error("Invalid board owner status");
+      }
+      return {
+        owner_chat_id: data.owner_chat_id,
+        owner_epoch: data.owner_epoch,
+        owner_state: data.owner_state,
+      };
+    },
+    async preview(identity: OwnerRecoveryIdentity): Promise<string> {
+      const data = await request("/preview", identity);
+      if (
+        !isRecord(data) ||
+        data.expected_owner_chat_id !== identity.expected_owner_chat_id ||
+        data.expected_owner_epoch !== identity.expected_owner_epoch ||
+        data.target_chat_id !== identity.target_chat_id ||
+        typeof data.confirmation_token !== "string" ||
+        !data.confirmation_token.trim()
+      ) {
+        throw new Error("Engine did not confirm the selected identities");
+      }
+      return data.confirmation_token;
+    },
+    async confirm(
+      identity: OwnerRecoveryIdentity,
+      token: string,
+    ): Promise<void> {
+      const board = normalizeTaskBoard(
+        await request("", { ...identity, confirmation_token: token }),
+      );
+      if (
+        !board ||
+        board.owner_chat_id !== identity.target_chat_id ||
+        board.owner_epoch !== identity.expected_owner_epoch + 1
+      ) {
+        throw new Error("Engine did not confirm the new owner");
+      }
+    },
+  };
+}
 
 export interface ReadyCardsResult {
   ready: string[];
@@ -662,20 +771,7 @@ export const tasksApi = createApi({
           ),
         });
         if (result.error) return { error: result.error };
-        const raw = result.data;
-        const board = normalizeTaskBoard(raw);
-        if (!board) {
-          return {
-            error: {
-              status: "CUSTOM_ERROR" as const,
-              error: `Invalid TaskBoard shape: ${JSON.stringify(raw).slice(
-                0,
-                200,
-              )}`,
-            },
-          };
-        }
-        return { data: board };
+        return boardResponse(result.data);
       },
       providesTags: (_result, _error, taskId) => [
         { type: "Board", id: taskId },
@@ -698,7 +794,7 @@ export const tasksApi = createApi({
           responseHandler: "content-type",
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as TaskBoard };
+        return boardResponse(result.data);
       },
       invalidatesTags: (result, _error, { taskId }) =>
         result
@@ -926,7 +1022,7 @@ export const tasksApi = createApi({
           body: requestBody,
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as TaskBoard };
+        return boardResponse(result.data);
       },
       invalidatesTags: (_result, _error, { taskId }) => [
         { type: "Board", id: taskId },

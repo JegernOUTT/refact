@@ -5117,6 +5117,8 @@ mod tests {
                             claimant_chat_id: "replacement-chat".into(),
                             idempotency_key: "replacement-claim".into(),
                             claimed_at: chrono::Utc::now().to_rfc3339(),
+                            owner_epoch: None,
+                            claim_revision: None,
                         },
                     );
                     Ok(())

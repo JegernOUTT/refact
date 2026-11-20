@@ -61,12 +61,24 @@ pub enum TaskDocumentUpdateError {
         expected_version: u64,
         actual_version: u64,
     },
+    InvalidInput(String),
+    NotFound(String),
     Other(String),
 }
 
 impl From<String> for TaskDocumentUpdateError {
     fn from(error: String) -> Self {
         Self::Other(error)
+    }
+}
+
+impl From<storage::TaskDirLookupError> for TaskDocumentUpdateError {
+    fn from(error: storage::TaskDirLookupError) -> Self {
+        match error {
+            storage::TaskDirLookupError::InvalidId(message) => Self::InvalidInput(message),
+            storage::TaskDirLookupError::NotFound(message) => Self::NotFound(message),
+            storage::TaskDirLookupError::Other(message) => Self::Other(message),
+        }
     }
 }
 
@@ -81,7 +93,9 @@ impl std::fmt::Display for TaskDocumentUpdateError {
                 "task document version conflict: expected {}, actual {}",
                 expected_version, actual_version
             ),
-            Self::Other(error) => f.write_str(error),
+            Self::InvalidInput(error) | Self::NotFound(error) | Self::Other(error) => {
+                f.write_str(error)
+            }
         }
     }
 }
@@ -277,6 +291,22 @@ fn read_document_blocking(path: &Path) -> Result<TaskDocument, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
     parse_document(&raw)
+}
+
+fn read_active_document_blocking(
+    documents_dir: &Path,
+    slug: &str,
+) -> Result<TaskDocument, TaskDocumentUpdateError> {
+    validate_slug(slug).map_err(TaskDocumentUpdateError::InvalidInput)?;
+    let path = document_path(documents_dir, slug);
+    let raw = std::fs::read_to_string(&path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            TaskDocumentUpdateError::NotFound(format!("document `{slug}` does not exist"))
+        } else {
+            TaskDocumentUpdateError::Other(format!("failed to read {}: {error}", path.display()))
+        }
+    })?;
+    Ok(parse_document(&raw)?)
 }
 
 fn write_document(path: &Path, document: &TaskDocument) -> Result<(), String> {
@@ -565,12 +595,8 @@ fn replace_document_content_unlocked(
     pinned: Option<bool>,
     expected_version: Option<u64>,
 ) -> Result<TaskDocument, TaskDocumentUpdateError> {
-    validate_slug(slug)?;
+    let mut document = read_active_document_blocking(documents_dir, slug)?;
     let path = document_path(documents_dir, slug);
-    if !path.exists() {
-        return Err(format!("document `{}` does not exist", slug).into());
-    }
-    let mut document = read_document_blocking(&path)?;
     if let Some(expected_version) = expected_version {
         if expected_version != document.frontmatter.version {
             return Err(TaskDocumentUpdateError::VersionConflict {
@@ -617,7 +643,7 @@ async fn append_document_at(
     slug: &str,
     section: &str,
     notification: Option<DocumentNotification>,
-) -> Result<TaskDocument, String> {
+) -> Result<TaskDocument, TaskDocumentUpdateError> {
     let (slug, section) = (slug.to_string(), section.to_string());
     mutate_documents(documents_dir, notification, move |dir| {
         append_document_unlocked(&dir, &slug, &section)
@@ -629,8 +655,8 @@ fn append_document_unlocked(
     documents_dir: &Path,
     slug: &str,
     section: &str,
-) -> Result<TaskDocument, String> {
-    let document = get_document_blocking(documents_dir, slug, None)?;
+) -> Result<TaskDocument, TaskDocumentUpdateError> {
+    let document = read_active_document_blocking(documents_dir, slug)?;
     let trimmed = section.trim();
     let block = if trimmed.starts_with("## ") {
         trimmed.to_string()
@@ -644,7 +670,6 @@ fn append_document_unlocked(
     content.push_str(&block);
     content.push('\n');
     replace_document_content_unlocked(documents_dir, slug, content, None, None)
-        .map_err(|e| e.to_string())
 }
 
 async fn pin_document_at(
@@ -652,12 +677,11 @@ async fn pin_document_at(
     slug: &str,
     pinned: bool,
     notification: Option<DocumentNotification>,
-) -> Result<TaskDocument, String> {
+) -> Result<TaskDocument, TaskDocumentUpdateError> {
     let slug = slug.to_string();
     mutate_documents(documents_dir, notification, move |dir| {
-        let document = get_document_blocking(&dir, &slug, None)?;
+        let document = read_active_document_blocking(&dir, &slug)?;
         replace_document_content_unlocked(&dir, &slug, document.content, Some(pinned), None)
-            .map_err(|e| e.to_string())
     })
     .await
 }
@@ -1014,7 +1038,9 @@ pub async fn update_task_document_for_api_with_version(
     pinned: Option<bool>,
     expected_version: Option<u64>,
 ) -> Result<TaskDocumentDetail, TaskDocumentUpdateError> {
-    let documents_dir = documents_dir_for_task(gcx.clone(), task_id).await?;
+    let documents_dir = storage::find_task_dir_for_mutation(gcx.clone(), task_id)
+        .await?
+        .join(DOCUMENTS_DIR);
     let document = replace_document_content_at(
         &documents_dir,
         slug,
@@ -1032,8 +1058,10 @@ pub async fn append_task_document_for_api(
     task_id: &str,
     slug: &str,
     section: String,
-) -> Result<TaskDocumentDetail, String> {
-    let documents_dir = documents_dir_for_task(gcx.clone(), task_id).await?;
+) -> Result<TaskDocumentDetail, TaskDocumentUpdateError> {
+    let documents_dir = storage::find_task_dir_for_mutation(gcx.clone(), task_id)
+        .await?
+        .join(DOCUMENTS_DIR);
     let document = append_document_at(
         &documents_dir,
         slug,
@@ -1064,8 +1092,10 @@ pub async fn pin_task_document_for_api(
     task_id: &str,
     slug: &str,
     pinned: bool,
-) -> Result<TaskDocumentDetail, String> {
-    let documents_dir = documents_dir_for_task(gcx.clone(), task_id).await?;
+) -> Result<TaskDocumentDetail, TaskDocumentUpdateError> {
+    let documents_dir = storage::find_task_dir_for_mutation(gcx.clone(), task_id)
+        .await?
+        .join(DOCUMENTS_DIR);
     let document = pin_document_at(
         &documents_dir,
         slug,
@@ -1350,7 +1380,8 @@ impl Tool for ToolDocAppend {
             &section,
             Some((gcx, task_id.clone(), slug.clone())),
         )
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
         Ok((
             false,
             tool_message(tool_call_id, format_document(&document)),
@@ -1450,7 +1481,8 @@ impl Tool for ToolDocPin {
             pinned,
             Some((gcx, task_id.clone(), slug.clone())),
         )
-        .await?;
+        .await
+        .map_err(|error| error.to_string())?;
         Ok((
             false,
             tool_message(tool_call_id, format_document(&document)),

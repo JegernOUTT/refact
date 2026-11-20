@@ -75,12 +75,12 @@
 .splitter {
   position: absolute;
   top: 0;
-  right: calc(-1 * var(--rf-space-xs));
+  right: 0;
   bottom: 0;
   z-index: var(--rf-z-base);
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-end;
   width: calc(var(--rf-space-xs) * 2);
   cursor: col-resize;
   touch-action: none;

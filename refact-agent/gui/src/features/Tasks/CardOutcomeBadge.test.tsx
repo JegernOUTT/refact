@@ -138,6 +138,36 @@ describe("CardOutcomeBadge", () => {
     ).toBeInTheDocument();
   });
 
+  it.each([
+    [
+      "not run: No verification commands found in planner instructions",
+      "No checks configured — not verified",
+    ],
+    [
+      "Verification infrastructure unavailable; human review required: stale verifier write",
+      "Unavailable",
+    ],
+    ["not run: Verify line not executable: inspect manually", "Unavailable"],
+  ])("renders %s as %s, not a pass", (concern, label) => {
+    const evidenceCard: BoardCard = {
+      ...card,
+      column: "done",
+      final_report_structured: { success: true },
+      verifier_report: {
+        passed: false,
+        classification: "unavailable",
+        command_results: [],
+        concerns: [concern],
+      },
+    };
+    render(<CardEvidencePanel card={evidenceCard} board={makeBoard()} />);
+
+    expect(
+      screen.getByText(`Verifier classification: ${label}`),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Verifier: Passed")).not.toBeInTheDocument();
+  });
+
   it("keeps reported success separate from failed, blocked, not-run and cached verifier evidence", async () => {
     const evidenceCard: BoardCard = {
       ...card,

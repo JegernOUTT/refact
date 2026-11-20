@@ -7,6 +7,11 @@ import type {
 import { humanizeIdentifier } from "../../utils/displayNames";
 import styles from "./CardEvidencePanel.module.css";
 
+const NO_VERIFICATION_COMMANDS =
+  "not run: No verification commands found in planner instructions";
+const REPORTED_SUCCESS_WITHOUT_EVIDENCE =
+  "Agent reported success, but a required verification gate did not pass";
+
 function resultLabel(result: CardVerificationResult): string {
   switch (result.outcome) {
     case "passed":
@@ -86,6 +91,16 @@ export function CardEvidencePanel({
 }) {
   const report = card.final_report_structured;
   const verifier = card.verifier_report;
+  const noChecksConfigured =
+    verifier?.classification === "unavailable" &&
+    verifier.passed === false &&
+    verifier.command_results?.length === 0 &&
+    verifier.concerns?.includes(NO_VERIFICATION_COMMANDS) &&
+    verifier.concerns.every(
+      (concern) =>
+        concern === NO_VERIFICATION_COMMANDS ||
+        concern === REPORTED_SUCCESS_WITHOUT_EVIDENCE,
+    );
   const outcome = board.card_outcomes?.[card.id];
   const claim = board.card_claims?.[card.id];
   const attestation = board.review_attestations?.[card.id];
@@ -167,7 +182,9 @@ export function CardEvidencePanel({
           <div className={styles.stack}>
             <strong>
               Verifier classification:{" "}
-              {humanizeIdentifier(verifier.classification ?? "unknown")}
+              {noChecksConfigured
+                ? "No checks configured — not verified"
+                : humanizeIdentifier(verifier.classification ?? "unknown")}
             </strong>
             <p>
               Verifier boolean result:{" "}
@@ -176,7 +193,11 @@ export function CardEvidencePanel({
                 : String(verifier.passed)}
               . This report does not establish merge or finalization.
             </p>
-            <CommandResults results={verifier.command_results} />
+            {noChecksConfigured ? (
+              <p>No verification commands ran.</p>
+            ) : (
+              <CommandResults results={verifier.command_results} />
+            )}
             {verifier.concerns?.length ? (
               <pre className={styles.text}>{verifier.concerns.join("\n")}</pre>
             ) : (

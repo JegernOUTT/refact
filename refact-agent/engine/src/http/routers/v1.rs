@@ -188,6 +188,7 @@ mod git_read;
 mod git_write;
 pub mod graceful_shutdown;
 mod gui_help_handlers;
+mod gui_subscription;
 mod hooks;
 pub mod knowledge_enrichment;
 pub(crate) mod knowledge_graph;
@@ -221,6 +222,7 @@ pub mod status;
 mod subagents_marketplace;
 pub mod sync_files;
 pub mod system_prompt;
+mod task_owner_recovery;
 pub mod tasks;
 pub(crate) mod trajectory_ops;
 pub mod v1_browser;
@@ -417,6 +419,12 @@ fn core_routes() -> Router<AppState> {
             post(handle_v1_commit_message_from_diff),
         )
         .route("/sidebar/subscribe", get(sidebar::handle_sidebar_subscribe))
+        .route(
+            "/gui/subscribe",
+            post(gui_subscription::subscribe).layer(axum::extract::DefaultBodyLimit::max(
+                gui_subscription::MAX_BODY_BYTES,
+            )),
+        )
         .route("/hooks", get(hooks::handle_v1_hooks_surface))
         .route("/hooks/fire", post(handle_v1_hooks_fire))
         .route("/setup/status", get(handle_v1_setup_status))
@@ -981,6 +989,14 @@ fn tasks_routes() -> Router<AppState> {
         .route(
             "/tasks/:task_id/board",
             get(handle_get_board).post(handle_patch_board),
+        )
+        .route(
+            "/tasks/:task_id/board/owner-recovery",
+            get(task_owner_recovery::status).post(task_owner_recovery::apply),
+        )
+        .route(
+            "/tasks/:task_id/board/owner-recovery/preview",
+            post(task_owner_recovery::preview),
         )
         .route(
             "/tasks/:task_id/cards/:card_id/comments",

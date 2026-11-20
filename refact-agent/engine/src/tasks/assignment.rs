@@ -230,6 +230,27 @@ fn assignment_path(task_dir: &Path, card_id: &str) -> Result<PathBuf, String> {
         .join(format!("{card_id}.json")))
 }
 
+pub(crate) fn require_no_dispatch_record(
+    task_dir: &Path,
+    card_id: &str,
+) -> Result<(), &'static str> {
+    let unknown = "assignment state could not be verified; inspect the task's assignment records";
+    let path = assignment_path(task_dir, card_id).map_err(|_| unknown)?;
+    let parent = path.parent().ok_or(unknown)?;
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => return Err(unknown),
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(
+            "a dispatch assignment exists; inspect the existing work rather than starting a replacement",
+        ),
+        _ => Err(unknown),
+    }
+}
+
 pub async fn save_assignment(
     gcx: Arc<GlobalContext>,
     task_id: &str,

@@ -345,6 +345,19 @@ pub struct CreateSessionRequest {
 #[async_trait]
 pub trait ChatSessionFacade: Send + Sync {
     async fn session_snapshot(&self, chat_id: &str) -> Result<ChatSessionSnapshot, String>;
+    /// Capture state and interruption together; never open, restore or create a chat.
+    async fn existing_session_snapshot(
+        &self,
+        _chat_id: &str,
+    ) -> Result<
+        Option<(
+            ChatSessionSnapshot,
+            Option<refact_chat_api::BoardInterruption>,
+        )>,
+        String,
+    > {
+        Err("Live session observation is unavailable".into())
+    }
     async fn update_session(&self, chat_id: &str, update: ChatSessionUpdate) -> Result<(), String>;
     async fn create_session(&self, request: CreateSessionRequest) -> Result<(), String>;
     async fn push_command(&self, chat_id: &str, command: ChatCommand) -> Result<(), String>;

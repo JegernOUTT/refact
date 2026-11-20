@@ -301,6 +301,7 @@ pub(crate) struct RuntimeVerifierActor {
     worktree: crate::worktrees::types::WorktreeMeta,
     session: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     abort: Arc<std::sync::atomic::AtomicBool>,
+    execution_abort: Arc<std::sync::atomic::AtomicBool>,
     admission_generation: Option<u64>,
     terminal_version: Option<u64>,
     scheduled_head: String,
@@ -355,7 +356,7 @@ impl RuntimeVerifierActor {
             .get(&chat_id)
             .cloned()
             .ok_or("finished session unavailable")?;
-        let (source, worktree, abort) = {
+        let (source, worktree, abort, execution_abort) = {
             let session = session.lock().await;
             (
                 crate::coordination::scope::session_source_root(&session)
@@ -366,6 +367,7 @@ impl RuntimeVerifierActor {
                     .clone()
                     .ok_or("finished worktree unavailable")?,
                 session.abort_flag.clone(),
+                session.execution_abort.clone(),
             )
         };
         let source = dunce::canonicalize(source).map_err(|e| e.to_string())?;
@@ -395,6 +397,7 @@ impl RuntimeVerifierActor {
             worktree,
             session,
             abort,
+            execution_abort,
             admission_generation: app
                 .agent_executions
                 .get(&chat_id)
@@ -449,15 +452,15 @@ impl RuntimeVerifierActor {
             if session.runtime.paused || !session.runtime.pause_reasons.is_empty() {
                 return Err(format!("{}; session paused", stale()));
             }
-            if session.user_interrupt_flag.load(Ordering::Relaxed) {
+            if session.user_interrupt_flag.load(Ordering::Relaxed)
+                || self.execution_abort.load(Ordering::Acquire)
+            {
                 return Err(format!("{}; session interrupted", stale()));
             }
             if !state_ok
                 || session.closed
-                || session.runtime.paused
-                || !session.runtime.pause_reasons.is_empty()
-                || session.user_interrupt_flag.load(Ordering::Relaxed)
                 || !Arc::ptr_eq(&self.abort, &session.abort_flag)
+                || !Arc::ptr_eq(&self.execution_abort, &session.execution_abort)
                 || self
                     .terminal_version
                     .is_some_and(|version| session.trajectory_version != version)
@@ -2468,6 +2471,7 @@ pub(crate) mod tests {
         let mut board = storage::load_board(gcx.clone(), task_id).await.unwrap();
         board.owner_chat_id = Some("planner".into());
         let card = board.get_card_mut(card_id).unwrap();
+        let already_completed = card.column == "done";
         card.assignee = Some("worker".into());
         card.agent_chat_id = Some("worker-chat".into());
         card.agent_worktree = Some(view.meta.root.to_string_lossy().into_owned());
@@ -2498,7 +2502,9 @@ pub(crate) mod tests {
             "planner",
             view.meta,
         );
-        child.runtime.state = refact_runtime_api::SessionState::Completed;
+        if already_completed {
+            child.runtime.state = refact_runtime_api::SessionState::Completed;
+        }
         {
             let mut sessions = app.chat.sessions.write().await;
             sessions.insert("planner".into(), Arc::new(tokio::sync::Mutex::new(parent)));
@@ -3698,6 +3704,176 @@ pub(crate) mod tests {
         );
         assert!(!gates.judge_allowed(), "the judge must not even be asked");
         assert!(!completion_decision(&gates, true).allowed);
+    }
+
+    #[tokio::test]
+    async fn native_finish_verification_distinguishes_completion_from_stale_attempts() {
+        const TEST: &str = "chat::verifier::tests::native_finish_verification_distinguishes_completion_from_stale_attempts";
+        if run_in_isolated_verifier_process(TEST) {
+            return;
+        }
+        use crate::call_validation::ChatMessage;
+        use crate::chat::tools::{process_tool_calls_once, ToolStepOutcome, BEFORE_TOOL_RESULTS_MERGE};
+        use crate::chat::types::SessionState;
+        use crate::tasks::admission;
+
+        for change in [
+            "unchanged",
+            "interrupted",
+            "new attempt",
+            "moved card",
+            "changed HEAD",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            init_repo(temp.path());
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            // A no-command report still has to pass all checkout guards and reach the gates.
+            let mut working_card = card("");
+            working_card.id = "T-1".into();
+            working_card.column = "doing".into();
+            working_card.final_report = None;
+            working_card.completed_at = None;
+            write_task(temp.path(), gcx.clone(), working_card).await;
+            register_candidate(gcx.clone(), "task-1", "T-1", "model").await;
+            let app = AppState::from_gcx(gcx.clone()).await;
+            let child = app.chat.sessions.read().await["worker-chat"].clone();
+            let worktree = {
+                let mut session = child.lock().await;
+                assert_eq!(session.runtime.state, SessionState::Idle);
+                session.add_message(ChatMessage {
+                    role: "assistant".into(),
+                    tool_calls: Some(vec![serde_json::from_value(json!({
+                        "id": "finish-call", "type": "function", "function": {
+                            "name": "agent_finish", "arguments": "{\"success\":true,\"report\":{}}"
+                        }
+                    }))
+                    .unwrap()]),
+                    ..Default::default()
+                });
+                session.thread.worktree.clone().unwrap()
+            };
+            let admit = || async {
+                admission::reserve(&app, "worker-chat", "verifier-project", "planner", 0)
+                    .await
+                    .unwrap();
+                admission::wait_for_permit("worker-chat").await.unwrap();
+                app.agent_executions.get("worker-chat").unwrap()
+            };
+            let execution = admit().await;
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let finish = BEFORE_TOOL_RESULTS_MERGE.scope(
+                (reached.clone(), release.clone()),
+                process_tool_calls_once(app.clone(), child.clone(), "task_agent", Some("model")),
+            );
+            tokio::pin!(finish);
+            tokio::select! {
+                _ = reached.notified() => {},
+                _ = &mut finish => panic!("finish did not reach result merge"),
+            };
+            let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            assert_eq!(board.get_card("T-1").unwrap().column, "done");
+            assert_eq!(
+                child.lock().await.runtime.state,
+                SessionState::ExecutingTools
+            );
+            assert!(
+                !execution.is_cancelled(),
+                "normal finish must not cancel its admission"
+            );
+            match change {
+                "interrupted" => {
+                    let mut session = child.lock().await;
+                    session.abort_stream();
+                    // The generation loop clears the shared flags while the origin stays interrupted.
+                    session.user_interrupt_flag.store(false, Ordering::SeqCst);
+                }
+                "new attempt" => {
+                    let original_generation = execution.admission_generation();
+                    execution.release();
+                    admission::end("worker-chat").await;
+                    let replacement = admit().await;
+                    assert_ne!(original_generation, replacement.admission_generation());
+                }
+                "moved card" => {
+                    storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+                        board.get_card_mut("T-1").unwrap().column = "planned".into();
+                        Ok(())
+                    })
+                    .await
+                    .unwrap();
+                }
+                "changed HEAD" => {
+                    crate::worktrees::git::run_git(
+                        &worktree.root,
+                        &[
+                            "commit",
+                            "--allow-empty",
+                            "-m",
+                            "advance the finished candidate",
+                            "--no-gpg-sign",
+                        ],
+                    )
+                    .unwrap();
+                }
+                "unchanged" => {}
+                _ => unreachable!(),
+            }
+            release.notify_one();
+            assert!(matches!(finish.await, ToolStepOutcome::Stop));
+            let mut tasks = gcx.card_verifier_tasks.lock().await;
+            tokio::time::timeout(DRAIN_TIMEOUT, tasks.join_next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            drop(tasks);
+
+            let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            let card = board.get_card("T-1").unwrap();
+            let report = card.verifier_report.as_ref().unwrap();
+            assert_eq!(
+                report.classification,
+                VerifierReportClassification::Unavailable
+            );
+            assert!(
+                !report.passed && report.command_results.is_empty(),
+                "{change}: {report:?}"
+            );
+            let no_command_gate = "not run: No verification commands found in planner instructions";
+            if change == "unchanged" {
+                assert!(
+                    report
+                        .concerns
+                        .iter()
+                        .any(|reason| reason == no_command_gate),
+                    "{report:?}"
+                );
+                assert!(card.final_report_structured.as_ref().unwrap().success);
+            } else {
+                assert!(
+                    !report
+                        .concerns
+                        .iter()
+                        .any(|reason| reason == no_command_gate),
+                    "{change}: {report:?}"
+                );
+                assert!(
+                    report.concerns[0].contains("stale verifier write"),
+                    "{change}: {report:?}"
+                );
+            }
+            assert!(gcx.exec_registry.list(Default::default()).await.is_empty());
+
+            drop(execution);
+            admission::synchronize(&app, "worker-chat").await;
+            assert!(
+                app.agent_executions.get("worker-chat").is_none(),
+                "finished worker retained admission: {change}"
+            );
+            drop(admit().await);
+            admission::end("worker-chat").await;
+        }
     }
 
     #[tokio::test]

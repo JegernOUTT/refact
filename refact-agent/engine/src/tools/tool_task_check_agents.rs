@@ -398,32 +398,11 @@ pub(crate) async fn get_agent_statuses(
     task_id: &str,
 ) -> Result<Vec<AgentStatus>, String> {
     let board = storage::load_board(gcx.clone(), task_id).await?;
-    let mut statuses = statuses_from_board(&board, chat_facade).await?;
-    let app = crate::app_state::AppState::from_gcx(gcx).await;
-    for status in &mut statuses {
-        if let Some(session) = app
-            .chat
-            .sessions
-            .read()
-            .await
-            .get(&status.agent_chat_id)
-            .cloned()
-        {
-            let session = session.lock().await;
-            if let Some(interruption) = &session.runtime.interruption {
-                status.session_state = Some(SessionState::Interrupted);
-                status.last_status_update = Some(format!(
-                    "Interrupted: {}; owner_chat_id={}",
-                    interruption.condition,
-                    interruption.owner_chat_id.as_deref().unwrap_or("unknown")
-                ));
-            }
-        }
-    }
-    Ok(statuses)
+    statuses_from_board(task_id, &board, chat_facade).await
 }
 
 async fn statuses_from_board(
+    task_id: &str,
     board: &TaskBoard,
     chat_facade: Arc<dyn ChatSessionFacade>,
 ) -> Result<Vec<AgentStatus>, String> {
@@ -437,30 +416,39 @@ async fn statuses_from_board(
         if let Some(variants) = card.ab_variants.as_ref() {
             if card.column == "doing" && variants.winner.is_none() {
                 for (variant_key, variant) in [("a", &variants.a), ("b", &variants.b)] {
-                    let (session_state, last_tool_name) =
-                        session_details(chat_facade.clone(), &variant.chat_id).await?;
-                    statuses.push(agent_status_from_ab_variant(
+                    let (session_state, last_tool_name, interruption) = session_details(
+                        &*chat_facade,
+                        task_id,
+                        &card.id,
+                        &variant.agent_id,
+                        &variant.chat_id,
+                    )
+                    .await?;
+                    let mut status = agent_status_from_ab_variant(
                         card,
                         board.rev,
                         variant_key,
                         variant,
                         session_state,
                         last_tool_name,
-                    ));
+                    );
+                    if let Some(message) = interruption {
+                        status.last_status_update = Some(message);
+                    }
+                    statuses.push(status);
                 }
                 continue;
             }
         }
 
-        if let Some(agent_chat_id) = &card.agent_chat_id {
-            let (session_state, last_tool_name) =
-                session_details(chat_facade.clone(), agent_chat_id).await?;
-            statuses.push(agent_status_from_card(
-                card,
-                board.rev,
-                session_state,
-                last_tool_name,
-            ));
+        if let (Some(agent_chat_id), Some(agent_id)) = (&card.agent_chat_id, &card.assignee) {
+            let (session_state, last_tool_name, interruption) =
+                session_details(&*chat_facade, task_id, &card.id, agent_id, agent_chat_id).await?;
+            let mut status = agent_status_from_card(card, board.rev, session_state, last_tool_name);
+            if let Some(message) = interruption {
+                status.last_status_update = Some(message);
+            }
+            statuses.push(status);
         } else {
             statuses.push(agent_status_from_card(card, board.rev, None, None));
         }
@@ -470,18 +458,42 @@ async fn statuses_from_board(
 }
 
 async fn session_details(
-    chat_facade: Arc<dyn ChatSessionFacade>,
-    agent_chat_id: &str,
-) -> Result<(Option<SessionState>, Option<String>), String> {
-    let live_state = chat_facade.session_state(agent_chat_id).await?;
-    if live_state.is_none() {
-        return Ok((None, None));
+    chat_facade: &dyn ChatSessionFacade,
+    task_id: &str,
+    card_id: &str,
+    agent_id: &str,
+    chat_id: &str,
+) -> Result<(Option<SessionState>, Option<String>, Option<String>), String> {
+    let Some((snapshot, interruption)) = chat_facade.existing_session_snapshot(chat_id).await?
+    else {
+        return Ok((None, None, None));
+    };
+    if !super::task_tool_helpers::matches_assigned_worker(
+        &snapshot.thread,
+        task_id,
+        card_id,
+        agent_id,
+        chat_id,
+    ) {
+        return Ok((None, None, None));
     }
-    let snapshot = chat_facade.session_snapshot(agent_chat_id).await.ok();
-    let last_tool_name = snapshot
-        .as_ref()
-        .and_then(|snapshot| last_tool_name_from_messages(&snapshot.messages));
-    Ok((live_state, last_tool_name))
+    let state = if interruption.is_some() {
+        SessionState::Interrupted
+    } else {
+        snapshot.session_state
+    };
+    let update = interruption.map(|value| {
+        format!(
+            "Interrupted: {}; owner_chat_id={}",
+            value.condition,
+            value.owner_chat_id.as_deref().unwrap_or("unknown")
+        )
+    });
+    Ok((
+        Some(state),
+        last_tool_name_from_messages(&snapshot.messages),
+        update,
+    ))
 }
 
 fn should_report_card(card: &BoardCard) -> bool {
@@ -1554,17 +1566,25 @@ mod tests {
         card
     }
 
-    async fn insert_live_session(
+    async fn insert_live_variant_session(
         gcx: Arc<crate::global_context::GlobalContext>,
-        chat_id: &str,
+        card_id: &str,
+        variant: &AbVariantInfo,
         state: SessionState,
     ) {
-        let mut session = crate::chat::types::ChatSession::new(chat_id.to_string());
+        let mut session = crate::chat::types::ChatSession::new(variant.chat_id.clone());
+        session.thread.task_meta = Some(ThreadTaskMeta {
+            task_id: "task-1".into(),
+            role: "agents".into(),
+            agent_id: Some(variant.agent_id.clone()),
+            card_id: Some(card_id.into()),
+            planner_chat_id: Some("planner-chat".into()),
+        });
         session.set_runtime_state(state, None);
         gcx.chat_sessions
             .write()
             .await
-            .insert(chat_id.to_string(), Arc::new(AMutex::new(session)));
+            .insert(variant.chat_id.clone(), Arc::new(AMutex::new(session)));
     }
 
     fn task_meta() -> StoredTaskMeta {
@@ -1827,9 +1847,17 @@ mod tests {
             cards: vec![ab_doing_card("T-AB")],
             ..Default::default()
         };
+        let variants = board.cards[0].ab_variants.clone().unwrap();
         let gcx = write_task_board(temp.path(), board).await;
-        insert_live_session(gcx.clone(), "agent-chat-a", SessionState::Generating).await;
-        insert_live_session(gcx.clone(), "agent-chat-b", SessionState::ExecutingTools).await;
+        insert_live_variant_session(gcx.clone(), "T-AB", &variants.a, SessionState::Generating)
+            .await;
+        insert_live_variant_session(
+            gcx.clone(),
+            "T-AB",
+            &variants.b,
+            SessionState::ExecutingTools,
+        )
+        .await;
         let ccx = planner_ccx(gcx, "planner").await;
         let app = {
             let ccx_lock = ccx.lock().await;

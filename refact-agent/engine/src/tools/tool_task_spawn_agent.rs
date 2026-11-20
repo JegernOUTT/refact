@@ -274,6 +274,35 @@ impl AcceptedAgentSource {
         Ok(self)
     }
 
+    pub(crate) fn record_pre_session(&self, board: &crate::tasks::types::TaskBoard) {
+        if let Some(attempt) = &self.attempt {
+            attempt.record_pre_session(board);
+        }
+    }
+
+    pub(crate) async fn before_session_creation(
+        &self,
+        gcx: Arc<GlobalContext>,
+        task_id: &str,
+    ) -> Result<(), String> {
+        let board = storage::load_board(gcx, task_id).await?;
+        self.attempt
+            .as_ref()
+            .ok_or("Accepted setup identity unavailable")?
+            .before_session_creation(&board)
+    }
+
+    pub(crate) fn bind_restart_origin(
+        &mut self,
+        origin: crate::tasks::types::PreSessionFailure,
+    ) -> Result<(), String> {
+        self.attempt
+            .as_mut()
+            .ok_or("Accepted restart attempt unavailable")?
+            .restart_origin = Some(origin);
+        Ok(())
+    }
+
     pub(crate) async fn reconcile(
         &self,
         gcx: Arc<GlobalContext>,
@@ -998,7 +1027,7 @@ async fn run_queued_board_agent(
     let link_execution = execution.clone();
     let board_result = storage::update_board_atomic(gcx.clone(), &task_id, move |board| {
             let card = board.get_card_mut(&card_id_owned).ok_or("queued card removed")?;
-            if link_execution.is_cancelled() || card.agent_chat_id.as_deref() != Some(&agent_chat_id_clone) || card.column != "doing" {
+            if link_execution.is_cancelled() || card.agent_chat_id.as_deref() != Some(&agent_chat_id_clone) || card.assignee.as_deref() != Some(&agent_id_clone) || card.column != "doing" || card.paused_at.is_some() || card.paused_by.is_some() {
                 return Err("queued claim was cancelled or replaced".into());
             }
             mark_card_agent_started(card, &agent_id_clone, &agent_chat_id_clone,
@@ -1020,6 +1049,7 @@ async fn run_queued_board_agent(
             return Err(error);
         }
     };
+    source.record_pre_session(&board);
     if let Err(e) = storage::update_task_stats(gcx.clone(), &task_id).await {
         rollback_retain(gcx.clone(), &source, &task_id, &card_id, &agent_chat_id, &e).await;
         crate::tasks::admission::end(&agent_chat_id).await;
@@ -1118,6 +1148,12 @@ async fn run_queued_board_agent(
         if execution.is_cancelled() {
             return Err("board setup cancelled".to_string());
         }
+        source
+            .before_session_creation(gcx.clone(), &task_id)
+            .await?;
+        if execution.is_cancelled() {
+            return Err("Board setup cancelled".into());
+        }
         app.chat
             .facade
             .create_session(CreateSessionRequest {
@@ -1127,6 +1163,16 @@ async fn run_queued_board_agent(
             })
             .await?;
         app.chat.facade.maybe_save_session(&agent_chat_id).await?;
+        mark_worker_dispatch_ready(
+            gcx.clone(),
+            &task_id,
+            &card_id,
+            &agent_id,
+            &agent_chat_id,
+            &prepared_worktree.meta,
+            &execution,
+        )
+        .await?;
         if execution.is_cancelled() {
             return Err("board setup cancelled".to_string());
         }
@@ -1164,7 +1210,7 @@ pub(crate) fn mark_card_agent_started(
 ) {
     card.assignee = Some(agent_id.to_string());
     card.agent_chat_id = Some(agent_chat_id.to_string());
-    card.started_at = Some(Utc::now().to_rfc3339());
+    card.started_at = None;
     if card.column == "planned" {
         card.column = "doing".to_string();
     }
@@ -1173,8 +1219,53 @@ pub(crate) fn mark_card_agent_started(
     card.agent_worktree_name = worktree_name;
     card.status_updates.push(StatusUpdate {
         timestamp: Utc::now().to_rfc3339(),
-        message: "Agent started working on card".to_string(),
+        message: "Agent checkout linked; preparing worker session".to_string(),
     });
+}
+
+pub(crate) async fn mark_worker_dispatch_ready(
+    gcx: Arc<GlobalContext>,
+    task: &str,
+    card: &str,
+    agent: &str,
+    chat: &str,
+    checkout: &WorktreeMeta,
+    execution: &crate::agents::execution::RunExecution,
+) -> Result<(), String> {
+    storage::update_board_atomic(gcx, task, |board| {
+        board
+            .dependency_gate(card)
+            .map_err(storage::violation_error)?;
+        if board
+            .card_claim(card)
+            .is_some_and(|claim| claim.claimant_chat_id != chat)
+        {
+            return Err("Card claim changed before worker dispatch".into());
+        }
+        let card = board
+            .get_card_mut(card)
+            .ok_or("Card removed before worker dispatch")?;
+        if execution.is_cancelled()
+            || card.column != "doing"
+            || card.assignee.as_deref() != Some(agent)
+            || card.agent_chat_id.as_deref() != Some(chat)
+            || card.paused_at.is_some()
+            || card.paused_by.is_some()
+            || card.agent_worktree_name.as_deref() != Some(checkout.id.as_str())
+            || card.agent_branch != checkout.branch
+            || card.agent_worktree.as_deref().map(Path::new) != Some(checkout.root.as_path())
+        {
+            return Err("Worker binding changed before dispatch".into());
+        }
+        card.started_at = Some(Utc::now().to_rfc3339());
+        card.status_updates.push(StatusUpdate {
+            timestamp: Utc::now().to_rfc3339(),
+            message: "Worker session saved for dispatch".into(),
+        });
+        Ok(())
+    })
+    .await
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -1716,7 +1807,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
                     }
                     source.validate(gcx.clone()).await?;
                     source.validate_task(gcx.clone(), &task_id).await?;
-                    let (_, starting_new_run) =
+                    let (claimed, starting_new_run) =
                         storage::update_board_atomic(gcx.clone(), &task_id, move |board| {
                             let starting = storage::active_agent_count(&board.cards) == 0;
                             board
@@ -1744,6 +1835,7 @@ async fn persist_spawn(prepared: PreparedSpawn) -> Result<PersistedSpawn, String
                             Ok(starting)
                         })
                         .await?;
+                    source.record_pre_session(&claimed);
                     if accepted
                         .take()
                         .ok_or("spawn acceptance lost")?

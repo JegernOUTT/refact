@@ -5,30 +5,9 @@ import { createHash } from "node:crypto";
 test("denied clipboard downloads the entire large snapshot without mounting it", async ({
   page,
 }) => {
-  await page.route("**/handoff-fixture", async (route) => {
-    await route.fulfill({
-      contentType: "text/html; charset=utf-8",
-      body: `<!doctype html><div id="root"></div><script type="module">import RefreshRuntime from '/@react-refresh'; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$ = () => {}; window.$RefreshSig$ = () => (type) => type; window.__vite_plugin_react_preamble_installed__ = true;</script><script type="module">
-      import React from '/node_modules/.vite/deps/react.js';
-      import ReactDOM from '/node_modules/.vite/deps/react-dom_client.js';
-      const { createRoot } = ReactDOM;
-      import { ReviewHandoff } from '/src/features/Review/ReviewHandoff.tsx';
-      const markdown = 'é🦊\\n' + 'x'.repeat(20 * 1024 * 1024);
-      window.handoffStats = { writes: 0, created: [], revoked: [] };
-      const createURL = URL.createObjectURL.bind(URL);
-      const revokeURL = URL.revokeObjectURL.bind(URL);
-      URL.createObjectURL = (blob) => { const url = createURL(blob); window.handoffStats.created.push(url); return url; };
-      URL.revokeObjectURL = (url) => { window.handoffStats.revoked.push(url); revokeURL(url); };
-      Object.defineProperty(navigator, 'clipboard', { value: { writeText: () => { window.handoffStats.writes++; return Promise.reject(Error('denied')); } } });
-      document.execCommand = () => { throw Error('unexpected execCommand'); };
-      HTMLTextAreaElement.prototype.select = () => { throw Error('unexpected selection'); };
-      createRoot(document.getElementById('root')).render(React.createElement(ReviewHandoff, {reviewId:'r1',revision:3,load: async () => ({review_id:'r1',revision:3,stack_revision:8,scope:'whole_stack',filename:'review.md',markdown})}));
-    </script>`,
-    });
-  });
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
-  await page.goto("/handoff-fixture");
+  await page.goto("/tests/e2e/review-handoff-large.html");
   await page.getByRole("button", { name: "Copy review as Markdown" }).click();
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();

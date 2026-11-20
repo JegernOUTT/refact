@@ -55,6 +55,8 @@ function columnToneClass(columnId: string): string {
 interface KanbanCardProps {
   card: BoardCard;
   cardOutcomes?: TaskBoard["card_outcomes"];
+  availableWorkers?: ReadonlySet<string>;
+  onOpenOwner?: () => void;
   onClick?: (card: BoardCard) => void;
   onAgentClick?: (card: BoardCard) => void;
   onManageCard?: (target: CardEditTarget) => void;
@@ -63,6 +65,8 @@ interface KanbanCardProps {
 const KanbanCard: React.FC<KanbanCardProps> = ({
   card,
   cardOutcomes,
+  availableWorkers,
+  onOpenOwner,
   onClick,
   onAgentClick,
   onManageCard,
@@ -81,7 +85,14 @@ const KanbanCard: React.FC<KanbanCardProps> = ({
     [card, onAgentClick],
   );
 
-  const hasAgent = card.assignee !== null;
+  const hasAgent = Boolean(card.assignee ?? card.agent_chat_id);
+  const hasWorker = Boolean(
+    card.agent_chat_id && availableWorkers?.has(card.agent_chat_id),
+  );
+  const unavailableStatus =
+    card.column === "doing" && !card.started_at
+      ? "Awaiting worker session"
+      : "Worker chat unavailable";
   const hasDeps = card.depends_on.length > 0;
   const worktree = cardWorktreeLabel(card);
 
@@ -140,7 +151,7 @@ const KanbanCard: React.FC<KanbanCardProps> = ({
 
         <div className={styles.kanbanCardBadges}>
           {hasAgent &&
-            (card.agent_chat_id ? (
+            (hasWorker && onAgentClick ? (
               <button
                 type="button"
                 className={styles.agentBadgeAction}
@@ -150,9 +161,19 @@ const KanbanCard: React.FC<KanbanCardProps> = ({
                 <Icon icon={User} size="sm" tone="accent" /> Agent
               </button>
             ) : (
-              <Badge tone="accent" title={`Agent: ${card.assignee}`}>
-                <Icon icon={User} size="sm" tone="accent" /> Agent
-              </Badge>
+              <>
+                <Badge
+                  tone="muted"
+                  title="No saved worker chat is available for this attempt."
+                >
+                  {unavailableStatus}
+                </Badge>
+                {onOpenOwner && (
+                  <Button size="sm" variant="soft" onClick={onOpenOwner}>
+                    Inspect in owning planner
+                  </Button>
+                )}
+              </>
             ))}
           {worktree && (
             <Badge tone="success" title={`Worktree: ${worktree}`}>
@@ -187,6 +208,8 @@ interface KanbanColumnProps {
   cards: BoardCard[];
   totalCards: number;
   cardOutcomes?: TaskBoard["card_outcomes"];
+  availableWorkers?: ReadonlySet<string>;
+  onOpenOwner?: () => void;
   onCardClick?: (card: BoardCard) => void;
   onAgentClick?: (card: BoardCard) => void;
   onManageCard?: (target: CardEditTarget) => void;
@@ -197,6 +220,8 @@ const KanbanColumn: React.FC<KanbanColumnProps> = ({
   cards,
   totalCards,
   cardOutcomes,
+  availableWorkers,
+  onOpenOwner,
   onCardClick,
   onAgentClick,
   onManageCard,
@@ -226,6 +251,8 @@ const KanbanColumn: React.FC<KanbanColumnProps> = ({
             key={card.id}
             card={card}
             cardOutcomes={cardOutcomes}
+            availableWorkers={availableWorkers}
+            onOpenOwner={onOpenOwner}
             onClick={onCardClick}
             onAgentClick={onAgentClick}
             onManageCard={onManageCard}
@@ -238,6 +265,8 @@ const KanbanColumn: React.FC<KanbanColumnProps> = ({
 
 interface KanbanBoardProps {
   board: TaskBoard;
+  availableWorkers?: ReadonlySet<string>;
+  onOpenOwner?: () => void;
   onCardClick?: (card: BoardCard) => void;
   onAgentClick?: (card: BoardCard) => void;
   onManageCard?: (target: CardEditTarget) => void;
@@ -245,6 +274,8 @@ interface KanbanBoardProps {
 
 export const KanbanBoard: React.FC<KanbanBoardProps> = ({
   board,
+  availableWorkers,
+  onOpenOwner,
   onCardClick,
   onAgentClick,
   onManageCard,
@@ -328,6 +359,8 @@ export const KanbanBoard: React.FC<KanbanBoardProps> = ({
             column={column}
             cards={visibleCards.filter((card) => card.column === column.id)}
             totalCards={getCardsForColumn(column.id).length}
+            availableWorkers={availableWorkers}
+            onOpenOwner={onOpenOwner}
             cardOutcomes={board.card_outcomes}
             onCardClick={onCardClick}
             onAgentClick={onAgentClick}

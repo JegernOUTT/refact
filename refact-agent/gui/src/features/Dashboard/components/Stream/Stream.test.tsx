@@ -3,6 +3,7 @@ import { upsertChatStub } from "../../../History/historySlice";
 import { QueryStatus } from "@reduxjs/toolkit/query";
 import { organizationApi } from "../../../../services/refact/organization";
 import { act } from "react-dom/test-utils";
+import type { Window as HappyWindow } from "happy-dom";
 import type {
   Assignment,
   OrganizationOperation,
@@ -13,7 +14,7 @@ import {
 } from "../../hooks/useOrganization";
 import { organizationTestHandlers } from "../../organizationTestHandlers";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { server } from "../../../../utils/mockServer";
 import {
   render as renderWithoutOrganization,
@@ -1041,6 +1042,18 @@ function makeStreamItem(kind: StreamItem["kind"]): StreamItem {
 }
 
 describe("Stream native content links", () => {
+  beforeEach(() => {
+    const { navigation } = (window as unknown as HappyWindow).happyDOM.settings;
+    const { disableMainFrameNavigation, disableChildPageNavigation } =
+      navigation;
+    navigation.disableMainFrameNavigation = true;
+    navigation.disableChildPageNavigation = true;
+    onTestFinished(() => {
+      navigation.disableMainFrameNavigation = disableMainFrameNavigation;
+      navigation.disableChildPageNavigation = disableChildPageNavigation;
+    });
+  });
+
   it.each(["chat", "task"] as const)(
     "provides token-free %s title and Open links with one primary callback",
     (kind) => {

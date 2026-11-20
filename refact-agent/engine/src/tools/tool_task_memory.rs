@@ -21,7 +21,7 @@ use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::global_context::GlobalContext;
 use crate::knowledge_index::{build_knowledge_index, KnowledgeSearchFilters, KnowledgeSearchHit};
 use crate::postprocessing::pp_command_output::OutputFilter;
-use crate::tasks::storage::find_task_dir;
+use crate::tasks::storage::{find_task_dir, find_task_dir_for_mutation, TaskDirLookupError};
 use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
 };
@@ -1517,13 +1517,50 @@ pub async fn task_memory_facets_for_api(
     })
 }
 
+#[derive(Debug)]
+pub enum TaskMemoryMutationError {
+    InvalidInput(String),
+    NotFound(String),
+    Conflict(String),
+    Other(String),
+}
+
+impl fmt::Display for TaskMemoryMutationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidInput(message)
+            | Self::NotFound(message)
+            | Self::Conflict(message)
+            | Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<String> for TaskMemoryMutationError {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<TaskDirLookupError> for TaskMemoryMutationError {
+    fn from(error: TaskDirLookupError) -> Self {
+        match error {
+            TaskDirLookupError::InvalidId(message) => Self::InvalidInput(message),
+            TaskDirLookupError::NotFound(message) => Self::NotFound(message),
+            TaskDirLookupError::Other(message) => Self::Other(message),
+        }
+    }
+}
+
 pub async fn set_task_memory_pinned_for_api(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     filename: &str,
     pinned: bool,
-) -> Result<TaskMemoryPinApiResponse, String> {
-    let memories_dir = get_task_memories_dir(gcx.clone(), task_id).await?;
+) -> Result<TaskMemoryPinApiResponse, TaskMemoryMutationError> {
+    let memories_dir = find_task_dir_for_mutation(gcx.clone(), task_id)
+        .await?
+        .join(MEMORIES_DIR);
     let (path, changed) = set_task_memory_pinned(&memories_dir, filename, pinned).await?;
     crate::tasks::events::emit_task_memories_changed(gcx, task_id).await;
     Ok(TaskMemoryPinApiResponse {
@@ -1542,8 +1579,10 @@ pub async fn archive_task_memory_for_api(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     filename: &str,
-) -> Result<TaskMemoryArchiveApiResponse, String> {
-    let memories_dir = get_task_memories_dir(gcx.clone(), task_id).await?;
+) -> Result<TaskMemoryArchiveApiResponse, TaskMemoryMutationError> {
+    let memories_dir = find_task_dir_for_mutation(gcx.clone(), task_id)
+        .await?
+        .join(MEMORIES_DIR);
     let (source_path, dest_path) = archive_task_memory(&memories_dir, filename).await?;
     crate::tasks::events::emit_task_memories_changed(gcx, task_id).await;
     Ok(TaskMemoryArchiveApiResponse {
@@ -1580,28 +1619,52 @@ async fn find_task_memory_path(
     search_dir: &Path,
     reference: &str,
     scope_label: &str,
-) -> Result<PathBuf, String> {
-    let reference = validate_memory_reference(reference)?;
-    if !search_dir.exists() {
-        return Err(format!(
-            "No {} directory found: {}",
-            scope_label,
-            search_dir.display()
-        ));
-    }
+) -> Result<PathBuf, TaskMemoryMutationError> {
+    let reference =
+        validate_memory_reference(reference).map_err(TaskMemoryMutationError::InvalidInput)?;
+    let mut entries = fs::read_dir(search_dir).await.map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            TaskMemoryMutationError::NotFound(format!(
+                "No {scope_label} directory found: {}",
+                search_dir.display()
+            ))
+        } else {
+            TaskMemoryMutationError::Other(format!("Failed to scan {scope_label}: {error}"))
+        }
+    })?;
 
     let reference_stem = memory_reference_stem(&reference);
     let mut exact_matches = Vec::new();
     let mut slug_matches = Vec::new();
     let mut available = Vec::new();
 
-    for entry in WalkDir::new(search_dir)
-        .max_depth(1)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|error| format!("Failed to scan {scope_label}: {error}"))?
     {
         let path = entry.path();
-        if !path.is_file() || !is_memory_markdown_file(path) {
+        if !is_memory_markdown_file(&path) {
+            continue;
+        }
+        let file_type = entry
+            .file_type()
+            .await
+            .map_err(|error| format!("Failed to inspect memory {}: {error}", path.display()))?;
+        let is_file = if file_type.is_symlink() {
+            match fs::metadata(&path).await {
+                Ok(metadata) => metadata.is_file(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(error) => {
+                    return Err(
+                        format!("Failed to inspect memory {}: {error}", path.display()).into(),
+                    );
+                }
+            }
+        } else {
+            file_type.is_file()
+        };
+        if !is_file {
             continue;
         }
         let file_name = path
@@ -1618,8 +1681,8 @@ async fn find_task_memory_path(
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("");
-        let slug = memory_slug_from_path(path).unwrap_or_default();
-        let short_id = memory_short_id_from_path(path).unwrap_or_default();
+        let slug = memory_slug_from_path(&path).unwrap_or_default();
+        let short_id = memory_short_id_from_path(&path).unwrap_or_default();
         if stem == reference
             || stem == reference_stem
             || slug == reference
@@ -1644,10 +1707,10 @@ async fn find_task_memory_path(
             .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(format!(
+        return Err(TaskMemoryMutationError::InvalidInput(format!(
             "memory_id `{}` matches multiple {} files: {}",
             reference, scope_label, matches
-        ));
+        )));
     }
 
     available.sort();
@@ -1660,25 +1723,30 @@ async fn find_task_memory_path(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    Err(format!(
+    Err(TaskMemoryMutationError::NotFound(format!(
         "Memory not found: `{}` in {} at {}. Available files: {}",
         reference,
         scope_label,
         search_dir.display(),
         available
-    ))
+    )))
 }
 
 async fn rewrite_memory_frontmatter_path<F>(
     path: &Path,
     update: F,
-) -> Result<(TaskMemoryFrontmatter, bool), String>
+) -> Result<(TaskMemoryFrontmatter, bool), TaskMemoryMutationError>
 where
     F: FnOnce(&mut TaskMemoryFrontmatter) -> bool,
 {
-    let content = fs::read_to_string(path)
-        .await
-        .map_err(|e| format!("Failed to read memory {}: {}", path.display(), e))?;
+    let content = fs::read_to_string(path).await.map_err(|error| {
+        let message = format!("Failed to read memory {}: {error}", path.display());
+        if error.kind() == std::io::ErrorKind::NotFound {
+            TaskMemoryMutationError::NotFound(message)
+        } else {
+            TaskMemoryMutationError::Other(message)
+        }
+    })?;
     let (mut frontmatter, body) = parse_memory_file(&content)?;
     let changed = update(&mut frontmatter);
     if changed {
@@ -1692,7 +1760,7 @@ async fn set_task_memory_pinned(
     memories_dir: &Path,
     memory_id: &str,
     pinned: bool,
-) -> Result<(PathBuf, bool), String> {
+) -> Result<(PathBuf, bool), TaskMemoryMutationError> {
     let path = find_task_memory_path(memories_dir, memory_id, "active task memories").await?;
     let (_, changed) = rewrite_memory_frontmatter_path(&path, |frontmatter| {
         if frontmatter.pinned == pinned {
@@ -1712,7 +1780,7 @@ async fn move_task_memory_with_status(
     memory_id: &str,
     status: MemoryStatus,
     source_label: &str,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf), TaskMemoryMutationError> {
     let source_path = find_task_memory_path(source_dir, memory_id, source_label).await?;
     fs::create_dir_all(dest_dir)
         .await
@@ -1721,11 +1789,14 @@ async fn move_task_memory_with_status(
         .file_name()
         .ok_or_else(|| "Invalid memory path: missing file name".to_string())?;
     let dest_path = dest_dir.join(file_name);
-    if dest_path.exists() {
-        return Err(format!(
+    if fs::try_exists(&dest_path)
+        .await
+        .map_err(|e| format!("Failed to inspect memory destination: {e}"))?
+    {
+        return Err(TaskMemoryMutationError::Conflict(format!(
             "Cannot move memory because destination already exists: {}",
             dest_path.display()
-        ));
+        )));
     }
     rewrite_memory_frontmatter_path(&source_path, |frontmatter| {
         frontmatter.status = status;
@@ -1741,7 +1812,7 @@ async fn move_task_memory_with_status(
 async fn archive_task_memory(
     memories_dir: &Path,
     memory_id: &str,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf), TaskMemoryMutationError> {
     move_task_memory_with_status(
         memories_dir,
         &memories_dir.join(ARCHIVED_MEMORIES_DIR),
@@ -1755,7 +1826,7 @@ async fn archive_task_memory(
 async fn unarchive_task_memory(
     memories_dir: &Path,
     memory_id: &str,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf), TaskMemoryMutationError> {
     move_task_memory_with_status(
         &memories_dir.join(ARCHIVED_MEMORIES_DIR),
         memories_dir,
@@ -2335,7 +2406,9 @@ impl Tool for ToolTaskMemoryPin {
         let memory_id = required_string_arg(args, "memory_id")?;
         let pinned = required_bool_arg(args, "pinned")?;
         let memories_dir = get_task_memories_dir(gcx.clone(), &task_id).await?;
-        let (path, changed) = set_task_memory_pinned(&memories_dir, &memory_id, pinned).await?;
+        let (path, changed) = set_task_memory_pinned(&memories_dir, &memory_id, pinned)
+            .await
+            .map_err(|error| error.to_string())?;
         crate::tasks::events::emit_task_memories_changed(gcx, &task_id).await;
         info!(
             "Task memory pin updated: {} pinned={} changed={}",
@@ -2402,7 +2475,9 @@ impl Tool for ToolTaskMemoryArchive {
         };
         let memory_id = required_string_arg(args, "memory_id")?;
         let memories_dir = get_task_memories_dir(gcx.clone(), &task_id).await?;
-        let (source_path, dest_path) = archive_task_memory(&memories_dir, &memory_id).await?;
+        let (source_path, dest_path) = archive_task_memory(&memories_dir, &memory_id)
+            .await
+            .map_err(|error| error.to_string())?;
         crate::tasks::events::emit_task_memories_changed(gcx, &task_id).await;
         info!(
             "Task memory archived: {} -> {}",
@@ -2467,7 +2542,9 @@ impl Tool for ToolTaskMemoryUnarchive {
         };
         let memory_id = required_string_arg(args, "memory_id")?;
         let memories_dir = get_task_memories_dir(gcx.clone(), &task_id).await?;
-        let (source_path, dest_path) = unarchive_task_memory(&memories_dir, &memory_id).await?;
+        let (source_path, dest_path) = unarchive_task_memory(&memories_dir, &memory_id)
+            .await
+            .map_err(|error| error.to_string())?;
         crate::tasks::events::emit_task_memories_changed(gcx, &task_id).await;
         info!(
             "Task memory unarchived: {} -> {}",

@@ -2028,7 +2028,9 @@ pub fn ensure_frozen_prefix(
     }
 }
 
-fn parse_stored_messages(value: serde_json::Value) -> Result<Vec<ChatMessage>, serde_json::Error> {
+pub(crate) fn parse_stored_messages(
+    value: serde_json::Value,
+) -> Result<Vec<ChatMessage>, serde_json::Error> {
     // Reconstruction payloads deliberately remain opaque extras for archive browsing.
     serde_json::from_value(value)
 }
@@ -10359,6 +10361,29 @@ pub async fn handle_v1_trajectories_save(
     } else {
         None
     };
+    let board_guard =
+        crate::tasks::custody::lock_task_planner_trajectory(gcx.clone(), &file_path).await?;
+    if let Some((task_id, guard)) = &board_guard {
+        ensure_existing_trajectory_file_matches(&file_path, &id)
+            .await
+            .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
+        let board = crate::tasks::storage::load_board_locked(gcx.clone(), task_id, guard)
+            .await
+            .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
+        if board.owner_chat_id.as_deref() == Some(id.as_str()) {
+            let value = serde_json::to_value(&data)
+                .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
+            if !crate::tasks::custody::is_saved_planner_identity(&value, task_id, &id, false)
+                || parse_stored_messages(value["messages"].clone()).is_err()
+            {
+                return Err(ScratchError::new(
+                    StatusCode::CONFLICT,
+                    "A generic save cannot invalidate the current board owner's planner trajectory"
+                        .into(),
+                ));
+            }
+        }
+    }
     atomic_write_json(
         &file_path,
         &data,
@@ -10371,6 +10396,7 @@ pub async fn handle_v1_trajectories_save(
     )
     .await
     .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    drop(board_guard);
     if !is_internal_trace_link_type(data.extra.get("link_type").and_then(|value| value.as_str())) {
         let source_hint = Some(
             TrajectorySourceIdentity::from_extra(&data.extra).map_err(|e| {
@@ -10560,6 +10586,10 @@ async fn delete_trajectory_checked(
             ));
         }
     }
+    let board_guard =
+        crate::tasks::custody::lock_planner_trajectory_deletion(gcx.clone(), &file_path, &id)
+            .await
+            .map_err(|error| (error, false))?;
     app.python_tool.registry.drop_chat(&id).await;
     crate::python_tool::workspace::delete_for_trajectory(&file_path)
         .await
@@ -10589,6 +10619,16 @@ async fn delete_trajectory_checked(
             ));
         }
     }
+    if let Some(guard) = &board_guard {
+        crate::tasks::custody::revoke_recovery_target(guard.dir(), &id)
+            .await
+            .map_err(|e| {
+                (
+                    ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e),
+                    true,
+                )
+            })?;
+    }
     fs::remove_file(&file_path).await.map_err(|e| {
         (
             ScratchError::new(
@@ -10598,6 +10638,7 @@ async fn delete_trajectory_checked(
             true,
         )
     })?;
+    drop(board_guard);
     if let Some(dir) = index_dir_for_trajectory_file(gcx.clone(), &file_path).await {
         if let Err(e) = trajectory_index::remove_trajectory_index_entry_with_rollout(
             &app.chat.trajectory_index_coordinator,

@@ -336,18 +336,65 @@ async fn with_summary_timeout<T>(
 }
 
 async fn load_agent_messages(
+    gcx: Arc<crate::global_context::GlobalContext>,
     chat_facade: Arc<dyn ChatSessionFacade>,
-    chat_id: Option<&str>,
+    task_id: &str,
+    card: &crate::tasks::types::BoardCard,
 ) -> Result<Vec<ChatMessage>, String> {
-    let Some(chat_id) = chat_id else {
+    let Some(chat_id) = card.agent_chat_id.as_deref() else {
         return Ok(Vec::new());
     };
-    let live_state = chat_facade.session_state(chat_id).await.unwrap_or(None);
-    let snapshot = chat_facade.session_snapshot(chat_id).await?;
-    if live_state.is_none() && snapshot.messages.is_empty() {
-        return Ok(Vec::new());
+    let agent_id = card
+        .assignee
+        .as_deref()
+        .ok_or("Worker assignment missing")?;
+    let (thread, messages) = if let Some((snapshot, _)) =
+        chat_facade.existing_session_snapshot(chat_id).await?
+    {
+        (snapshot.thread, snapshot.messages)
+    } else {
+        storage::validate_task_id(agent_id)?;
+        crate::chat::trajectories::validate_trajectory_id(chat_id)
+            .map_err(|error| error.message)?;
+        let task_dir = storage::find_task_dir(gcx, task_id).await?;
+        let mut dir = task_dir.clone();
+        for name in ["trajectories", "agents", agent_id] {
+            dir.push(name);
+            match tokio::fs::symlink_metadata(&dir).await {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                _ => return Err("Assigned worker trajectory directory is not canonical".into()),
+            }
+        }
+        let file = dir.join(format!("{chat_id}.json"));
+        if let Err(error) = tokio::fs::symlink_metadata(&file).await {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Ok(Vec::new());
+            }
+            return Err("Assigned worker trajectory is unavailable".into());
+        }
+        storage::require_regular_task_file(&file).await?;
+        let body = crate::coordination::board_bootstrap::read_bounded(
+            &file,
+            &dir,
+            crate::file_activity::settings().max_work_history_bytes,
+        )
+        .await
+        .map_err(|_| "Assigned worker trajectory unavailable or outside its accepted directory")?;
+        let mut value: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let messages = crate::chat::trajectories::parse_stored_messages(value["messages"].take())
+            .map_err(|e| e.to_string())?;
+        (
+            serde_json::from_value(value).map_err(|e| e.to_string())?,
+            messages,
+        )
+    };
+    if !super::task_tool_helpers::matches_assigned_worker(
+        &thread, task_id, &card.id, agent_id, chat_id,
+    ) {
+        return Err("The observed chat does not match this task's worker assignment".into());
     }
-    Ok(snapshot.messages)
+    Ok(messages)
 }
 
 async fn run_summary_subchat(
@@ -499,16 +546,25 @@ impl Tool for ToolAgentChatSummary {
         let card_id = required_string(args, "card_id")?;
         let focus = optional_string(args, "focus");
         let task_id = require_bound_planner_task(&ccx, args).await?;
-        let (gcx, chat_facade) = {
+        let (gcx, chat_facade, planner) = {
             let ccx_lock = ccx.lock().await;
-            (ccx_lock.app.gcx.clone(), ccx_lock.app.chat.facade.clone())
+            (
+                ccx_lock.app.gcx.clone(),
+                ccx_lock.app.chat.facade.clone(),
+                ccx_lock.chat_id.clone(),
+            )
         };
-        let board = storage::load_board(gcx, &task_id).await?;
-        let card = board
-            .get_card(&card_id)
-            .ok_or_else(|| format!("Card {} not found", card_id))?;
-
-        let messages = match load_agent_messages(chat_facade, card.agent_chat_id.as_deref()).await {
+        let binding = storage::bound_planner_binding(gcx.clone(), &task_id, &planner).await?;
+        let observed = binding
+            .scope(async {
+                let board = storage::load_board(gcx.clone(), &task_id).await?;
+                let card = board
+                    .get_card(&card_id)
+                    .ok_or_else(|| format!("Card {} not found", card_id))?;
+                load_agent_messages(gcx, chat_facade, &task_id, card).await
+            })
+            .await;
+        let messages = match observed {
             Ok(messages) => messages,
             Err(error) => {
                 return Ok(tool_message(
@@ -733,6 +789,99 @@ mod tests {
             )
             .await,
         ))
+    }
+
+    #[tokio::test]
+    async fn saved_worker_summary_uses_only_assigned_trajectory() {
+        let temp = tempfile::tempdir().unwrap();
+        let chat = "worker-collision";
+        let card = test_card(Some(chat.into()));
+        let gcx = write_task(temp.path(), card.clone()).await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let assigned = temp
+            .path()
+            .join(".refact/tasks/task-1/trajectories/agents/agent-1");
+        let other = temp.path().join(".refact/trajectories");
+        let write = |dir: &std::path::Path, marker: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut thread = refact_chat_api::ThreadParams::default();
+            thread.id = chat.into();
+            thread.task_meta = Some(ThreadTaskMeta {
+                role: "agents".into(),
+                task_id: "task-1".into(),
+                agent_id: Some("agent-1".into()),
+                card_id: Some(card.id.clone()),
+                planner_chat_id: Some("planner".into()),
+            });
+            let mut json = serde_json::to_value(thread).unwrap();
+            json["messages"] = json!([ChatMessage::new("user".into(), marker.into())]);
+            std::fs::write(
+                dir.join(format!("{chat}.json")),
+                serde_json::to_vec(&json).unwrap(),
+            )
+            .unwrap();
+        };
+        write(&other, "unrelated saved message");
+        let read = || load_agent_messages(gcx.clone(), app.chat.facade.clone(), "task-1", &card);
+        assert!(read().await.unwrap().is_empty());
+        write(&assigned, "assigned worker message");
+        let messages = read().await.unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            "assigned worker message"
+        );
+        assert!(!app.chat.sessions.read().await.contains_key(chat));
+    }
+
+    #[tokio::test]
+    async fn live_worker_status_ignores_unbound_same_id_including_interruption() {
+        let temp = tempfile::tempdir().unwrap();
+        let chat = "worker-status";
+        let card = test_card(Some(chat.into()));
+        let gcx = write_task(temp.path(), card.clone()).await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let mut occupant = crate::chat::types::ChatSession::new(chat.into());
+        occupant.runtime.interruption = Some(refact_chat_api::BoardInterruption {
+            condition: "fixture interruption".into(),
+            expected: None,
+            actual: None,
+            owner_chat_id: Some("planner".into()),
+            at: String::new(),
+        });
+        let occupant = Arc::new(AMutex::new(occupant));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(chat.into(), occupant.clone());
+        let inspect = || {
+            crate::tools::tool_task_check_agents::get_agent_statuses(
+                gcx.clone(),
+                app.chat.facade.clone(),
+                "task-1",
+            )
+        };
+        let status = inspect().await.unwrap().remove(0);
+        assert!(status.session_state.is_none());
+        assert!(status.last_status_update.is_none());
+        occupant.lock().await.thread.task_meta = Some(ThreadTaskMeta {
+            role: "agents".into(),
+            task_id: "task-1".into(),
+            agent_id: card.assignee.clone(),
+            card_id: Some(card.id.clone()),
+            planner_chat_id: Some("planner".into()),
+        });
+        let status = inspect().await.unwrap().remove(0);
+        assert_eq!(status.session_state, Some(SessionState::Interrupted));
+        assert!(status
+            .last_status_update
+            .unwrap()
+            .contains("fixture interruption"));
+        assert!(Arc::ptr_eq(
+            &app.chat.sessions.read().await[chat],
+            &occupant
+        ));
     }
 
     #[tokio::test(start_paused = true)]

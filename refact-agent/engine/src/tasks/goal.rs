@@ -1642,15 +1642,20 @@ pub async fn move_planner_controller(
     {
         return Err(format!("This chat no longer owns task board {task_id}; the current planner chat is {}. Continue there or transfer ownership.", expected_owner.as_deref().unwrap()));
     }
-    super::storage::update_board_atomic(gcx.clone(), task_id, |board| {
-        if board.owner_chat_id != expected_owner {
-            return Err("Task planner owner changed during transfer".into());
-        }
-        board
-            .try_transfer_owner(chat_id, chrono::Utc::now().timestamp_millis().max(0) as u64)
-            .map_err(|error| error.to_string())?;
-        Ok(())
-    })
+    super::storage::update_board_atomic_validating_planner(
+        gcx.clone(),
+        task_id,
+        Some(chat_id),
+        |board| {
+            if board.owner_chat_id != expected_owner {
+                return Err("Task planner owner changed during transfer".into());
+            }
+            board
+                .try_transfer_owner(chat_id, chrono::Utc::now().timestamp_millis().max(0) as u64)
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        },
+    )
     .await?;
     if let Err(error) = super::custody::rebind_task_agents(gcx, task_id).await {
         tracing::warn!(%error, "committed planner custody reconciliation deferred");
@@ -1712,6 +1717,19 @@ mod tests {
             board.transfer_owner("planner-test", 1);
             Ok(())
         })
+        .await
+        .unwrap();
+        crate::chat::trajectories::save_initial_task_chat(
+            app.gcx.clone(),
+            "destination",
+            "task_planner",
+            TaskMeta {
+                task_id: task.clone(),
+                role: "planner".into(),
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
         super::super::custody::REBIND_FAILURE

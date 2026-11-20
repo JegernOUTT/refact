@@ -13,6 +13,7 @@ import {
 } from "./types";
 import { buildApiUrl, type EngineApiConfig } from "./apiUrl";
 import { SseFramer } from "./sseFramer";
+import { subscribeGuiSlot, usesGuiSubscription } from "./guiSubscription";
 import type {
   BackgroundAgentSummary,
   ChatMessage,
@@ -758,7 +759,37 @@ function subscribeToEvents(
   apiKey: string | undefined,
   options: SubscriptionOptions,
   multiplex: boolean,
+  read?: (signal: AbortSignal) => Promise<Response>,
 ): StreamHandle {
+  if (multiplex && !read && usesGuiSubscription(config)) {
+    let current: StreamHandle | undefined;
+    const stop = subscribeGuiSlot(
+      apiKey ?? null,
+      { source: "chats", chat_ids: chatIds },
+      (fetchResponse) => {
+        const handle = subscribeToEvents(
+          chatIds,
+          config,
+          callbacks,
+          apiKey,
+          options,
+          multiplex,
+          fetchResponse,
+        );
+        current = handle;
+        return () => {
+          current = undefined;
+          handle.stop();
+        };
+      },
+    );
+    return {
+      stop,
+      attachable: (id) => current?.attachable(id) ?? false,
+      closed: (id) => current?.closed(id) ?? false,
+      rearm: (id) => current?.rearm(id),
+    };
+  }
   const url = multiplex
     ? buildApiUrl(config, "/v1/chats/subscribe-many", {
         chat_ids: JSON.stringify(chatIds),
@@ -904,11 +935,14 @@ function subscribeToEvents(
     if (!isAborted() && !state.connected) failConnect();
   }, connectTimeoutMs);
 
-  void fetch(url, {
-    method: "GET",
-    headers,
-    signal: abortController.signal,
-  })
+  const response = read
+    ? read(abortController.signal)
+    : fetch(url, {
+        method: "GET",
+        headers,
+        signal: abortController.signal,
+      });
+  void response
     .then(async (response) => {
       if (isAborted()) return;
       if (!response.ok) {
@@ -1296,6 +1330,7 @@ export function createChatEventMultiplexer(
     awaiting.clear();
     clearParked();
     const previous = live;
+    previous?.handle.stop();
     const handle = subscribeToEvents(
       ids,
       config,
@@ -1346,7 +1381,9 @@ export function createChatEventMultiplexer(
           detach(retired);
           generation++;
           clearParked();
+          const previous = live;
           live = undefined;
+          previous?.handle.stop();
           if (consumers.size && scheduled === undefined) schedule();
           for (const consumer of retired) consumer.onDisconnected?.();
         },
@@ -1356,7 +1393,6 @@ export function createChatEventMultiplexer(
       true,
     );
     live = { handle, ids: new Set(ids) };
-    previous?.handle.stop();
   };
   const schedule = () => {
     if (scheduled !== undefined) return;

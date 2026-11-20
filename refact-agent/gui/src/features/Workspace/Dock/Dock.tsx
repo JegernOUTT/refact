@@ -55,6 +55,8 @@ export function Dock({ enteringNarrow = false }: { enteringNarrow?: boolean }) {
     COLLAPSE_ANIMATION_MS,
   );
   const dockRef = useRef<HTMLElement>(null);
+  const sheetOpenerRef = useRef<HTMLElement | null>(null);
+  const sheetClosedByEscapeRef = useRef(false);
   const liveWidthRef = useRef(dock.width);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -209,6 +211,29 @@ export function Dock({ enteringNarrow = false }: { enteringNarrow?: boolean }) {
             styles.sheet,
             !dock.open && styles.sheetClosing,
           )}
+          onOpenAutoFocus={() => {
+            const active = document.activeElement;
+            sheetOpenerRef.current =
+              active instanceof HTMLElement && active !== document.body
+                ? active
+                : null;
+            sheetClosedByEscapeRef.current = false;
+          }}
+          onEscapeKeyDown={() => {
+            sheetClosedByEscapeRef.current = true;
+          }}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const opener = sheetOpenerRef.current;
+            sheetOpenerRef.current = null;
+            if (
+              sheetClosedByEscapeRef.current &&
+              opener?.isConnected &&
+              document.activeElement === document.body
+            ) {
+              opener.focus({ preventScroll: true });
+            }
+          }}
           scrollable={false}
           side="left"
         >

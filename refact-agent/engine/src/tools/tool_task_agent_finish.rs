@@ -19,6 +19,8 @@ use crate::tasks::types::{
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::worktrees::types::WorktreeMeta;
 
+pub(crate) const FINISH_STOP_REQUESTED: &str = "task_agent_finish_stop_requested";
+
 async fn get_task_id(ccx: &Arc<AMutex<AtCommandsContext>>) -> Result<String, String> {
     let ccx_lock = ccx.lock().await;
     ccx_lock
@@ -1121,16 +1123,16 @@ impl Tool for ToolTaskAgentFinish {
             result_message
         };
 
-        Ok((
-            false,
-            vec![ContextEnum::ChatMessage(ChatMessage {
-                role: "tool".to_string(),
-                content: ChatContent::SimpleText(result_message),
-                tool_calls: None,
-                tool_call_id: tool_call_id.clone(),
-                ..Default::default()
-            })],
-        ))
+        let mut message = ChatMessage {
+            role: "tool".to_string(),
+            content: ChatContent::SimpleText(result_message),
+            tool_call_id: tool_call_id.clone(),
+            ..Default::default()
+        };
+        if success {
+            message.extra.insert(FINISH_STOP_REQUESTED.into(), json!(true));
+        }
+        Ok((false, vec![ContextEnum::ChatMessage(message)]))
         })
         .await
     }

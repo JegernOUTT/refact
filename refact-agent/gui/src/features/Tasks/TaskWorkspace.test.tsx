@@ -324,6 +324,23 @@ function makeBoard(card: BoardCard): TaskBoard {
   };
 }
 
+function savedWorkersHandler(cards: BoardCard[]) {
+  return http.get("*/v1/tasks/task-1/trajectories/agents", () =>
+    HttpResponse.json(
+      cards
+        .filter((card) => card.agent_chat_id && card.started_at)
+        .map((card) => ({
+          id: card.agent_chat_id,
+          title: card.title,
+          task_role: "agents",
+          created_at: card.started_at,
+          updated_at: card.started_at,
+          parent_id: PLANNER_ID,
+        })),
+    ),
+  );
+}
+
 function makeWorktreeList(records: WorktreeRecordView[]): WorktreeListResponse {
   return {
     project_hash: "project-hash",
@@ -349,9 +366,7 @@ function taskWorkspaceHandlers(
     http.get("*/v1/tasks/task-1/trajectories/planner", () =>
       HttpResponse.json([]),
     ),
-    http.get("*/v1/tasks/task-1/trajectories/agents", () =>
-      HttpResponse.json([]),
-    ),
+    savedWorkersHandler([card]),
     http.get("*/v1/trajectories/:id", ({ params }) =>
       HttpResponse.json({
         id: String(params.id),
@@ -1987,6 +2002,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
     const paused = makeCard({
       id: "T-paused",
       title: "Paused work",
+      agent_chat_id: "paused-chat",
       paused_at: "2026-01-02T00:00:00Z",
     });
     const regressed = makeCard({
@@ -1997,6 +2013,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
     });
     server.use(...taskWorkspaceHandlers(makeCard(), []));
     server.use(
+      savedWorkersHandler([makeCard(), paused, regressed]),
       http.get("*/v1/tasks/task-1/board", () =>
         HttpResponse.json({
           ...makeBoard(makeCard()),
@@ -2107,6 +2124,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
     );
     server.use(...taskWorkspaceHandlers(cards[0], []));
     server.use(
+      savedWorkersHandler(cards),
       http.get("*/v1/tasks/task-1/trajectories/planner", () =>
         HttpResponse.json(planners),
       ),
@@ -3701,6 +3719,49 @@ describe("TaskWorkspace planner restore race", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("shows accepted setup without opening a nonexistent worker", async () => {
+    const card = makeCard({
+      title: "Pending setup",
+      started_at: null,
+    });
+    server.use(...taskWorkspaceHandlers(card, []));
+    server.use(
+      http.get("*/v1/tasks/task-1/board", () =>
+        HttpResponse.json({ ...makeBoard(card), owner_chat_id: "linked-row" }),
+      ),
+      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+        HttpResponse.json([
+          {
+            id: "linked-row",
+            task_role: "linked",
+            mode: "agent",
+            title: "Linked chat",
+            created_at: card.created_at,
+            updated_at: card.created_at,
+          },
+        ]),
+      ),
+    );
+    const { user, store } = render(<TaskWorkspace taskId={TASK_ID} />, {
+      preloadedState: workspacePreloadedState("unrelated-chat"),
+    });
+    await user.click(await screen.findByRole("tab", { name: /^Board/ }));
+    expect(await screen.findByText("Awaiting worker session")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Agent" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Open agent chat/ }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Open owning planner" }),
+    ).toBeDisabled();
+    expect(
+      screen.queryByRole("button", { name: "Inspect in owning planner" }),
+    ).not.toBeInTheDocument();
+    expect(store.getState().chat.threads["agent-T-1"]).toBeUndefined();
   });
 
   it("hydrates_persisted_active_agent_before_switching", async () => {

@@ -1,12 +1,7 @@
 vi.hoisted(() => vi.resetModules());
+import { act } from "react-dom/test-utils";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "../../../utils/test-utils";
+import { fireEvent, render, screen, within } from "../../../utils/test-utils";
 import type { PythonDisplay } from "../../../services/refact/types";
 import {
   CELL_PREVIEW_CHARS,
@@ -27,6 +22,19 @@ import {
 } from "./scriptDisplayHelpers";
 
 const chart = vi.hoisted(() => ({ fail: false, options: [] as unknown[] }));
+vi.mock("echarts/core", () => ({ use: vi.fn() }));
+vi.mock("echarts/charts", () => ({
+  BarChart: vi.fn(),
+  LineChart: vi.fn(),
+  PieChart: vi.fn(),
+  ScatterChart: vi.fn(),
+}));
+vi.mock("echarts/components", () => ({
+  GridComponent: vi.fn(),
+  LegendComponent: vi.fn(),
+  TooltipComponent: vi.fn(),
+}));
+vi.mock("echarts/renderers", () => ({ CanvasRenderer: vi.fn() }));
 vi.mock("echarts-for-react/lib/core", () => ({
   default: ({ option }: { option: unknown }) => {
     if (chart.fail) throw new Error("chart library failed");
@@ -45,6 +53,12 @@ vi.mock("../../../hooks/useOpenFileInApp", () => ({
     openFile: ({ path }: { path: string }) => openedFiles.push(path),
   }),
 }));
+
+async function settleChartImport() {
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
+}
 
 const table: PythonDisplay = {
   index: 1,
@@ -128,6 +142,31 @@ describe("display helpers", () => {
 });
 
 describe("ScriptDisplays", () => {
+  it("loads a chart lazily as a named image with a legend for several series, and swaps to a table", async () => {
+    render(<ScriptDisplays displays={[bar]} baseDir="/run" />);
+    const image = screen.getByRole("img", {
+      name: /^Bar chart: Failures by module, 3 points/,
+    });
+    expect(
+      within(image).getByTestId("script-chart-placeholder"),
+    ).toBeInTheDocument();
+    await settleChartImport();
+    expect(within(image).getByTestId("echarts-mock")).toBeInTheDocument();
+    const option = chart.options.at(-1) as {
+      legend?: unknown;
+      series: { type: string; data: unknown[] }[];
+    };
+    expect(option.legend).toBeDefined();
+    expect(option.series.map((item) => item.type)).toEqual(["bar", "bar"]);
+    const toggle = screen.getByRole("button", { name: "Show as table" });
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByRole("img")).toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Failures by module data" }),
+    ).toBeInTheDocument();
+  });
   it("keeps table view, opened cells, shown rows and show-all across a remount of the card", () => {
     const store: CollapsibleStore = {
       get: () => undefined,
@@ -297,29 +336,6 @@ describe("ScriptDisplays", () => {
       screen.getByRole("button", { name: "Open full data of Slowest tests" }),
     ).toBeDisabled();
   });
-  it("loads a chart lazily as a named image with a legend for several series, and swaps to a table", async () => {
-    render(<ScriptDisplays displays={[bar]} baseDir="/run" />);
-    const image = screen.getByRole("img", {
-      name: /^Bar chart: Failures by module, 3 points/,
-    });
-    await waitFor(() =>
-      expect(within(image).getByTestId("echarts-mock")).toBeInTheDocument(),
-    );
-    const option = chart.options.at(-1) as {
-      legend?: unknown;
-      series: { type: string; data: unknown[] }[];
-    };
-    expect(option.legend).toBeDefined();
-    expect(option.series.map((item) => item.type)).toEqual(["bar", "bar"]);
-    const toggle = screen.getByRole("button", { name: "Show as table" });
-    expect(toggle).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute("aria-pressed", "true");
-    expect(screen.queryByRole("img")).toBeNull();
-    expect(
-      screen.getByRole("region", { name: "Failures by module data" }),
-    ).toBeInTheDocument();
-  });
   it("hides the legend for one series", async () => {
     render(
       <ScriptDisplays
@@ -327,24 +343,23 @@ describe("ScriptDisplays", () => {
         baseDir="/run"
       />,
     );
-    await screen.findByTestId("echarts-mock");
+    await settleChartImport();
+    expect(screen.getByTestId("echarts-mock")).toBeInTheDocument();
     const option = chart.options.at(-1) as { legend?: unknown };
     expect(option.legend).toBeUndefined();
   });
   it("falls back to the table when the chart fails and can try again", async () => {
     chart.fail = true;
-    const error = vi
-      .spyOn(console, "error")
-      .mockImplementation(() => undefined);
     render(<ScriptDisplays displays={[bar]} baseDir="/run" />);
+    await settleChartImport();
     expect(
       await screen.findByRole("region", { name: "Failures by module data" }),
     ).toBeInTheDocument();
     expect(screen.queryByRole("img")).toBeNull();
     chart.fail = false;
     fireEvent.click(screen.getByRole("button", { name: /Try again/ }));
+    await settleChartImport();
     expect(await screen.findByTestId("echarts-mock")).toBeInTheDocument();
-    error.mockRestore();
   });
   describe("script markdown is inert", () => {
     const md = (text: string): PythonDisplay => ({

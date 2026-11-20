@@ -29,6 +29,28 @@ test("rail and dock reach the shell top beside the content toolbar", async ({
   await expect(page.getByRole("toolbar")).toHaveCount(1);
 });
 
+test("dragging the middle of the dock splitter resizes the dock", async ({
+  page,
+}) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.setViewportSize({ width: 1450, height: 960 });
+  await page.goto(fixture);
+  const dock = page.getByTestId("workspace-dock");
+  const splitter = page.getByRole("separator", {
+    name: "Resize workspace dock",
+  });
+  await expect(splitter).toBeVisible();
+  const { x, y, width, height } = (await splitter.boundingBox())!;
+  const initialWidth = (await dock.boundingBox())!.width;
+  await page.mouse.move(x + width / 2, y + height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x + width / 2 + 100, y + height / 2, { steps: 5 });
+  await page.mouse.up();
+  await expect
+    .poll(async () => (await dock.boundingBox())?.width)
+    .toBe(initialWidth + 100);
+});
+
 test("narrow entry closes once, manual reopen fills the viewport, widening stays closed", async ({
   page,
 }) => {
@@ -73,17 +95,20 @@ test("initial narrow hydration stays closed and reduced-motion reopen supports E
   page,
 }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.setViewportSize({ width: 360, height: 800 });
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(fixture);
   await expect(page.getByTestId("workspace-shell")).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await page.getByRole("button", { name: "Files", exact: true }).click();
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  await files.focus();
+  await page.keyboard.press("Enter");
   const sheet = page.getByRole("dialog", { name: "Workspace dock" });
   await expect(sheet).toBeVisible();
   expect(await sheet.evaluate((el) => getComputedStyle(el).animationName)).toBe(
     "none",
   );
-  expect((await sheet.boundingBox())!.width).toBe(360);
+  expect((await sheet.boundingBox())!.width).toBe(390);
   await page.keyboard.press("Escape");
   await expect(sheet).toHaveCount(0);
+  await expect(files).toBeFocused();
 });

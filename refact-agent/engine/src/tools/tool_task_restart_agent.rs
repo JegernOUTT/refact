@@ -38,6 +38,30 @@ struct RestartRecovery {
     controls: Vec<ChatMessage>,
     stopped_state: Option<Value>,
     persisted: Option<(PathBuf, String)>,
+    pre_session: Option<(crate::tasks::types::PreSessionFailure, PathBuf)>,
+}
+
+async fn require_absent_worker_file(path: &Path) -> Result<(), String> {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        match tokio::fs::symlink_metadata(dir).await {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            _ => return Err("Previous worker trajectory directory cannot be verified".into()),
+        }
+    }
+    match tokio::fs::symlink_metadata(path).await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(
+            "Previous worker trajectory exists or is unavailable; inspect before restart".into(),
+        ),
+    }
 }
 
 impl RestartRecovery {
@@ -86,9 +110,13 @@ impl RestartRecovery {
             }
         }
         let mut persisted = None;
+        let mut pre_session = None;
         let mut accepted_state = None;
         let (thread, messages, goal, revision, held, busy) = if let Some(session) = &session {
             let session = session.lock().await;
+            if session.thread.task_meta.is_none() {
+                return Err("Previous worker ID is occupied by an unbound live chat. Restart cannot stop or replace it, even with force; no changes were made.".into());
+            }
             accepted_state = Some(Self::session_state(&session)?);
             let projection = session.try_accepted_control_projection()?;
             let mut messages = refact_core::active_context::active_context(&session.messages)
@@ -153,7 +181,49 @@ impl RestartRecovery {
                 .join("trajectories/agents")
                 .join(agent)
                 .join(format!("{chat}.json"));
+            let board = storage::load_board(app.gcx.clone(), task_id).await?;
+            if let Some(failure) = board
+                .pre_session_failures
+                .get(&card.id)
+                .filter(|failure| failure.chat_id == chat && failure.agent_id == agent)
             {
+                if attempt.is_some()
+                    || app.work_scheduler.snapshot().tickets.iter().any(|ticket| {
+                        ticket.run.work == refact_work_core::WorkKey::trajectory(chat.to_owned())
+                    })
+                    || failure.planner_chat_id != planner
+                    || failure.owner_epoch != board.owner_epoch
+                    || board.owner_chat_id.as_deref() != Some(planner)
+                    || board.card_claim(&card.id).is_some()
+                    || board.card_attempt_generations.get(&card.id) != Some(&failure.generation)
+                    || card.column != "failed"
+                    || card.started_at.is_some()
+                    || failure.branch != card.agent_branch
+                    || failure.worktree_path != card.agent_worktree
+                    || failure.worktree_name != card.agent_worktree_name
+                {
+                    return Err(
+                        "Pre-session failure receipt does not match current planner/card/checkout"
+                            .into(),
+                    );
+                }
+                if card.agent_worktree.is_some()
+                    || card.agent_worktree_name.is_some()
+                    || card.agent_branch.is_some()
+                {
+                    let checkout =
+                        get_worktree_meta_for_resume(app.gcx.clone(), source, task_id, card)
+                            .await?;
+                    if checkout.agent_id != card.assignee {
+                        return Err(
+                            "Failed setup's checkout does not belong to its original agent".into(),
+                        );
+                    }
+                }
+                require_absent_worker_file(&path).await?;
+                pre_session = Some((failure.clone(), path));
+                (None, Vec::new(), None, None, false, false)
+            } else {
                 for parent in path.ancestors().skip(1).take(3) {
                     let meta = tokio::fs::symlink_metadata(parent)
                         .await
@@ -334,6 +404,7 @@ impl RestartRecovery {
             controls,
             stopped_state: None,
             persisted,
+            pre_session,
         })
     }
 
@@ -500,6 +571,9 @@ impl RestartRecovery {
             if crate::file_activity::digest_of(&body) != *digest {
                 return Err("Previous saved trajectory changed while queued".into());
             }
+        }
+        if let Some((_, path)) = &self.pre_session {
+            require_absent_worker_file(path).await?;
         }
         if crate::tasks::admission::Attempt::capture_for_app(app, chat)?.is_some()
             || app.agent_executions.get(chat).is_some()
@@ -762,7 +836,7 @@ fn mark_card_restarted_fresh(
         worktree_name,
     );
     card.status_updates.last_mut().map(|u| {
-        u.message = "Fresh restart: new agent started".to_string();
+        u.message = "Fresh restart: checkout linked; preparing worker session".to_string();
     });
 }
 
@@ -779,7 +853,7 @@ fn mark_card_restarted_resume(card: &mut BoardCard, new_agent_id: &str, new_agen
     card.completed_at = None;
     card.assignee = Some(new_agent_id.to_string());
     card.agent_chat_id = Some(new_agent_chat_id.to_string());
-    card.started_at = Some(Utc::now().to_rfc3339());
+    card.started_at = None;
     card.status_updates.push(StatusUpdate {
         timestamp: Utc::now().to_rfc3339(),
         message: "Resume restart: new agent attached to existing worktree".to_string(),
@@ -825,12 +899,23 @@ async fn claim_restart(
     agent_id: &str,
     agent_chat_id: &str,
     mode: &str,
+    expected_failure: Option<&crate::tasks::types::PreSessionFailure>,
+    source: Option<&AcceptedAgentSource>,
 ) -> Result<BoardCard, String> {
     let original = original.clone();
     let agent_id = agent_id.to_string();
     let agent_chat_id = agent_chat_id.to_string();
     let mode = mode.to_string();
-    let (_, queued) = storage::update_board_atomic(gcx, task_id, move |board| {
+    let (board, queued) = storage::update_board_atomic(gcx, task_id, move |board| {
+        if let Some(expected) = expected_failure {
+            if board.pre_session_failures.get(&original.id) != Some(expected)
+                || board.card_attempt_generations.get(&original.id) != Some(&expected.generation)
+                || board.owner_epoch != expected.owner_epoch
+                || board.owner_chat_id.as_ref() != Some(&expected.planner_chat_id)
+            {
+                return Err("Pre-session setup claim changed before restart".into());
+            }
+        }
         if board.card_claim(&original.id).is_some() {
             return Err(
                 "Card claim changed before restart; inspect and release only the owned claim"
@@ -853,11 +938,18 @@ async fn claim_restart(
         card.started_at = None;
         card.status_updates.push(StatusUpdate {
             timestamp: Utc::now().to_rfc3339(),
-            message: format!("Agent restart queued (mode={mode}); previous checkout retained"),
+            message: if card.agent_worktree.is_some() {
+                format!("Agent restart queued (mode={mode}); previous checkout retained")
+            } else {
+                format!("Agent restart queued (mode={mode}); no previous linked checkout")
+            },
         });
         Ok(Some(card.clone()))
     })
     .await?;
+    if let Some(source) = source {
+        source.record_pre_session(&board);
+    }
     queued.ok_or_else(|| "restart claim returned no card".into())
 }
 
@@ -1147,7 +1239,7 @@ impl Tool for ToolTaskRestartAgent {
                 .map_err(|e| e.to_string())?;
                 let attempt = crate::tasks::admission::current_attempt(&agent_chat_id)
                     .ok_or("Restart admission attempt unavailable")?;
-                let source =
+                let mut source =
                     match source.with_attempt(&task_id, &original, &agent_id, &agent_chat_id, None)
                     {
                         Ok(source) => source,
@@ -1156,6 +1248,12 @@ impl Tool for ToolTaskRestartAgent {
                             return Err(error);
                         }
                     };
+                if let Some((failure, _)) = &recovery.pre_session {
+                    if let Err(error) = source.bind_restart_origin(failure.clone()) {
+                        attempt.end();
+                        return Err(error);
+                    }
+                }
                 let setup_attempt = attempt.clone();
                 let result_message = json!({
                     "summary": format!("Agent restart queued: {card_title}"),
@@ -1201,6 +1299,7 @@ impl Tool for ToolTaskRestartAgent {
                                     .await?;
                                     if current_recovery.accepted_state != recovery.accepted_state
                                         || current_recovery.persisted != recovery.persisted
+                                        || current_recovery.pre_session != recovery.pre_session
                                         || match (&current_recovery.attempt, &recovery.attempt) {
                                             (Some(current), Some(expected)) => {
                                                 !current.same_attempt(expected)
@@ -1225,6 +1324,8 @@ impl Tool for ToolTaskRestartAgent {
                                         &agent_id,
                                         &agent_chat_id,
                                         &mode,
+                                        recovery.pre_session.as_ref().map(|(receipt, _)| receipt),
+                                        Some(&source),
                                     )
                                     .await?;
                                     if accepted
@@ -1504,9 +1605,12 @@ impl ToolTaskRestartAgent {
             })
             .await;
 
-        if let Err(e) = board_update_result {
-            prepared_worktree.cleanup_unlinked(gcx.clone()).await;
-            return Err(e);
+        match board_update_result {
+            Ok((board, _)) => source.record_pre_session(&board),
+            Err(error) => {
+                prepared_worktree.cleanup_unlinked(gcx.clone()).await;
+                return Err(error);
+            }
         }
 
         let _ = storage::update_task_stats(gcx.clone(), task_id).await;
@@ -1596,7 +1700,7 @@ impl ToolTaskRestartAgent {
             .get(agent_chat_id)
             .ok_or("restart execution lost")?;
         source.validate_task(gcx.clone(), task_id).await?;
-        storage::update_board_atomic(gcx.clone(), task_id, move |board| {
+        let (linked, _) = storage::update_board_atomic(gcx.clone(), task_id, move |board| {
             if link_execution.is_cancelled() {
                 return Err("restart setup cancelled".into());
             }
@@ -1608,6 +1712,7 @@ impl ToolTaskRestartAgent {
             Ok(())
         })
         .await?;
+        source.record_pre_session(&linked);
 
         let _ = storage::update_task_stats(gcx.clone(), task_id).await;
 
@@ -1825,6 +1930,10 @@ impl ToolTaskRestartAgent {
         if execution.is_cancelled() {
             return Err("Restart setup cancelled".into());
         }
+        source.before_session_creation(gcx.clone(), task_id).await?;
+        if execution.is_cancelled() {
+            return Err("Restart setup cancelled".into());
+        }
         app.chat
             .facade
             .create_session(CreateSessionRequest {
@@ -1849,6 +1958,16 @@ impl ToolTaskRestartAgent {
             return Err("Restart session was not installed by the runtime".into());
         }
         app.chat.facade.maybe_save_session(agent_chat_id).await?;
+        crate::tools::tool_task_spawn_agent::mark_worker_dispatch_ready(
+            gcx.clone(),
+            task_id,
+            card_id,
+            agent_id,
+            agent_chat_id,
+            &worktree_meta,
+            &execution,
+        )
+        .await?;
         validate_restart_planner(&app, task_id, planner_chat_id, source).await?;
         recovery.validate_stopped(&app, planner_chat_id).await?;
         recovery.seed_controls(agent_chat_id)?;
@@ -1983,6 +2102,285 @@ mod tests {
         assert!(result.is_err());
         let error = result.err().unwrap();
         assert!(error.contains(reason), "{error}");
+    }
+
+    #[tokio::test]
+    async fn admitted_single_and_batch_wait_for_planner_then_dispatch_once() {
+        for batch in [false, true] {
+            exercise_pre_session_admission(batch, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_pre_session_claim_restarts_fresh_without_old_trajectory() {
+        exercise_pre_session_admission(false, true).await;
+    }
+
+    async fn exercise_pre_session_admission(batch: bool, cancel: bool) {
+        use crate::tools::tool_spawn_ab::tests::{await_started, setup_repo_task, RecordingFacade};
+        use crate::tools::tool_task_batch::ToolSpawnAgentsBatch;
+        use crate::tools::tool_task_spawn_agent::ToolTaskSpawnAgent;
+        let (gcx, _temp, source) = setup_repo_task().await;
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models
+            .insert("test/model".into(), Arc::new(Default::default()));
+        gcx.caps_state.write().await.caps = Some(Arc::new(caps));
+        gcx.caps_state.write().await.last_attempted_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let planner = Uuid::new_v4().to_string();
+        let meta = refact_chat_api::TaskMeta {
+            task_id: "task-1".into(),
+            role: "planner".into(),
+            agent_id: None,
+            card_id: None,
+            planner_chat_id: Some(planner.clone()),
+        };
+        let mut session = crate::chat::types::ChatSession::new(planner.clone());
+        session.work_project_root = Some(source.clone());
+        session.thread.task_meta = Some(meta.clone());
+        session.thread.model = "test/model".into();
+        let session = Arc::new(AMutex::new(session));
+        gcx.chat_sessions
+            .write()
+            .await
+            .insert(planner.clone(), session.clone());
+        storage::update_board_atomic(gcx.clone(), "task-1", |board| {
+            board.owner_chat_id = Some(planner.clone());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let mut app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        app.work_scheduler = Arc::new(refact_work_core::AdmissionScheduler::new(
+            refact_work_core::CoordinationSettings {
+                max_active_engine: 1,
+                max_active_project: 1,
+                max_active_root: 1,
+                ..Default::default()
+            },
+        ));
+        let facade = Arc::new(RecordingFacade::with_sessions(app.chat.sessions.clone()));
+        app.chat.facade = facade.clone();
+        let ccx = Arc::new(AMutex::new(
+            AtCommandsContext::new_from_app(
+                app.clone(),
+                4096,
+                20,
+                false,
+                vec![],
+                planner.clone(),
+                Some(planner.clone()),
+                "test/model".into(),
+                Some(meta),
+                None,
+            )
+            .await,
+        ));
+        let holder = app
+            .work_scheduler
+            .reserve(refact_work_core::AdmissionRequest::new(
+                refact_work_core::WorkKey::background_agent("holder").run(1),
+                crate::tasks::admission::board_scope(
+                    &crate::coordination::roots::project_identity(&source),
+                    &planner,
+                ),
+            ))
+            .unwrap()
+            .acquire()
+            .await
+            .unwrap();
+        let (mut tool, key, value): (Box<dyn Tool>, _, _) = if batch {
+            (
+                Box::new(ToolSpawnAgentsBatch::new()),
+                "cards",
+                json!([{"card_id":"T-1"}]),
+            )
+        } else {
+            (Box::new(ToolTaskSpawnAgent::new()), "card_id", json!("T-1"))
+        };
+        let (_, result) = crate::file_activity::TOOL_ACTOR
+            .scope(
+                planner.clone(),
+                tool.tool_execute(
+                    ccx.clone(),
+                    &"spawn".into(),
+                    &HashMap::from([(key.into(), value)]),
+                ),
+            )
+            .await
+            .unwrap();
+        let ContextEnum::ChatMessage(message) = &result[0] else {
+            panic!("tool result")
+        };
+        let receipt: Value = serde_json::from_str(&message.content.content_text_only()).unwrap();
+        let receipt = if batch { &receipt[0] } else { &receipt };
+        let chat = receipt["agent_chat_id"].as_str().expect("accepted attempt");
+        assert_eq!(receipt["execution_state"], "queued");
+        let board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+        let queued = board.get_card("T-1").unwrap();
+        assert_eq!(queued.agent_chat_id.as_deref(), Some(chat));
+        assert!(queued.started_at.is_none() && queued.agent_worktree.is_none());
+        assert!(facade.created.lock().unwrap().is_empty());
+        let old = crate::tasks::admission::current_attempt(chat).unwrap();
+        let expected = if cancel {
+            old.cancel_setup_and_wait(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            let failed = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            let card = failed.get_card("T-1").unwrap();
+            assert_eq!(card.column, "failed");
+            assert_eq!(card.agent_chat_id.as_deref(), Some(chat));
+            assert!(card.started_at.is_none());
+            assert!(!source
+                .join(".refact/tasks/task-1/trajectories/agents")
+                .join(card.assignee.as_ref().unwrap())
+                .join(format!("{chat}.json"))
+                .exists());
+            // Use the real read path; a recording facade does not expose a speculative chat open.
+            let observed = app.chat.facade.clone();
+            ccx.lock().await.app.chat.facade = crate::app_state::AppState::from_gcx(gcx.clone())
+                .await
+                .chat
+                .facade;
+            for mut inspector in [
+                Box::new(crate::tools::tool_agent_chat_summary::ToolAgentChatSummary::new())
+                    as Box<dyn Tool>,
+                Box::new(crate::tools::tool_task_check_agents::ToolTaskCheckAgents::new()),
+            ] {
+                let (_, result) = crate::file_activity::TOOL_ACTOR
+                    .scope(
+                        planner.clone(),
+                        inspector.tool_execute(
+                            ccx.clone(),
+                            &"observe".into(),
+                            &HashMap::from([
+                                ("card_id".into(), json!("T-1")),
+                                ("format".into(), json!("detail")),
+                            ]),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(result.first(), Some(ContextEnum::ChatMessage(message)) if message.tool_failed != Some(true))
+                );
+                assert!(
+                    !app.chat.sessions.read().await.contains_key(chat),
+                    "status observations must not create a worker session"
+                );
+            }
+            ccx.lock().await.app.chat.facade = observed;
+            let shell = Arc::new(AMutex::new(crate::chat::types::ChatSession::new(
+                chat.to_owned(),
+            )));
+            app.chat
+                .sessions
+                .write()
+                .await
+                .insert(chat.to_owned(), shell.clone());
+            let refused = crate::file_activity::TOOL_ACTOR
+                .scope(
+                    planner.clone(),
+                    ToolTaskRestartAgent::new().tool_execute(
+                        ccx.clone(),
+                        &"conflict".into(),
+                        &HashMap::from([
+                            ("card_id".into(), json!("T-1")),
+                            ("force".into(), json!(true)),
+                        ]),
+                    ),
+                )
+                .await
+                .unwrap_err();
+            assert!(refused.contains("unbound live chat"), "{refused}");
+            assert!(Arc::ptr_eq(&app.chat.sessions.read().await[chat], &shell));
+            assert!(!shell.lock().await.closed);
+            assert_eq!(
+                storage::load_board(gcx.clone(), "task-1")
+                    .await
+                    .unwrap()
+                    .rev,
+                failed.rev
+            );
+            app.chat.sessions.write().await.remove(chat);
+            let restart = || async {
+                let (_, restarted) = crate::file_activity::TOOL_ACTOR
+                    .scope(
+                        planner.clone(),
+                        ToolTaskRestartAgent::new().tool_execute(
+                            ccx.clone(),
+                            &"restart".into(),
+                            &HashMap::from([
+                                ("card_id".into(), json!("T-1")),
+                                ("mode".into(), json!("fresh")),
+                            ]),
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                let ContextEnum::ChatMessage(message) = &restarted[0] else {
+                    panic!("tool result")
+                };
+                let restarted: Value =
+                    serde_json::from_str(&message.content.content_text_only()).unwrap();
+                assert_eq!(restarted["execution_state"], "queued");
+                restarted["agent_chat_id"].as_str().unwrap().to_string()
+            };
+            let interrupted = restart().await;
+            let stopped = crate::tasks::admission::current_attempt(&interrupted).unwrap();
+            stopped
+                .cancel_setup_and_wait(std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+            let restored = storage::load_board(gcx.clone(), "task-1").await.unwrap();
+            assert_eq!(restored.pre_session_failures["T-1"].chat_id, chat);
+            assert_eq!(
+                restored.pre_session_failures["T-1"].generation,
+                restored.card_attempt_generations["T-1"]
+            );
+            assert_ne!(
+                restored.pre_session_failures["T-1"].generation,
+                failed.pre_session_failures["T-1"].generation
+            );
+            let replacement = restart().await;
+            assert_ne!(replacement, interrupted);
+            assert_ne!(replacement, chat);
+            stopped.end();
+            old.end();
+            holder.release();
+            replacement
+        } else {
+            let held = session.lock().await;
+            holder.release();
+            tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+            assert!(facade.created.lock().unwrap().is_empty());
+            assert!(
+                old.is_current(),
+                "transient planner lock must not discard accepted setup"
+            );
+            drop(held);
+            chat.to_string()
+        };
+        await_started(&facade, 1).await;
+        assert_eq!(
+            facade.created.lock().unwrap().as_slice(),
+            &[expected.clone()]
+        );
+        assert_eq!(
+            facade.started.lock().unwrap().as_slice(),
+            &[expected.clone()]
+        );
+        assert!(app.chat.sessions.read().await.contains_key(&expected));
+        let final_board = storage::load_board(gcx, "task-1").await.unwrap();
+        assert_eq!(
+            final_board.get_card("T-1").unwrap().agent_chat_id.as_ref(),
+            Some(&expected)
+        );
+        assert!(final_board.get_card("T-1").unwrap().started_at.is_some());
+        crate::tasks::admission::shutdown(&app).await;
+        assert_eq!(app.work_scheduler.snapshot().outstanding, 0);
     }
 
     #[tokio::test]
@@ -2397,6 +2795,8 @@ mod tests {
                         "new-agent",
                         &task_id,
                         "resume",
+                        None,
+                        None,
                     ));
                     std::future::poll_fn(|cx| {
                         assert!(claim.as_mut().poll(cx).is_pending());
@@ -2503,6 +2903,8 @@ mod tests {
                     "new-agent",
                     "new-chat",
                     "resume",
+                    None,
+                    None,
                 ),
             )
             .await
@@ -2531,6 +2933,8 @@ mod tests {
                     "new-agent",
                     "new-chat",
                     "fresh",
+                    None,
+                    None,
                 ),
             )
             .await
@@ -2550,6 +2954,8 @@ mod tests {
                     "duplicate",
                     "duplicate-chat",
                     "fresh",
+                    None,
+                    None,
                 ),
             )
             .await

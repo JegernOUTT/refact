@@ -476,7 +476,14 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
       </Text>
       <Flex justify="between" align="center" gap="2" className={styles.header}>
         <Text weight="bold" size="3">
-          {data?.documents.length ?? 0} documents
+          {data ? (
+            <>
+              {visible.length !== sorted.length && `${visible.length} of `}
+              {sorted.length} {sorted.length === 1 ? "document" : "documents"}
+            </>
+          ) : (
+            "Documents"
+          )}
         </Text>
         <Button
           size="sm"
@@ -584,7 +591,9 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
           ))
         ) : !error ? (
           <Text as="div" className={styles.emptyState}>
-            No documents yet. Click + New to create a plan or design doc.
+            {sorted.length === 0
+              ? "No documents yet. Click + New to create a reference document."
+              : "No documents match the current filters."}
           </Text>
         ) : null}
       </Flex>

@@ -228,6 +228,8 @@ struct SpawnBatchResult {
     card_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_state: Option<&'static str>,
     success: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
@@ -422,6 +424,7 @@ fn pre_dispatch_result(
     validation_error.map(|error| SpawnBatchResult {
         card_id,
         agent_chat_id: None,
+        execution_state: None,
         success: false,
         error: Some(error.to_string()),
     })
@@ -1055,40 +1058,55 @@ impl Tool for ToolSpawnAgentsBatch {
                 let item = parsed[idx].as_ref().map_err(|e| e.clone())?.clone();
                 dispatched.push(idx);
                 let ccx_clone = ccx.clone();
-                let gcx_clone = gcx.clone();
+                let actor = crate::file_activity::current_actor();
                 let task_id_clone = task_id.clone();
                 let call_id = format!("{}:{}", tool_call_id, item.card_id);
                 joins.spawn(async move {
                     let mut tool = ToolTaskSpawnAgent::new();
                     let card_id = item.card_id.clone();
                     let single_args = spawn_args(&task_id_clone, &item);
-                    let result = tool.tool_execute(ccx_clone, &call_id, &single_args).await;
-                    match result {
-                        Ok(_) => {
-                            let agent_chat_id = storage::load_board(gcx_clone, &task_id_clone)
-                                .await
-                                .ok()
-                                .and_then(|board| {
-                                    board
-                                        .get_card(&card_id)
-                                        .and_then(|card| card.agent_chat_id.clone())
-                                });
-                            (
-                                idx,
-                                SpawnBatchResult {
-                                    card_id,
-                                    agent_chat_id,
-                                    success: true,
-                                    error: None,
-                                },
-                            )
+                    let run = tool.tool_execute(ccx_clone, &call_id, &single_args);
+                    let result = match actor {
+                        Some(actor) => crate::file_activity::TOOL_ACTOR.scope(actor, run).await,
+                        None => run.await,
+                    }
+                    .and_then(|(_, result)| {
+                        let Some(ContextEnum::ChatMessage(message)) = result.first() else {
+                            return Err("Missing spawn acceptance receipt; inspect the card".into());
+                        };
+                        let receipt: Value =
+                            serde_json::from_str(&message.content.content_text_only())
+                                .map_err(|e| e.to_string())?;
+                        if receipt["card_id"] != card_id || receipt["execution_state"] != "queued" {
+                            return Err(
+                                "Unexpected spawn acceptance receipt; inspect the card".into()
+                            );
                         }
+                        receipt["agent_chat_id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| {
+                                "Missing accepted worker identity; inspect the card".into()
+                            })
+                    });
+                    match result {
+                        Ok(agent_chat_id) => (
+                            idx,
+                            SpawnBatchResult {
+                                card_id,
+                                agent_chat_id: Some(agent_chat_id),
+                                execution_state: Some("queued"),
+                                success: true,
+                                error: None,
+                            },
+                        ),
                         Err(error) => (
                             idx,
                             SpawnBatchResult {
                                 card_id,
                                 agent_chat_id: None,
                                 success: false,
+                                execution_state: None,
                                 error: Some(error),
                             },
                         ),
@@ -1110,6 +1128,7 @@ impl Tool for ToolSpawnAgentsBatch {
                             agent_chat_id: None,
                             success: false,
                             error: Some(format!("spawn task failed: {}", error)),
+                            execution_state: None,
                         });
                     }
                 }

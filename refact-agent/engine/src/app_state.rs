@@ -326,6 +326,45 @@ impl ChatSessionFacade for EngineChatSessionFacade {
         })
     }
 
+    async fn existing_session_snapshot(
+        &self,
+        chat_id: &str,
+    ) -> Result<
+        Option<(
+            ChatSessionSnapshot,
+            Option<refact_chat_api::BoardInterruption>,
+        )>,
+        String,
+    > {
+        let Some(existing) = self.gcx.chat_sessions.read().await.get(chat_id).cloned() else {
+            return Ok(None);
+        };
+        let session = existing.lock().await;
+        let registry = self
+            .gcx
+            .chat_sessions
+            .try_read()
+            .map_err(|_| "Session registry busy; retry observation")?;
+        if session.closed
+            || session.chat_id != chat_id
+            || !registry
+                .get(chat_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &existing))
+        {
+            return Ok(None);
+        }
+        Ok(Some((
+            ChatSessionSnapshot {
+                messages: session.messages.clone(),
+                thread: session.thread.clone(),
+                session_state: session.runtime.state,
+                pause_reasons: session.runtime.pause_reasons.clone(),
+                goal: session.goal.clone(),
+            },
+            session.runtime.interruption.clone(),
+        )))
+    }
+
     async fn update_session(&self, chat_id: &str, update: ChatSessionUpdate) -> Result<(), String> {
         let app = AppState::from_gcx(self.gcx.clone()).await;
         let session_arc =

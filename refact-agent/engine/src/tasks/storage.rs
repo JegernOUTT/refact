@@ -475,6 +475,7 @@ pub(crate) struct TaskDirectoryBinding {
     source_identity: std::fs::Metadata,
     task_identity: std::fs::Metadata,
     owner: Option<String>,
+    owner_epoch: u64,
     actor: Option<String>,
     principal: TaskPrincipal,
     attempt: Option<super::admission::Attempt>,
@@ -531,7 +532,7 @@ tokio::task_local! {
 
 #[cfg(test)]
 tokio::task_local! {
-    pub(super) static TASK_BOARD_LOCK_WAIT: Arc<tokio::sync::Notify>;
+    pub(crate) static TASK_BOARD_LOCK_WAIT: Arc<tokio::sync::Notify>;
     pub(crate) static BEFORE_PLANNER_BOOTSTRAP_PUBLISH: Arc<tokio::sync::Notify>;
 }
 
@@ -551,6 +552,7 @@ impl TaskDirectoryBinding {
         if !board.planner_binding_is_current(planner) {
             return Err("Reply planner is no longer in board custody".into());
         }
+        binding.owner_epoch = board.owner_epoch;
         binding.owner = board.owner_chat_id;
         let access = BoundTaskAccess {
             binding,
@@ -644,6 +646,7 @@ impl TaskDirectoryBinding {
             source_identity: std::fs::metadata(&source_root).map_err(|e| e.to_string())?,
             task_dir: canonical,
             source_root,
+            owner_epoch: board.owner_epoch,
             owner: board.owner_chat_id,
             actor,
             principal,
@@ -708,8 +711,16 @@ impl TaskDirectoryBinding {
     }
 
     fn require_owner(&self, board: &TaskBoard) -> Result<(), String> {
-        if board.owner_chat_id != self.owner
-            && !(self.owner.is_none() && self.actor.is_some() && board.owner_chat_id == self.actor)
+        let bootstrap =
+            self.owner.is_none() && self.actor.is_some() && board.owner_chat_id == self.actor;
+        if (board.owner_chat_id != self.owner && !bootstrap)
+            || (self.attempt.is_some()
+                && Some(board.owner_epoch)
+                    != if bootstrap {
+                        self.owner_epoch.checked_add(1)
+                    } else {
+                        Some(self.owner_epoch)
+                    })
         {
             return Err("Accepted task owner changed; claim retained for reconciliation".into());
         }
@@ -724,6 +735,8 @@ pub(crate) struct AcceptedTaskAttempt {
     original: BoardCard,
     agent_id: String,
     variant: Option<&'static str>,
+    pre_session: Arc<std::sync::Mutex<Option<(u64, BoardCard)>>>,
+    pub(crate) restart_origin: Option<super::types::PreSessionFailure>,
 }
 
 impl AcceptedTaskAttempt {
@@ -740,7 +753,49 @@ impl AcceptedTaskAttempt {
             original: original.clone(),
             agent_id: agent_id.into(),
             variant,
+            pre_session: Default::default(),
+            restart_origin: None,
         }
+    }
+
+    pub(crate) fn record_pre_session(&self, board: &TaskBoard) {
+        let evidence = board
+            .get_card(&self.original.id)
+            .filter(|card| {
+                card.column == "doing"
+                    && card.agent_chat_id.as_deref() == Some(self.attempt.chat_id())
+                    && card.assignee.as_deref() == Some(&self.agent_id)
+            })
+            .and_then(|card| Some((*board.card_attempt_generations.get(&card.id)?, card.clone())));
+        *self.pre_session.lock().unwrap_or_else(|e| e.into_inner()) = evidence;
+    }
+
+    pub(crate) fn before_session_creation(&self, board: &TaskBoard) -> Result<(), String> {
+        let mut evidence = self.pre_session.lock().unwrap_or_else(|e| e.into_inner());
+        let (generation, expected) = evidence
+            .as_ref()
+            .ok_or("Missing pre-session setup identity")?;
+        let card = board
+            .get_card(&expected.id)
+            .ok_or("Accepted setup card removed")?;
+        if !self.attempt.is_current()
+            || board.card_attempt_generations.get(&expected.id) != Some(generation)
+            || card.column != "doing"
+            || card.assignee != expected.assignee
+            || card.agent_chat_id != expected.agent_chat_id
+            || card.agent_worktree != expected.agent_worktree
+            || card.agent_worktree_name != expected.agent_worktree_name
+            || card.agent_branch != expected.agent_branch
+            || card.paused_at.is_some()
+            || card.paused_by.is_some()
+            || board
+                .card_claim(&card.id)
+                .is_some_and(|claim| claim.claimant_chat_id != self.attempt.chat_id())
+        {
+            return Err("Pre-session setup binding changed before session creation".into());
+        }
+        evidence.take();
+        Ok(())
     }
 
     pub(crate) async fn reconcile(
@@ -750,6 +805,18 @@ impl AcceptedTaskAttempt {
         error: &str,
     ) -> Result<(), String> {
         let busy = planner_proof_busy(error);
+        let pre_session = self
+            .pre_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let restore_original = restore_original
+            && (self.restart_origin.is_none()
+                || pre_session.as_ref().is_some_and(|(_, expected)| {
+                    expected.agent_worktree == self.original.agent_worktree
+                        && expected.agent_worktree_name == self.original.agent_worktree_name
+                        && expected.agent_branch == self.original.agent_branch
+                }));
         let access = BoundTaskAccess {
             binding: self.binding.clone(),
             reconciliation: true,
@@ -761,12 +828,38 @@ impl AcceptedTaskAttempt {
                     if !self.attempt.owns_setup() {
                         return Err("Accepted task attempt changed; reconciliation required".into());
                     }
+                    let generation = board.card_attempt_generations.get(&self.original.id).copied();
+                    let restored_receipt = if let (true, Some(origin)) = (restore_original, &self.restart_origin) {
+                        if board.pre_session_failures.get(&self.original.id) != Some(origin)
+                            || board.owner_epoch != origin.owner_epoch || board.owner_chat_id.as_ref() != Some(&origin.planner_chat_id) {
+                            return Err("Restart origin changed before rollback; inspect the retained setup".into());
+                        }
+                        let mut restored = origin.clone();
+                        restored.generation = next_card_attempt_generation(board)?;
+                        Some(restored)
+                    } else { None };
+                    let failure = if let Some((expected_generation, expected)) = pre_session.as_ref() {
+                        let card = board.get_card(&self.original.id).ok_or("Accepted card removed")?;
+                        if generation != Some(*expected_generation) || card.agent_worktree != expected.agent_worktree
+                            || card.agent_worktree_name != expected.agent_worktree_name || card.agent_branch != expected.agent_branch
+                            || card.paused_at.is_some() || card.paused_by.is_some() || board.card_claim(&card.id).is_some() {
+                            return Err("Accepted setup changed; retained for owning planner inspection".into());
+                        }
+                        board.owner_chat_id.as_ref().filter(|owner| self.binding.actor.as_ref() == Some(*owner)).map(|owner| {
+                            Ok::<_, String>(super::types::PreSessionFailure {
+                                planner_chat_id: owner.clone(), owner_epoch: board.owner_epoch,
+                                agent_id: self.agent_id.clone(), chat_id: self.attempt.chat_id().into(),
+                                generation: next_card_attempt_generation(board)?, worktree_name: card.agent_worktree_name.clone(),
+                                worktree_path: card.agent_worktree.clone(), branch: card.agent_branch.clone(),
+                            })
+                        }).transpose()?
+                    } else { None };
                     let card = board.get_card_mut(&self.original.id)
                         .ok_or("Accepted task card was removed; reconciliation required")?;
                     if card.column != "doing" {
                         return Err("Accepted task claim is no longer current".into());
                     }
-                    if busy {
+                    if busy && self.variant.is_some() {
                         let matches = if let Some(key) = self.variant {
                             card.ab_variants.as_ref().filter(|variants| variants.winner.is_none())
                                 .and_then(|variants| variants.variant(key))
@@ -827,10 +920,17 @@ impl AcceptedTaskAttempt {
                             card.final_report = Some(format!("Agent setup failed: {reason}"));
                         }
                     }
+                    let disposition = if let Some(receipt) = restored_receipt.as_ref().or(failure.as_ref().filter(|_| !restore_original)) {
+                        if receipt.worktree_name.is_some() { "No worker session started; checkout retained. Inspect and restart from the owning planner (mode=resume)." }
+                        else { "No worker session or linked checkout. Inspect and restart from the owning planner (mode=fresh)." }
+                    } else if card.agent_worktree.is_some() { "Checkout retained for inspection." } else { "Inspect the card in its owning planner." };
                     card.status_updates.push(super::types::StatusUpdate {
                         timestamp: Utc::now().to_rfc3339(),
-                        message: format!("Agent setup failed: {reason}. Previous checkout retained for inspection."),
+                        message: format!("Agent setup failed: {reason}. {disposition}"),
                     });
+                    if let Some(failure) = restored_receipt.or(failure.filter(|_| !restore_original)) {
+                        board.pre_session_failures.insert(self.original.id.clone(), failure);
+                    }
                     Ok(())
                 },
             ).await.map(|_| ())
@@ -957,6 +1057,56 @@ pub async fn find_task_dir(gcx: Arc<GlobalContext>, task_id: &str) -> Result<Pat
         }
     }
     Err(format!("Task not found: {}", task_id))
+}
+
+#[derive(Debug)]
+pub(crate) enum TaskDirLookupError {
+    InvalidId(String),
+    NotFound(String),
+    Other(String),
+}
+
+pub(crate) async fn find_task_dir_for_mutation(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+) -> Result<PathBuf, TaskDirLookupError> {
+    validate_task_id(task_id).map_err(TaskDirLookupError::InvalidId)?;
+    if let Ok(access) = BOUND_TASK.try_with(Clone::clone) {
+        return resolve_bound_task_dir(gcx, task_id, &access)
+            .await
+            .map_err(TaskDirLookupError::Other);
+    }
+    let global_dir = get_global_tasks_dir(gcx.clone()).await;
+    let project_dirs = get_project_dirs(gcx).await;
+    let task_dirs = project_dirs
+        .into_iter()
+        .map(|root| root.join(".refact").join(TASKS_DIR))
+        .chain(std::iter::once(global_dir));
+    let mut failure = None;
+    for dir in task_dirs {
+        let candidate = dir.join(task_id);
+        match fs::metadata(&candidate).await {
+            Ok(metadata) if metadata.is_dir() => return Ok(candidate),
+            Ok(_) => {
+                failure.get_or_insert_with(|| {
+                    format!("Expected task directory at {}", candidate.display())
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                failure.get_or_insert_with(|| {
+                    format!(
+                        "Failed to inspect task directory {}: {error}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    Err(match failure {
+        Some(message) => TaskDirLookupError::Other(message),
+        None => TaskDirLookupError::NotFound(format!("Task not found: {task_id}")),
+    })
 }
 
 pub async fn ensure_tasks_dir(gcx: Arc<GlobalContext>) -> Result<PathBuf, String> {
@@ -1172,8 +1322,9 @@ pub async fn save_task_meta(
 
 pub async fn load_board(gcx: Arc<GlobalContext>, task_id: &str) -> Result<TaskBoard, String> {
     if BOUND_TASK.try_with(|_| ()).is_ok() {
-        let (_, guard) = locked_task_dir(gcx.clone(), task_id).await?;
-        return load_board_locked(gcx, task_id, &guard).await;
+        let (dir, _guard, board) = validated_task_read(gcx.clone(), task_id).await?;
+        verify_locked_location(gcx, task_id, &dir).await?;
+        return board.ok_or_else(|| "Bound task board missing after validation".into());
     }
     let task_dir = find_task_dir(gcx.clone(), task_id).await?;
     read_board_from_dir(&gcx, &task_dir).await
@@ -1193,12 +1344,24 @@ pub(crate) async fn load_board_locked(
     guard: &BoardLockGuard,
 ) -> Result<TaskBoard, String> {
     validate_task_id(task_id)?;
-    validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
-    let task_dir = find_task_dir(gcx.clone(), task_id).await?;
-    if dunce::canonicalize(task_dir).map_err(|error| error.to_string())? != guard.dir() {
+    let board = validate_locked_task_dir(gcx.clone(), task_id, guard).await?;
+    verify_locked_location(gcx.clone(), task_id, guard.dir()).await?;
+    match board {
+        Some(checked) => Ok(checked),
+        None => read_board_from_dir(&gcx, guard.dir()).await,
+    }
+}
+
+async fn verify_locked_location(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    dir: &Path,
+) -> Result<(), String> {
+    let task_dir = find_task_dir(gcx, task_id).await?;
+    if dunce::canonicalize(task_dir).map_err(|error| error.to_string())? != dir {
         return Err("Board read attempted under a different task lock domain".into());
     }
-    read_board_from_dir(&gcx, guard.dir()).await
+    Ok(())
 }
 
 async fn read_board_from_dir(gcx: &GlobalContext, task_dir: &Path) -> Result<TaskBoard, String> {
@@ -1294,10 +1457,84 @@ async fn write_board_locked(
     Ok(())
 }
 
+pub(crate) async fn commit_recovered_owner(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    guard: BoardLockGuard,
+    board: &TaskBoard,
+    target: &str,
+) -> Result<TaskBoard, String> {
+    validate_locked_task_dir(gcx.clone(), task_id, &guard).await?;
+    let (current, provenance) = read_board_with_provenance(&gcx, guard.dir()).await?;
+    if current.owner_chat_id != board.owner_chat_id || current.owner_epoch != board.owner_epoch {
+        return Err("Task planner owner changed during recovery".into());
+    }
+    let mut recovered = current;
+    recovered.remove_reviewer(target);
+    recovered
+        .try_transfer_owner(target, 0)
+        .map_err(|e| e.to_string())?;
+    recovered.rev = recovered
+        .rev
+        .checked_add(1)
+        .ok_or("Board revision exhausted")?;
+    validate_board(&recovered, &board_coordination_at(guard.dir()).await?)?;
+    write_board_locked(&gcx, &guard, guard.dir(), &recovered, &provenance).await?;
+    drop(guard);
+    emit_task_event(
+        gcx,
+        TaskEvent::BoardChanged {
+            task_id: task_id.to_string(),
+            rev: recovered.rev,
+            board: recovered.clone(),
+        },
+    )
+    .await;
+    Ok(recovered)
+}
+
 pub(crate) async fn locked_task_dir(
     gcx: Arc<GlobalContext>,
     task_id: &str,
 ) -> Result<(PathBuf, BoardLockGuard), String> {
+    let (dir, guard, _) = validated_task_read(gcx, task_id).await?;
+    Ok((dir, guard))
+}
+
+async fn validated_task_read(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+) -> Result<(PathBuf, BoardLockGuard, Option<TaskBoard>), String> {
+    let gate = BOUND_TASK
+        .try_with(|access| {
+            if access.reconciliation || access.binding.attempt.is_none() {
+                return None;
+            }
+            match &access.binding.principal {
+                TaskPrincipal::OwnerPlanner(PlannerProof {
+                    origin:
+                        PlannerOrigin::Live {
+                            session, ..
+                        },
+                    ..
+                }) => Some(session.clone()),
+                _ => None,
+            }
+        })
+        .ok()
+        .flatten();
+    if let Some(session) = gate {
+        // Wait for the accepted planner without holding the board lock. The lock
+        // acquisition below still revalidates that exact planner under the board lock.
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(crate::file_activity::settings().lock_timeout_secs),
+                session.lock(),
+            )
+            .await
+            .map_err(|_| String::from(PlannerProofError::Busy))?,
+        );
+    }
     retry_planner_busy(|| locked_task_dir_once(gcx.clone(), task_id))
         .await
         .map_err(String::from)
@@ -1306,7 +1543,7 @@ pub(crate) async fn locked_task_dir(
 async fn locked_task_dir_once(
     gcx: Arc<GlobalContext>,
     task_id: &str,
-) -> Result<(PathBuf, BoardLockGuard), PlannerProofError> {
+) -> Result<(PathBuf, BoardLockGuard, Option<TaskBoard>), PlannerProofError> {
     let task_dir = find_task_dir(gcx.clone(), task_id).await?;
     let canonical_before = dunce::canonicalize(&task_dir).map_err(|e| e.to_string())?;
     let identity = std::fs::metadata(&canonical_before).map_err(|e| e.to_string())?;
@@ -1333,15 +1570,15 @@ async fn locked_task_dir_once(
             "Task directory changed while awaiting its lock; reconciliation required".into(),
         );
     }
-    validate_locked_task_dir(gcx, task_id, &guard).await?;
-    Ok((canonical, guard))
+    let checked = validate_locked_task_dir(gcx, task_id, &guard).await?;
+    Ok((canonical, guard, checked))
 }
 
 async fn validate_locked_task_dir(
     gcx: Arc<GlobalContext>,
     task_id: &str,
     guard: &BoardLockGuard,
-) -> Result<(), PlannerProofError> {
+) -> Result<Option<TaskBoard>, PlannerProofError> {
     if !guard.guards(BOARD_LOCK_FILE) {
         return Err("Task validation requires its board lock".into());
     }
@@ -1360,7 +1597,7 @@ async fn validate_locked_task_dir(
         {
             return Err("Accepted task metadata identity changed".into());
         }
-        let board = read_board_from_dir(&gcx, canonical).await?;
+        let (board, provenance) = read_board_with_provenance(&gcx, canonical).await?;
         access.binding.require_owner(&board)?;
         if !access.reconciliation {
             if access
@@ -1376,7 +1613,6 @@ async fn validate_locked_task_dir(
             {
                 let policy = crate::coordination::privacy_guard::policy_key(&gcx, &proof.model)
                     .map_err(|error| error.to_string())?;
-                let (_, provenance) = read_board_with_provenance(&gcx, canonical).await?;
                 let mut records = crate::privacy::records::declared_file_records(
                     &gcx,
                     [canonical.join("board.yaml"), canonical.join("meta.yaml")],
@@ -1397,8 +1633,9 @@ async fn validate_locked_task_dir(
                 }
             }
         }
+        return Ok(Some(board));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) async fn validate_task_trajectory_publication(
@@ -1623,6 +1860,7 @@ async fn board_coordination_at(
 fn require_reply_metadata_unchanged(existing: &TaskBoard, board: &TaskBoard) -> Result<(), String> {
     if existing.planner_replies != board.planner_replies
         || existing.card_attempt_generations != board.card_attempt_generations
+        || existing.pre_session_failures != board.pre_session_failures
     {
         return Err("Planner reply metadata is coordinator-owned".into());
     }
@@ -1652,22 +1890,7 @@ fn advance_card_attempt_generations(
     existing: &TaskBoard,
     board: &mut TaskBoard,
 ) -> Result<(), String> {
-    let next = existing
-        .card_attempt_generations
-        .values()
-        .copied()
-        .chain(
-            existing
-                .planner_replies
-                .values()
-                .flat_map(|rows| rows.values())
-                .map(|reply| reply.attempt.generation),
-        )
-        .max()
-        .unwrap_or(existing.rev)
-        .max(existing.rev)
-        .checked_add(1)
-        .ok_or("Task board generation exhausted")?;
+    let next = next_card_attempt_generation(existing)?;
     board.card_attempt_generations = board
         .cards
         .iter()
@@ -1690,7 +1913,29 @@ fn advance_card_attempt_generations(
             (card.id.clone(), generation)
         })
         .collect();
+    board
+        .pre_session_failures
+        .retain(|id, _| board.card_attempt_generations.contains_key(id));
     Ok(())
+}
+
+fn next_card_attempt_generation(existing: &TaskBoard) -> Result<u64, String> {
+    existing
+        .card_attempt_generations
+        .values()
+        .copied()
+        .chain(
+            existing
+                .planner_replies
+                .values()
+                .flat_map(|rows| rows.values())
+                .map(|reply| reply.attempt.generation),
+        )
+        .max()
+        .unwrap_or(existing.rev)
+        .max(existing.rev)
+        .checked_add(1)
+        .ok_or_else(|| "Task board generation exhausted".into())
 }
 
 pub(crate) async fn bound_planner_binding(
@@ -1775,7 +2020,11 @@ fn validate_board(
     settings: &refact_work_core::CoordinationSettings,
 ) -> Result<(), String> {
     if crate::coordination::bounds::serialized_size(
-        &(&board.planner_replies, &board.card_attempt_generations),
+        &(
+            &board.planner_replies,
+            &board.card_attempt_generations,
+            &board.pre_session_failures,
+        ),
         settings.max_work_history_bytes,
     )
     .is_none()
@@ -1900,6 +2149,18 @@ pub async fn update_board_atomic<F, T>(
 where
     F: FnOnce(&mut TaskBoard) -> Result<T, String>,
 {
+    update_board_atomic_validating_planner(gcx, task_id, None, updater).await
+}
+
+pub(crate) async fn update_board_atomic_validating_planner<F, T>(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    target: Option<&str>,
+    updater: F,
+) -> Result<(TaskBoard, T), String>
+where
+    F: FnOnce(&mut TaskBoard) -> Result<T, String>,
+{
     let planner_actor = match crate::file_activity::current_actor() {
         Some(actor)
             if crate::chat::trajectories::chat_id_is_planner_for_task(
@@ -1913,10 +2174,11 @@ where
         }
         _ => None,
     };
-    update_board_atomic_with_reviewer(
+    update_board_atomic_inner(
         gcx,
         task_id,
         planner_actor.map_or(BoardWriter::Internal, BoardWriter::Planner),
+        target,
         |_, _| Ok(()),
         |board, _| updater(board),
     )
@@ -2071,6 +2333,21 @@ where
     F: FnOnce(&mut TaskBoard, bool) -> Result<T, String>,
     G: FnOnce(&TaskBoard, &refact_work_core::CoordinationSettings) -> Result<(), String>,
 {
+    update_board_atomic_inner(gcx, task_id, writer, None, pre_authorize, updater).await
+}
+
+async fn update_board_atomic_inner<F, G, T>(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    writer: BoardWriter,
+    planner_target: Option<&str>,
+    pre_authorize: G,
+    updater: F,
+) -> Result<(TaskBoard, T), String>
+where
+    F: FnOnce(&mut TaskBoard, bool) -> Result<T, String>,
+    G: FnOnce(&TaskBoard, &refact_work_core::CoordinationSettings) -> Result<(), String>,
+{
     let reconciling = BOUND_TASK
         .try_with(|access| access.reconciliation)
         .unwrap_or(false);
@@ -2104,6 +2381,13 @@ where
         }
     }
     let result = updater(&mut board, settings.board_allow_self_review)?;
+    if let Some(chat) = planner_target {
+        if super::custody::saved_task_planner_state(&task_dir, task_id, chat, false).await?
+            != super::custody::PlannerOwnerState::Available
+        {
+            return Err("Transfer destination is not a saved planner chat for this task".into());
+        }
+    }
     let reopened = existing
         .cards
         .iter()
@@ -2127,6 +2411,7 @@ where
         }
     }
     if board.card_attempt_generations != existing.card_attempt_generations
+        || (!reconciling && board.pre_session_failures != existing.pre_session_failures)
         || (!matches!(&writer, BoardWriter::BoundPlanner(_))
             && board.planner_replies != existing.planner_replies)
     {
@@ -2828,6 +3113,11 @@ pub(crate) async fn create_task_chat(
     save_initial_task_chat(gcx.clone(), &chat_id, mode, meta.clone(), creation)
         .await
         .map_err(Trajectory)?;
+    if planner && !bootstrap {
+        super::custody::record_recovery_target(&dir, &chat_id)
+            .await
+            .map_err(Trajectory)?;
+    }
     if bootstrap {
         #[cfg(test)]
         if let Ok(saved) = BEFORE_PLANNER_BOOTSTRAP_PUBLISH.try_with(Clone::clone) {
@@ -3095,7 +3385,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn busy_setup_reconciliation_retains_claim_with_durable_attention() {
+    async fn exhausted_busy_setup_preserves_failed_identity_without_asserting_a_session() {
         let temp = tempfile::tempdir().unwrap();
         let task = "busy-setup-attention";
         let gcx = task_with_cards(
@@ -3135,13 +3425,18 @@ mod tests {
             .unwrap();
         super::super::admission::end(&chat).await;
         let board = load_board(gcx, task).await.unwrap();
-        assert_eq!(board.cards[0].column, "doing");
+        assert_eq!(board.cards[0].column, "failed");
         assert_eq!(board.cards[0].agent_chat_id.as_deref(), Some(chat.as_str()));
-        assert_eq!(
-            board.cards[0].attention.as_ref().unwrap().kind,
-            "no_session"
+        assert!(board.cards[0].completed_at.is_some());
+        assert!(board.cards[0]
+            .final_report
+            .as_deref()
+            .unwrap()
+            .contains("planner_busy"));
+        assert!(
+            board.pre_session_failures.is_empty(),
+            "missing origin evidence is not a restart receipt"
         );
-        assert!(board.cards[0].completed_at.is_none());
     }
 
     #[tokio::test]
@@ -3181,6 +3476,8 @@ mod tests {
                     claimant_chat_id: "old-chat".into(),
                     idempotency_key: "old-key".into(),
                     claimed_at: "old".into(),
+                    owner_epoch: None,
+                    claim_revision: None,
                 },
             );
             Ok(())

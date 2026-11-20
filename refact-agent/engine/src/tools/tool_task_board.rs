@@ -12,8 +12,11 @@ use crate::tools::tools_description::{
     Tool, ToolDesc, ToolSource, ToolSourceType, json_schema_from_params,
 };
 use crate::tasks::storage;
-use crate::tasks::types::{AbVariants, BoardCard, ScopeGuardMode, TaskBoard};
+use crate::tasks::types::{
+    AbVariants, BoardCard, BoardRuleViolation, CardClaimIdentity, ScopeGuardMode, TaskBoard,
+};
 use crate::tools::task_tool_helpers::require_bound_planner_task;
+use crate::coordination::error::WorkError;
 
 fn make_source() -> ToolSource {
     ToolSource {
@@ -716,7 +719,7 @@ impl Tool for ToolTaskBoardGet {
         let PlannerBoardContext {
             gcx,
             task_id,
-            ..
+            actor,
         } = planner_context(&ccx, args).await?;
         let board = storage::load_board(gcx, &task_id).await?;
         let card_id = args
@@ -729,7 +732,21 @@ impl Tool for ToolTaskBoardGet {
                 .get_card(cid)
                 .ok_or(format!("Card {} not found", cid))?;
             let verbosity = parse_board_verbosity(args, BoardVerbosity::Brief)?;
-            render_card_details(card, verbosity)?
+            let details = render_card_details(card, verbosity)?;
+            if let Some(claim) = board.card_claim(cid).filter(|_| {
+                board.owner_chat_id.as_deref() == Some(actor.as_str())
+                    && verbosity != BoardVerbosity::UpdatesOnly
+            }) {
+                let claim_state = serde_yaml::to_string(&json!({
+                    "board_rev": board.rev,
+                    "owner_epoch": board.owner_epoch,
+                    "claim": claim.identity(),
+                }))
+                .map_err(|error| error.to_string())?;
+                format!("{details}{claim_state}")
+            } else {
+                details
+            }
         } else {
             let mode = parse_mode(args)?;
             let verbosity = parse_board_verbosity(args, BoardVerbosity::Brief)?;
@@ -769,7 +786,7 @@ impl Tool for ToolTaskBoardGet {
             source: make_source(),
             experimental: false,
             allow_parallel: true,
-            description: "Get task board state. Without card_id returns filtered board summary, dependency tree, or mermaid graph. With card_id returns compact card metadata by default; use verbosity=full for full details or updates_only for status updates.".to_string(),
+            description: "Get task board state. Without card_id returns a filtered summary, dependency tree, or mermaid graph. With card_id returns compact card metadata by default; use verbosity=full for full details or updates_only for status updates. The current owner also sees the observed claim and owner epoch for an explicit predecessor release.".to_string(),
             input_schema: board_get_input_schema(),
             output_schema: None,
             annotations: None,
@@ -1264,6 +1281,45 @@ impl ToolTaskBoardDiscover {
     }
 }
 
+fn claim_error(violation: BoardRuleViolation) -> String {
+    WorkError::new(violation.code(), violation.message(), violation.retryable()).to_string()
+}
+
+async fn release_predecessor_claim(
+    gcx: Arc<crate::global_context::GlobalContext>,
+    task_id: &str,
+    actor: &str,
+    card_id: &str,
+    expected_owner_epoch: u64,
+    expected_claim: &CardClaimIdentity,
+    legacy_board_rev: Option<u64>,
+) -> Result<TaskBoard, String> {
+    let legacy_claimed_at_ms = DateTime::parse_from_rfc3339(&expected_claim.claimed_at)
+        .ok()
+        .and_then(|time| u64::try_from(time.timestamp_millis()).ok());
+    let binding = storage::bound_planner_binding(gcx.clone(), task_id, actor).await?;
+    binding
+        .scope(async move {
+            let dir = storage::find_task_dir(gcx.clone(), task_id).await?;
+            let (board, ()) = storage::update_board_atomic(gcx, task_id, |board| {
+                board
+                    .release_predecessor_claim(
+                        card_id,
+                        actor,
+                        expected_owner_epoch,
+                        expected_claim,
+                        legacy_board_rev,
+                        legacy_claimed_at_ms,
+                        || crate::tasks::assignment::require_no_dispatch_record(&dir, card_id),
+                    )
+                    .map_err(claim_error)
+            })
+            .await?;
+            Ok(board)
+        })
+        .await
+}
+
 #[async_trait]
 impl Tool for ToolTaskBoardClaimCard {
     async fn tool_execute(
@@ -1273,9 +1329,16 @@ impl Tool for ToolTaskBoardClaimCard {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let task_id = get_task_id(&ccx, args).await?;
-        let (gcx, claimant) = {
+        let (gcx, claimant, is_planner) = {
             let ccx_lock = ccx.lock().await;
-            (ccx_lock.app.gcx.clone(), ccx_lock.chat_id.clone())
+            (
+                ccx_lock.app.gcx.clone(),
+                ccx_lock.chat_id.clone(),
+                ccx_lock
+                    .task_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.role == "planner"),
+            )
         };
         let card_id = args
             .get("card_id")
@@ -1287,8 +1350,67 @@ impl Tool for ToolTaskBoardClaimCard {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let result = if release {
-            let board = storage::release_card_claim(gcx, &task_id, card_id, &claimant).await?;
+        let predecessor_release = [
+            "expected_owner_epoch",
+            "expected_claim",
+            "expected_board_rev",
+        ]
+        .iter()
+        .any(|key| args.contains_key(*key));
+        let result = if predecessor_release {
+            if !release || !is_planner {
+                return Err("A predecessor claim release requires release=true and the current bound planner".into());
+            }
+            let expected_owner_epoch = args
+                .get("expected_owner_epoch")
+                .and_then(Value::as_u64)
+                .ok_or("Copy owner_epoch from board_get into expected_owner_epoch")?;
+            let expected_claim: CardClaimIdentity = serde_json::from_value(
+                args.get("expected_claim")
+                    .cloned()
+                    .ok_or("Copy claim from board_get into expected_claim")?,
+            )
+            .map_err(|error| format!("Invalid expected_claim: {error}"))?;
+            let legacy_board_rev = args.get("expected_board_rev").and_then(Value::as_u64);
+            if expected_claim.claim_revision.is_none() && legacy_board_rev.is_none() {
+                return Err(
+                    "For legacy claims also copy board_rev from board_get into expected_board_rev"
+                        .into(),
+                );
+            }
+            let board = release_predecessor_claim(
+                gcx,
+                &task_id,
+                &claimant,
+                card_id,
+                expected_owner_epoch,
+                &expected_claim,
+                legacy_board_rev,
+            )
+            .await?;
+            json!({
+                "type": "task_board_claim",
+                "action": "release_predecessor",
+                "task_id": task_id,
+                "card_id": card_id,
+                "claimant_chat_id": expected_claim.claimant_chat_id,
+                "released_by_chat_id": claimant,
+                "owner_epoch": board.owner_epoch,
+                "rev": board.rev,
+            })
+        } else if release {
+            let board = if is_planner {
+                storage::update_board_atomic(gcx, &task_id, |board| {
+                    if board.owner_chat_id.is_some() {
+                        board.require_owner(&claimant)?;
+                    }
+                    board.release_claim(card_id, &claimant).map_err(claim_error)
+                })
+                .await?
+                .0
+            } else {
+                storage::release_card_claim(gcx, &task_id, card_id, &claimant).await?
+            };
             json!({
                 "type": "task_board_claim",
                 "action": "release",
@@ -1305,8 +1427,24 @@ impl Tool for ToolTaskBoardClaimCard {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(claimant.as_str())
                 .to_string();
-            let (board, outcome) =
-                storage::claim_card(gcx, &task_id, card_id, &claimant, &idempotency_key).await?;
+            let (board, outcome) = if is_planner {
+                storage::update_board_atomic(gcx, &task_id, |board| {
+                    if board.owner_chat_id.is_some() {
+                        board.require_owner(&claimant)?;
+                    }
+                    board
+                        .claim_card(
+                            card_id,
+                            &claimant,
+                            &idempotency_key,
+                            Utc::now().to_rfc3339(),
+                        )
+                        .map_err(claim_error)
+                })
+                .await?
+            } else {
+                storage::claim_card(gcx, &task_id, card_id, &claimant, &idempotency_key).await?
+            };
             json!({
                 "type": "task_board_claim",
                 "action": "claim",
@@ -1342,14 +1480,27 @@ impl Tool for ToolTaskBoardClaimCard {
             source: make_source(),
             experimental: false,
             allow_parallel: false,
-            description: "Atomically claim a board card for this chat, or release a claim this chat holds. Claiming is a compare-and-set: a card already claimed by someone else fails with already_claimed, and repeating the same idempotency key is a no-op.".to_string(),
+            description: "Atomically claim a board card for this chat or release this chat's claim. Claiming never steals another claim. After handoff the current planner can explicitly release a proven predecessor claim on an unstarted card: first read board_get for that card, then pass release=true with expected_owner_epoch and expected_claim. Legacy claims also require expected_board_rev.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "task_id": {"type": "string", "description": "Task UUID (optional if in task context)"},
                     "card_id": {"type": "string", "description": "Card ID to claim or release"},
                     "idempotency_key": {"type": "string", "description": "Retry key; repeating the same key for the same chat re-confirms the existing claim"},
-                    "release": {"type": "boolean", "description": "Release the claim this chat holds instead of acquiring one"}
+                    "release": {"type": "boolean", "description": "Release rather than acquire a claim"},
+                    "expected_owner_epoch": {"type": "integer", "description": "owner_epoch from board_get for an explicit predecessor release"},
+                    "expected_claim": {
+                        "type": "object",
+                        "description": "Copy claim from board_get; do not substitute a retry key",
+                        "properties": {
+                            "claimant_chat_id": {"type": "string"},
+                            "claimed_at": {"type": "string"},
+                            "claim_revision": {"type": "integer"}
+                        },
+                        "required": ["claimant_chat_id", "claimed_at"],
+                        "additionalProperties": false
+                    },
+                    "expected_board_rev": {"type": "integer", "description": "board_rev from the same board_get, required for legacy claims without claim_revision"}
                 },
                 "required": ["card_id"]
             }),
@@ -1471,6 +1622,10 @@ mod tests {
     use crate::global_context::GlobalContext;
     use crate::tasks::types::{TaskMeta as StoredTaskMeta, TaskStatus};
     use refact_chat_api::TaskMeta as ThreadTaskMeta;
+
+    mod ownership_claim_tests {
+        include!("../tasks/ownership_claim_tests.rs");
+    }
 
     async fn setup_task(board: TaskBoard) -> (Arc<GlobalContext>, tempfile::TempDir) {
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -1984,12 +2139,9 @@ mod tests {
             "work_provenance".into(),
             serde_yaml::to_value(&provenance).unwrap(),
         );
-        tokio::fs::write(
-            workspace_root.join(".refact/tasks/task-1/board.yaml"),
-            serde_yaml::to_string(&value).unwrap(),
-        )
-        .await
-        .unwrap();
+        let board_path = workspace_root.join(".refact/tasks/task-1/board.yaml");
+        let board_yaml = serde_yaml::to_string(&value).unwrap();
+        tokio::fs::write(&board_path, &board_yaml).await.unwrap();
         gcx.work_boards.publish(
             &workspace_root.join(".refact/tasks/task-1"),
             Some((&board, &provenance)),
@@ -2130,15 +2282,32 @@ mod tests {
             .unwrap_err()
             .contains("policy_unavailable"));
         gcx.privacy_policy_load.write().unwrap().error = None;
+        let claim_args = HashMap::from([("card_id".to_string(), json!("T-1"))]);
         let denied = ToolTaskBoardClaimCard::new()
-            .tool_execute(
-                observer,
-                &"call".to_string(),
-                &HashMap::from([("card_id".to_string(), json!("T-1"))]),
-            )
+            .tool_execute(observer, &"nonowner".into(), &claim_args)
             .await
             .unwrap_err();
-        assert!(denied.contains("already_claimed"));
+        assert_eq!(
+            denied,
+            "task board mutation requires the owning planner chat"
+        );
+        assert_eq!(
+            tokio::fs::read(&board_path).await.unwrap(),
+            board_yaml.as_bytes()
+        );
+
+        let owner = chat_ccx(gcx, "owner-chat").await;
+        let conflict = ToolTaskBoardClaimCard::new()
+            .tool_execute(owner, &"owner".into(), &claim_args)
+            .await
+            .unwrap_err();
+        let conflict: Value = serde_json::from_str(&conflict)
+            .unwrap_or_else(|_| panic!("expected a structured claim conflict, got {conflict}"));
+        assert_eq!(conflict["code"], "already_claimed");
+        assert_eq!(
+            tokio::fs::read(&board_path).await.unwrap(),
+            board_yaml.as_bytes()
+        );
     }
 
     fn card(

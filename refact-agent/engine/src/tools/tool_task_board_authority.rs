@@ -154,46 +154,56 @@ impl Tool for ToolTaskBoardAuthority {
         let actor_for_update = actor.clone();
         let target_for_update = target.clone();
         let action_for_update = action.clone();
-        let (board, changed) = storage::update_board_atomic(gcx.clone(), &task_id, move |board| {
-            match action_for_update.as_str() {
-                "claim_owner" => board.authorize_owner(&actor_for_update)?,
-                "add_reviewer" => {
-                    board.require_owner(&actor_for_update)?;
-                    let target = target_for_update.as_ref().expect("target validated");
-                    if board.owner_chat_id.as_deref() == Some(target.as_str()) {
-                        return Err(
-                            "task board owner cannot also be an assigned reviewer".to_string()
+        let transfer_target = (action == "transfer_owner")
+            .then_some(target.as_deref())
+            .flatten();
+        let (board, changed) = storage::update_board_atomic_validating_planner(
+            gcx.clone(),
+            &task_id,
+            transfer_target,
+            move |board| {
+                match action_for_update.as_str() {
+                    "claim_owner" => board.authorize_owner(&actor_for_update)?,
+                    "add_reviewer" => {
+                        board.require_owner(&actor_for_update)?;
+                        let target = target_for_update.as_ref().expect("target validated");
+                        if board.owner_chat_id.as_deref() == Some(target.as_str()) {
+                            return Err(
+                                "task board owner cannot also be an assigned reviewer".to_string()
+                            );
+                        }
+                        if !board.reviewer_chat_ids.contains(target) {
+                            board.reviewer_chat_ids.push(target.clone());
+                        }
+                    }
+                    "remove_reviewer" => {
+                        board.require_owner(&actor_for_update)?;
+                        board.remove_reviewer(
+                            target_for_update.as_deref().expect("target validated"),
                         );
                     }
-                    if !board.reviewer_chat_ids.contains(target) {
-                        board.reviewer_chat_ids.push(target.clone());
+                    "transfer_owner" => {
+                        board.require_owner(&actor_for_update)?;
+                        let target = target_for_update.as_ref().expect("target validated");
+                        board.remove_reviewer(target);
+                        board
+                            .try_transfer_owner(
+                                target,
+                                chrono::Utc::now().timestamp_millis().max(0) as u64,
+                            )
+                            .map_err(|error| error.to_string())?;
+                        board.clear_verifier_reports();
                     }
+                    "set_review_policy" => {
+                        board.require_owner(&actor_for_update)?;
+                        board.review_policy = policy.expect("policy validated");
+                        board.clear_verifier_reports();
+                    }
+                    _ => unreachable!(),
                 }
-                "remove_reviewer" => {
-                    board.require_owner(&actor_for_update)?;
-                    board.remove_reviewer(target_for_update.as_deref().expect("target validated"));
-                }
-                "transfer_owner" => {
-                    board.require_owner(&actor_for_update)?;
-                    let target = target_for_update.as_ref().expect("target validated");
-                    board.remove_reviewer(target);
-                    board
-                        .try_transfer_owner(
-                            target,
-                            chrono::Utc::now().timestamp_millis().max(0) as u64,
-                        )
-                        .map_err(|error| error.to_string())?;
-                    board.clear_verifier_reports();
-                }
-                "set_review_policy" => {
-                    board.require_owner(&actor_for_update)?;
-                    board.review_policy = policy.expect("policy validated");
-                    board.clear_verifier_reports();
-                }
-                _ => unreachable!(),
-            }
-            Ok(true)
-        })
+                Ok(true)
+            },
+        )
         .await?;
         if action == "transfer_owner" {
             let task = task_id.clone();
@@ -239,7 +249,7 @@ impl Tool for ToolTaskBoardAuthority {
             },
             experimental: false,
             allow_parallel: false,
-            description: "Claim or transfer task-board ownership, manage authenticated reviewers, set the explicit self-review policy, attest a done card's passing verifier report as an assigned reviewer, record an explicit dependency override for one card, or inspect current board authority.".to_string(),
+            description: "Claim or transfer task-board ownership, manage authenticated reviewers, request a review-policy change (requires the user's approval), attest a done card's passing verifier report as an assigned reviewer, record an explicit dependency override for one card, or inspect current board authority.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -262,18 +272,84 @@ impl Tool for ToolTaskBoardAuthority {
         _ccx: Arc<AMutex<AtCommandsContext>>,
         args: &HashMap<String, Value>,
     ) -> Result<MatchConfirmDeny, String> {
-        if args.get("action").and_then(Value::as_str) == Some("get") {
-            Ok(MatchConfirmDeny {
+        match required_string(args, "action")?.as_str() {
+            "get" => Ok(MatchConfirmDeny {
                 result: MatchConfirmDenyResult::PASS,
                 command: "inspect task board authority".to_string(),
                 rule: "read_only".to_string(),
-            })
-        } else {
-            Ok(MatchConfirmDeny {
+            }),
+            "set_review_policy" => {
+                let policy = parse_policy(args)?;
+                Ok(MatchConfirmDeny {
+                    result: MatchConfirmDenyResult::CONFIRMATION,
+                    command: format!("Set board review policy to {}", json!(policy)),
+                    rule: crate::chat::tools::ForcedAsk::BoardReviewPolicy
+                        .rule()
+                        .to_string(),
+                })
+            }
+            _ => Ok(MatchConfirmDeny {
                 result: MatchConfirmDenyResult::CONFIRMATION,
                 command: "change task board authority".to_string(),
                 rule: "explicit_user_consent".to_string(),
-            })
+            }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::tools::{check_tools_confirmation, requires_actual_human_approval};
+    use crate::chat::types::ThreadParams;
+
+    #[tokio::test]
+    async fn planner_review_policy_uses_human_preflight_but_inspection_does_not() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        crate::yaml_configs::project_configs_bootstrap::global_configs_try_create_all(
+            &gcx.config_dir,
+        )
+        .await
+        .unwrap();
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let thread = ThreadParams {
+            id: "review-policy-test".into(),
+            mode: "task_planner".into(),
+            autonomous_no_confirm: true,
+            ..Default::default()
+        };
+        let tool = "task_board_authority";
+        let calls: Vec<_> = [
+            ("read", json!({"action":"get"})),
+            (
+                "set",
+                json!({"action":"set_review_policy", "review_policy":"independent_required"}),
+            ),
+        ]
+        .into_iter()
+        .map(|(id, args)| {
+            serde_json::from_value(json!({
+                "id":id, "type":"function", "function":{"name":tool, "arguments":args.to_string()}
+            }))
+            .unwrap()
+        })
+        .collect();
+        let (asks, denials) = check_tools_confirmation(
+            app,
+            &calls,
+            &[],
+            &thread,
+            None,
+            "task_planner",
+            None,
+            &[tool.into()],
+            "test",
+        )
+        .await;
+        assert!(denials.is_empty(), "{denials:?}");
+        assert_eq!(asks.len(), 1, "{asks:?}");
+        assert_eq!(asks[0].tool_call_id, "set");
+        assert!(requires_actual_human_approval(&asks[0].rule));
+        assert!(asks[0].command.contains("independent_required"));
     }
 }

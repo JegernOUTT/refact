@@ -67,7 +67,7 @@ impl Tool for ToolWait {
             name:"wait".into(), display_name:"Wait".into(),
             source:ToolSource {source_type:ToolSourceType::Builtin,config_path:self.config_path.clone()},
             experimental:false, allow_parallel:true,
-            description:"Wait for a duration, process, any one authorized child agent, or park the task planner awaiting matching agents. Duration targets require a nonblank target.description (at most 80 trimmed characters); the legacy top-level description remains accepted for duration only. Omit description and push for non-duration targets. push belongs at the top level, never inside target. Interruption never cancels the target. Duration ticks are enqueued after the wait tool result. Task agent timeouts are optional, at least 30 seconds, in whole-second milliseconds.".into(),
+            description:"For task-board cards spawned with spawn_agent, use target.kind=task_agents with optional card_ids (e.g. [\"T-1\"]). For ordinary subagent children, use target.kind=agents with their exact agent_ids, not chat or card IDs. Also supports duration and process targets. Duration targets require a nonblank target.description (at most 80 trimmed characters); the legacy top-level description remains accepted for duration only. Omit description and push for non-duration targets. push belongs at the top level, never inside target. Interruption never cancels the target. Duration ticks are enqueued after the wait tool result. Task agent timeouts are optional, at least 30 seconds, in whole-second milliseconds.".into(),
             input_schema:json!({"type":"object","additionalProperties":false,"properties":{
                 "target":{"oneOf":[
                     {"type":"object","additionalProperties":false,"properties":{"kind":{"const":"duration"},"duration_ms":{"type":"integer","minimum":100},"tick_interval_ms":{"type":"integer","minimum":5000},"description":{"type":"string","minLength":1,"maxLength":80,"pattern":"\\S","description":"Required nonblank reason for this duration wait, at most 80 trimmed characters."}},"required":["kind","duration_ms","description"]},
@@ -178,6 +178,12 @@ fn parse_wait_request(
                     "target.{key} is not applicable to {kind}; description and push apply only to duration (push at the top level). Example: {}",
                     minimal_wait_example(kind)
                 ));
+            }
+            if matches!(
+                (kind, key.as_str()),
+                ("agents", "card_ids") | ("task_agents", "agent_ids")
+            ) {
+                return Err("Use target.kind=task_agents with card_ids for board cards, or target.kind=agents with agent_ids for ordinary background subagents".into());
             }
             return Err(format!("'{key}' is not applicable to {kind}"));
         }
@@ -312,6 +318,23 @@ mod tests {
                     assert_example_parses(&error);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn agent_wait_targets_keep_card_and_child_identifiers_separate() {
+        for (kind, supported, wrong, id) in [
+            ("agents", "agent_ids", "card_ids", "bgagent-1"),
+            ("task_agents", "card_ids", "agent_ids", "T-1"),
+        ] {
+            let args = HashMap::from([("target".into(), json!({"kind":kind, (supported):[id]}))]);
+            let (parsed, operation) = parse_wait_request(&args).unwrap();
+            assert_eq!(parsed, kind);
+            assert_eq!(operation[supported], json!([id]));
+            let args = HashMap::from([("target".into(), json!({"kind":kind, (wrong):[id]}))]);
+            let error = parse_wait_request(&args).unwrap_err();
+            assert!(error.contains("task_agents with card_ids"), "{error}");
+            assert!(error.contains("agents with agent_ids"), "{error}");
         }
     }
 

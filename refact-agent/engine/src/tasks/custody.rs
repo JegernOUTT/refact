@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::app_state::AppState;
@@ -56,6 +57,270 @@ pub(crate) fn is_saved_legacy_owner_candidate(
     saved: &crate::chat::trajectories::LoadedTrajectory,
 ) -> bool {
     !saved.initial_planner_creation && is_legacy_owner_candidate(id, &saved.thread)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlannerOwnerState {
+    Unowned,
+    Available,
+    Missing,
+    Invalid,
+}
+
+fn recovery_target_record(task_dir: &Path, chat_id: &str) -> std::path::PathBuf {
+    task_dir.join(format!(".planner-recovery-{chat_id}"))
+}
+
+pub(super) async fn record_recovery_target(task_dir: &Path, chat_id: &str) -> Result<(), String> {
+    crate::file_activity::write_file_durably(
+        &recovery_target_record(task_dir, chat_id),
+        chat_id.as_bytes(),
+        crate::file_activity::ReplaceMode::CreateNew,
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) async fn revoke_recovery_target(task_dir: &Path, chat_id: &str) -> Result<(), String> {
+    match tokio::fs::remove_file(recovery_target_record(task_dir, chat_id)).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+pub(crate) async fn is_recovery_target(
+    gcx: &Arc<GlobalContext>,
+    task_dir: &Path,
+    task_id: &str,
+    chat_id: &str,
+) -> Result<bool, String> {
+    if saved_task_planner_state(task_dir, task_id, chat_id, true).await?
+        != PlannerOwnerState::Available
+    {
+        return Ok(false);
+    }
+    let live = live_task_planner(gcx, task_dir, task_id, chat_id)?;
+    if live == Some(false) {
+        return Ok(false);
+    }
+    let path = recovery_target_record(task_dir, chat_id);
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() => super::storage::require_regular_task_file(&path).await?,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(tokio::fs::read(&path).await.map_err(|e| e.to_string())? == chat_id.as_bytes())
+}
+
+pub(crate) async fn saved_task_planner_state(
+    task_dir: &Path,
+    task_id: &str,
+    chat_id: &str,
+    require_planner_mode: bool,
+) -> Result<PlannerOwnerState, String> {
+    use PlannerOwnerState::*;
+    if crate::chat::trajectories::validate_trajectory_id(chat_id).is_err() {
+        return Ok(Invalid);
+    }
+    let planner_dir = task_dir.join("trajectories/planner");
+    for dir in [task_dir.join("trajectories"), planner_dir.clone()] {
+        match tokio::fs::symlink_metadata(&dir).await {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(Invalid),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Missing),
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let path = planner_dir.join(format!("{chat_id}.json"));
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Ok(Invalid),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Missing),
+        Err(error) => return Err(error.to_string()),
+    }
+    super::storage::require_regular_task_file(&path).await?;
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|error| error.to_string())?;
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(Invalid);
+    };
+    if !is_saved_planner_identity(&value, task_id, chat_id, require_planner_mode) {
+        return Ok(Invalid);
+    }
+    let messages = value
+        .as_object_mut()
+        .and_then(|root| root.remove("messages"));
+    let Some(messages) = messages.filter(serde_json::Value::is_array) else {
+        return Ok(Invalid);
+    };
+    let valid = tokio::task::spawn_blocking(move || {
+        crate::chat::trajectories::parse_stored_messages(messages).is_ok()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    Ok(if valid { Available } else { Invalid })
+}
+
+pub(crate) fn is_saved_planner_identity(
+    value: &serde_json::Value,
+    task_id: &str,
+    chat_id: &str,
+    require_planner_mode: bool,
+) -> bool {
+    let mode = value["mode"].as_str().unwrap_or("agent");
+    value["id"].as_str() == Some(chat_id)
+        && value["buddy_meta"].is_null()
+        && is_legacy_planner_origin(
+            mode,
+            value["link_type"].as_str(),
+            !value["parent_id"].is_null(),
+        )
+        && (!require_planner_mode
+            || crate::yaml_configs::customization_registry::map_legacy_mode_to_id(mode)
+                == "task_planner")
+        && serde_json::from_value::<crate::chat::types::TaskMeta>(value["task_meta"].clone())
+            .is_ok_and(|meta| meta.task_id == task_id && is_standalone_planner(chat_id, &meta))
+}
+
+pub(crate) async fn planner_owner_state(
+    gcx: &Arc<GlobalContext>,
+    task_dir: &Path,
+    task_id: &str,
+    board: &TaskBoard,
+) -> Result<PlannerOwnerState, String> {
+    use PlannerOwnerState::*;
+    let Some(owner) = &board.owner_chat_id else {
+        return Ok(Unowned);
+    };
+    let saved = saved_task_planner_state(task_dir, task_id, owner, false).await?;
+    if saved == Available {
+        return Ok(Available);
+    }
+    if let Some(live) = live_task_planner(gcx, task_dir, task_id, owner)? {
+        return Ok(if live { Available } else { Invalid });
+    }
+    if saved == Missing
+        && crate::chat::trajectories::find_trajectory_path(gcx.clone(), owner)
+            .await
+            .is_some()
+    {
+        return Ok(Invalid);
+    }
+    Ok(saved)
+}
+
+fn live_task_planner(
+    gcx: &Arc<GlobalContext>,
+    task_dir: &Path,
+    task_id: &str,
+    chat_id: &str,
+) -> Result<Option<bool>, String> {
+    let session_arc = gcx
+        .chat_sessions
+        .try_read()
+        .map_err(|_| "Session registry is busy; retry recovery")?
+        .get(chat_id)
+        .cloned();
+    if let Some(session_arc) = session_arc {
+        let session = session_arc
+            .try_lock()
+            .map_err(|_| "Planner session is busy; retry recovery")?;
+        return Ok(Some(
+            !session.closed
+                && !session
+                    .closed_flag
+                    .load(std::sync::atomic::Ordering::Acquire)
+                && session.chat_id == chat_id
+                && is_legacy_owner_candidate(chat_id, &session.thread)
+                && session
+                    .thread
+                    .task_meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.task_id == task_id)
+                && crate::coordination::scope::session_source_root(&session).is_some_and(|root| {
+                    dunce::canonicalize(root)
+                        .ok()
+                        .is_some_and(|root| root.join(".refact/tasks").join(task_id) == task_dir)
+                }),
+        ));
+    }
+    Ok(None)
+}
+
+pub(crate) fn ensure_planner_deletable(
+    board: &TaskBoard,
+    chat_id: &str,
+) -> Result<(), &'static str> {
+    if board.owner_chat_id.as_deref() == Some(chat_id) {
+        return Err("The current board owner cannot be deleted. Transfer custody to another planner first, or use operator recovery if the owner is missing or invalid.");
+    }
+    Ok(())
+}
+
+pub(crate) async fn lock_planner_trajectory_deletion(
+    gcx: Arc<GlobalContext>,
+    file: &Path,
+    chat_id: &str,
+) -> Result<Option<super::board_lock::BoardLockGuard>, crate::custom_error::ScratchError> {
+    let Some((task_id, guard)) = lock_task_planner_trajectory(gcx.clone(), file).await? else {
+        return Ok(None);
+    };
+    let conflict =
+        |error| crate::custom_error::ScratchError::new(axum::http::StatusCode::CONFLICT, error);
+    super::storage::require_regular_task_file(file)
+        .await
+        .map_err(conflict)?;
+    let board = super::storage::load_board_locked(gcx, &task_id, &guard)
+        .await
+        .map_err(conflict)?;
+    ensure_planner_deletable(&board, chat_id).map_err(|error| conflict(error.into()))?;
+    Ok(Some(guard))
+}
+
+pub(crate) async fn lock_task_planner_trajectory(
+    gcx: Arc<GlobalContext>,
+    file: &Path,
+) -> Result<Option<(String, super::board_lock::BoardLockGuard)>, crate::custom_error::ScratchError>
+{
+    use crate::custom_error::ScratchError;
+    use axum::http::StatusCode;
+    let Some((trajectory_dir, task_dir)) = file.parent().and_then(|trajectory_dir| {
+        let storage_dir = trajectory_dir.parent()?;
+        (matches!(trajectory_dir.file_name()?.to_str()?, "planner" | "linked")
+            && storage_dir.file_name()? == "trajectories")
+            .then_some((trajectory_dir, storage_dir.parent()?))
+    }) else {
+        return Ok(None);
+    };
+    if !task_dir
+        .parent()
+        .is_some_and(|dir| dir.file_name().is_some_and(|name| name == "tasks"))
+    {
+        return Ok(None);
+    }
+    let conflict = |error| ScratchError::new(StatusCode::CONFLICT, error);
+    let task_id = task_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| conflict("Task trajectory has no task identity".into()))?;
+    let (dir, guard) = super::storage::locked_task_dir(gcx.clone(), task_id)
+        .await
+        .map_err(conflict)?;
+    let expected = dir
+        .join("trajectories")
+        .join(trajectory_dir.file_name().unwrap_or_default());
+    if dunce::canonicalize(task_dir).ok().as_ref() != Some(&dir)
+        || dunce::canonicalize(trajectory_dir).ok().as_ref() != Some(&expected)
+    {
+        return Err(conflict(
+            "Task trajectory changed its storage location".into(),
+        ));
+    }
+    Ok(Some((task_id.to_owned(), guard)))
 }
 
 pub(super) async fn has_saved_planner_history(

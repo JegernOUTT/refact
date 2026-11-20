@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Large review handoff fixture</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createElement } from "react";
+      import { createRoot } from "react-dom/client";
+      import { ReviewHandoff } from "/src/features/Review/ReviewHandoff.tsx";
+
+      const markdown = "é🦊\n" + "x".repeat(20 * 1024 * 1024);
+      const stats = (window.handoffStats = {
+        writes: 0,
+        created: [],
+        revoked: [],
+      });
+      const createURL = URL.createObjectURL.bind(URL);
+      const revokeURL = URL.revokeObjectURL.bind(URL);
+      URL.createObjectURL = (blob) => {
+        const url = createURL(blob);
+        stats.created.push(url);
+        return url;
+      };
+      URL.revokeObjectURL = (url) => {
+        stats.revoked.push(url);
+        revokeURL(url);
+      };
+      Object.defineProperty(navigator, "clipboard", {
+        value: {
+          writeText: () => {
+            stats.writes++;
+            return Promise.reject(Error("denied"));
+          },
+        },
+      });
+      document.execCommand = () => {
+        throw Error("unexpected execCommand");
+      };
+      HTMLTextAreaElement.prototype.select = () => {
+        throw Error("unexpected selection");
+      };
+      createRoot(document.getElementById("root")).render(
+        createElement(ReviewHandoff, {
+          reviewId: "r1",
+          revision: 3,
+          load: async () => ({
+            review_id: "r1",
+            revision: 3,
+            stack_revision: 8,
+            scope: "whole_stack",
+            filename: "review.md",
+            markdown,
+          }),
+        }),
+      );
+    </script>
+  </body>
+</html>

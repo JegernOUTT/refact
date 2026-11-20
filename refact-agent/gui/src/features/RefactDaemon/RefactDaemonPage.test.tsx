@@ -259,7 +259,7 @@ describe("RefactDaemonPage", () => {
     expect(
       await screen.findByRole("heading", { name: "Refact Daemon" }),
     ).toBeInTheDocument();
-    expect(screen.getAllByText("0.9.1").length).toBeGreaterThan(0);
+    expect((await screen.findAllByText("0.9.1")).length).toBeGreaterThan(0);
     expect(screen.getByText("1h 5m")).toBeInTheDocument();
     expect(
       screen.getAllByText("https://daemon.example.test")[0],
@@ -269,7 +269,7 @@ describe("RefactDaemonPage", () => {
     expect(screen.getByText("250 ms")).toBeInTheDocument();
     expect(screen.getByText("nightly")).toBeInTheDocument();
     expect(screen.getByText("1000 ms")).toBeInTheDocument();
-    expect(screen.getAllByText("refact-main")[0]).toBeInTheDocument();
+    expect((await screen.findAllByText("refact-main"))[0]).toBeInTheDocument();
     expect(screen.getAllByText("/workspace/refact")[0]).toBeInTheDocument();
     expect(screen.getAllByText("running")[0]).toBeInTheDocument();
     expect(screen.getByText("Daemon workers")).toBeInTheDocument();

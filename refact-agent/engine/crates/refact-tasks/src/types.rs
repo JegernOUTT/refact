@@ -93,6 +93,20 @@ pub struct TaskBoard {
         std::collections::BTreeMap<String, std::collections::BTreeMap<String, PlannerReply>>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub card_attempt_generations: std::collections::BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pre_session_failures: std::collections::BTreeMap<String, PreSessionFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreSessionFailure {
+    pub planner_chat_id: String,
+    pub owner_epoch: u64,
+    pub agent_id: String,
+    pub chat_id: String,
+    pub generation: u64,
+    pub worktree_name: Option<String>,
+    pub worktree_path: Option<String>,
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +161,29 @@ pub struct CardClaim {
     pub claimant_chat_id: String,
     pub idempotency_key: String,
     pub claimed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_revision: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CardClaimIdentity {
+    pub claimant_chat_id: String,
+    pub claimed_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_revision: Option<u64>,
+}
+
+impl CardClaim {
+    pub fn identity(&self) -> CardClaimIdentity {
+        CardClaimIdentity {
+            claimant_chat_id: self.claimant_chat_id.clone(),
+            claimed_at: self.claimed_at.clone(),
+            claim_revision: self.claim_revision,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +217,13 @@ pub enum BoardRuleViolation {
         card_id: String,
         reason: String,
     },
+    ClaimChanged {
+        card_id: String,
+    },
+    ClaimRetained {
+        card_id: String,
+        reason: &'static str,
+    },
 }
 
 impl BoardRuleViolation {
@@ -197,11 +241,20 @@ impl BoardRuleViolation {
             BoardRuleViolation::RoleDenied {
                 ..
             } => "scope_denied",
+            Self::ClaimChanged {
+                ..
+            } => "claim_changed",
+            Self::ClaimRetained {
+                ..
+            } => "claim_retained",
         }
     }
 
     pub fn retryable(&self) -> bool {
-        matches!(self, BoardRuleViolation::DependenciesUnsatisfied { .. })
+        matches!(
+            self,
+            Self::DependenciesUnsatisfied { .. } | Self::ClaimChanged { .. }
+        )
     }
 
     pub fn message(&self) -> String {
@@ -229,6 +282,17 @@ impl BoardRuleViolation {
                 reason,
             } => {
                 format!("card {card_id}: {reason}")
+            }
+            Self::ClaimChanged {
+                card_id,
+            } => {
+                format!("card {card_id}: claim or owner epoch changed; refresh with board_get before retrying")
+            }
+            Self::ClaimRetained {
+                card_id,
+                reason,
+            } => {
+                format!("card {card_id}: claim retained; {reason}")
             }
         }
     }
@@ -728,6 +792,7 @@ impl Default for TaskBoard {
             card_outcomes: std::collections::BTreeMap::new(),
             planner_replies: std::collections::BTreeMap::new(),
             card_attempt_generations: std::collections::BTreeMap::new(),
+            pre_session_failures: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -1159,7 +1224,7 @@ pub struct BoardCard {
     pub ab_variants: Option<AbVariants>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub team_members: Vec<TeamMember>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub target_files: Vec<String>,
     #[serde(default)]
     pub scope_guard_mode: ScopeGuardMode,
@@ -1518,6 +1583,7 @@ impl TaskBoard {
         idempotency_key: &str,
         claimed_at: String,
     ) -> Result<ClaimOutcome, BoardRuleViolation> {
+        self.reject_former_owner_claim_mutation(card_id, claimant_chat_id)?;
         self.dependency_gate(card_id)?;
         match self.card_claims.get(card_id) {
             Some(existing)
@@ -1531,12 +1597,22 @@ impl TaskBoard {
                 holder: existing.claimant_chat_id.clone(),
             }),
             None => {
+                let claim_revision =
+                    self.rev
+                        .checked_add(1)
+                        .ok_or_else(|| BoardRuleViolation::RoleDenied {
+                            card_id: card_id.to_string(),
+                            reason: "board revision exhausted".into(),
+                        })?;
                 self.card_claims.insert(
                     card_id.to_string(),
                     CardClaim {
                         claimant_chat_id: claimant_chat_id.to_string(),
                         idempotency_key: idempotency_key.to_string(),
                         claimed_at,
+                        owner_epoch: (self.owner_chat_id.as_deref() == Some(claimant_chat_id))
+                            .then_some(self.owner_epoch),
+                        claim_revision: Some(claim_revision),
                     },
                 );
                 Ok(ClaimOutcome::Claimed)
@@ -1549,6 +1625,7 @@ impl TaskBoard {
         card_id: &str,
         claimant_chat_id: &str,
     ) -> Result<(), BoardRuleViolation> {
+        self.reject_former_owner_claim_mutation(card_id, claimant_chat_id)?;
         match self.card_claims.get(card_id) {
             None => Ok(()),
             Some(existing) if existing.claimant_chat_id == claimant_chat_id => {
@@ -1560,6 +1637,132 @@ impl TaskBoard {
                 holder: existing.claimant_chat_id.clone(),
             }),
         }
+    }
+
+    fn reject_former_owner_claim_mutation(
+        &self,
+        card_id: &str,
+        actor: &str,
+    ) -> Result<(), BoardRuleViolation> {
+        if self.owner_chat_id.as_deref() != Some(actor)
+            && (self
+                .owner_custody
+                .iter()
+                .any(|record| record.from.as_deref() == Some(actor))
+                || self.card_claim(card_id).is_some_and(|claim| {
+                    claim.claimant_chat_id == actor && claim.owner_epoch.is_some()
+                }))
+        {
+            return Err(BoardRuleViolation::RoleDenied {
+                card_id: card_id.to_string(),
+                reason: "former board owner cannot mutate claims; use the current planner".into(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn release_predecessor_claim(
+        &mut self,
+        card_id: &str,
+        owner: &str,
+        expected_owner_epoch: u64,
+        expected_claim: &CardClaimIdentity,
+        legacy_board_rev: Option<u64>,
+        legacy_claimed_at_ms: Option<u64>,
+        check_assignment: impl FnOnce() -> Result<(), &'static str>,
+    ) -> Result<(), BoardRuleViolation> {
+        let changed = || BoardRuleViolation::ClaimChanged {
+            card_id: card_id.to_string(),
+        };
+        let retained = |reason| BoardRuleViolation::ClaimRetained {
+            card_id: card_id.to_string(),
+            reason,
+        };
+        if self.owner_chat_id.as_deref() != Some(owner) {
+            return Err(BoardRuleViolation::RoleDenied {
+                card_id: card_id.to_string(),
+                reason: "only the current board owner can release a predecessor claim".into(),
+            });
+        }
+        if self.owner_epoch != expected_owner_epoch {
+            return Err(changed());
+        }
+        let claim = self.card_claim(card_id).ok_or_else(changed)?;
+        if claim.identity() != *expected_claim
+            || (claim.claim_revision.is_none() && legacy_board_rev != Some(self.rev))
+        {
+            return Err(changed());
+        }
+        if !self.proves_predecessor_claim(owner, claim, legacy_claimed_at_ms) {
+            return Err(retained("the recorded handoff does not prove predecessor ownership of this claim; ask its claimant or reconcile custody"));
+        }
+        let card = self.get_card(card_id).ok_or_else(changed)?;
+        if card.column != "planned"
+            || card.started_at.is_some()
+            || card.completed_at.is_some()
+            || card.last_heartbeat_at.is_some()
+            || card.assignee.is_some()
+            || card.agent_chat_id.is_some()
+            || card.agent_branch.is_some()
+            || card.agent_worktree.is_some()
+            || card.agent_worktree_name.is_some()
+            || !card.team_members.is_empty()
+            || card.ab_variants.is_some()
+            || card.final_report.is_some()
+            || card.final_report_structured.is_some()
+            || card.verifier_report.is_some()
+            || self.card_outcomes.contains_key(card_id)
+        {
+            return Err(retained("the card has execution records; inspect the existing work rather than starting a replacement"));
+        }
+        check_assignment().map_err(retained)?;
+        self.card_claims.remove(card_id);
+        Ok(())
+    }
+
+    fn proves_predecessor_claim(
+        &self,
+        owner: &str,
+        claim: &CardClaim,
+        legacy_claimed_at_ms: Option<u64>,
+    ) -> bool {
+        if owner == claim.claimant_chat_id {
+            return false;
+        }
+        let mut successor = owner;
+        let mut epoch = self.owner_epoch;
+        let mut departed_at = None;
+        let legacy = claim.claim_revision.is_none() && claim.owner_epoch.is_none();
+        for record in self.owner_custody.iter().rev() {
+            if epoch == 0 || record.epoch != epoch || record.to != successor {
+                return false;
+            }
+            if legacy {
+                if record.at_ms == 0 || departed_at.is_some_and(|time| record.at_ms >= time) {
+                    return false;
+                }
+                if record.to == claim.claimant_chat_id
+                    && legacy_claimed_at_ms
+                        .zip(departed_at)
+                        .is_some_and(|(claimed, departed)| {
+                            record.at_ms < claimed && claimed < departed
+                        })
+                {
+                    return true;
+                }
+            }
+            let Some(previous) = record.from.as_deref() else {
+                return false;
+            };
+            let previous_epoch = epoch - 1;
+            if previous == claim.claimant_chat_id && claim.owner_epoch == Some(previous_epoch) {
+                return claim.claim_revision.is_some();
+            }
+            successor = previous;
+            epoch = previous_epoch;
+            departed_at = Some(record.at_ms);
+        }
+        false
     }
 
     pub fn record_dependency_override(
@@ -2234,6 +2437,8 @@ mod tests {
                 claimant_chat_id: "agent-a".into(),
                 idempotency_key: "key".into(),
                 claimed_at: "t0".into(),
+                owner_epoch: None,
+                claim_revision: None,
             },
         );
         assert!(board

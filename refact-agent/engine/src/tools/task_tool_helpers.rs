@@ -58,6 +58,22 @@ pub(crate) fn human_age(ts: DateTime<Utc>) -> String {
     human_age_at(ts, Utc::now())
 }
 
+pub(crate) fn matches_assigned_worker(
+    thread: &refact_chat_api::ThreadParams,
+    task_id: &str,
+    card_id: &str,
+    agent_id: &str,
+    chat_id: &str,
+) -> bool {
+    thread.id == chat_id
+        && thread.task_meta.as_ref().is_some_and(|meta| {
+            matches!(meta.role.as_str(), "agents" | "agent")
+                && meta.task_id == task_id
+                && meta.card_id.as_deref() == Some(card_id)
+                && meta.agent_id.as_deref() == Some(agent_id)
+        })
+}
+
 pub(crate) async fn require_bound_planner_task(
     ccx: &Arc<AMutex<AtCommandsContext>>,
     args: &HashMap<String, Value>,

@@ -148,11 +148,15 @@ pub(crate) const SHELL_PRIVACY_APPROVAL_RULE: &str =
 pub(crate) enum ForcedAsk {
     ProtectedConfig,
     HumanAutomation,
+    BoardReviewPolicy,
 }
 
 impl ForcedAsk {
-    pub(crate) const ALL: &'static [ForcedAsk] =
-        &[ForcedAsk::ProtectedConfig, ForcedAsk::HumanAutomation];
+    pub(crate) const ALL: &'static [ForcedAsk] = &[
+        ForcedAsk::ProtectedConfig,
+        ForcedAsk::HumanAutomation,
+        ForcedAsk::BoardReviewPolicy,
+    ];
 
     pub(crate) fn rule(self) -> &'static str {
         match self {
@@ -160,15 +164,24 @@ impl ForcedAsk {
             ForcedAsk::HumanAutomation => {
                 crate::scheduler::automation_approval::HUMAN_AUTOMATION_APPROVAL
             }
+            ForcedAsk::BoardReviewPolicy => {
+                "Changing the board review policy requires your approval"
+            }
         }
     }
 
     /// The forced ask of a confirmation check, in priority order.
-    fn of(protected_edit: bool, forced_automation: bool) -> Option<ForcedAsk> {
+    fn of(
+        protected_edit: bool,
+        forced_automation: bool,
+        board_review_policy: bool,
+    ) -> Option<ForcedAsk> {
         if protected_edit {
             Some(ForcedAsk::ProtectedConfig)
         } else if forced_automation {
             Some(ForcedAsk::HumanAutomation)
+        } else if board_review_policy {
+            Some(ForcedAsk::BoardReviewPolicy)
         } else {
             None
         }
@@ -3077,12 +3090,17 @@ mod tests {
         for forced in ForcedAsk::ALL {
             assert!(requires_actual_human_approval(forced.rule()), "{forced:?}");
         }
-        for (protected, automation) in [(true, false), (false, true), (true, true)] {
-            let forced = ForcedAsk::of(protected, automation).unwrap();
+        for (protected, automation, policy) in [
+            (true, false, false),
+            (false, true, false),
+            (true, true, false),
+            (false, false, true),
+        ] {
+            let forced = ForcedAsk::of(protected, automation, policy).unwrap();
             assert!(ForcedAsk::ALL.contains(&forced), "{forced:?}");
             assert!(requires_actual_human_approval(forced.rule()));
         }
-        assert_eq!(ForcedAsk::of(false, false), None);
+        assert_eq!(ForcedAsk::of(false, false, false), None);
         assert!(!requires_actual_human_approval("mode policy: ask"));
         let source = include_str!("tools.rs");
         let forced_rules = source.matches(concat!("forced.rule()", ".into()")).count();
@@ -4195,7 +4213,7 @@ pub async fn process_tool_calls_once(
 
 #[cfg(test)]
 tokio::task_local! {
-    static BEFORE_TOOL_RESULTS_MERGE: (Arc<Notify>, Arc<Notify>);
+    pub(crate) static BEFORE_TOOL_RESULTS_MERGE: (Arc<Notify>, Arc<Notify>);
 }
 
 fn python_requests_background(call: &ChatToolCall) -> bool {
@@ -4612,6 +4630,8 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     },
                 );
                 drop(context);
+                let board_review_policy = resolved_tool_name == "task_board_authority"
+                    && result.result.rule == ForcedAsk::BoardReviewPolicy.rule();
                 let adjust = |mut action: &'static str, auto: bool| {
                     if protected_edit && action != "deny" {
                         action = "ask";
@@ -4621,7 +4641,7 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     {
                         action = "allow";
                     }
-                    if forced_automation_confirmation && action != "deny" {
+                    if (forced_automation_confirmation || board_review_policy) && action != "deny" {
                         action = "ask";
                     }
                     if action != "deny"
@@ -4643,9 +4663,11 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     auto_suppressed.push(tool_call.id.clone());
                 }
 
-                let rule_text = if let Some(forced) =
-                    ForcedAsk::of(protected_edit, forced_automation_confirmation)
-                {
+                let rule_text = if let Some(forced) = ForcedAsk::of(
+                    protected_edit,
+                    forced_automation_confirmation,
+                    board_review_policy,
+                ) {
                     forced.rule().into()
                 } else {
                     match mode_action.as_deref() {
@@ -6281,7 +6303,7 @@ async fn execute_tools_inner(
             app.clone(),
             ccx.clone(),
             &current_parallel_batch,
-            catalog,
+            catalog.clone(),
             turn_tool_pool,
             &mut prepared_parallel_slots,
             serial_registry.clone(),
@@ -6297,11 +6319,54 @@ async fn execute_tools_inner(
         all_results.extend(batch_results);
     }
 
-    let chat_id = ccx.lock().await.chat_id.clone();
+    let (chat_id, mut worker_requested_finish) = {
+        let context = ccx.lock().await;
+        let worker_requested_finish = context
+            .task_meta
+            .as_ref()
+            .is_some_and(|meta| meta.role == "agents")
+            && catalog.index.tools.iter().any(|desc| {
+                desc.name == "agent_finish"
+                    && matches!(
+                        desc.source.source_type,
+                        refact_tool_api::ToolSourceType::Builtin
+                    )
+            });
+        (context.chat_id.clone(), worker_requested_finish)
+    };
+    let mut finish_stop_requested = false;
+    for (index, _, messages, _) in &mut all_results {
+        for message in messages {
+            let marked = message
+                .extra
+                .remove(crate::tools::tool_task_agent_finish::FINISH_STOP_REQUESTED);
+            finish_stop_requested |= marked.is_some_and(|value| value == true)
+                && message.role == "tool"
+                && message.tool_failed == Some(false)
+                && tool_calls.get(*index).is_some_and(|call| {
+                    message.tool_call_id == call.id
+                        && crate::llm::adapters::claude_code_compat::cc_normalize_internal_tool_name(
+                            &call.function.name,
+                        ) == "agent_finish"
+                });
+        }
+    }
+    worker_requested_finish &= finish_stop_requested;
     if let Some(execution) = app.agent_executions.get(&chat_id) {
-        if runner_capacity_wait(&app, &ccx, &execution, execution.resume())
-            .await
-            .is_err()
+        let skip_resume = if worker_requested_finish {
+            let context = ccx.lock().await;
+            execution.holds_permit()
+                && !execution.is_cancelled()
+                && context.abort_flag.load(Ordering::SeqCst)
+                && !context.execution_abort.load(Ordering::SeqCst)
+                && !app.runtime.shutdown_flag.load(Ordering::Acquire)
+        } else {
+            false
+        };
+        if !skip_resume
+            && runner_capacity_wait(&app, &ccx, &execution, execution.resume())
+                .await
+                .is_err()
         {
             ccx.lock().await.abort_flag.store(true, Ordering::Relaxed);
         }

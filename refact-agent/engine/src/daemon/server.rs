@@ -167,6 +167,10 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             post(confirm_operator_policy).layer(DefaultBodyLimit::max(16384)),
         )
         .route(
+            "/daemon/v1/internal/board-owner-recovery/operator",
+            post(verify_board_owner_recovery_operator).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
             "/daemon/v1/projects/:id/host-release/prepare",
             post(prepare_host_release).layer(DefaultBodyLimit::max(16384)),
         )
@@ -1552,7 +1556,7 @@ fn native_user_auth_configured(auth: &crate::daemon::config::AuthConfig) -> bool
 }
 
 /// User credentials are deliberately distinct from daemon/worker/hook bearer tokens.
-fn buddy_user_authorized(state: &DaemonState, headers: &HeaderMap) -> bool {
+pub(super) fn buddy_user_authorized(state: &DaemonState, headers: &HeaderMap) -> bool {
     use base64::Engine;
     if !native_user_auth_configured(&state.config.auth)
         || headers.get_all("authorization").iter().count() != 1
@@ -1636,6 +1640,27 @@ async fn buddy_wake_revoke(
         )
             .into_response(),
     }
+}
+
+async fn verify_board_owner_recovery_operator(
+    State((state, _)): State<(Arc<DaemonState>, u16)>,
+    headers: HeaderMap,
+    Json(check): Json<crate::daemon::proxy::RecoveryOperatorCheck>,
+) -> Response {
+    let auth = state
+        .auth_token
+        .as_deref()
+        .zip(crate::daemon::auth::bearer_token_from_headers(&headers))
+        .is_some_and(|(expected, actual)| {
+            !expected.is_empty() && crate::daemon::auth::token_matches(actual, expected)
+        });
+    let project = check.project.clone();
+    if auth && crate::daemon::proxy::consume_recovery_operator_request(&state, check) {
+        if let Some(entry) = state.projects.read().await.get(&project).cloned() {
+            return Json(entry.root).into_response();
+        }
+    }
+    StatusCode::FORBIDDEN.into_response()
 }
 
 fn buddy_transport_authorized(state: &DaemonState, headers: &HeaderMap) -> bool {

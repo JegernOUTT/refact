@@ -123,8 +123,20 @@ describe("mixed Task and Chat pane focus convergence", () => {
           ],
         }),
       ),
-      http.get("*/v1/tasks/:id/trajectories/:role", () =>
-        HttpResponse.json([]),
+      http.get("*/v1/tasks/:id/trajectories/:role", ({ params }) =>
+        HttpResponse.json(
+          params.role === "agents"
+            ? [
+                {
+                  id: `agent-${String(params.id)}`,
+                  title: "Stored agent",
+                  mode: "TASK_AGENT",
+                  created_at: "t0",
+                  updated_at: "t0",
+                },
+              ]
+            : [],
+        ),
       ),
       http.get("*/v1/trajectories/:id", ({ params }) =>
         HttpResponse.json({

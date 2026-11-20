@@ -34,6 +34,7 @@ import { useAppDispatch, useAppSelector } from "../../hooks";
 import { pop } from "../Pages/pagesSlice";
 import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
 import { KanbanBoard } from "./KanbanBoard";
+import { BoardOwnerPanel } from "./BoardOwnerPanel";
 import {
   useGetTaskQuery,
   useGetBoardQuery,
@@ -182,26 +183,27 @@ function formatAgentChatTitle(
 }
 
 function parsePlannerDeleteError(err: unknown): string {
-  if (typeof err === "object" && err && "status" in err && err.status === 409) {
-    let references = "";
-    if (
-      "data" in err &&
-      typeof err.data === "object" &&
-      err.data &&
-      "agent_refs" in err.data &&
-      Array.isArray(err.data.agent_refs)
-    ) {
-      references = err.data.agent_refs
-        .flatMap((ref: unknown) =>
-          typeof ref === "object" &&
-          ref &&
-          "chat_id" in ref &&
-          typeof ref.chat_id === "string"
-            ? [ref.chat_id]
-            : [],
-        )
-        .join(", ");
-    }
+  if (
+    typeof err === "object" &&
+    err &&
+    "status" in err &&
+    err.status === 409 &&
+    "data" in err &&
+    typeof err.data === "object" &&
+    err.data &&
+    "agent_refs" in err.data &&
+    Array.isArray(err.data.agent_refs)
+  ) {
+    const references = err.data.agent_refs
+      .flatMap((ref: unknown) =>
+        typeof ref === "object" &&
+        ref &&
+        "chat_id" in ref &&
+        typeof ref.chat_id === "string"
+          ? [ref.chat_id]
+          : [],
+      )
+      .join(", ");
     return `${taskErrorMessage(err)}${
       references ? `: ${references}` : ""
     }. Keep this planner while agents reference it. Review the linked agent chats before deleting it.`;
@@ -1338,6 +1340,41 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
     }
     return result;
   }, [savedAgents, board?.cards]);
+  const eligibleOwnerId = plannersError
+    ? undefined
+    : savedPlanners?.find(
+        (row) => row.id === boardOwnerId && row.task_role === "planner",
+      )?.id;
+  const availableWorkers = useMemo(
+    () =>
+      new Set((agentsError ? [] : savedAgents ?? []).map((agent) => agent.id)),
+    [savedAgents, agentsError],
+  );
+  const savedWorkerCards = useMemo(
+    () =>
+      (board?.cards ?? []).filter(
+        (card) =>
+          card.agent_chat_id && availableWorkers.has(card.agent_chat_id),
+      ),
+    [board?.cards, availableWorkers],
+  );
+  const workerBindings = JSON.stringify(
+    (board?.cards ?? [])
+      .filter((card) => card.agent_chat_id)
+      .map((card) => [
+        card.id,
+        card.agent_chat_id,
+        card.started_at,
+        card.column,
+      ]),
+  );
+  const lastWorkerBindings = React.useRef(workerBindings);
+  useEffect(() => {
+    if (lastWorkerBindings.current !== workerBindings) {
+      lastWorkerBindings.current = workerBindings;
+      void refetchAgents();
+    }
+  }, [workerBindings, refetchAgents]);
   const requestedChat = useAppSelector((state) =>
     selectTaskActiveChat(state, taskId),
   );
@@ -1349,7 +1386,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   const activeChat =
     requestedChat &&
     (requestedChat.type === "agent"
-      ? board?.cards.some(
+      ? savedWorkerCards.some(
           (card) =>
             card.id === requestedChat.cardId &&
             card.agent_chat_id === requestedChat.chatId,
@@ -1571,6 +1608,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       !currentTaskUI ||
       !board ||
       !savedPlanners ||
+      (requestedChat?.type === "agent" &&
+        (!savedAgents || Boolean(agentsError))) ||
       boardError ||
       plannersError
     )
@@ -1600,6 +1639,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   }, [
     activeChat,
     requestedChat,
+    savedAgents,
+    agentsError,
     currentTaskUI,
     board,
     savedPlanners,
@@ -1887,25 +1928,30 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   const handleSelectAgent = useCallback(
     (cardId: string, chatId: string) => {
       const card = board?.cards.find((c) => c.id === cardId);
-      if (!card || card.agent_chat_id !== chatId) {
+      if (
+        !card ||
+        card.agent_chat_id !== chatId ||
+        !availableWorkers.has(chatId)
+      ) {
         showNotification("This chat is not the current agent for this card.");
         return;
       }
       void navigation.navigateLocalTaskChat(chatId, taskId, cardId);
     },
-    [board, taskId, navigation, showNotification],
+    [board, taskId, navigation, showNotification, availableWorkers],
   );
 
   const handleCardAgentClick = useCallback(
     (card: BoardCard) => {
-      if (!card.agent_chat_id) return;
+      if (!card.agent_chat_id || !availableWorkers.has(card.agent_chat_id))
+        return;
       void navigation
         .navigateLocalTaskChat(card.agent_chat_id, taskId, card.id)
         .then((opened) => {
           if (opened) setSelectedCardId(null);
         });
     },
-    [navigation, taskId, setSelectedCardId],
+    [navigation, taskId, setSelectedCardId, availableWorkers],
   );
 
   const handleInternalLink = useCallback(
@@ -2082,11 +2128,15 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       handoff: WorktreeConflictHandoff,
     ) => {
       if (!mergeTarget) throw new Error("No task worktree is selected.");
-      const fallbackPlannerId =
-        activeChat?.type === "planner"
-          ? activeChat.chatId
-          : plannerChats[0]?.id;
-      const chatId = mergeTarget.card.agent_chat_id ?? fallbackPlannerId;
+      const worker = mergeTarget.card.agent_chat_id;
+      const savedWorker =
+        worker &&
+        availableWorkers.has(worker) &&
+        savedWorkerCards.some(
+          (card) =>
+            card.id === mergeTarget.card.id && card.agent_chat_id === worker,
+        );
+      const chatId = savedWorker ? worker : eligibleOwnerId;
       if (!chatId) throw new Error("No agent or planner chat is available.");
       const apiKey = config.apiKey ?? undefined;
       const prompt = buildWorktreeConflictPrompt({
@@ -2098,7 +2148,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
         taskId,
         cardId: mergeTarget.card.id,
       });
-      if (mergeTarget.card.agent_chat_id) {
+      if (savedWorker) {
         dispatch(
           createChatWithId({
             id: chatId,
@@ -2154,10 +2204,11 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       showNotification("Conflict resolution request sent to Refact.");
     },
     [
-      activeChat,
+      availableWorkers,
+      savedWorkerCards,
+      eligibleOwnerId,
       focused,
       activePane,
-      plannerChats,
       config,
       dispatch,
       mergeTarget,
@@ -2214,7 +2265,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
           activeChat.cardId,
           board.cards.find((c) => c.id === activeChat.cardId)?.title ?? "",
         );
-  const runningAgentCount = board.cards.filter(
+  const runningAgentCount = savedWorkerCards.filter(
     (card) => card.column === "doing" && card.agent_chat_id && !card.paused_at,
   ).length;
   const waitingPlannerCount = plannerChats.filter(
@@ -2343,7 +2394,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
             <ChatSwitcher
               label={chatLabel}
               plannerChats={plannerChats}
-              cards={board.cards}
+              cards={savedWorkerCards}
               activeChat={activeChat}
               linkedCardsByPlanner={linkedCardsByPlanner}
               onSelectPlanner={handleSelectPlanner}
@@ -2356,10 +2407,23 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
         <Box className={styles.chatContent}>
           {workspaceTab === "board" ? (
             <Box className={styles.workspaceTabContent}>
+              <BoardOwnerPanel
+                taskId={taskId}
+                board={board}
+                planners={plannersError ? undefined : savedPlanners}
+                onOpenOwner={(id) => {
+                  void navigation.navigateLocalTaskChat(
+                    id,
+                    taskId,
+                    undefined,
+                    true,
+                  );
+                }}
+              />
               <div className={styles.boardTabLayout}>
                 <BoardRail
                   plannerChats={plannerChats}
-                  cards={board.cards}
+                  cards={savedWorkerCards}
                   activeChat={activeChat}
                   linkedCardsByPlanner={linkedCardsByPlanner}
                   onSelectPlanner={handleSelectPlanner}
@@ -2370,6 +2434,19 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
                 <Box className={styles.boardArea}>
                   <KanbanBoard
                     board={board}
+                    availableWorkers={availableWorkers}
+                    onOpenOwner={
+                      eligibleOwnerId
+                        ? () => {
+                            void navigation.navigateLocalTaskChat(
+                              eligibleOwnerId,
+                              taskId,
+                              undefined,
+                              true,
+                            );
+                          }
+                        : undefined
+                    }
                     onCardClick={handleCardClick}
                     onAgentClick={handleCardAgentClick}
                     onManageCard={handleManageCard}
@@ -2455,8 +2532,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
             {plannerDeleteTarget?.title
               ? plannerDeleteTarget.title
               : plannerDeleteTarget?.id}
-            ”? This cannot be undone. A planner referenced by agents cannot be
-            deleted here.
+            ”? This cannot be undone. The board owner and planners referenced by
+            agents cannot be deleted here.
           </Dialog.Description>
           {plannerDeleteError && <Text role="alert">{plannerDeleteError}</Text>}
           <Dialog.Footer>
