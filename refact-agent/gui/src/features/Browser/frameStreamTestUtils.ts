@@ -27,7 +27,7 @@ export function frameRecord(overrides: Partial<BrowserFrameHeader> = {}) {
       title: "Example B",
       width: 600,
       height: 300,
-      viewport: { width: 1200, height: 600, device_scale_factor: 1 },
+      viewport: { width: 800, height: 400, device_scale_factor: 1 },
       ...overrides,
     },
     Uint8Array.of(0xff, 0xd8, 0xff, 0xd9),

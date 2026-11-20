@@ -1043,11 +1043,17 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         baseline ? /^data:image\// : /^blob:/,
       );
       await page!.evaluate(
-        ({ viewport }) => {
-          const image = document.querySelector<HTMLImageElement>(
-            'section[aria-label="Browser tab"] img[alt="Browser page"]',
-          );
-          if (!image) throw new Error("No displayed pane image");
+        ({ viewport, tabId }) => {
+          const panes = [
+            ...document.querySelectorAll<HTMLElement>(
+              'section[aria-label="Browser tab"]',
+            ),
+          ].filter((pane) => pane.getClientRects().length > 0);
+          if (panes.length !== 1 || panes[0].dataset.browserTabId !== tabId)
+            throw new Error(
+              "Expected one visible Browser pane with the active tab id",
+            );
+          const pane = panes[0];
           const canvas = document.createElement("canvas");
           canvas.width = 96;
           canvas.height = 64;
@@ -1063,7 +1069,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
           const result = { samples, inputAt: 0, start, end: 0 };
           (window as unknown as { __cadence: typeof result }).__cadence =
             result;
-          image.addEventListener(
+          pane.addEventListener(
             "mousedown",
             () => {
               result.inputAt = performance.now();
@@ -1075,6 +1081,20 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
               result.end = performance.now();
               return;
             }
+            const images = [
+              ...pane.querySelectorAll<HTMLImageElement>(
+                'img[alt="Browser page"]',
+              ),
+            ].filter(
+              (image) =>
+                image.getClientRects().length > 0 &&
+                getComputedStyle(image).visibility !== "hidden",
+            );
+            if (pane.dataset.browserTabId !== tabId || images.length !== 1)
+              throw new Error(
+                "Expected exactly one visible image in the active Browser pane",
+              );
+            const image = images[0];
             if (image.complete && image.naturalWidth > 0) {
               context.drawImage(image, 0, 0, 96, 64);
               const pixels = context.getImageData(0, 0, 96, 64).data;
@@ -1115,7 +1135,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
           };
           requestAnimationFrame(sample);
         },
-        { viewport: state.viewport },
+        { viewport: state.viewport, tabId: tabA },
       );
       await page!.waitForFunction(
         () =>
@@ -1518,6 +1538,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         "chat one's Browser view must not show in chat two's tab strip",
       ).toHaveCount(0);
       await picture(page!, info, "A08-second-chat-own-tab");
+      const previousSecondImage = await frameImage(page!).getAttribute("src");
 
       await openChat(page!, "Alpha chat one");
       await expect(browserView(page!)).toHaveAttribute(
@@ -1532,12 +1553,47 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         "chat two's Browser view must not show in chat one's tab strip",
       ).toHaveCount(0);
       await picture(page!, info, "A09-switch-back-to-chat-one");
+      const returnRequestIndex = net.requests.length;
       await openChat(page!, "Alpha chat two");
       await expect(browserView(page!)).toHaveAttribute(
         "data-browser-tab-id",
         tabB,
         { timeout: 20_000 },
       );
+      if (!baseline) {
+        await expect(
+          browserView(page!).getByRole("textbox", {
+            name: "Browser page input",
+          }),
+        ).toBeEnabled({ timeout: 20_000 });
+        await expect
+          .poll(
+            () => {
+              const subscription = net.requests
+                .slice(returnRequestIndex)
+                .findLast(
+                  (request) =>
+                    request.route === "frames/subscribe" &&
+                    request.tab_id === tabB,
+                );
+              return (
+                subscription?.status === 200 && subscription.endAt === null
+              );
+            },
+            {
+              timeout: 20_000,
+              message:
+                "chat two must have a live subscription before worker stop",
+            },
+          )
+          .toBe(true);
+        await expect(frameImage(page!)).toBeVisible();
+        await expect(frameImage(page!)).not.toHaveAttribute(
+          "src",
+          previousSecondImage ?? "",
+          { timeout: 20_000 },
+        );
+      }
     });
 
     await test.step("restart the worker: the persisted view shows the closed state, one-click recovery opens a live signed-in tab, and the next tool call stays on it", async () => {
@@ -1823,7 +1879,7 @@ for (const authEnabled of [false, true]) {
         railText: "Fixture login",
       });
       await expect(workspaceTab(page, "Fixture login")).toBeVisible();
-      await visibleBrowserTab(
+      const tab = await visibleBrowserTab(
         page,
         net,
         (frame) =>
@@ -1831,6 +1887,44 @@ for (const authEnabled of [false, true]) {
           frame.title === "Fixture login",
       );
       await expectBrowserRightOfChat(page);
+      if (!net.frame(tab)) throw new Error("No daemon login frame");
+      const image = frameImage(page).filter({ visible: true });
+      await expect(image).toHaveCount(1);
+      if (!baseline)
+        await expect(
+          browserView(page).getByRole("textbox", {
+            name: "Browser page input",
+          }),
+        ).toBeEnabled({ timeout: 20_000 });
+      const fresh = net.frame(tab);
+      if (!fresh) throw new Error("No fresh daemon login frame");
+      const field = await framePoint(image, fresh, 91, 87);
+      const submit = await framePoint(image, fresh, 215, 87);
+      const visits = site.visits.length;
+      const started = Date.now();
+      await page.mouse.click(field.x, field.y);
+      await page.keyboard.type("daemon-user");
+      await page.mouse.click(submit.x, submit.y);
+      await expect
+        .poll(() => site.lastVisit("/signin", visits)?.user, {
+          timeout: 30_000,
+        })
+        .toBe("daemon-user");
+      await expect
+        .poll(() => net.frame(tab)?.title, { timeout: 30_000 })
+        .toBe("Signed in as daemon-user");
+      await expect
+        .poll(
+          () =>
+            net.requests.filter(
+              (request) =>
+                request.tab_id === tab &&
+                request.route === "input" &&
+                request.startAt >= started &&
+                request.status === 200,
+            ).length,
+        )
+        .toBeGreaterThanOrEqual("daemon-user".length + 2);
       const start = await inPagePost(page, `${base}${browserEndpoint}start`);
       expect(start.status).toBe(200);
       const status = await inPagePost(page, `${base}${browserEndpoint}status`);
@@ -1894,6 +1988,695 @@ for (const authEnabled of [false, true]) {
       await closeAll(gui);
       try {
         await daemon.stopDaemon();
+      } finally {
+        await site.close();
+      }
+    }
+  });
+}
+
+for (const scenario of ["schemeless", "invalid-draft"] as const) {
+  test(`local address ${scenario}`, async ({ playwright }, info) => {
+    test.setTimeout(240_000);
+    const fixture = fixtureEnvironment();
+    const site = await startSite();
+    await writeEngineConfig(fixture, site.origin);
+    const root = await createProjectRoot(fixture, `address-${scenario}`);
+    const chat = await writeChat(root, "Address regression chat");
+    const worker = new Worker(fixture, root);
+    let gui: Browser | undefined;
+    let page: Page | undefined;
+    let context: BrowserContext | undefined;
+    const observers: Observer[] = [];
+    try {
+      await worker.start();
+      gui = await playwright.chromium.launch({
+        executablePath: fixture.chrome,
+        env: fixture.env,
+      });
+      const opened = await newGuiPage(gui);
+      ({ page, context } = opened);
+      observers.push(opened.net);
+      await context.tracing.start({ screenshots: true, snapshots: true });
+      await page.goto(`${worker.origin}/?chat=${chat}`);
+      const script = site.script("addressregression", {
+        tab_name: "Address fixture",
+        steps: [{ action: "navigate", url: `${site.origin}/login` }],
+      });
+      await browseAndExpectAutoOpen(page, site, script, {
+        title: "Address fixture",
+        railText: "Address fixture",
+      });
+      const tab = await visibleBrowserTab(
+        page,
+        opened.net,
+        (frame) => frame.url === `${site.origin}/login`,
+      );
+      const address = browserView(page).getByRole("textbox", {
+        name: "Address",
+      });
+      if (scenario === "schemeless") {
+        const local = `${site.origin.slice("http://".length)}/regression`;
+        const visits = site.visits.length;
+        await address.fill(local);
+        await address.press("Enter");
+        await expect
+          .poll(() => site.lastVisit("/regression", visits), {
+            timeout: 30_000,
+          })
+          .toBeDefined();
+        await expect
+          .poll(() => opened.net.frame(tab)?.url, { timeout: 30_000 })
+          .toBe(`${site.origin}/regression`);
+        await expect(address).toHaveValue(`${site.origin}/regression`);
+      } else {
+        const invalid = "http://[not-an-ipv6-address";
+        await address.fill(invalid);
+        await address.press("Enter");
+        await expect(browserView(page).getByRole("alert")).toBeVisible({
+          timeout: 20_000,
+        });
+        await expect(
+          address,
+          "failed navigation must retain the editable draft",
+        ).toHaveValue(invalid);
+        expect(opened.net.frame(tab)?.url).toBe(`${site.origin}/login`);
+      }
+    } catch (error) {
+      if (page && !page.isClosed())
+        await picture(page, info, "failure-address");
+      throw error;
+    } finally {
+      if (context)
+        await context.tracing.stop({
+          path: info.outputPath("address-trace.zip"),
+        });
+      await writeRouteEvidence(info, observers);
+      await keepDiagnostics(
+        info,
+        fixture,
+        site,
+        { worker: worker.diagnostics() },
+        [root],
+      );
+      await closeAll(gui);
+      try {
+        await worker.stopWorker();
+      } finally {
+        await site.close();
+      }
+    }
+  });
+}
+
+for (const kind of ["same", "cross"] as const) {
+  test(`first ${kind}-origin anchor navigates the remote page`, async ({
+    playwright,
+  }, info) => {
+    test.setTimeout(240_000);
+    const fixture = fixtureEnvironment();
+    const site = await startSite();
+    const other = await startSite();
+    await writeEngineConfig(fixture, site.origin);
+    const root = await createProjectRoot(fixture, `link-${kind}`);
+    const chat = await writeChat(root, `Link ${kind} chat`);
+    const worker = new Worker(fixture, root);
+    let gui: Browser | undefined;
+    let page: Page | undefined;
+    let context: BrowserContext | undefined;
+    const observers: Observer[] = [];
+    try {
+      await worker.start();
+      gui = await playwright.chromium.launch({
+        executablePath: fixture.chrome,
+        env: fixture.env,
+      });
+      const opened = await newGuiPage(gui);
+      ({ page, context } = opened);
+      const net = opened.net;
+      observers.push(net);
+      await context.tracing.start({ screenshots: true, snapshots: true });
+      await page.goto(`${worker.origin}/?chat=${chat}`);
+      const source = `${site.origin}/regression?cross=${encodeURIComponent(
+        other.origin,
+      )}`;
+      const script = site.script(`link${kind}`, {
+        tab_name: "Link fixture",
+        steps: [{ action: "navigate", url: source }],
+      });
+      await browseAndExpectAutoOpen(page, site, script, {
+        title: "Link fixture",
+        railText: "Link fixture",
+      });
+      const tab = await visibleBrowserTab(
+        page,
+        net,
+        (frame) => frame.url === source,
+      );
+      const image = frameImage(page).filter({ visible: true });
+      await expect(image).toHaveCount(1);
+      if (!baseline)
+        await expect(
+          browserView(page).getByRole("textbox", {
+            name: "Browser page input",
+          }),
+        ).toBeEnabled({ timeout: 20_000 });
+      const fresh = net.frame(tab);
+      if (!fresh) throw new Error("No fresh link frame");
+      const point = await framePoint(
+        image,
+        fresh,
+        90,
+        kind === "same" ? 38 : 83,
+      );
+      const started = Date.now();
+      const visits = site.visits.length;
+      const target = kind === "same" ? site : other;
+      const targetVisits = target.visits.length;
+      await page.mouse.click(point.x, point.y);
+      await expect
+        .poll(
+          () =>
+            net.requests.some(
+              (request) =>
+                request.route === "input" &&
+                request.kind === "click" &&
+                request.tab_id === tab &&
+                request.startAt >= started &&
+                request.status === 200,
+            ),
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      await expect
+        .poll(
+          () =>
+            site.visits.slice(visits).some((visit) => {
+              if (visit.path !== "/regression-event" || !visit.user)
+                return false;
+              const event = JSON.parse(visit.user) as {
+                kind: string;
+                value: { id?: string };
+              };
+              return event.kind === "click" && event.value.id === kind;
+            }),
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      const path = `/regression-target-${kind}`;
+      await expect
+        .poll(() => target.lastVisit(path, targetVisits), { timeout: 20_000 })
+        .toBeDefined();
+      await expect
+        .poll(() => net.frame(tab)?.url, { timeout: 20_000 })
+        .toBe(`${target.origin}${path}`);
+      await expect
+        .poll(
+          async () =>
+            image.evaluate((element, expected) => {
+              const img = element as HTMLImageElement;
+              if (!img.complete || !img.naturalWidth) return false;
+              const canvas = document.createElement("canvas");
+              canvas.width = canvas.height = 1;
+              const ctx = canvas.getContext("2d")!;
+              ctx.drawImage(img, 0, 0, 1, 1);
+              const [r, g] = ctx.getImageData(0, 0, 1, 1).data;
+              return expected === "same" ? r > g * 1.5 : g > r * 1.5;
+            }, kind),
+          {
+            timeout: 20_000,
+            message: "decoded visible target pixels must match navigation",
+          },
+        )
+        .toBe(true);
+      await picture(page, info, `link-${kind}-target`);
+    } catch (error) {
+      if (page && !page.isClosed()) await picture(page, info, "failure-link");
+      throw error;
+    } finally {
+      if (context)
+        await context.tracing.stop({ path: info.outputPath("link-trace.zip") });
+      await writeRouteEvidence(info, observers);
+      await keepDiagnostics(
+        info,
+        fixture,
+        site,
+        { worker: worker.diagnostics() },
+        [root],
+      );
+      await writeFile(
+        info.outputPath("other-site-visits.json"),
+        JSON.stringify(other.visits, null, 2),
+      );
+      await closeAll(gui);
+      try {
+        await worker.stopWorker();
+      } finally {
+        await other.close();
+        await site.close();
+      }
+    }
+  });
+}
+
+test("remote input receives keys and Chromium insertText Unicode", async ({
+  playwright,
+}, info) => {
+  test.setTimeout(240_000);
+  const fixture = fixtureEnvironment();
+  const site = await startSite();
+  await writeEngineConfig(fixture, site.origin);
+  const root = await createProjectRoot(fixture, "input-regression");
+  const chat = await writeChat(root, "Input regression chat");
+  const worker = new Worker(fixture, root);
+  let gui: Browser | undefined;
+  let page: Page | undefined;
+  let context: BrowserContext | undefined;
+  const observers: Observer[] = [];
+  try {
+    await worker.start();
+    gui = await playwright.chromium.launch({
+      executablePath: fixture.chrome,
+      env: fixture.env,
+    });
+    const opened = await newGuiPage(gui);
+    ({ page, context } = opened);
+    const net = opened.net;
+    observers.push(net);
+    await context.tracing.start({ screenshots: true, snapshots: true });
+    await page.goto(`${worker.origin}/?chat=${chat}`);
+    const script = site.script("inputregression", {
+      tab_name: "Input fixture",
+      steps: [{ action: "navigate", url: `${site.origin}/regression` }],
+    });
+    await browseAndExpectAutoOpen(page, site, script, {
+      title: "Input fixture",
+      railText: "Input fixture",
+    });
+    const tab = await visibleBrowserTab(
+      page,
+      net,
+      (frame) => frame.url === `${site.origin}/regression`,
+    );
+    const image = frameImage(page).filter({ visible: true });
+    await expect(image).toHaveCount(1);
+    if (!baseline)
+      await expect(
+        browserView(page).getByRole("textbox", { name: "Browser page input" }),
+      ).toBeEnabled({ timeout: 20_000 });
+    const fresh = net.frame(tab);
+    if (!fresh) throw new Error("No fresh input frame");
+    const point = await framePoint(image, fresh, 100, 128);
+    const events = () =>
+      site.visits
+        .filter((visit) => visit.path === "/regression-event" && visit.user)
+        .map(
+          (visit) =>
+            JSON.parse(visit.user!) as { kind: string; value: unknown },
+        );
+    await page.mouse.click(point.x, point.y);
+    await expect
+      .poll(
+        () =>
+          events().some(
+            (event) =>
+              event.kind === "click" &&
+              (event.value as { id: string }).id === "entry",
+          ),
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+    await page.keyboard.type("abc");
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Backspace");
+    await page.keyboard.insertText("漢🙂");
+    await expect
+      .poll(
+        () =>
+          events()
+            .filter((event) => event.kind === "input")
+            .at(-1)?.value,
+        { timeout: 20_000 },
+      )
+      .toBe("a漢🙂c");
+    expect(
+      events()
+        .filter((event) => event.kind === "keydown")
+        .map((event) => event.value),
+    ).toEqual(expect.arrayContaining(["ArrowLeft", "Backspace"]));
+    await picture(page, info, "input-unicode");
+  } catch (error) {
+    if (page && !page.isClosed()) await picture(page, info, "failure-input");
+    throw error;
+  } finally {
+    if (context)
+      await context.tracing.stop({ path: info.outputPath("input-trace.zip") });
+    await writeRouteEvidence(info, observers);
+    await keepDiagnostics(
+      info,
+      fixture,
+      site,
+      { worker: worker.diagnostics() },
+      [root],
+    );
+    await closeAll(gui);
+    try {
+      await worker.stopWorker();
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+test("ten within-chat Browser tab round trips keep identity and advancing visible pixels", async ({
+  playwright,
+}, info) => {
+  test.setTimeout(600_000);
+  const fixture = fixtureEnvironment();
+  const site = await startSite();
+  await writeEngineConfig(fixture, site.origin);
+  const root = await createProjectRoot(fixture, "cycle-regression");
+  const chat = await writeChat(root, "Cycle regression chat");
+  const worker = new Worker(fixture, root);
+  let gui: Browser | undefined;
+  let page: Page | undefined;
+  let context: BrowserContext | undefined;
+  const observers: Observer[] = [];
+  const samples: unknown[] = [];
+  try {
+    await worker.start();
+    gui = await playwright.chromium.launch({
+      executablePath: fixture.chrome,
+      env: fixture.env,
+    });
+    const opened = await newGuiPage(gui);
+    ({ page, context } = opened);
+    const net = opened.net;
+    observers.push(net);
+    await context.tracing.start({ screenshots: true, snapshots: true });
+    await page.goto(`${worker.origin}/?chat=${chat}`);
+    const urlA = `${site.origin}/cycle?label=A`;
+    const urlB = `${site.origin}/cycle?label=B`;
+    const script = site.script("cyclereg", {
+      tab_name: "Cycle A",
+      steps: [{ action: "navigate", url: urlA }],
+    });
+    await browseAndExpectAutoOpen(page, site, script, {
+      title: "Cycle A",
+      railText: "Cycle A",
+    });
+    const a = await visibleBrowserTab(page, net, (frame) => frame.url === urlA);
+    await railButton(page).click();
+    await dockPanel(page)
+      .getByRole("button", { name: "New tab", exact: true })
+      .click();
+    await expect
+      .poll(() => browserView(page!).getAttribute("data-browser-tab-id"), {
+        timeout: 30_000,
+      })
+      .not.toBe(a);
+    const b = await browserView(page).getAttribute("data-browser-tab-id");
+    if (!b) throw new Error("Second Browser tab has no identity");
+    await railButton(page).click();
+    const address = browserView(page).getByRole("textbox", { name: "Address" });
+    await address.fill(urlB);
+    await address.press("Enter");
+    await expect.poll(() => net.frame(b)?.url, { timeout: 30_000 }).toBe(urlB);
+    const titleB = urlB.slice("http://".length);
+    await expect(workspaceTab(page, titleB)).toBeVisible({
+      timeout: 30_000,
+    });
+    for (let round = 1; round <= 10; round++) {
+      for (const [id, title, url] of [
+        [a, "Cycle A", urlA],
+        [b, titleB, urlB],
+      ] as const) {
+        const started = Date.now();
+        await workspaceTab(page, title).click();
+        const panes = browserView(page).filter({ visible: true });
+        await expect(panes).toHaveCount(1);
+        await expect(panes).toHaveAttribute("data-browser-tab-id", id, {
+          timeout: 20_000,
+        });
+        await expect
+          .poll(() => net.frame(id)?.url, { timeout: 20_000 })
+          .toBe(url);
+        const image = panes
+          .getByRole("img", { name: "Browser page" })
+          .filter({ visible: true });
+        await expect(image).toHaveCount(1);
+        const pixel = () =>
+          image.evaluate((el) => {
+            const img = el as HTMLImageElement;
+            if (!img.complete || !img.naturalWidth) return null;
+            const canvas = document.createElement("canvas");
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
+            if (!ctx) throw new Error("No canvas context");
+            ctx.drawImage(img, 0, 0);
+            const x = Math.floor(img.naturalWidth * 0.1),
+              y = Math.floor(img.naturalHeight * 0.07);
+            const rgb = Array.from(ctx.getImageData(x, y, 1, 1).data);
+            const identity = Array.from(
+              ctx.getImageData(
+                Math.floor(img.naturalWidth * 0.85),
+                Math.floor(img.naturalHeight * 0.8),
+                1,
+                1,
+              ).data,
+            );
+            return {
+              rgb,
+              identity,
+              width: img.naturalWidth,
+              height: img.naturalHeight,
+            };
+          });
+        await expect
+          .poll(async () => (await pixel()) !== null, { timeout: 20_000 })
+          .toBe(true);
+        const first = (await pixel())!;
+        expect(
+          id === a ? first.identity[0] : first.identity[2],
+          "visible image must belong to the selected tab",
+        ).toBeGreaterThan(
+          (id === a ? first.identity[2] : first.identity[0]) * 1.5,
+        );
+        const dominant = first.rgb[0] > first.rgb[1] ? "red" : "green";
+        await expect
+          .poll(
+            async () => {
+              const next = await pixel();
+              return (
+                next &&
+                (dominant === "red"
+                  ? next.rgb[1] > next.rgb[0] * 1.5
+                  : next.rgb[0] > next.rgb[1] * 1.5)
+              );
+            },
+            {
+              timeout: 8_000,
+              message: `${title} must advance its uniquely visible decoded pixels`,
+            },
+          )
+          .toBe(true);
+        samples.push({
+          round,
+          id,
+          title,
+          started,
+          elapsed: Date.now() - started,
+          first,
+          next: await pixel(),
+        });
+      }
+    }
+    await picture(page, info, "cycle-final");
+  } catch (error) {
+    if (page && !page.isClosed()) await picture(page, info, "failure-cycle");
+    throw error;
+  } finally {
+    await writeFile(
+      info.outputPath("cycle-samples.json"),
+      JSON.stringify(samples, null, 2),
+    );
+    if (context)
+      await context.tracing.stop({ path: info.outputPath("cycle-trace.zip") });
+    await writeRouteEvidence(info, observers);
+    await keepDiagnostics(
+      info,
+      fixture,
+      site,
+      { worker: worker.diagnostics() },
+      [root],
+    );
+    await closeAll(gui);
+    try {
+      await worker.stopWorker();
+    } finally {
+      await site.close();
+    }
+  }
+});
+
+for (const dpr of [1, 2]) {
+  test(`settled detail has appropriate intrinsic pixels at DPR ${dpr}`, async ({
+    playwright,
+  }, info) => {
+    test.setTimeout(240_000);
+    const fixture = fixtureEnvironment();
+    const site = await startSite();
+    await writeEngineConfig(fixture, site.origin);
+    const root = await createProjectRoot(fixture, `detail-${dpr}`);
+    const chat = await writeChat(root, `Detail ${dpr} chat`);
+    const worker = new Worker(fixture, root);
+    let gui: Browser | undefined;
+    let page: Page | undefined;
+    let context: BrowserContext | undefined;
+    const observers: Observer[] = [];
+    try {
+      await worker.start();
+      gui = await playwright.chromium.launch({
+        executablePath: fixture.chrome,
+        env: fixture.env,
+      });
+      context = await gui.newContext({
+        viewport: { width: 1200, height: 800 },
+        deviceScaleFactor: dpr,
+        serviceWorkers: "block",
+      });
+      page = await context.newPage();
+      const net = await observe(page);
+      observers.push(net);
+      await context.tracing.start({ screenshots: true, snapshots: true });
+      await page.goto(`${worker.origin}/?chat=${chat}`);
+      const script = site.script(`detail${dpr}`, {
+        tab_name: "Detail fixture",
+        steps: [{ action: "navigate", url: `${site.origin}/detail` }],
+      });
+      await browseAndExpectAutoOpen(page, site, script, {
+        title: "Detail fixture",
+        railText: "Detail fixture",
+      });
+      const tab = await visibleBrowserTab(
+        page,
+        net,
+        (frame) => frame.url === `${site.origin}/detail`,
+      );
+      const image = frameImage(page).filter({ visible: true });
+      await expect(image).toHaveCount(1);
+      let latest: unknown = null;
+      const metrics = async () => {
+        const frame = net.frame(tab);
+        if (!frame) return null;
+        const imageMetrics = await image.evaluate((el, viewport) => {
+          const img = el as HTMLImageElement;
+          if (!img.complete || !img.naturalWidth) return null;
+          const rect = img.getBoundingClientRect();
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
+          if (!ctx) throw new Error("No canvas context");
+          ctx.drawImage(img, 0, 0);
+          const count = (top: number, height: number) => {
+            const x = Math.floor((20 * img.naturalWidth) / viewport.width);
+            const y = Math.floor((top * img.naturalHeight) / viewport.height);
+            const w = Math.min(
+              img.naturalWidth - x,
+              Math.ceil((220 * img.naturalWidth) / viewport.width),
+            );
+            const h = Math.min(
+              img.naturalHeight - y,
+              Math.ceil((height * img.naturalHeight) / viewport.height),
+            );
+            const pixels = ctx.getImageData(x, y, w, h).data;
+            let dark = 0;
+            for (let i = 0; i < pixels.length; i += 4)
+              if (pixels[i] < 130 && pixels[i + 1] < 130 && pixels[i + 2] < 130)
+                dark++;
+            return dark;
+          };
+          return {
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+            cssWidth: rect.width,
+            cssHeight: rect.height,
+            smallDark: count(20, 16),
+            largeDark: count(60, 20),
+          };
+        }, frame.viewport);
+        latest = imageMetrics && { frame, image: imageMetrics };
+        return imageMetrics && { frame, image: imageMetrics };
+      };
+      try {
+        await expect
+          .poll(
+            async () => {
+              const data = await metrics();
+              return (
+                data &&
+                data.image.width / data.frame.viewport.width >=
+                  (dpr === 2 ? 1.7 : 0.9)
+              );
+            },
+            {
+              timeout: 20_000,
+              message:
+                "settled displayed image must contain the expected intrinsic pixels per CSS viewport pixel",
+            },
+          )
+          .toBe(true);
+        const data = (await metrics())!;
+        expect(
+          data.image.smallDark,
+          "12px text must contain decoded dark glyph pixels",
+        ).toBeGreaterThan(10);
+        expect(
+          data.image.largeDark,
+          "14px text must contain decoded dark glyph pixels",
+        ).toBeGreaterThan(10);
+        await writeFile(
+          info.outputPath("detail-metrics.json"),
+          JSON.stringify(
+            {
+              requestedDpr: dpr,
+              ...data,
+              physicalWidth: data.image.cssWidth * dpr,
+              intrinsicToPhysical:
+                data.image.width / (data.image.cssWidth * dpr),
+            },
+            null,
+            2,
+          ),
+        );
+        await picture(page, info, `detail-dpr-${dpr}`);
+      } finally {
+        await writeFile(
+          info.outputPath("detail-last-sample.json"),
+          JSON.stringify({ requestedDpr: dpr, latest }, null, 2),
+        );
+      }
+    } catch (error) {
+      if (page && !page.isClosed()) await picture(page, info, "failure-detail");
+      throw error;
+    } finally {
+      if (context)
+        await context.tracing.stop({
+          path: info.outputPath("detail-trace.zip"),
+        });
+      await writeRouteEvidence(info, observers);
+      await keepDiagnostics(
+        info,
+        fixture,
+        site,
+        { worker: worker.diagnostics() },
+        [root],
+      );
+      await closeAll(gui);
+      try {
+        await worker.stopWorker();
       } finally {
         await site.close();
       }

@@ -4,8 +4,9 @@
 //! Lock order: a gate is always acquired before the runtime mutex, never while holding it.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateUse {
@@ -17,9 +18,9 @@ pub enum GateUse {
 }
 
 /// What the Browser view last made the tab show; only the gate holder changes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TabView {
-    pub applied_pane: Option<(u32, u32)>,
+    pub applied_pane: Option<crate::PaneMetrics>,
 }
 
 #[derive(Default)]
@@ -27,6 +28,10 @@ struct GateState {
     holder: Option<GateUse>,
     view: TabView,
     mouse: crate::MouseState,
+    spatial_revision: u64,
+    spatial_since: Option<SystemTime>,
+    published_revision: u64,
+    spatial_write: bool,
 }
 
 #[derive(Default)]
@@ -39,6 +44,28 @@ pub struct TabGate {
 
 pub struct TabGateGuard {
     gate: Arc<TabGate>,
+}
+
+pub struct PaneWrite<'a>(&'a TabGateGuard);
+
+static NEXT_SPATIAL_REVISION: AtomicU64 = AtomicU64::new(1);
+
+impl GateState {
+    fn invalidate_spatial(&mut self) {
+        self.spatial_revision = NEXT_SPATIAL_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.spatial_since = Some(SystemTime::now());
+    }
+
+    fn begin_spatial_write(&mut self) {
+        debug_assert!(!self.spatial_write);
+        self.spatial_write = true;
+        self.invalidate_spatial();
+    }
+
+    fn finish_spatial_write(&mut self) {
+        self.spatial_write = false;
+        self.invalidate_spatial();
+    }
 }
 
 impl TabGate {
@@ -58,6 +85,9 @@ impl TabGate {
             match state.holder {
                 None => {
                     state.holder = Some(user);
+                    if matches!(user, GateUse::Tool | GateUse::Navigate) {
+                        state.begin_spatial_write();
+                    }
                     return Ok(TabGateGuard {
                         gate: self.clone(),
                     });
@@ -82,6 +112,62 @@ impl TabGate {
         }
     }
 
+    pub fn spatial_revision(&self) -> Option<u64> {
+        let state = self.state();
+        (!state.spatial_write && state.spatial_revision != 0).then_some(state.spatial_revision)
+    }
+
+    pub fn spatial_since(&self, revision: u64) -> Option<SystemTime> {
+        let state = self.state();
+        (!state.spatial_write && state.spatial_revision == revision)
+            .then_some(state.spatial_since)
+            .flatten()
+    }
+
+    pub fn publish_spatial(&self, revision: u64) -> bool {
+        let mut state = self.state();
+        if state.spatial_write || state.spatial_revision != revision {
+            return false;
+        }
+        state.published_revision = revision;
+        true
+    }
+
+    pub(crate) fn admit_surface(
+        &self,
+        captured_at: Option<SystemTime>,
+        baseline_revision: Option<u64>,
+        changed: bool,
+    ) -> Option<u64> {
+        let mut state = self.state();
+        if state.spatial_write {
+            return None;
+        }
+        let since = state.spatial_since?;
+        let has_current_baseline = baseline_revision == Some(state.spatial_revision);
+        match captured_at {
+            Some(captured) if captured < since => None,
+            Some(captured) => {
+                if has_current_baseline && changed {
+                    state.invalidate_spatial();
+                    state.spatial_since = Some(captured);
+                }
+                Some(state.spatial_revision)
+            }
+            None if has_current_baseline && !changed => Some(state.spatial_revision),
+            None => {
+                if has_current_baseline {
+                    state.invalidate_spatial();
+                }
+                None
+            }
+        }
+    }
+
+    pub fn invalidate_spatial(&self) {
+        self.state().invalidate_spatial();
+    }
+
     pub(crate) fn retire(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
@@ -98,6 +184,19 @@ impl TabGate {
 }
 
 impl TabGateGuard {
+    pub fn begin_pane_write(&self) -> PaneWrite<'_> {
+        self.gate.state().begin_spatial_write();
+        PaneWrite(self)
+    }
+
+    pub fn accepts_spatial(&self, revision: &str) -> bool {
+        let state = self.gate.state();
+        !state.spatial_write
+            && state.published_revision != 0
+            && state.published_revision == state.spatial_revision
+            && state.published_revision.to_string() == revision
+    }
+
     pub fn view(&self) -> TabView {
         self.gate.state().view.clone()
     }
@@ -107,9 +206,19 @@ impl TabGateGuard {
     }
 }
 
+impl Drop for PaneWrite<'_> {
+    fn drop(&mut self) {
+        self.0.gate.state().finish_spatial_write();
+    }
+}
+
 impl Drop for TabGateGuard {
     fn drop(&mut self) {
-        self.gate.state().holder = None;
+        let mut state = self.gate.state();
+        if state.spatial_write {
+            state.finish_spatial_write();
+        }
+        state.holder = None;
         self.gate.released.notify_all();
     }
 }
@@ -268,6 +377,27 @@ pub fn gate_use_label(user: GateUse) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_published_spatial_revisions_authorize_input() {
+        let gate = Arc::new(TabGate::default());
+        gate.invalidate_spatial();
+        let first = gate.spatial_revision().unwrap();
+        let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
+        assert!(!input.accepts_spatial(&first.to_string()));
+        assert!(gate.publish_spatial(first));
+        assert!(input.accepts_spatial(&first.to_string()));
+        drop(input);
+        let resize = gate.acquire(GateUse::Resize, Instant::now()).unwrap();
+        let write = resize.begin_pane_write();
+        assert_eq!(gate.spatial_revision(), None);
+        assert!(!gate.publish_spatial(first));
+        drop(write);
+        let second = gate.spatial_revision().unwrap();
+        assert_ne!(first, second);
+        assert!(!resize.accepts_spatial(&first.to_string()));
+        assert!(!resize.accepts_spatial(&second.to_string()));
+    }
+
     use super::*;
     use std::time::Duration;
 
@@ -289,10 +419,23 @@ mod tests {
             gate.acquire(GateUse::Input, soon(30)).err(),
             Some(GateUse::Frame)
         );
-        frame.update_view(|view| view.applied_pane = Some((800, 600)));
+        frame.update_view(|view| {
+            view.applied_pane = Some(crate::PaneMetrics {
+                width: 800,
+                height: 600,
+                device_scale_factor: Some(1.5),
+            })
+        });
         drop(frame);
         let input = gate.acquire(GateUse::Input, soon(10)).unwrap();
-        assert_eq!(input.view().applied_pane, Some((800, 600)));
+        assert_eq!(
+            input.view().applied_pane,
+            Some(crate::PaneMetrics {
+                width: 800,
+                height: 600,
+                device_scale_factor: Some(1.5)
+            })
+        );
         assert_eq!(
             gate.acquire(GateUse::Frame, soon(30)).err(),
             Some(GateUse::Input)

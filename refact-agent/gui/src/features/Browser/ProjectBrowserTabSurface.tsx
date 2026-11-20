@@ -11,6 +11,7 @@ import {
 import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
 import { makeBrowserTabSurfaceKey } from "../Workspace/surfaceKey";
 import { closeTab, selectBrowserViewOwners } from "../Workspace/workspaceSlice";
+import { browserAddress } from "./browserAddress";
 import { BrowserTabFrame } from "./BrowserTabFrame";
 import {
   selectBrowserShowInProgress,
@@ -53,16 +54,17 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
 
   const run = async (request: ProjectBrowserNavigateRequest) => {
     if (disabled) return;
-    setAddress(undefined);
     setBusy(true);
     setCommandError(undefined);
     try {
-      await view.invalidate();
+      if (!(await view.invalidate())) return;
       await navigate(request).unwrap();
+      setAddress(undefined);
     } catch (cause) {
       if (isProjectBrowserTabGone(cause)) view.markClosed();
       else setCommandError(projectBrowserErrorMessage(cause));
     } finally {
+      view.refresh();
       setBusy(false);
     }
   };
@@ -90,8 +92,12 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
           aria-label="Browser navigation"
           onSubmit={(event) => {
             event.preventDefault();
-            const url = (address ?? currentUrl).trim();
+            const url = browserAddress(address ?? currentUrl);
             if (url) void run({ url, tab_id: tabId });
+            else
+              setCommandError(
+                "Enter a web address such as example.com or http://localhost:8000, without credentials.",
+              );
           }}
         >
           {NAVIGATION_OPS.map(([op, label, Icon]) => (
@@ -113,9 +119,15 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
             placeholder="Enter a URL"
             value={address ?? currentUrl}
             disabled={disabled}
-            onChange={setAddress}
+            onChange={(value) => {
+              setAddress(value);
+              setCommandError(undefined);
+            }}
             onKeyDown={(event) => {
-              if (event.key === "Escape") setAddress(undefined);
+              if (event.key === "Escape") {
+                setAddress(undefined);
+                setCommandError(undefined);
+              }
             }}
           />
           <Button type="submit" size="sm" variant="soft" disabled={disabled}>
@@ -123,12 +135,23 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
           </Button>
         </form>
       )}
-      {shownError && !view.closed && (
-        <div className={styles.error} role="alert">
-          {shownError}
-        </div>
-      )}
       <div className={styles.content} ref={view.content}>
+        {shownError && !view.closed && (
+          <div className={styles.error} role="alert">
+            {shownError}
+          </div>
+        )}
+        {view.frame &&
+          !view.closed &&
+          !shownError &&
+          !view.inputEnabled &&
+          active && (
+            <div role="status" className={styles.notice}>
+              {view.reconnecting
+                ? "Reconnecting to browser…"
+                : "Waiting for a fresh browser frame…"}
+            </div>
+          )}
         {view.closed ? (
           <div className={styles.message}>
             <Icon icon={Globe} size="lg" tone="muted" />
@@ -161,7 +184,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
         ) : view.frame ? (
           <BrowserTabFrame
             frame={view.frame}
-            disabled={disabled}
+            disabled={!view.inputEnabled}
             onInput={view.sendInput}
           />
         ) : (

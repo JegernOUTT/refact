@@ -704,13 +704,28 @@ export type ProjectBrowserInputFence = { runtime_id: string; tab_id: string };
 
 export type ProjectBrowserInputRequest = ProjectBrowserInputFence &
   (
-    | { kind: "click"; x: number; y: number; button: BrowserMouseButton }
+    | {
+        kind: "click";
+        spatial_revision?: string;
+        x: number;
+        y: number;
+        button: BrowserMouseButton;
+      }
     | { kind: "key"; key: string; modifiers: ProjectBrowserModifier[] }
     | { kind: "text"; text: string }
-    | { kind: "wheel"; x: number; y: number; dx: number; dy: number }
+    | {
+        kind: "wheel";
+        spatial_revision?: string;
+        x: number;
+        y: number;
+        dx: number;
+        dy: number;
+      }
   );
 
 export type ProjectBrowserResizeRequest = ProjectBrowserViewport & {
+  device_scale_factor?: number;
+  runtime_id?: string;
   tab_id?: string;
 };
 
@@ -884,12 +899,14 @@ async function postProjectBrowser<T>(
   path: string,
   body: unknown,
   normalize: (value: unknown) => T | null,
+  timeout?: number,
 ): Promise<{ data: T } | { error: FetchBaseQueryError }> {
   const state = api.getState() as RootState;
   const response = await baseQuery({
     url: buildApiUrlFromState(state, path),
     method: "POST",
     body,
+    ...(timeout !== undefined ? { timeout } : {}),
   });
   if (response.error) return { error: response.error };
   const data = normalize(response.data);
@@ -1271,14 +1288,25 @@ export const browserApi = createApi({
           acceptAnyBody,
         ),
     }),
-    projectBrowserResize: builder.mutation<true, ProjectBrowserResizeRequest>({
+    projectBrowserResize: builder.mutation<
+      { applied: boolean; toolOverride: boolean },
+      ProjectBrowserResizeRequest
+    >({
       queryFn: (args, api, _extraOptions, baseQuery) =>
         postProjectBrowser(
           api,
           baseQuery,
           BROWSER_PROJECT_RESIZE,
           args,
-          acceptAnyBody,
+          (value) =>
+            isRecord(value) && typeof value.applied === "boolean"
+              ? {
+                  applied: value.applied,
+                  toolOverride:
+                    value.reason === "tool_viewport_override_active",
+                }
+              : null,
+          15000,
         ),
     }),
     projectBrowserFrame: builder.mutation<

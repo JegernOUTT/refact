@@ -689,11 +689,14 @@ export async function startSite() {
       "Content-Security-Policy",
       `default-src 'none'; ${
         (path === "/login" && url.searchParams.has("wait")) ||
-        path === "/cadence"
+        path === "/cadence" ||
+        path === "/regression"
           ? "connect-src 'self';"
           : ""
       } ${
-        path === "/cadence" ? "script-src 'unsafe-inline';" : ""
+        path === "/cadence" || path === "/regression" || path === "/cycle"
+          ? "script-src 'unsafe-inline';"
+          : ""
       } style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`,
     );
     if (path === "/signin" && user) {
@@ -721,6 +724,53 @@ export async function startSite() {
         <style>body{margin:0;background:#18304c}button{position:fixed;top:20px;left:20px;width:200px;height:80px;font-size:24px;z-index:2;background:#b02030}#marker{position:fixed;top:120px;left:30px;width:180px;height:120px;background:#d02030}.running button{background:#20d050}.running #marker{animation:move .7s linear infinite alternate}@keyframes move{to{transform:translateX(220px);background:#20e050}}#stripes{height:4000px;background:linear-gradient(to bottom,#193858 0 470px,#e8d048 470px 4000px)}</style>
         <button onclick="document.body.classList.add('running');this.textContent='Running'">Start animation</button><div id="marker"></div><div id="stripes"></div>
         <script>let reported=false;addEventListener('scroll',()=>{if(!reported){reported=true;fetch('/cadence-scrolled')}})</script></html>`);
+      return;
+    }
+    if (path === "/regression") {
+      const cross = new URL(url.searchParams.get("cross") ?? origin);
+      if (cross.hostname !== "127.0.0.1" || cross.protocol !== "http:") {
+        res.writeHead(400).end("Invalid local fixture origin");
+        return;
+      }
+      res.end(`<!doctype html><html><meta charset="utf-8"><title>Browser regression fixture</title>
+        <style>body{margin:0;background:#1b3049;font:14px sans-serif;color:white}a,input,button{position:absolute;box-sizing:border-box;height:36px;font:14px sans-serif}a{top:20px;left:20px;width:230px;background:#d05030;color:white}#cross{top:65px}input{top:110px;left:20px;width:230px}button{top:155px;left:20px;width:230px}</style>
+        <a id="same" href="/regression-target-same">Same origin target</a>
+        <a id="cross" href="${cross.origin}/regression-target-cross">Cross origin target</a>
+        <input id="entry" aria-label="entry"><button id="repaint">Repaint</button>
+        <script>
+        const report = (kind, value) => fetch('/regression-event?user=' + encodeURIComponent(JSON.stringify({kind,value})), {keepalive:true});
+        addEventListener('click', e => report('click', {id:e.target.id, x:e.clientX, y:e.clientY}), true);
+        const field = document.getElementById('entry');
+        field.addEventListener('input', () => report('input', field.value));
+        field.addEventListener('keydown', e => report('keydown', e.key));
+        field.addEventListener('paste', e => report('paste', {trusted:e.isTrusted, text:e.clipboardData.getData('text')}));
+        document.getElementById('repaint').addEventListener('click', () => {document.body.style.background='#20d050'; report('repaint','green')});
+        </script></html>`);
+      return;
+    }
+    if (
+      path === "/regression-target-same" ||
+      path === "/regression-target-cross"
+    ) {
+      const color = path.endsWith("same") ? "#d02030" : "#20d050";
+      res.end(
+        `<!doctype html><html><title>${pageTitle}</title><body style="margin:0;background:${color}"></body></html>`,
+      );
+      return;
+    }
+    if (path === "/cycle") {
+      const label = url.searchParams.get("label") === "B" ? "B" : "A";
+      res.end(
+        `<!doctype html><html><meta charset="utf-8"><title>Cycle ${label}</title><style>body{margin:0;background:${
+          label === "A" ? "#c02030" : "#2040c0"
+        };color:white;font:14px sans-serif}#marker{position:fixed;left:20px;top:20px;width:200px;height:100px;background:#d02030}</style><span id="marker">${label}</span><p style="position:absolute;top:140px;font-size:12px">Twelve pixel text</p><p style="position:absolute;top:170px;font-size:14px">Fourteen pixel text</p><script>let n=0;setInterval(()=>{document.getElementById('marker').style.background=++n%2?'#20d050':'#d02030'},350)</script></html>`,
+      );
+      return;
+    }
+    if (path === "/detail") {
+      res.end(
+        `<!doctype html><html><meta charset="utf-8"><title>Detail fixture</title><style>body{margin:0;background:white;color:black;font-family:sans-serif}p{position:absolute;left:20px;margin:0}#small{top:20px;font-size:12px}#large{top:60px;font-size:14px}</style><p id="small">12px detail MMWV 0123456789</p><p id="large">14px detail MMWV 0123456789</p></html>`,
+      );
       return;
     }
     const form =

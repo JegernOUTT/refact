@@ -466,26 +466,34 @@ impl TabMeta {
     }
 }
 
-/// Viewport sizes the Browser UI asked for, per tab, with the last requested size as the
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct PaneMetrics {
+    pub width: u32,
+    pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_scale_factor: Option<f64>,
+}
+
+/// Viewport metrics the Browser UI asked for, per tab, with the last requested size as the
 /// default for tabs that have none yet. Entries live and die with their runtime and tab.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PaneSizes {
-    size: Option<(u32, u32)>,
-    tab_sizes: HashMap<String, (u32, u32)>,
+    size: Option<PaneMetrics>,
+    tab_sizes: HashMap<String, PaneMetrics>,
 }
 
 impl PaneSizes {
-    pub fn desired(&self, tab_id: Option<&str>) -> Option<(u32, u32)> {
+    pub fn desired(&self, tab_id: Option<&str>) -> Option<PaneMetrics> {
         tab_id
             .and_then(|id| self.tab_sizes.get(id).copied())
             .or(self.size)
     }
 
-    pub fn tab_size(&self, tab_id: &str) -> Option<(u32, u32)> {
+    pub fn tab_size(&self, tab_id: &str) -> Option<PaneMetrics> {
         self.tab_sizes.get(tab_id).copied()
     }
 
-    pub fn remember(&mut self, tab_id: Option<&str>, size: (u32, u32)) {
+    pub fn remember(&mut self, tab_id: Option<&str>, size: PaneMetrics) {
         self.size = Some(size);
         if let Some(tab_id) = tab_id {
             self.tab_sizes.insert(tab_id.to_string(), size);
@@ -493,7 +501,7 @@ impl PaneSizes {
     }
 
     /// A tab shown at the default size keeps it when the default later changes.
-    pub fn keep_tab_size(&mut self, tab_id: &str, size: (u32, u32)) {
+    pub fn keep_tab_size(&mut self, tab_id: &str, size: PaneMetrics) {
         self.tab_sizes.entry(tab_id.to_string()).or_insert(size);
     }
 
@@ -2563,30 +2571,35 @@ mod tests {
 
     #[test]
     fn pane_sizes_are_per_tab_and_drop_with_their_tab() {
+        let metrics = |width, height| PaneMetrics {
+            width,
+            height,
+            device_scale_factor: None,
+        };
         let mut pane = PaneSizes::default();
         assert_eq!(pane.desired(Some("a")), None);
-        pane.remember(None, (800, 600));
-        assert_eq!(pane.desired(Some("a")), Some((800, 600)));
-        assert_eq!(pane.desired(None), Some((800, 600)));
-        pane.remember(Some("a"), (640, 480));
-        pane.remember(Some("b"), (1024, 768));
-        assert_eq!(pane.desired(Some("a")), Some((640, 480)));
-        assert_eq!(pane.desired(Some("b")), Some((1024, 768)));
-        assert_eq!(pane.desired(Some("c")), Some((1024, 768)));
-        pane.keep_tab_size("c", (1024, 768));
-        pane.remember(Some("a"), (700, 500));
-        assert_eq!(pane.desired(Some("c")), Some((1024, 768)));
-        assert_eq!(pane.desired(Some("a")), Some((700, 500)));
-        pane.keep_tab_size("a", (1, 1));
-        assert_eq!(pane.tab_size("a"), Some((700, 500)));
+        pane.remember(None, metrics(800, 600));
+        assert_eq!(pane.desired(Some("a")), Some(metrics(800, 600)));
+        assert_eq!(pane.desired(None), Some(metrics(800, 600)));
+        pane.remember(Some("a"), metrics(640, 480));
+        pane.remember(Some("b"), metrics(1024, 768));
+        assert_eq!(pane.desired(Some("a")), Some(metrics(640, 480)));
+        assert_eq!(pane.desired(Some("b")), Some(metrics(1024, 768)));
+        assert_eq!(pane.desired(Some("c")), Some(metrics(1024, 768)));
+        pane.keep_tab_size("c", metrics(1024, 768));
+        pane.remember(Some("a"), metrics(700, 500));
+        assert_eq!(pane.desired(Some("c")), Some(metrics(1024, 768)));
+        assert_eq!(pane.desired(Some("a")), Some(metrics(700, 500)));
+        pane.keep_tab_size("a", metrics(1, 1));
+        assert_eq!(pane.tab_size("a"), Some(metrics(700, 500)));
         pane.forget_tab("b");
         assert_eq!(pane.tab_size("b"), None);
         for index in 0..300 {
-            pane.remember(Some(&format!("t{index}")), (900, 700));
+            pane.remember(Some(&format!("t{index}")), metrics(900, 700));
         }
         pane.retain_tabs(&["a".to_string(), "t299".to_string()].into_iter().collect());
-        assert_eq!(pane.tab_size("a"), Some((700, 500)));
-        assert_eq!(pane.tab_size("t299"), Some((900, 700)));
+        assert_eq!(pane.tab_size("a"), Some(metrics(700, 500)));
+        assert_eq!(pane.tab_size("t299"), Some(metrics(900, 700)));
         assert_eq!(pane.tab_size("c"), None);
         assert_eq!(pane.tab_size("t0"), None);
     }

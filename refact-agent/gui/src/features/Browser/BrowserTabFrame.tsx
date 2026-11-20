@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef } from "react";
-import type { ClipboardEvent, KeyboardEvent, MouseEvent } from "react";
+import type { KeyboardEvent, MouseEvent } from "react";
 import type {
   ProjectBrowserInputFence,
   ProjectBrowserInputRequest,
@@ -9,14 +9,47 @@ import { framePosition } from "./projectBrowserFrame";
 import type { DisplayedBrowserFrame } from "./useBrowserFrameStream";
 import styles from "./ProjectBrowserTabSurface.module.css";
 
-const IGNORED_KEYS = [
-  "Control",
-  "Meta",
-  "Shift",
-  "Alt",
-  "Unidentified",
-  "Dead",
-];
+const MAX_TEXT_SCALARS = 8192;
+const MAX_BODY_BYTES = 64 * 1024;
+const utf8 = new TextEncoder();
+
+function boundedPaste(fence: ProjectBrowserInputFence, text: string) {
+  const scalars: string[] = [];
+  for (const scalar of text) {
+    const unit = scalar.charCodeAt(0);
+    if (scalar.length === 1 && unit >= 0xd800 && unit <= 0xdfff) break;
+    scalars.push(scalar);
+    if (scalars.length === MAX_TEXT_SCALARS) break;
+  }
+  const fits = (value: string) =>
+    utf8.encode(JSON.stringify({ ...fence, kind: "text", text: value }))
+      .length <= MAX_BODY_BYTES;
+  const prefix = scalars.join("");
+  if (fits(prefix)) return prefix;
+  let min = 0;
+  let max = scalars.length;
+  while (min < max) {
+    const mid = Math.ceil((min + max) / 2);
+    if (fits(scalars.slice(0, mid).join(""))) min = mid;
+    else max = mid - 1;
+  }
+  return scalars.slice(0, min).join("");
+}
+
+const editingKeys = new Set([
+  "Enter",
+  "Backspace",
+  "Delete",
+  "ArrowLeft",
+  "ArrowRight",
+  "ArrowUp",
+  "ArrowDown",
+  "Home",
+  "End",
+  "PageUp",
+  "PageDown",
+  "Insert",
+]);
 
 export function BrowserTabFrame({
   frame,
@@ -27,20 +60,39 @@ export function BrowserTabFrame({
   disabled: boolean;
   onInput: (request: ProjectBrowserInputRequest) => void;
 }) {
-  const image = useRef<HTMLImageElement>(null);
+  const holder = useRef<HTMLDivElement>(null);
+  const sink = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const committed = useRef<string>();
+  const clearDraft = () => {
+    if (sink.current) sink.current.value = "";
+    composing.current = false;
+    committed.current = undefined;
+  };
+  useLayoutEffect(() => {
+    if (disabled) clearDraft();
+  }, [disabled]);
 
   useLayoutEffect(() => {
-    const element = image.current;
+    const element = holder.current;
+    if (!element) return;
+    const image = frame.image;
+    image.className = styles.frame;
+    image.alt = "Browser page";
+    image.draggable = false;
+    element.replaceChildren(image);
+  }, [frame]);
+
+  useLayoutEffect(() => {
+    const element = holder.current;
     const wheel = (event: WheelEvent) => {
-      if (
-        element?.currentSrc !== frame.src ||
-        disabled ||
-        event.ctrlKey ||
-        event.metaKey
-      )
-        return;
-      const bounds = element.getBoundingClientRect();
-      const point = framePosition(frame, bounds, event.clientX, event.clientY);
+      if (disabled || event.ctrlKey || event.metaKey) return;
+      const point = framePosition(
+        frame,
+        frame.image.getBoundingClientRect(),
+        event.clientX,
+        event.clientY,
+      );
       if (!point) return;
       event.preventDefault();
       const scale =
@@ -54,6 +106,7 @@ export function BrowserTabFrame({
       onInput({
         runtime_id: frame.runtime_id,
         tab_id: frame.tab_id,
+        spatial_revision: frame.spatial_revision,
         kind: "wheel",
         ...point,
         dx: delta(event.deltaX),
@@ -64,79 +117,112 @@ export function BrowserTabFrame({
     return () => element?.removeEventListener("wheel", wheel);
   }, [disabled, frame, onInput]);
 
-  const fence: ProjectBrowserInputFence = {
-    runtime_id: frame.runtime_id,
-    tab_id: frame.tab_id,
-  };
-  const click = (event: MouseEvent<HTMLImageElement>) => {
-    if (disabled || event.currentTarget.currentSrc !== frame.src) return;
+  const fence = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
+  const click = (event: MouseEvent<HTMLDivElement>) => {
+    if (disabled) return;
     const point = framePosition(
       frame,
-      event.currentTarget.getBoundingClientRect(),
+      frame.image.getBoundingClientRect(),
       event.clientX,
       event.clientY,
     );
     if (!point || event.button > 2) return;
     event.preventDefault();
-    event.currentTarget.focus();
+    sink.current?.focus({ preventScroll: true });
     const button =
       event.button === 0 ? "left" : event.button === 1 ? "middle" : "right";
-    onInput({ ...fence, kind: "click", button, ...point });
+    onInput({
+      ...fence,
+      spatial_revision: frame.spatial_revision,
+      kind: "click",
+      button,
+      ...point,
+    });
   };
-
-  const keyDown = (event: KeyboardEvent<HTMLImageElement>) => {
-    if (
-      disabled ||
-      event.nativeEvent.isComposing ||
-      event.key === "Tab" ||
-      event.key === "Escape" ||
-      IGNORED_KEYS.includes(event.key)
-    )
+  const sendText = (text: string) => {
+    if (!disabled && text) onInput({ ...fence, kind: "text", text });
+  };
+  const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (disabled || event.nativeEvent.isComposing || composing.current) return;
+    committed.current = undefined;
+    if (event.key === "Escape") {
+      event.currentTarget.blur();
       return;
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "v")
+    }
+    const selectAll =
+      (event.ctrlKey || event.metaKey) &&
+      !event.altKey &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "a";
+    if (!editingKeys.has(event.key) && !selectAll) return;
+    // Modified Enter and Alt+arrows are app/browser commands, not text editing.
+    if (
+      event.altKey ||
+      ((event.ctrlKey || event.metaKey) && event.key === "Enter")
+    )
       return;
     event.preventDefault();
     event.stopPropagation();
     const modifiers: ProjectBrowserModifier[] = [];
-    if (event.altKey) modifiers.push("Alt");
     if (event.ctrlKey) modifiers.push("Ctrl");
     if (event.metaKey) modifiers.push("Meta");
     if (event.shiftKey) modifiers.push("Shift");
-    if (
-      Array.from(event.key).length === 1 &&
-      !event.ctrlKey &&
-      !event.metaKey &&
-      !event.altKey
-    ) {
-      onInput({ ...fence, kind: "text", text: event.key });
-    } else {
-      onInput({ ...fence, kind: "key", key: event.key, modifiers });
-    }
-  };
-
-  const paste = (event: ClipboardEvent<HTMLImageElement>) => {
-    if (disabled) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const text = Array.from(event.clipboardData.getData("text/plain"))
-      .slice(0, 8192)
-      .join("");
-    if (text) onInput({ ...fence, kind: "text", text });
+    onInput({ ...fence, kind: "key", key: event.key, modifiers });
   };
 
   return (
-    <img
-      ref={image}
-      className={styles.frame}
-      src={frame.src}
-      alt="Browser page"
-      tabIndex={disabled ? -1 : 0}
-      draggable={false}
-      onClick={click}
-      onAuxClick={click}
-      onContextMenu={(event) => event.preventDefault()}
-      onKeyDown={keyDown}
-      onPaste={paste}
-    />
+    <>
+      <div
+        className={styles.frameHolder}
+        ref={holder}
+        onClick={click}
+        onAuxClick={click}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+      <textarea
+        data-browser-page-input
+        ref={sink}
+        aria-label="Browser page input"
+        className={styles.inputSink}
+        disabled={disabled}
+        rows={1}
+        autoCapitalize="off"
+        autoComplete="off"
+        spellCheck={false}
+        onBlur={clearDraft}
+        onKeyDown={keyDown}
+        onCompositionStart={() => {
+          composing.current = true;
+          committed.current = undefined;
+        }}
+        onCompositionEnd={(event) => {
+          if (!composing.current) return;
+          composing.current = false;
+          committed.current = event.data;
+          event.currentTarget.value = "";
+          sendText(event.data);
+        }}
+        onInput={(event) => {
+          const native = event.nativeEvent as InputEvent;
+          if (composing.current || native.isComposing) return;
+          const value = event.currentTarget.value;
+          event.currentTarget.value = "";
+          const duplicate =
+            (native.inputType === "insertFromComposition" ||
+              native.inputType === "insertCompositionText") &&
+            value === committed.current;
+          committed.current = undefined;
+          if (!duplicate) sendText(value);
+        }}
+        onPaste={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          clearDraft();
+          sendText(
+            boundedPaste(fence, event.clipboardData.getData("text/plain")),
+          );
+        }}
+      />
+    </>
   );
 }

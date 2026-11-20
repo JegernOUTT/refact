@@ -10,6 +10,7 @@ const IDLE_TIMEOUT_MS = 30_000;
 
 export type BrowserFrameHeader = ProjectBrowserInputFence & {
   type: "frame";
+  spatial_revision?: string;
   mime: "image/jpeg";
   url: string;
   title: string;
@@ -44,6 +45,9 @@ function frameHeader(
   const { width, height, url, title, viewport } = value;
   if (
     value.type !== "frame" ||
+    (value.spatial_revision !== undefined &&
+      (typeof value.spatial_revision !== "string" ||
+        !value.spatial_revision)) ||
     value.mime !== "image/jpeg" ||
     value.runtime_id !== target.runtime_id ||
     value.tab_id !== target.tab_id ||
@@ -60,7 +64,11 @@ function frameHeader(
   )
     throw invalid();
   return {
-    ...target,
+    runtime_id: target.runtime_id,
+    tab_id: target.tab_id,
+    ...(typeof value.spatial_revision === "string"
+      ? { spatial_revision: value.spatial_revision }
+      : {}),
     type: "frame",
     mime: "image/jpeg",
     width,
@@ -111,6 +119,7 @@ export async function subscribeProjectBrowserFrames(
   target: ProjectBrowserInputFence,
   signal: AbortSignal,
   onFrame: (frame: ReceivedBrowserFrame) => void,
+  maxSide?: number,
 ) {
   signal.throwIfAborted();
   const controller = new AbortController();
@@ -141,7 +150,7 @@ export async function subscribeProjectBrowserFrames(
     const response = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(target),
+      body: JSON.stringify({ ...target, max_side: maxSide }),
       signal: controller.signal,
     });
     reader = response.body?.getReader();

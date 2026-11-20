@@ -16,6 +16,9 @@ const CONTENT_TYPE: &str = "application/x-refact-browser-frames";
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_FRAME_URL_JSON_BYTES: usize = 24 * 1024;
 const MAX_FRAME_TITLE_BYTES: usize = 1024;
+const DEFAULT_STREAM_SIDE: u32 = 1600;
+const MAX_STREAM_SIDE: u32 = 2560;
+const STREAM_JPEG_QUALITY: u32 = 78;
 const HEARTBEAT: Duration = Duration::from_secs(10);
 const PANE_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 const VIEWER_RECONNECT_GRACE: Duration = Duration::from_secs(3);
@@ -41,6 +44,7 @@ enum Record<'a> {
         url: &'a str,
         title: &'a str,
         viewport: Viewport,
+        spatial_revision: String,
     },
     Heartbeat,
     Error {
@@ -109,6 +113,7 @@ fn encode_frame(frame: &Frame, runtime_id: &str, tab_id: &str) -> Option<Bytes> 
             url,
             title: &title,
             viewport: frame.viewport,
+            spatial_revision: frame.revision.to_string(),
         },
         &frame.jpeg,
     )
@@ -228,7 +233,7 @@ fn sync_pending_pane(runtime: &RuntimeArc, fence: &TabFence, tab_gate: &Arc<TabG
     let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(
         Instant::now() + PANE_SYNC_INTERVAL,
     );
-    if apply_pane_viewport(&fence.tab, size).is_ok() {
+    if apply_pane_viewport(&fence.tab, &gate, size).is_ok() {
         if let Ok(mut rt) = runtime.try_lock() {
             if fence.validate(&rt, "").is_ok() {
                 rt.pane.keep_tab_size(tab_id, size);
@@ -250,8 +255,8 @@ pub(super) async fn subscribe(
     }
     let max_side = post
         .max_side
-        .unwrap_or(DEFAULT_FRAME_SIDE)
-        .clamp(MIN_FRAME_SIDE, MAX_FRAME_SIDE);
+        .unwrap_or(DEFAULT_STREAM_SIDE)
+        .clamp(MIN_FRAME_SIDE, MAX_STREAM_SIDE);
     let scope_fence = pinned_project_scope(&app)
         .is_none()
         .then(|| ScopeFence::new(&app));
@@ -281,6 +286,7 @@ pub(super) async fn subscribe(
             tab.clone(),
             rt.ownership.clone(),
             rt.world_manager.clone(),
+            tab_gate.clone(),
         ))
     })
     .await?;
@@ -291,7 +297,7 @@ pub(super) async fn subscribe(
     };
     if let Some(size) = pane_size {
         check_scope()?;
-        blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(&tab, size))
+        blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(&tab, &gate, size))
             .map_err(|failure| renderer_failure_status(failure, &RESIZE_FAILURE))?;
         let mut rt = fence.lock(&runtime, "").await?;
         rt.pane.keep_tab_size(&post.tab_id, size);
@@ -318,7 +324,7 @@ pub(super) async fn subscribe(
     let worker = tokio::task::spawn_blocking(move || {
         let mut next_pane_sync = Instant::now() + PANE_SYNC_INTERVAL;
         let result = stream.run(
-            u32::from(FRAME_JPEG_QUALITY),
+            STREAM_JPEG_QUALITY,
             max_side,
             || {
                 if updates.is_closed() {
@@ -368,7 +374,7 @@ pub(super) async fn subscribe(
                 }
             };
             match update {
-                Update::Frame(frame) if guard.identity.is_current_frame(frame.revision) => {
+                Update::Frame(frame) if guard.identity.is_current_frame(&frame) => {
                     let Some(record) = encode_frame(&frame, &runtime_id, &post.tab_id) else {
                         drop(receive);
                         if let Some(bytes) = encode_error(StreamFailure::Unavailable) {
@@ -382,7 +388,7 @@ pub(super) async fn subscribe(
                         }
                         break;
                     }
-                    if guard.identity.is_current_frame(frame.revision) {
+                    if guard.identity.is_current_frame(&frame) && guard.identity.publish_spatial(frame.revision) {
                         yield Ok(record);
                     }
                 }
@@ -505,6 +511,7 @@ mod tests {
             height: 1,
             url,
             title: "Käse",
+            spatial_revision: "3".into(),
             viewport: Viewport {
                 width: 2.0,
                 height: 2.0,
@@ -527,6 +534,7 @@ mod tests {
     fn long_page_metadata_does_not_end_the_jpeg_stream_or_forge_a_url() {
         let frame = Frame {
             revision: 3,
+            sharp_raster: None,
             width: 4,
             height: 3,
             url: format!("https://example.test/{}", "x".repeat(MAX_HEADER_BYTES)),

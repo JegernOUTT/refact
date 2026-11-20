@@ -141,8 +141,16 @@ describe("Project browser tab surface", () => {
     );
     render(<ProjectBrowserTabSurface tabId="tab-b" />);
     await screen.findByRole("img", { name: "Browser page" });
-    expect(frames).toEqual([{ runtime_id: "runtime-a", tab_id: "tab-b" }]);
-    expect(resizes[0]).toEqual({ width: 800, height: 400, tab_id: "tab-b" });
+    expect(frames).toEqual([
+      { runtime_id: "runtime-a", tab_id: "tab-b", max_side: 800 },
+    ]);
+    expect(resizes[0]).toEqual({
+      width: 800,
+      height: 400,
+      tab_id: "tab-b",
+      runtime_id: "runtime-a",
+      device_scale_factor: 1,
+    });
     expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
       frame.url,
     );
@@ -166,9 +174,28 @@ describe("Project browser tab surface", () => {
       }),
     );
     render(<ProjectBrowserTabSurface tabId="tab-b" />);
-    const image = await screen.findByRole("img", { name: "Browser page" });
-    fireEvent.keyDown(image, { key: "Backspace" });
-    fireEvent.paste(image, { clipboardData: { getData: () => "hello" } });
+    const sink = await screen.findByRole("textbox", {
+      name: "Browser page input",
+    });
+    fireEvent.keyDown(sink, { key: "Backspace" });
+    fireEvent.keyDown(sink, { key: "x" });
+    fireEvent.input(sink, { target: { value: "x" }, inputType: "insertText" });
+    fireEvent.input(sink, {
+      target: { value: "世界" },
+      inputType: "insertText",
+    });
+    fireEvent.compositionStart(sink);
+    fireEvent.input(sink, { target: { value: "か" }, isComposing: true });
+    fireEvent.input(sink, { target: { value: "漢字" }, isComposing: true });
+    fireEvent.compositionEnd(sink, { data: "漢字" });
+    fireEvent.input(sink, {
+      target: { value: "漢字" },
+      inputType: "insertFromComposition",
+    });
+    fireEvent.paste(sink, { clipboardData: { getData: () => "hello" } });
+    expect(fireEvent.keyDown(sink, { key: "k", ctrlKey: true })).toBe(true);
+    expect(fireEvent.keyDown(sink, { key: "Tab" })).toBe(true);
+    fireEvent.keyDown(sink, { key: "Escape" });
     await waitFor(() =>
       expect(inputs).toEqual([
         {
@@ -178,6 +205,12 @@ describe("Project browser tab surface", () => {
           key: "Backspace",
           modifiers: [],
         },
+        ...["x", "世界", "漢字"].map((text) => ({
+          runtime_id: "runtime-a",
+          tab_id: "tab-b",
+          kind: "text",
+          text,
+        })),
         {
           runtime_id: "runtime-a",
           tab_id: "tab-b",
@@ -186,6 +219,33 @@ describe("Project browser tab surface", () => {
         },
       ]),
     );
+  });
+
+  it("preserves an address draft after validation or navigation fails", async () => {
+    controlledStreams();
+    const urls: string[] = [];
+    server.use(
+      http.post("*/v1/browser/project/navigate", async ({ request }) => {
+        urls.push(((await request.json()) as { url: string }).url);
+        return HttpResponse.json(
+          { detail: "Cannot resolve this host" },
+          { status: 422 },
+        );
+      }),
+    );
+    render(<ProjectBrowserTabSurface tabId="tab-b" />);
+    const address = await screen.findByRole("textbox", { name: "Address" });
+    const go = screen.getByRole("button", { name: "Go" });
+    fireEvent.change(address, { target: { value: "//bad.test" } });
+    fireEvent.click(go);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/address/i);
+    expect(address).toHaveValue("//bad.test");
+    expect(urls).toEqual([]);
+    fireEvent.change(address, { target: { value: "unknown.test/path" } });
+    fireEvent.click(go);
+    await screen.findByText("Cannot resolve this host");
+    expect(urls).toEqual(["https://unknown.test/path"]);
+    expect(address).toHaveValue("unknown.test/path");
   });
 
   it("navigates its own tab", async () => {
@@ -413,8 +473,261 @@ function controlledStreams() {
   };
 }
 
+const paneView = (active: boolean) => (
+  <PaneSurfaceActivityProvider active={active}>
+    <ProjectBrowserTabSurface tabId="tab-b" />
+  </PaneSurfaceActivityProvider>
+);
+
+function inputGate() {
+  const requests: {
+    text?: string;
+    x?: number;
+    y?: number;
+    spatial_revision?: string;
+  }[] = [];
+  let release: () => void = () => {
+    throw new Error("no pending input");
+  };
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  server.use(
+    http.post("*/v1/browser/project/input", async ({ request }) => {
+      requests.push((await request.json()) as (typeof requests)[number]);
+      await gate;
+      return HttpResponse.json({ ok: true });
+    }),
+  );
+  return { requests, release };
+}
+
+const sinkByName = () =>
+  screen.getByRole("textbox", { name: "Browser page input" });
+const sendText = (text: string) =>
+  fireEvent.input(sinkByName(), {
+    target: { value: text },
+    inputType: "insertText",
+  });
+const clickInFrame = () => {
+  const image = screen.getByRole("img", { name: "Browser page" });
+  vi.spyOn(image, "getBoundingClientRect").mockReturnValue(
+    new DOMRect(0, 0, 800, 400),
+  );
+  fireEvent.click(image, { clientX: 400, clientY: 200 });
+};
+
 describe("Project browser live frame lifetime", () => {
-  it("keeps the visible tab subscribed through navigation and a busy status", async () => {
+  it.each(["deactivate", "hide"])(
+    "drops unsent input on %s and fences same-size resume until decode",
+    async (action) => {
+      const { subscriptions } = controlledStreams();
+      const gate = inputGate();
+      const { rerender } = render(paneView(true));
+      await waitFor(() => expect(subscriptions).toHaveLength(1));
+      subscriptions[0].write(frameRecord({ spatial_revision: "first" }));
+      await screen.findByRole("img", { name: "Browser page" });
+      sendText("sent");
+      sendText("queued");
+      await waitFor(() => expect(gate.requests).toHaveLength(1));
+      const activate = (active: boolean) => {
+        if (action === "deactivate") rerender(paneView(active));
+        else {
+          Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            value: active ? "visible" : "hidden",
+          });
+          fireEvent(document, new Event("visibilitychange"));
+        }
+      };
+      activate(false);
+      expect(sinkByName()).toBeDisabled();
+      activate(true);
+      await waitFor(() => expect(subscriptions).toHaveLength(2));
+      expect(sinkByName()).toBeDisabled();
+      clickInFrame();
+      let decode: () => void = () => undefined;
+      decoder.decode.mockImplementationOnce(
+        () =>
+          new Promise<void>((r) => {
+            decode = r;
+          }),
+      );
+      subscriptions[1].write(frameRecord({ spatial_revision: "resumed" }));
+      await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+      clickInFrame();
+      gate.release();
+      decode();
+      await waitFor(() => expect(sinkByName()).toBeEnabled());
+      clickInFrame();
+      await waitFor(() => expect(gate.requests).toHaveLength(2));
+      expect(gate.requests).toMatchObject([
+        { text: "sent" },
+        { spatial_revision: "resumed", x: 400, y: 200 },
+      ]);
+    },
+  );
+
+  it("keeps routing to the displayed JPEG while its replacement is decoding", async () => {
+    const { subscriptions } = controlledStreams();
+    const gate = inputGate();
+    gate.release();
+    render(paneView(true));
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
+    subscriptions[0].write(frameRecord({ spatial_revision: "displayed" }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    let decode: () => void = () => undefined;
+    decoder.decode.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          decode = r;
+        }),
+    );
+    subscriptions[0].write(frameRecord({ spatial_revision: "next" }));
+    await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    decode();
+    await waitFor(() => expect(image).not.toBeInTheDocument());
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(2));
+    expect(gate.requests.map((r) => r.spatial_revision)).toEqual([
+      "displayed",
+      "next",
+    ]);
+  });
+
+  it("waits for the old resize on reopen, then only accepts the current viewport", async () => {
+    const { subscriptions } = controlledStreams();
+    const { requests, release } = inputGate();
+    release();
+    let width = 800;
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get: () => width,
+    });
+    let unblock: () => void = () => undefined;
+    const waiting = new Promise<void>((r) => {
+      unblock = r;
+    });
+    const sizes: number[] = [];
+    server.use(
+      http.post("*/v1/browser/project/resize", async ({ request }) => {
+        sizes.push(((await request.json()) as { width: number }).width);
+        if (sizes.length === 2) await waiting;
+        return HttpResponse.json({ applied: true });
+      }),
+    );
+    const { rerender, unmount } = render(paneView(true));
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
+    subscriptions[0].write(frameRecord());
+    await screen.findByRole("img");
+    width = 700;
+    fireEvent(window, new Event("resize"));
+    await waitFor(() => expect(sizes).toEqual([800, 700]));
+    expect(sinkByName()).toBeDisabled();
+    clickInFrame();
+    rerender(paneView(false));
+    unmount();
+    width = 600;
+    render(paneView(true));
+    // Wait for the newly mounted view's first measurement to complete.
+    await screen.findByRole("textbox", { name: "Address" });
+    expect(subscriptions).toHaveLength(1);
+    expect(sizes).toEqual([800, 700]);
+    unblock();
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(sizes).toEqual([800, 700, 600]);
+    subscriptions[1].write(frameRecord());
+    subscriptions[1].write(
+      frameStreamRecord({
+        type: "error",
+        status: 409,
+        detail: "stale viewport barrier",
+      }),
+    );
+    await waitFor(() => expect(subscriptions).toHaveLength(3));
+    expect(screen.queryByRole("img")).not.toBeInTheDocument();
+    subscriptions[2].write(
+      frameRecord({
+        viewport: { width: 600, height: 400, device_scale_factor: 1 },
+        spatial_revision: "current",
+      }),
+    );
+    await screen.findByRole("img");
+    clickInFrame();
+    await waitFor(() =>
+      expect(requests).toMatchObject([
+        { spatial_revision: "current", x: 300, y: 200 },
+      ]),
+    );
+  });
+
+  it("uses the tool-controlled viewport when a resize explicitly yields to a tool", async () => {
+    const { subscriptions } = controlledStreams();
+    const { requests, release } = inputGate();
+    release();
+    server.use(
+      http.post("*/v1/browser/project/resize", () =>
+        HttpResponse.json({
+          applied: false,
+          reason: "tool_viewport_override_active",
+        }),
+      ),
+    );
+    render(paneView(true));
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
+    subscriptions[0].write(
+      frameRecord({
+        viewport: { width: 640, height: 320, device_scale_factor: 2 },
+      }),
+    );
+    await screen.findByRole("img");
+    clickInFrame();
+    await waitFor(() => expect(requests).toMatchObject([{ x: 320, y: 160 }]));
+  });
+
+  it("refreshes after an uncertain gesture without replaying it or clearing its error", async () => {
+    const { subscriptions } = controlledStreams();
+    let inputs = 0;
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    server.use(
+      http.post("*/v1/browser/project/input", async () => {
+        inputs++;
+        await gate;
+        return HttpResponse.json(
+          { detail: "the input may have been applied" },
+          { status: 502 },
+        );
+      }),
+    );
+    render(paneView(true));
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
+    subscriptions[0].write(frameRecord());
+    await screen.findByRole("img");
+    clickInFrame();
+    clickInFrame();
+    await waitFor(() => expect(inputs).toBe(1));
+    subscriptions[0].write(frameRecord({ url: "https://example.test/next" }));
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
+        "https://example.test/next",
+      ),
+    );
+    release();
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(sinkByName()).toBeDisabled();
+    subscriptions[1].write(frameRecord());
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    expect(inputs).toBe(1);
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "the input may have been applied",
+    );
+  });
+  it("keeps pixels through navigation and requests one fresh stream after settlement", async () => {
     const { subscriptions, resizes } = controlledStreams();
     let releaseNavigate: () => void = () => undefined;
     const navigationGate = new Promise<void>((resolve) => {
@@ -466,8 +779,8 @@ describe("Project browser live frame lifetime", () => {
     );
     expect(reload).toBeDisabled();
     expect(frame).toBeInTheDocument();
-    expect(subscriptions).toHaveLength(1);
-    expect(subscriptions[0].signal.aborted).toBe(false);
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(subscriptions[0].signal.aborted).toBe(true);
     const refresh = store.dispatch(
       browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
         forceRefetch: true,
@@ -479,8 +792,8 @@ describe("Project browser live frame lifetime", () => {
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled(),
     );
-    expect(subscriptions).toHaveLength(1);
-    expect(subscriptions[0].signal.aborted).toBe(false);
+    expect(subscriptions).toHaveLength(2);
+    expect(subscriptions[1].signal.aborted).toBe(false);
     expect(resizes).toHaveLength(1);
   });
 
@@ -567,19 +880,31 @@ describe("Project browser live frame lifetime", () => {
       });
     render(<ProjectBrowserTabSurface tabId="tab-b" />);
     await waitFor(() =>
-      expect(resizes).toEqual([{ width: 800, height: 400, tab_id: "tab-b" }]),
+      expect(resizes).toEqual([
+        {
+          width: 800,
+          height: 400,
+          tab_id: "tab-b",
+          runtime_id: "runtime-a",
+          device_scale_factor: 1,
+        },
+      ]),
     );
     expect(observer).toHaveBeenCalled();
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
     notify(601, 317);
     notify(777, 355);
     await waitFor(() =>
       expect(resizes[resizes.length - 1]).toEqual({
+        runtime_id: "runtime-a",
+        device_scale_factor: 1,
         width: 777,
         height: 355,
         tab_id: "tab-b",
       }),
     );
-    expect(subscriptions).toHaveLength(1);
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(subscriptions[0].signal.aborted).toBe(true);
   });
 
   it("decodes one frame at a time, drops superseded frames and keeps only good pixels", async () => {

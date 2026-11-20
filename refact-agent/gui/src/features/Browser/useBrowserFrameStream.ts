@@ -12,12 +12,18 @@ import {
   type ReceivedBrowserFrame,
 } from "../../services/refact/projectBrowserStream";
 
-export type DisplayedBrowserFrame = BrowserFrameHeader & { src: string };
+import type { AppliedPane } from "./useBrowserViewport";
+
+export type DisplayedBrowserFrame = BrowserFrameHeader & {
+  image: HTMLImageElement;
+};
 
 export function useBrowserFrameStream(
   runtimeId: string | null | undefined,
   tabId: string,
-  enabled: boolean,
+  pane: AppliedPane | undefined,
+  refresh: number,
+  onInvalidate: () => void,
   onGone: () => void,
 ) {
   const url = useAppSelector((state) =>
@@ -27,6 +33,8 @@ export function useBrowserFrameStream(
   const [frame, setFrame] = useState<DisplayedBrowserFrame>();
   const [error, setError] = useState<string>();
   const published = useRef<string>();
+  const [fresh, setFresh] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
 
   const clear = useCallback(() => {
     if (published.current) URL.revokeObjectURL(published.current);
@@ -44,7 +52,9 @@ export function useBrowserFrameStream(
   }, [clear, url, apiKey, runtimeId, tabId]);
 
   useLayoutEffect(() => {
-    if (!enabled || !runtimeId) return;
+    setFresh(false);
+    setReconnecting(false);
+    if (!pane || !runtimeId) return;
     const lifetime = new AbortController();
     const stopped = () => lifetime.signal.aborted;
     let timer: number | undefined;
@@ -52,6 +62,8 @@ export function useBrowserFrameStream(
     let latest: ReceivedBrowserFrame | undefined;
     let decoding: string | undefined;
     let retryMs = 500;
+    let connected = false;
+    let attempt = 0;
 
     const scheduleDecode = () => {
       if (
@@ -69,13 +81,14 @@ export function useBrowserFrameStream(
       const { bytes, ...metadata } = latest;
       latest = undefined;
       const image = new Image();
+      const sourceAttempt = attempt;
       try {
         decoding = URL.createObjectURL(
           new Blob([bytes], { type: metadata.mime }),
         );
         image.src = decoding;
         await image.decode();
-        if (stopped()) return;
+        if (stopped() || sourceAttempt !== attempt) return;
         if (
           image.naturalWidth !== metadata.width ||
           image.naturalHeight !== metadata.height
@@ -83,11 +96,20 @@ export function useBrowserFrameStream(
           throw new Error("Frame dimensions do not match the decoded image");
         const previous = published.current;
         published.current = decoding;
-        setFrame({ ...metadata, src: decoding });
+        setFrame({ ...metadata, image });
+        setFresh(connected);
+        if (connected) {
+          setError(undefined);
+          setReconnecting(false);
+        }
         decoding = undefined;
         if (previous) URL.revokeObjectURL(previous);
       } catch {
-        if (!stopped()) setError("Could not decode browser frame");
+        if (!stopped() && sourceAttempt === attempt) {
+          setError("Could not decode browser frame");
+          onInvalidate();
+          setFresh(false);
+        }
       } finally {
         if (decoding) URL.revokeObjectURL(decoding);
         decoding = undefined;
@@ -95,6 +117,8 @@ export function useBrowserFrameStream(
       }
     };
     const connect = async () => {
+      attempt += 1;
+      latest = undefined;
       try {
         await subscribeProjectBrowserFrames(
           url,
@@ -102,14 +126,38 @@ export function useBrowserFrameStream(
           { runtime_id: runtimeId, tab_id: tabId },
           lifetime.signal,
           (received) => {
+            const viewport = received.viewport;
+            if (
+              !pane.toolOverride &&
+              (viewport.width !== pane.width ||
+                viewport.height !== pane.height ||
+                Math.fround(viewport.device_scale_factor) !==
+                  Math.fround(pane.device_scale_factor))
+            ) {
+              attempt += 1;
+              latest = undefined;
+              onInvalidate();
+              setFresh(false);
+              return;
+            }
+            connected = true;
             latest = received;
             retryMs = 500;
-            setError(undefined);
             scheduleDecode();
           },
+          Math.min(
+            2560,
+            Math.ceil(
+              Math.max(pane.width, pane.height) * pane.device_scale_factor,
+            ),
+          ),
         );
       } catch (cause) {
         if (stopped()) return;
+        connected = false;
+        onInvalidate();
+        setFresh(false);
+        setReconnecting(true);
         if (isProjectBrowserTabGone(cause)) {
           onGone();
           return;
@@ -128,13 +176,14 @@ export function useBrowserFrameStream(
     void connect();
     return () => {
       lifetime.abort();
+      onInvalidate();
       window.clearTimeout(timer);
       if (animation !== undefined) cancelAnimationFrame(animation);
       if (decoding) URL.revokeObjectURL(decoding);
       decoding = undefined;
       latest = undefined;
     };
-  }, [enabled, url, apiKey, runtimeId, tabId, onGone]);
+  }, [pane, refresh, url, apiKey, runtimeId, tabId, onGone, onInvalidate]);
 
-  return { frame, error };
+  return { frame, error, fresh, reconnecting };
 }

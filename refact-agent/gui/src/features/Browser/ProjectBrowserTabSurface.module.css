@@ -37,11 +37,29 @@
   inset: 0;
   width: 100%;
   height: 100%;
+  pointer-events: none;
   object-fit: contain;
   user-select: none;
 }
 
-.frame:focus-visible {
+.frameHolder {
+  position: absolute;
+  inset: 0;
+}
+
+.inputSink {
+  position: absolute;
+  inset-inline-start: 0;
+  inset-block-end: 0;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: none;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.content:has(.inputSink:focus-visible) {
   outline: var(--rf-focus-ring-w) solid var(--rf-focus-ring);
   outline-offset: var(--rf-focus-ring-offset-inset);
 }
@@ -72,9 +90,23 @@
   color: var(--rf-color-muted);
 }
 
+.notice,
 .error {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline: 0;
+  z-index: 1;
   padding: var(--rf-space-2) var(--rf-space-3);
   overflow-wrap: anywhere;
+  background: var(--rf-bg);
+}
+
+.notice {
+  pointer-events: none;
+  color: var(--rf-color-muted);
+}
+
+.error {
   color: var(--rf-color-danger);
   background: var(--rf-color-danger-soft);
 }

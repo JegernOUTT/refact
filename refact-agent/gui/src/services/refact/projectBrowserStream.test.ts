@@ -96,7 +96,11 @@ describe("subscribeProjectBrowserFrames", () => {
     const { subscription, onFrame } = subscribe("test-token");
     const settled = vi.fn();
     void subscription.then(settled, settled);
-    const second = { ...metadata, title: "Second frame" };
+    const second = {
+      ...metadata,
+      title: "Second frame",
+      spatial_revision: "r2",
+    };
     const third = { ...metadata, title: "Third frame", width: 600 };
     const firstRecord = encodeRecord(frameHeader, jpeg);
     const utf8Split = firstRecord.indexOf(0xe2) + 1;

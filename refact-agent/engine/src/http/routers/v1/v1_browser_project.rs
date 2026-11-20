@@ -13,7 +13,8 @@ use axum::middleware;
 use axum::routing::post;
 use axum::Router;
 use base64::Engine;
-use headless_chrome::protocol::cdp::Page;
+use headless_chrome::browser::transport::CommandTimeout;
+use headless_chrome::protocol::cdp::{Input, Page};
 use hyper::Body;
 use refact_core::image_policy::{resize_to_policy, ImageFormat, ImagePolicy};
 use serde::Deserialize;
@@ -29,9 +30,8 @@ use crate::integrations::browser_runtime::project_browser::{
 use crate::integrations::browser_runtime::BrowserRuntime;
 use refact_browser::tab_gate::{gate_use_label, GateUse, TabGate, TabGateGuard};
 use refact_browser::{
-    CdpKeyboardDispatcher, CdpMouseDispatcher, KeyEventPayload, KeyEventType, Keyboard,
-    KeyboardDispatch, KeyboardDispatcher, MouseButton, MouseDispatch, MouseDispatcher,
-    MouseEventPayload, MouseEventType,
+    KeyEventPayload, KeyEventType, Keyboard, KeyboardDispatch, KeyboardDispatcher, MouseButton,
+    MouseDispatch, MouseDispatcher, MouseEventPayload, MouseEventType, PaneMetrics,
 };
 
 mod frames;
@@ -186,7 +186,7 @@ fn tool_override_active(runtime: &BrowserRuntime, tab_id: Option<&str>) -> bool 
         || tab_id.is_some_and(|id| runtime.tab_devices.contains_key(id))
 }
 
-fn validate_pane(width: u32, height: u32) -> Result<(u32, u32), String> {
+fn validate_pane(width: u32, height: u32, dpr: Option<f64>) -> Result<PaneMetrics, String> {
     if !(MIN_PANE_SIDE..=MAX_PANE_SIDE).contains(&width)
         || !(MIN_PANE_SIDE..=MAX_PANE_SIDE).contains(&height)
     {
@@ -194,18 +194,27 @@ fn validate_pane(width: u32, height: u32) -> Result<(u32, u32), String> {
             "pane size must be between {MIN_PANE_SIDE} and {MAX_PANE_SIDE} CSS pixels per side"
         ));
     }
-    Ok((width, height))
+    if dpr.is_some_and(|dpr| !dpr.is_finite() || !(1.0..=2.0).contains(&dpr)) {
+        return Err("device_scale_factor must be finite and between 1 and 2".into());
+    }
+    Ok(PaneMetrics {
+        width,
+        height,
+        device_scale_factor: dpr,
+    })
 }
 
 fn apply_pane_viewport(
     tab: &headless_chrome::Tab,
-    size: (u32, u32),
+    guard: &TabGateGuard,
+    size: PaneMetrics,
 ) -> Result<(), RendererFailure> {
+    let _pane_write = guard.begin_pane_write();
     tab.call_method(
         headless_chrome::protocol::cdp::Emulation::SetDeviceMetricsOverride {
-            width: size.0,
-            height: size.1,
-            device_scale_factor: 0.0,
+            width: size.width,
+            height: size.height,
+            device_scale_factor: size.device_scale_factor.unwrap_or(0.0),
             mobile: false,
             scale: None,
             screen_width: None,
@@ -236,7 +245,7 @@ fn sync_pane_now(rt: &mut BrowserRuntime, tab: &headless_chrome::Tab) -> Result<
     let Some(size) = pane_to_apply(rt, &guard, &tab_id) else {
         return Ok(());
     };
-    let applied = blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(tab, size));
+    let applied = blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(tab, &guard, size));
     guard.update_view(|view| view.applied_pane = applied.as_ref().ok().map(|_| size));
     applied.map_err(|failure| renderer_failure_status(failure, &RESIZE_FAILURE))?;
     rt.pane.keep_tab_size(&tab_id, size);
@@ -406,7 +415,7 @@ struct StatusCapture {
     runtime_id: String,
     tabs: Vec<TabEntry>,
     active: Option<Arc<headless_chrome::Tab>>,
-    pane: Option<(u32, u32)>,
+    pane: Option<PaneMetrics>,
     ownership: Arc<refact_browser::RuntimeOwnership>,
     headless: bool,
     tool_viewport_override: bool,
@@ -491,7 +500,7 @@ fn render_status(scope: &ProjectBrowserScope, capture: StatusCapture) -> (serde_
             "title": title,
             "tabs": tabs,
             "viewport": viewport,
-            "pane": pane.map(|(w, h)| serde_json::json!({"width": w, "height": h})),
+            "pane": pane,
             "tool_viewport_override": tool_viewport_override,
         }),
         ownership.is_current_generation(),
@@ -746,14 +755,14 @@ enum NavigationFailure {
 }
 
 impl NavigationFailure {
-    fn cdp(error: impl std::fmt::Display, dispatch: bool) -> Self {
-        let message = error.to_string();
-        let error = RendererFailure::from_message(message);
-        let effect_possible = dispatch
-            && !(error.kind == RendererFailureKind::TimedOut
-                && error.message.ends_with("(effect_unknown=false)"));
+    fn cdp(
+        error: impl std::fmt::Display,
+        timeout: Option<&CommandTimeout>,
+        dispatch: bool,
+    ) -> Self {
+        let effect_possible = dispatch && timeout.is_none_or(|timeout| timeout.effect_unknown);
         Self::Cdp {
-            error,
+            error: RendererFailure::from_cdp(error),
             effect_possible,
         }
     }
@@ -762,7 +771,7 @@ impl NavigationFailure {
 fn history_step(tab: &headless_chrome::Tab, offset: i64) -> Result<(), NavigationFailure> {
     let history = tab
         .call_method(Page::GetNavigationHistory(None))
-        .map_err(|error| NavigationFailure::cdp(error, false))?;
+        .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), false))?;
     let index = i64::from(history.current_index) + offset;
     let entry = usize::try_from(index)
         .ok()
@@ -772,7 +781,7 @@ fn history_step(tab: &headless_chrome::Tab, offset: i64) -> Result<(), Navigatio
         entry_id: entry.id,
     })
     .map(|_| ())
-    .map_err(|error| NavigationFailure::cdp(error, true))
+    .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true))
 }
 
 async fn navigation_response(
@@ -865,13 +874,13 @@ async fn handle_navigate(
         (Some(url), _) => tab
             .navigate_to(url)
             .map(|_| ())
-            .map_err(|error| NavigationFailure::cdp(error, true)),
+            .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true)),
         (None, Some("back")) => history_step(&tab, -1),
         (None, Some("forward")) => history_step(&tab, 1),
         _ => tab
             .reload(false, None)
             .map(|_| ())
-            .map_err(|error| NavigationFailure::cdp(error, true)),
+            .map_err(|error| NavigationFailure::cdp(&error, error.downcast_ref(), true)),
     });
     drop(guard);
     match dispatched {
@@ -912,6 +921,7 @@ struct InputBody {
     runtime_id: String,
     tab_id: String,
     kind: String,
+    spatial_revision: Option<String>,
     #[serde(default)]
     x: Option<f64>,
     #[serde(default)]
@@ -1000,6 +1010,37 @@ fn validate_input(post: &InputBody, mask: u32) -> Result<Gesture, String> {
     }
 }
 
+#[derive(Debug)]
+struct InputDispatchFailure {
+    error: RendererFailure,
+    effect_possible: bool,
+    stale_frame: bool,
+}
+
+impl InputDispatchFailure {
+    fn from_cdp(
+        error: impl std::fmt::Display,
+        timeout: Option<&CommandTimeout>,
+        description: &str,
+    ) -> Self {
+        let mut failure = RendererFailure::from_message(format!("{description}: {error}"));
+        let effect_possible = timeout.is_none_or(|timeout| timeout.effect_unknown);
+        if timeout.is_some() {
+            failure.kind = RendererFailureKind::TimedOut;
+        }
+        Self {
+            error: failure,
+            effect_possible,
+            stale_frame: false,
+        }
+    }
+}
+
+trait InputSink {
+    fn mouse(&mut self, event: MouseDispatch) -> Result<(), InputDispatchFailure>;
+    fn key(&mut self, event: KeyboardDispatch) -> Result<(), InputDispatchFailure>;
+}
+
 enum Release {
     Mouse(MouseEventPayload),
     Key(KeyEventPayload),
@@ -1010,117 +1051,229 @@ enum Release {
 struct PressTracker<D> {
     inner: D,
     pending: Vec<Release>,
+    failure: Option<InputDispatchFailure>,
+    dispatched: bool,
 }
 
-impl<D> PressTracker<D> {
+impl<D: InputSink> PressTracker<D> {
     fn new(inner: D) -> Self {
         Self {
             inner,
             pending: Vec::new(),
+            failure: None,
+            dispatched: false,
         }
     }
-}
 
-impl<D: MouseDispatcher + KeyboardDispatcher> PressTracker<D> {
+    fn record(
+        &mut self,
+        result: Result<(), InputDispatchFailure>,
+        press: Option<Release>,
+    ) -> Result<(), String> {
+        match result {
+            Ok(()) => {
+                self.dispatched = true;
+                self.pending.extend(press);
+                Ok(())
+            }
+            Err(mut failure) => {
+                if failure.effect_possible {
+                    self.pending.extend(press);
+                }
+                failure.effect_possible |= self.dispatched;
+                let message = failure.error.message.clone();
+                if self.failure.is_none() {
+                    self.failure = Some(failure);
+                }
+                Err(message)
+            }
+        }
+    }
+
+    fn check_spatial(&mut self, current: &impl Fn() -> bool) -> Result<(), String> {
+        if current() {
+            return Ok(());
+        }
+        let message = "stale browser frame".to_string();
+        self.failure = Some(InputDispatchFailure {
+            error: RendererFailure::from_message(message.clone()),
+            effect_possible: self.dispatched,
+            stale_frame: true,
+        });
+        Err(message)
+    }
+
     fn release_pending(&mut self) {
         while let Some(release) = self.pending.pop() {
-            let _ = match release {
+            match release {
                 Release::Mouse(payload) => {
-                    MouseDispatcher::dispatch(&mut self.inner, MouseDispatch::Mouse(payload))
+                    let _ = self.inner.mouse(MouseDispatch::Mouse(payload));
                 }
                 Release::Key(payload) => {
-                    KeyboardDispatcher::dispatch(&mut self.inner, KeyboardDispatch::Key(payload))
+                    let _ = self.inner.key(KeyboardDispatch::Key(payload));
                 }
-            };
+            }
         }
     }
 }
 
-impl<D: MouseDispatcher> MouseDispatcher for PressTracker<D> {
+impl<D: InputSink> MouseDispatcher for PressTracker<D> {
     fn dispatch(&mut self, event: MouseDispatch) -> Result<(), String> {
-        let MouseDispatch::Mouse(payload) = &event else {
-            return self.inner.dispatch(event);
-        };
-        match payload.event_type {
-            MouseEventType::Pressed => {
-                self.pending.push(Release::Mouse(MouseEventPayload {
+        let (press, release) = match &event {
+            MouseDispatch::Mouse(payload) if payload.event_type == MouseEventType::Pressed => (
+                Some(Release::Mouse(MouseEventPayload {
                     event_type: MouseEventType::Released,
                     buttons: Some(0),
                     ..payload.clone()
-                }));
-                self.inner.dispatch(event)
-            }
-            MouseEventType::Released => {
-                let button = payload.button;
-                self.inner.dispatch(event)?;
-                let released = self.pending.iter().rposition(
-                    |release| matches!(release, Release::Mouse(pressed) if pressed.button == button),
-                );
-                if let Some(index) = released {
-                    self.pending.remove(index);
-                }
-                Ok(())
-            }
-            _ => self.inner.dispatch(event),
+                })),
+                None,
+            ),
+            MouseDispatch::Mouse(payload) if payload.event_type == MouseEventType::Released => (
+                None,
+                self.pending.iter().rposition(|release| {
+                    matches!(release, Release::Mouse(pressed) if pressed.button == payload.button)
+                }),
+            ),
+            _ => (None, None),
+        };
+        let result = self.inner.mouse(event);
+        self.record(result, press)?;
+        if let Some(index) = release {
+            self.pending.remove(index);
         }
+        Ok(())
     }
 }
 
-impl<D: KeyboardDispatcher> KeyboardDispatcher for PressTracker<D> {
+impl<D: InputSink> KeyboardDispatcher for PressTracker<D> {
     fn dispatch(&mut self, event: KeyboardDispatch) -> Result<(), String> {
-        let KeyboardDispatch::Key(payload) = &event else {
-            return self.inner.dispatch(event);
-        };
-        match payload.event_type {
-            KeyEventType::KeyDown | KeyEventType::RawKeyDown => {
-                self.pending.push(Release::Key(KeyEventPayload {
+        let (press, release) = match &event {
+            KeyboardDispatch::Key(payload) if payload.event_type == KeyEventType::KeyUp => {
+                let Some(index) = self.pending.iter().rposition(|release| {
+                    matches!(release, Release::Key(pressed) if pressed.code == payload.code)
+                }) else {
+                    // Keyboard's partial-chord cleanup can include a proven-unsent key.
+                    return Ok(());
+                };
+                (None, Some(index))
+            }
+            KeyboardDispatch::Key(payload) => (
+                Some(Release::Key(KeyEventPayload {
                     event_type: KeyEventType::KeyUp,
                     text: None,
                     unmodified_text: None,
                     auto_repeat: None,
                     commands: None,
                     ..payload.clone()
-                }));
-                self.inner.dispatch(event)
-            }
-            KeyEventType::KeyUp => {
-                let code = payload.code.clone();
-                self.inner.dispatch(event)?;
-                let released = self.pending.iter().rposition(
-                    |release| matches!(release, Release::Key(pressed) if pressed.code == code),
-                );
-                if let Some(index) = released {
-                    self.pending.remove(index);
-                }
-                Ok(())
-            }
+                })),
+                None,
+            ),
+            _ => (None, None),
+        };
+        let result = self.inner.key(event);
+        self.record(result, press)?;
+        if let Some(index) = release {
+            self.pending.remove(index);
         }
+        Ok(())
     }
 }
 
-struct TabInput<'a> {
-    mouse: CdpMouseDispatcher<'a>,
-    keys: CdpKeyboardDispatcher<'a>,
-}
+struct TabInput<'a>(&'a headless_chrome::Tab);
 
-impl<'a> TabInput<'a> {
-    fn new(tab: &'a headless_chrome::Tab) -> Self {
-        Self {
-            mouse: CdpMouseDispatcher::new(tab),
-            keys: CdpKeyboardDispatcher::new(tab),
+impl InputSink for TabInput<'_> {
+    fn mouse(&mut self, event: MouseDispatch) -> Result<(), InputDispatchFailure> {
+        let MouseDispatch::Mouse(payload) = event else {
+            unreachable!("Project Browser only sends mouse gestures")
+        };
+        use Input::{DispatchMouseEventTypeOption as Type, MouseButton as Button};
+        self.0
+            .call_method(Input::DispatchMouseEvent {
+                Type: match payload.event_type {
+                    MouseEventType::Moved => Type::MouseMoved,
+                    MouseEventType::Pressed => Type::MousePressed,
+                    MouseEventType::Released => Type::MouseReleased,
+                    MouseEventType::Wheel => Type::MouseWheel,
+                },
+                x: payload.x,
+                y: payload.y,
+                modifiers: Some(payload.modifiers),
+                timestamp: None,
+                button: payload.button.map(|button| match button {
+                    MouseButton::Left => Button::Left,
+                    MouseButton::Middle => Button::Middle,
+                    MouseButton::Right => Button::Right,
+                    _ => unreachable!("Project Browser only accepts primary mouse buttons"),
+                }),
+                buttons: payload.buttons,
+                click_count: payload.click_count,
+                force: payload.force,
+                tangential_pressure: None,
+                tilt_x: None,
+                tilt_y: None,
+                twist: None,
+                delta_x: payload.delta_x,
+                delta_y: payload.delta_y,
+                pointer_Type: None,
+            })
+            .map(|_| ())
+            .map_err(|error| {
+                InputDispatchFailure::from_cdp(
+                    &error,
+                    error.downcast_ref(),
+                    "Failed to dispatch browser mouse event",
+                )
+            })
+    }
+
+    fn key(&mut self, event: KeyboardDispatch) -> Result<(), InputDispatchFailure> {
+        use Input::DispatchKeyEventTypeOption as Type;
+        match event {
+            KeyboardDispatch::Key(payload) => self
+                .0
+                .call_method(Input::DispatchKeyEvent {
+                    Type: match payload.event_type {
+                        KeyEventType::KeyDown => Type::KeyDown,
+                        KeyEventType::RawKeyDown => Type::RawKeyDown,
+                        KeyEventType::KeyUp => Type::KeyUp,
+                    },
+                    modifiers: Some(payload.modifiers),
+                    timestamp: None,
+                    text: payload.text,
+                    unmodified_text: payload.unmodified_text,
+                    key_identifier: None,
+                    code: Some(payload.code),
+                    key: Some(payload.key),
+                    windows_virtual_key_code: Some(payload.windows_virtual_key_code),
+                    native_virtual_key_code: None,
+                    auto_repeat: payload.auto_repeat,
+                    is_keypad: payload.is_keypad,
+                    is_system_key: None,
+                    location: Some(payload.location),
+                    commands: payload.commands,
+                })
+                .map(|_| ())
+                .map_err(|error| {
+                    InputDispatchFailure::from_cdp(
+                        &error,
+                        error.downcast_ref(),
+                        "Failed to dispatch browser key event",
+                    )
+                }),
+            KeyboardDispatch::InsertText(text) => self
+                .0
+                .call_method(Input::InsertText {
+                    text,
+                })
+                .map(|_| ())
+                .map_err(|error| {
+                    InputDispatchFailure::from_cdp(
+                        &error,
+                        error.downcast_ref(),
+                        "Failed to insert browser text",
+                    )
+                }),
         }
-    }
-}
-
-impl MouseDispatcher for TabInput<'_> {
-    fn dispatch(&mut self, event: MouseDispatch) -> Result<(), String> {
-        self.mouse.dispatch(event)
-    }
-}
-
-impl KeyboardDispatcher for TabInput<'_> {
-    fn dispatch(&mut self, event: KeyboardDispatch) -> Result<(), String> {
-        self.keys.dispatch(event)
     }
 }
 
@@ -1148,10 +1301,11 @@ fn button_bit(button: MouseButton) -> u32 {
     }
 }
 
-fn dispatch_gesture<D: MouseDispatcher + KeyboardDispatcher>(
+fn dispatch_gesture<D: InputSink>(
     input: &mut PressTracker<D>,
     gesture: &Gesture,
     mask: u32,
+    spatial_current: &impl Fn() -> bool,
 ) -> Result<(), String> {
     match gesture {
         Gesture::Click {
@@ -1169,6 +1323,7 @@ fn dispatch_gesture<D: MouseDispatcher + KeyboardDispatcher>(
                 input,
                 MouseDispatch::Mouse(mouse_payload(MouseEventType::Moved, *x, *y, mask)),
             )?;
+            input.check_spatial(spatial_current)?;
             MouseDispatcher::dispatch(
                 input,
                 MouseDispatch::Mouse(pressed(MouseEventType::Pressed, button_bit(*button))),
@@ -1183,14 +1338,17 @@ fn dispatch_gesture<D: MouseDispatcher + KeyboardDispatcher>(
             y,
             dx,
             dy,
-        } => MouseDispatcher::dispatch(
-            input,
-            MouseDispatch::Mouse(MouseEventPayload {
-                delta_x: Some(*dx),
-                delta_y: Some(*dy),
-                ..mouse_payload(MouseEventType::Wheel, *x, *y, mask)
-            }),
-        ),
+        } => {
+            input.check_spatial(spatial_current)?;
+            MouseDispatcher::dispatch(
+                input,
+                MouseDispatch::Mouse(MouseEventPayload {
+                    delta_x: Some(*dx),
+                    delta_y: Some(*dy),
+                    ..mouse_payload(MouseEventType::Wheel, *x, *y, mask)
+                }),
+            )
+        }
         Gesture::Key(chord) => Keyboard::new(&mut *input).press(chord, None),
         Gesture::Text(text) => {
             KeyboardDispatcher::dispatch(input, KeyboardDispatch::InsertText(text.clone()))
@@ -1200,16 +1358,28 @@ fn dispatch_gesture<D: MouseDispatcher + KeyboardDispatcher>(
 
 /// A gesture that fails after a press may have reached the page gets one bounded release
 /// attempt for everything it pressed, latest first.
-fn dispatch_gesture_with_release<D: MouseDispatcher + KeyboardDispatcher>(
+fn dispatch_gesture_with_release<D: InputSink>(
     input: &mut PressTracker<D>,
     gesture: &Gesture,
     mask: u32,
-) -> Result<(), String> {
-    let result = blocking_within(RENDERER_DEADLINE, || dispatch_gesture(input, gesture, mask));
-    if result.is_err() && !input.pending.is_empty() {
+    spatial_current: impl Fn() -> bool,
+) -> Result<(), InputDispatchFailure> {
+    let Err(message) = blocking_within(RENDERER_DEADLINE, || {
+        dispatch_gesture(input, gesture, mask, &spatial_current)
+    }) else {
+        return Ok(());
+    };
+    if !input.pending.is_empty() {
         blocking_within(RELEASE_DEADLINE, || input.release_pending());
     }
-    result
+    Err(input
+        .failure
+        .take()
+        .unwrap_or_else(|| InputDispatchFailure {
+            error: RendererFailure::from_message(message),
+            effect_possible: input.dispatched,
+            stale_frame: false,
+        }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1219,6 +1389,7 @@ enum RendererFailureKind {
     Failed,
 }
 
+#[derive(Debug)]
 struct RendererFailure {
     kind: RendererFailureKind,
     message: String,
@@ -1279,6 +1450,12 @@ const INPUT_FAILURE: FailureDetails = FailureDetails {
     timed_out: INPUT_BUSY,
     page_changing: "the page was changing while the input was sent; it may have been applied",
     failed_prefix: "the input may have been partly applied: ",
+};
+
+const INPUT_UNSENT_FAILURE: FailureDetails = FailureDetails {
+    timed_out: "the browser did not return in time; the input was not sent",
+    page_changing: "the page is changing; the input was not sent",
+    failed_prefix: "the input was not sent: ",
 };
 
 const NAVIGATE_FAILURE: FailureDetails = FailureDetails {
@@ -1422,7 +1599,7 @@ fn take_gate(
 }
 
 /// The pane size the tab should be given now, if any; a tool viewport wins over the pane.
-fn pane_to_apply(rt: &BrowserRuntime, guard: &TabGateGuard, tab_id: &str) -> Option<(u32, u32)> {
+fn pane_to_apply(rt: &BrowserRuntime, guard: &TabGateGuard, tab_id: &str) -> Option<PaneMetrics> {
     if tool_override_active(rt, Some(tab_id)) {
         guard.update_view(|view| view.applied_pane = None);
         return None;
@@ -1449,16 +1626,51 @@ async fn handle_input(
         let fence = TabFence::new(&rt, tab.clone());
         (tab, gate, fence)
     };
-    let _guard = take_gate(&gate, GateUse::Input, INPUT_SKIPPED)?;
+    let guard = take_gate(&gate, GateUse::Input, INPUT_SKIPPED)?;
     fence.lock(&runtime, "").await?.touch();
-    let mut input = PressTracker::new(TabInput::new(&tab));
-    if let Err(error) = dispatch_gesture_with_release(&mut input, &gesture, mask) {
+    if let Some(expected) = post.spatial_revision.as_deref() {
+        if !matches!(gesture, Gesture::Click { .. } | Gesture::Wheel { .. }) {
+            return Err(unprocessable(
+                "spatial_revision is only accepted for click or wheel".into(),
+            ));
+        }
+        if !guard.accepts_spatial(expected) {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "stale browser frame; the input was not sent",
+            ));
+        }
+    }
+    let mut input = PressTracker::new(TabInput(&tab));
+    if let Err(error) = dispatch_gesture_with_release(&mut input, &gesture, mask, || {
+        post.spatial_revision
+            .as_deref()
+            .is_none_or(|expected| guard.accepts_spatial(expected))
+    }) {
+        if error.stale_frame {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                if error.effect_possible {
+                    "stale browser frame; pointer moved but the click was not sent"
+                } else {
+                    "stale browser frame; the input was not sent"
+                },
+            ));
+        }
         return Err(failure_status(
             &runtime,
             &fence,
-            RendererFailure::from_message(error),
-            &INPUT_FAILURE,
-            "; the input may have been applied",
+            error.error,
+            if error.effect_possible {
+                &INPUT_FAILURE
+            } else {
+                &INPUT_UNSENT_FAILURE
+            },
+            if error.effect_possible {
+                "; the input may have been applied"
+            } else {
+                "; the input was not sent"
+            },
         )
         .await);
     }
@@ -1478,6 +1690,8 @@ async fn handle_input(
 struct ResizeBody {
     width: u32,
     height: u32,
+    device_scale_factor: Option<f64>,
+    runtime_id: Option<String>,
     #[serde(default)]
     tab_id: Option<String>,
 }
@@ -1487,11 +1701,18 @@ async fn handle_resize(
     body: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let post: ResizeBody = parse_body(&body)?;
-    let size = validate_pane(post.width, post.height).map_err(unprocessable)?;
+    let size =
+        validate_pane(post.width, post.height, post.device_scale_factor).map_err(unprocessable)?;
     let scope = scope(&app).await?;
     let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
     let (tab, gate, fence) = {
         let mut rt = lock_runtime(&runtime).await?;
+        if let Some(expected) = post.runtime_id.as_deref() {
+            check_fence(expected, &runtime_id, true).map_err(fence_error)?;
+            if !rt.ownership.is_current_generation() {
+                return Err(fence_error(FenceError::RuntimeChanged));
+            }
+        }
         let tab = match post.tab_id.as_deref() {
             Some(id) => Some(tab_by_id(&rt, id).ok_or_else(stale_tab)?),
             None => rt.get_active_tab(),
@@ -1524,7 +1745,14 @@ async fn handle_resize(
             ));
         }
     }
-    if let Err(failure) = blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(&tab, size)) {
+    if guard.view().applied_pane == Some(size) {
+        let mut rt = fence.lock(&runtime, "").await?;
+        rt.pane.remember(Some(&tab_id), size);
+        return Ok(resize_response(&runtime_id, size, true, None));
+    }
+    if let Err(failure) = blocking_within(RENDERER_DEADLINE, || {
+        apply_pane_viewport(&tab, &guard, size)
+    }) {
         guard.update_view(|view| view.applied_pane = None);
         return Err(failure_status(
             &runtime,
@@ -1545,7 +1773,7 @@ async fn handle_resize(
 
 fn resize_response(
     runtime_id: &str,
-    size: (u32, u32),
+    size: PaneMetrics,
     applied: bool,
     reason: Option<&str>,
 ) -> Response<Body> {
@@ -1555,7 +1783,7 @@ fn resize_response(
             "runtime_id": runtime_id,
             "applied": applied,
             "reason": reason,
-            "viewport": {"width": size.0, "height": size.1},
+            "viewport": size,
         }),
     )
 }
@@ -1599,7 +1827,7 @@ async fn handle_frame(
     let mut pane_written = false;
     let captured = blocking_within(RENDERER_DEADLINE, || {
         if let Some(size) = pane_size {
-            apply_pane_viewport(&tab, size)?;
+            apply_pane_viewport(&tab, &guard, size)?;
             pane_written = true;
         }
         let shot = tab
@@ -1691,6 +1919,7 @@ async fn handle_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use refact_browser::CdpKeyboardDispatcher;
     use axum::body::Body;
     use axum::http::Request;
     use hyper::body::to_bytes;
@@ -1744,9 +1973,18 @@ mod tests {
 
     #[test]
     fn pane_and_coordinates_are_bounded() {
-        assert!(validate_pane(800, 600).is_ok());
-        assert!(validate_pane(10, 600).is_err());
-        assert!(validate_pane(800, 100_000).is_err());
+        assert!(validate_pane(800, 600, None).is_ok());
+        for invalid in [f64::NAN, f64::INFINITY, 0.99, 2.01] {
+            assert!(validate_pane(800, 600, Some(invalid)).is_err());
+        }
+        assert_eq!(
+            validate_pane(800, 600, Some(1.25))
+                .unwrap()
+                .device_scale_factor,
+            Some(1.25)
+        );
+        assert!(validate_pane(10, 600, None).is_err());
+        assert!(validate_pane(800, 100_000, None).is_err());
         assert!(finite_coord("x", Some(f64::NAN)).is_err());
         assert!(finite_coord("x", Some(-1.0)).is_err());
         assert!(finite_coord("x", None).is_err());
@@ -1758,32 +1996,42 @@ mod tests {
     #[derive(Default)]
     struct ScriptedInput {
         sent: Vec<String>,
-        fail_once: Vec<(String, &'static str)>,
+        fail_once: Vec<(String, bool)>,
     }
 
     impl ScriptedInput {
-        fn failing(label: &str, error: &'static str) -> Self {
+        fn failing(label: &str, effect_unknown: bool) -> Self {
             Self {
                 sent: Vec::new(),
-                fail_once: vec![(label.to_string(), error)],
+                fail_once: vec![(label.to_string(), effect_unknown)],
             }
         }
 
-        fn record(&mut self, label: String) -> Result<(), String> {
+        fn record(&mut self, label: String) -> Result<(), InputDispatchFailure> {
             self.sent.push(label.clone());
             match self
                 .fail_once
                 .iter()
                 .position(|(failing, _)| *failing == label)
             {
-                Some(index) => Err(self.fail_once.remove(index).1.to_string()),
+                Some(index) => {
+                    let timeout = CommandTimeout {
+                        method: "Input test dispatch",
+                        effect_unknown: self.fail_once.remove(index).1,
+                    };
+                    Err(InputDispatchFailure::from_cdp(
+                        &timeout,
+                        Some(&timeout),
+                        "dispatching fixture input",
+                    ))
+                }
                 None => Ok(()),
             }
         }
     }
 
-    impl MouseDispatcher for ScriptedInput {
-        fn dispatch(&mut self, event: MouseDispatch) -> Result<(), String> {
+    impl InputSink for ScriptedInput {
+        fn mouse(&mut self, event: MouseDispatch) -> Result<(), InputDispatchFailure> {
             match event {
                 MouseDispatch::Mouse(payload) => self.record(format!(
                     "{:?}@{},{}:{:?}",
@@ -1792,10 +2040,8 @@ mod tests {
                 MouseDispatch::Touch(_) => self.record("touch".into()),
             }
         }
-    }
 
-    impl KeyboardDispatcher for ScriptedInput {
-        fn dispatch(&mut self, event: KeyboardDispatch) -> Result<(), String> {
+        fn key(&mut self, event: KeyboardDispatch) -> Result<(), InputDispatchFailure> {
             match event {
                 KeyboardDispatch::Key(payload) => {
                     self.record(format!("{:?}:{}", payload.event_type, payload.key))
@@ -1805,15 +2051,16 @@ mod tests {
         }
     }
 
-    const TIMEOUT: &str = "Failed to dispatch browser key event: CDP command deadline exceeded: Input.dispatchKeyEvent (effect_unknown=true)";
+    const TIMEOUT: &str =
+        "CDP command deadline exceeded: Input.dispatchKeyEvent (effect_unknown=true)";
 
     fn run_gesture(
         input: ScriptedInput,
         gesture: Gesture,
         mask: u32,
-    ) -> (Result<(), String>, Vec<String>) {
+    ) -> (Result<(), InputDispatchFailure>, Vec<String>) {
         let mut tracker = PressTracker::new(input);
-        let result = dispatch_gesture_with_release(&mut tracker, &gesture, mask);
+        let result = dispatch_gesture_with_release(&mut tracker, &gesture, mask, || true);
         assert!(tracker.pending.is_empty());
         (result, tracker.inner.sent)
     }
@@ -1837,11 +2084,11 @@ mod tests {
         );
 
         let (result, sent) = run_gesture(
-            ScriptedInput::failing("Released@10,20:Some(Left)", TIMEOUT),
+            ScriptedInput::failing("Released@10,20:Some(Left)", true),
             click(),
             0,
         );
-        assert!(result.unwrap_err().contains("deadline exceeded"));
+        assert!(result.unwrap_err().error.kind == RendererFailureKind::TimedOut);
         assert_eq!(
             sent,
             [
@@ -1854,7 +2101,7 @@ mod tests {
         );
 
         let (result, sent) = run_gesture(
-            ScriptedInput::failing("Pressed@10,20:Some(Left)", TIMEOUT),
+            ScriptedInput::failing("Pressed@10,20:Some(Left)", true),
             click(),
             0,
         );
@@ -1869,11 +2116,8 @@ mod tests {
             "a press that may have been applied is released"
         );
 
-        let (result, sent) = run_gesture(
-            ScriptedInput::failing("Moved@10,20:None", TIMEOUT),
-            click(),
-            0,
-        );
+        let (result, sent) =
+            run_gesture(ScriptedInput::failing("Moved@10,20:None", true), click(), 0);
         assert!(result.is_err());
         assert_eq!(
             sent,
@@ -1897,10 +2141,10 @@ mod tests {
             ]
         );
 
-        let mut both_ups_fail = ScriptedInput::failing("KeyUp:a", TIMEOUT);
+        let mut both_ups_fail = ScriptedInput::failing("KeyUp:a", true);
         both_ups_fail
             .fail_once
-            .push(("KeyUp:Control".to_string(), TIMEOUT));
+            .push(("KeyUp:Control".to_string(), true));
         let (result, sent) = run_gesture(both_ups_fail, chord(), 2);
         assert!(result.is_err());
         assert_eq!(
@@ -1916,8 +2160,7 @@ mod tests {
             "after the gesture fails the key is released first, then the modifier"
         );
 
-        let (result, sent) =
-            run_gesture(ScriptedInput::failing("RawKeyDown:a", TIMEOUT), chord(), 2);
+        let (result, sent) = run_gesture(ScriptedInput::failing("RawKeyDown:a", true), chord(), 2);
         assert!(result.is_err());
         assert_eq!(
             sent,
@@ -1929,6 +2172,56 @@ mod tests {
             ],
             "the keyboard's own release already confirmed both keys"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn typed_not_dispatched_timeout_does_not_invent_a_release() {
+        let click = || Gesture::Click {
+            x: 10.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        };
+        let (result, sent) = run_gesture(
+            ScriptedInput::failing("Moved@10,20:None", false),
+            click(),
+            0,
+        );
+        let failure = result.unwrap_err();
+        assert_eq!(failure.error.kind, RendererFailureKind::TimedOut);
+        assert!(!failure.effect_possible);
+        assert_eq!(sent, ["Moved@10,20:None"]);
+
+        let (result, sent) = run_gesture(
+            ScriptedInput::failing("Pressed@10,20:Some(Left)", false),
+            click(),
+            0,
+        );
+        assert!(
+            result.unwrap_err().effect_possible,
+            "the confirmed mouse move can already have changed the page"
+        );
+        assert_eq!(sent, ["Moved@10,20:None", "Pressed@10,20:Some(Left)"]);
+        let (result, sent) = run_gesture(
+            ScriptedInput::failing("KeyDown:a", false),
+            Gesture::Key("a".into()),
+            0,
+        );
+        assert!(!result.unwrap_err().effect_possible);
+        assert_eq!(sent, ["KeyDown:a"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_after_pointer_move_does_not_press_or_release() {
+        let gesture = Gesture::Click {
+            x: 10.0,
+            y: 20.0,
+            button: MouseButton::Left,
+        };
+        let mut tracker = PressTracker::new(ScriptedInput::default());
+        let failure =
+            dispatch_gesture_with_release(&mut tracker, &gesture, 0, || false).unwrap_err();
+        assert!(failure.stale_frame && failure.effect_possible);
+        assert_eq!(tracker.inner.sent, ["Moved@10,20:None"]);
     }
 
     #[test]
@@ -2694,6 +2987,202 @@ mod tests {
         }
     }
 
+    async fn stream_record(
+        body: &mut axum::body::BoxBody,
+    ) -> (serde_json::Value, hyper::body::Bytes) {
+        use hyper::body::HttpBody;
+        let chunk = tokio::time::timeout(Duration::from_secs(12), body.data())
+            .await
+            .expect("browser produced a whole frame record within the bounded wait")
+            .expect("stream ended before an expected record")
+            .expect("read record");
+        let header = u32::from_be_bytes(chunk[..4].try_into().unwrap()) as usize;
+        let payload = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
+        assert_eq!(chunk.len(), 8 + header + payload);
+        (
+            serde_json::from_slice(&chunk[8..8 + header]).unwrap(),
+            chunk.slice(8 + header..),
+        )
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn pane_dpr_sharpens_real_pixels_and_fences_spatial_input() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime_id = live.ensured.runtime_id.as_str();
+        let tab = {
+            let mut rt = live.ensured.runtime.lock().await;
+            blocking(|| {
+                crate::integrations::browser_runtime::project_browser::open_project_tab(
+                    &mut rt, None,
+                )
+            })
+            .unwrap()
+        };
+        let tab_id = tab.get_target_id().as_str();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::Server::from_tcp(listener).unwrap().serve(
+            Router::new()
+                .route("/start", axum::routing::get(|| async {
+                    axum::response::Html(concat!(
+                        "<!doctype html><title>First local page</title><style>",
+                        "body{margin:0}#stripes{height:60px;background:repeating-linear-gradient(90deg,#000 0 .5px,#fff .5px 1px)}",
+                        "#field,#link{position:absolute;left:120px}#field{top:100px}#link{top:200px}",
+                        "</style><div id=stripes></div><input id=field aria-label=Field>",
+                        "<a id=link href=/next>Open local next page</a>",
+                    ))
+                }))
+                .route("/next", axum::routing::get(|| async {
+                    axum::response::Html("<!doctype html><title>Next local page</title><h1>Next</h1>")
+                }))
+                .into_make_service(),
+        ));
+        let resize = |id: &str, dpr| {
+            post(
+                &live.router,
+                "resize",
+                serde_json::json!({
+                    "runtime_id": id, "tab_id": tab_id, "width": 641, "height": 479, "device_scale_factor": dpr,
+                }),
+            )
+        };
+        let (status, invalid) = resize("retired", 2.0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{invalid}");
+        assert!(live
+            .ensured
+            .runtime
+            .lock()
+            .await
+            .pane
+            .tab_size(tab_id)
+            .is_none());
+        assert_eq!(resize(runtime_id, 1.0).await.0, StatusCode::OK);
+        let (status, nav) = post(
+            &live.router,
+            "navigate",
+            serde_json::json!({
+                "url": format!("{base}/start"), "tab_id": tab_id,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "navigation ACK: {nav}");
+        let response = live
+            .router
+            .clone()
+            .oneshot(request(
+                "frames/subscribe",
+                Body::from(
+                    serde_json::json!({"runtime_id":runtime_id,"tab_id":tab_id,"max_side":2560})
+                        .to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        async fn matching(
+            body: &mut axum::body::BoxBody,
+            (dpr, width, title): (f64, u32, &str),
+        ) -> (serde_json::Value, hyper::body::Bytes) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let (frame, jpeg) = stream_record(body).await;
+                    assert_ne!(
+                        frame["type"], "error",
+                        "waiting for {title} at DPR {dpr}, width {width}: {frame}"
+                    );
+                    if frame["title"] == title
+                        && frame["viewport"]["device_scale_factor"] == dpr
+                        && frame["width"]
+                            .as_u64()
+                            .is_some_and(|w| w >= u64::from(width))
+                    {
+                        assert_eq!(frame["viewport"]["width"], 641.0);
+                        assert_eq!(frame["viewport"]["height"], 479.0);
+                        return (frame, jpeg);
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("no frame for {title} at DPR {dpr}, width {width}"))
+        }
+        let (old, soft) = matching(&mut body, (1.0, 641, "First local page")).await;
+        let old_token = old["spatial_revision"].as_str().unwrap();
+        let (status, resized) = resize(runtime_id, 2.0).await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        assert_eq!(resized["viewport"]["device_scale_factor"], 2.0);
+        let click = |token: &str, x, y| {
+            post(
+                &live.router,
+                "input",
+                serde_json::json!({
+                    "runtime_id": runtime_id, "tab_id": tab_id, "kind": "click",
+                    "spatial_revision": token, "x": x, "y": y,
+                }),
+            )
+        };
+        let (status, stale) = click(old_token, 130.0, 207.0).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        assert_eq!(
+            stale["detail"],
+            "stale browser frame; the input was not sent"
+        );
+        assert_eq!(
+            blocking(|| eval_string(&tab, "document.title")),
+            "First local page"
+        );
+        let (sharp, jpeg) = matching(&mut body, (2.0, 1282, "First local page")).await;
+        let latest = sharp["spatial_revision"].as_str().unwrap();
+        assert_ne!(old_token, latest);
+        let soft = image::load_from_memory(&soft).unwrap().to_luma8();
+        let sharp = image::load_from_memory(&jpeg).unwrap().to_luma8();
+        assert_eq!(soft.dimensions(), (641, 479));
+        assert_eq!(sharp.dimensions(), (1282, 958));
+        let contrast = |image: &image::GrayImage| {
+            let values = (16..24)
+                .map(|x| image.get_pixel(x, 20).0[0])
+                .collect::<Vec<_>>();
+            values.iter().max().unwrap() - values.iter().min().unwrap()
+        };
+        assert!(
+            contrast(&sharp) > 190 && contrast(&soft) < 50,
+            "the larger frame contains actual half-CSS-pixel detail"
+        );
+        let click_painted = |x, y| click(latest, x * 641.0 / 1282.0, y * 479.0 / 958.0);
+        assert_eq!(click_painted(260.0, 222.0).await.0, StatusCode::OK);
+        let (status, typed) = post(
+            &live.router,
+            "input",
+            serde_json::json!({
+                "runtime_id":runtime_id,"tab_id":tab_id,"kind":"text","text":"some text",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{typed}");
+        assert_eq!(
+            blocking(|| eval_string(&tab, "document.getElementById('field').value")),
+            "some text"
+        );
+        matching(&mut body, (2.0, 1282, "First local page")).await;
+        let started = Instant::now();
+        let (status, ack) = click_painted(260.0, 414.0).await;
+        let gesture_ack = started.elapsed();
+        assert_eq!(status, StatusCode::OK, "first link gesture ACK: {ack}");
+        assert!(started.elapsed() < RENDERER_DEADLINE);
+        let (next, _) = matching(&mut body, (2.0, 1282, "Next local page")).await;
+        assert_eq!(next["url"], format!("{base}/next"));
+        assert_ne!(next["spatial_revision"], latest);
+        eprintln!(
+            "local link input ACK in {gesture_ack:?}; sharp destination paint in {:?}",
+            started.elapsed()
+        );
+        drop(body);
+        server.abort();
+        live.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
     async fn live_frame_subscription_fences_closes_and_maps_resizes_with_real_chrome() {
@@ -2769,21 +3258,7 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let mut body = response.into_body();
-        async fn record(body: &mut axum::body::BoxBody) -> (serde_json::Value, hyper::body::Bytes) {
-            let chunk = tokio::time::timeout(Duration::from_secs(12), body.data())
-                .await
-                .expect("browser produced a whole frame record within the bounded wait")
-                .expect("stream ended before an expected record")
-                .expect("read record");
-            let header = u32::from_be_bytes(chunk[..4].try_into().unwrap()) as usize;
-            let payload = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as usize;
-            assert_eq!(chunk.len(), 8 + header + payload);
-            (
-                serde_json::from_slice(&chunk[8..8 + header]).unwrap(),
-                chunk.slice(8 + header..),
-            )
-        }
-        let (frame, jpeg) = record(&mut body).await;
+        let (frame, jpeg) = stream_record(&mut body).await;
         assert_eq!(frame["type"], "frame", "{frame}");
         assert_eq!(frame["runtime_id"], runtime.as_str());
         assert_eq!(frame["tab_id"], tab_id);
@@ -2837,7 +3312,7 @@ mod tests {
         assert_eq!(resize(500, 600).await.0, StatusCode::OK);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let (frame, _) = record(&mut body).await;
+                let (frame, _) = stream_record(&mut body).await;
                 assert_ne!(frame["type"], "error", "{frame}");
                 if frame["viewport"]["width"] == 500.0 {
                     assert_eq!(frame["viewport"]["height"], 600.0, "{frame}");
@@ -2884,7 +3359,7 @@ mod tests {
             let url = format!("{destination}{suffix}");
             tokio::time::timeout(Duration::from_secs(6), async {
                 loop {
-                    let (frame, _) = record(&mut body).await;
+                    let (frame, _) = stream_record(&mut body).await;
                     assert_ne!(frame["type"], "error", "{frame}");
                     if frame["url"] == url {
                         assert_eq!(frame["title"], "Destination");
@@ -2921,7 +3396,7 @@ mod tests {
         let mut body = response.into_body();
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let (frame, _) = record(&mut body).await;
+                let (frame, _) = stream_record(&mut body).await;
                 assert_ne!(frame["type"], "error", "{frame}");
                 if frame["viewport"]["width"] == 520.0 {
                     assert_eq!(frame["viewport"]["height"], 610.0, "{frame}");
@@ -2938,7 +3413,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{closed}");
-        let (error, payload) = record(&mut body).await;
+        let (error, payload) = stream_record(&mut body).await;
         assert_eq!(error["status"], 410, "{error}");
         assert!(payload.is_empty());
         assert!(body.data().await.is_none());
@@ -3881,9 +4356,12 @@ mod tests {
             (tab.clone(), TabFence::new(&rt, tab))
         };
         let id = tab.get_target_id();
-        assert!(
-            blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(&tab, (630, 470))).is_ok()
-        );
+        assert!(blocking_within(RENDERER_DEADLINE, || {
+            let gate = Arc::new(TabGate::default());
+            let guard = gate.acquire(GateUse::Resize, Instant::now()).unwrap();
+            apply_pane_viewport(&tab, &guard, validate_pane(630, 470, None).unwrap())
+        })
+        .is_ok());
         assert_eq!(inner_width(&tab), "630");
         tokio::task::block_in_place(|| assert!(tab.close(false).unwrap()));
         runtime.lock().await.select_tab_after_close(id);
@@ -4013,12 +4491,27 @@ mod tests {
         let (status, resized) = post(
             &live.router,
             "resize",
-            serde_json::json!({"width": 700, "height": 500, "tab_id": tab_id}),
+            serde_json::json!({"width": 700, "height": 500, "tab_id": tab_id, "device_scale_factor": 2.0}),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{resized}");
         assert_eq!(resized["applied"], false);
         assert_eq!(resized["reason"], "tool_viewport_override_active");
+        assert_eq!(resized["viewport"]["device_scale_factor"], 2.0);
+        assert_eq!(
+            runtime
+                .lock()
+                .await
+                .pane
+                .tab_size(&tab_id)
+                .unwrap()
+                .device_scale_factor,
+            Some(2.0)
+        );
+        assert_ne!(
+            blocking(|| eval_string(&tab, "String(devicePixelRatio)")),
+            "2"
+        );
         frame_of(live.router.clone(), tab_id.clone()).await;
         assert_eq!(
             inner_width(&tab),
@@ -4711,7 +5204,11 @@ mod tests {
             .expect("a tab closed outside the Browser API must lose its pane size");
         assert_eq!(
             ensured.runtime.lock().await.pane.tab_size(&third),
-            Some((700, 500)),
+            Some(PaneMetrics {
+                width: 700,
+                height: 500,
+                device_scale_factor: None
+            }),
             "pruning must keep live tabs' sizes"
         );
         for tab in [&second, &third] {

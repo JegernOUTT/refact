@@ -84,6 +84,22 @@ describe("useWorkspaceShortcuts", () => {
     });
   });
 
+  it("reserves workspace shortcuts in the browser page sink but not ordinary textareas", () => {
+    const { store } = renderShortcuts();
+    const sink = document.createElement("textarea");
+    document.body.appendChild(sink);
+    try {
+      fireEvent.keyDown(sink, { key: "b", ctrlKey: true });
+      expect(store.getState().workspace.dock?.open).toBe(true);
+      sink.dataset.browserPageInput = "";
+      fireEvent.keyDown(sink, { key: "b", ctrlKey: true });
+      expect(store.getState().workspace.dock?.open).toBe(false);
+      expect(fireEvent.keyDown(sink, { key: "v", ctrlKey: true })).toBe(true);
+    } finally {
+      sink.remove();
+    }
+  });
+
   it("toggles the dock with the modifier B shortcut", () => {
     const { store } = renderShortcuts();
 

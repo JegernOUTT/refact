@@ -10,6 +10,7 @@ use headless_chrome::Tab;
 use serde::{Deserialize, Serialize};
 
 use crate::screencast::{self, ScreencastBusy, ScreencastLease, ScreencastListener, ScreencastUse};
+use crate::tab_gate::{GateUse, TabGate};
 use crate::{RuntimeOwnership, WorldManager};
 
 pub const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
@@ -18,6 +19,9 @@ const CDP_BUDGET: Duration = Duration::from_secs(1);
 const METADATA_BUDGET: Duration = Duration::from_millis(200);
 const POLL: Duration = Duration::from_millis(100);
 const METADATA_REFRESH: Duration = Duration::from_secs(1);
+const SHARP_SETTLE: Duration = Duration::from_millis(250);
+const SHARP_COOLDOWN: Duration = Duration::from_secs(1);
+const SHARP_DEADLINE: Duration = Duration::from_millis(150);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_secs(6);
 const RESUME_FRAME_BUDGET: Duration = Duration::from_secs(1);
 
@@ -36,7 +40,8 @@ pub struct ProjectFrameStream {
     owner: Arc<RuntimeOwnership>,
     world: WorldManager,
     lease: ScreencastLease,
-    event_revision: Arc<AtomicU64>,
+    gate: Arc<TabGate>,
+    raster_sequence: Arc<AtomicU64>,
 }
 
 pub struct StreamIdentity {
@@ -44,7 +49,8 @@ pub struct StreamIdentity {
     epoch: u64,
     owner: Arc<RuntimeOwnership>,
     retired: Arc<AtomicBool>,
-    event_revision: Arc<AtomicU64>,
+    gate: Arc<TabGate>,
+    raster_sequence: Arc<AtomicU64>,
 }
 
 impl StreamIdentity {
@@ -62,8 +68,19 @@ impl StreamIdentity {
         Ok(())
     }
 
-    pub fn is_current_frame(&self, revision: u64) -> bool {
-        self.event_revision.load(Ordering::Acquire) == revision
+    pub fn is_current_frame(&self, frame: &Frame) -> bool {
+        self.is_current_revision(frame.revision)
+            && frame
+                .sharp_raster
+                .is_none_or(|raster| self.raster_sequence.load(Ordering::Acquire) == raster)
+    }
+
+    fn is_current_revision(&self, revision: u64) -> bool {
+        self.gate.spatial_revision() == Some(revision)
+    }
+
+    pub fn publish_spatial(&self, revision: u64) -> bool {
+        self.gate.publish_spatial(revision)
     }
 }
 
@@ -76,6 +93,7 @@ pub struct Viewport {
 
 pub struct Frame {
     pub revision: u64,
+    pub sharp_raster: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub url: String,
@@ -84,20 +102,30 @@ pub struct Frame {
     pub jpeg: Vec<u8>,
 }
 
+impl Drop for ProjectFrameStream {
+    fn drop(&mut self) {
+        // No stream listener will observe document changes after this lease ends.
+        self.gate.invalidate_spatial();
+    }
+}
+
 impl ProjectFrameStream {
     pub fn reserve(
         tab: Arc<Tab>,
         owner: Arc<RuntimeOwnership>,
         world: WorldManager,
+        gate: Arc<TabGate>,
     ) -> Result<Self, ScreencastBusy> {
         let lease = ScreencastLease::acquire(tab.get_target_id(), ScreencastUse::ProjectView)?;
+        gate.invalidate_spatial();
         Ok(Self {
             tab,
             epoch: owner.connection_epoch(),
             owner,
             world,
             lease,
-            event_revision: Arc::new(AtomicU64::new(0)),
+            gate,
+            raster_sequence: Arc::default(),
         })
     }
 
@@ -107,7 +135,8 @@ impl ProjectFrameStream {
             epoch: self.epoch,
             owner: self.owner.clone(),
             retired: self.lease.retired.clone(),
-            event_revision: self.event_revision.clone(),
+            gate: self.gate.clone(),
+            raster_sequence: self.raster_sequence.clone(),
         }
     }
 
@@ -121,57 +150,70 @@ impl ProjectFrameStream {
     ) -> Result<(), StreamFailure> {
         check()?;
         let identity = self.identity();
-        let mut started = start(&self.tab, self.event_revision.clone(), quality, max_side)?;
+        let surface = Arc::new(Mutex::new(SurfaceBaseline::default()));
+        let mut started = start(
+            &self.tab,
+            self.gate.clone(),
+            self.raster_sequence.clone(),
+            surface.clone(),
+            quality,
+            max_side,
+        )?;
         let mut sample: Option<Metadata> = None;
         let mut last_timestamp = 0.0;
-        let mut first_deadline = Some(Instant::now() + FIRST_FRAME_BUDGET);
-        let mut revision_wait = (self.event_revision.load(Ordering::Acquire), None);
-        let mut primed_revision = None;
-        let mut rejected_since: Option<Instant> = None;
+        let mut watch = FrameWatch::new(self.gate.spatial_revision(), Instant::now());
+        let mut settled = SettledCapture::default();
         loop {
             check()?;
             maintain();
-            let revision = self.event_revision.load(Ordering::Acquire);
-            if revision != revision_wait.0 {
-                revision_wait = (revision, Some(Instant::now() + RESUME_FRAME_BUDGET));
-            }
-            if revision_wait
-                .1
-                .is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                // A static document may not draw again after the only candidate was rejected
-                // during navigation/resize. Re-prime the compositor once for that revision.
-                if primed_revision == Some(revision) {
-                    return Err(StreamFailure::Unavailable);
+            match watch.poll(self.gate.spatial_revision(), Instant::now())? {
+                FrameWatchAction::Wait => {}
+                FrameWatchAction::Prime => {
+                    drop(started);
+                    check()?;
+                    started = start(
+                        &self.tab,
+                        self.gate.clone(),
+                        self.raster_sequence.clone(),
+                        surface.clone(),
+                        quality,
+                        max_side,
+                    )?;
                 }
-                primed_revision = Some(revision);
-                drop(started);
-                check()?;
-                started = start(&self.tab, self.event_revision.clone(), quality, max_side)?;
-                revision_wait.1 = Some(Instant::now() + FIRST_FRAME_BUDGET);
             }
-            if started.overflow.load(Ordering::Acquire)
-                || first_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-                || rejected_since.is_some_and(|since| since.elapsed() >= FIRST_FRAME_BUDGET)
-            {
+            if started.overflow.load(Ordering::Acquire) {
                 return Err(StreamFailure::Unavailable);
             }
             let raw = match started.frames.recv_timeout(POLL) {
                 Ok(raw) => raw,
-                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(frame) = settled
+                        .take_due()
+                        .and_then(|candidate| self.sharp_frame(candidate, quality, max_side))
+                    {
+                        check()?;
+                        if identity.is_current_frame(&frame) {
+                            publish(frame)?;
+                        }
+                    }
+                    continue;
+                }
                 Err(RecvTimeoutError::Disconnected) => return Err(StreamFailure::Unavailable),
             };
             if within(CDP_BUDGET, || self.tab.ack_screencast(raw.session_id)).is_err() {
                 check()?;
                 return Err(StreamFailure::Unavailable);
             }
-            rejected_since.get_or_insert_with(Instant::now);
-            if !identity.is_current_frame(raw.revision)
-                || raw
-                    .geometry
-                    .timestamp
-                    .is_some_and(|time| time < raw.valid_after || time < last_timestamp)
-            {
+            let Some(revision) = raw.revision else {
+                continue;
+            };
+            let Some(valid_since) = self.gate.spatial_since(revision) else {
+                continue;
+            };
+            watch.candidate(Instant::now());
+            if raw.geometry.timestamp.is_some_and(|time| {
+                time < raw.valid_after || time < unix_seconds(valid_since) || time < last_timestamp
+            }) {
                 continue;
             }
             if let Some(time) = raw.geometry.timestamp {
@@ -196,7 +238,7 @@ impl ProjectFrameStream {
             let Some(sample) = sample.as_ref() else {
                 continue;
             };
-            if !identity.is_current_frame(raw.revision) {
+            if !identity.is_current_revision(revision) {
                 continue;
             }
             let jpeg = base64::prelude::BASE64_STANDARD
@@ -213,32 +255,232 @@ impl ProjectFrameStream {
             if width.max(height) > max_side {
                 return Err(StreamFailure::Unavailable);
             }
+            let viewport = raw
+                .geometry
+                .css_viewport(sample)
+                .ok_or(StreamFailure::Unavailable)?;
             let frame = Frame {
-                revision: raw.revision,
+                revision,
+                sharp_raster: None,
                 width,
                 height,
                 url: sample.url.clone(),
                 title: sample.title.clone(),
-                viewport: raw
-                    .geometry
-                    .css_viewport(sample)
-                    .ok_or(StreamFailure::Unavailable)?,
+                viewport,
                 jpeg,
             };
             check()?;
-            if identity.is_current_frame(frame.revision) {
+            if identity.is_current_frame(&frame) {
+                settled.candidate = Some(SharpCandidate {
+                    arrived: Instant::now(),
+                    raster_sequence: raw.raster_sequence,
+                    revision,
+                    width,
+                    height,
+                    viewport,
+                    url: frame.url.clone(),
+                    title: frame.title.clone(),
+                    page_scale: raw.geometry.page_scale,
+                    zoom: sample.zoom,
+                });
                 publish(frame)?;
-                first_deadline = None;
-                revision_wait = (raw.revision, None);
-                rejected_since = None;
+                watch.delivered(revision);
             }
         }
+    }
+
+    fn sharp_frame(&self, candidate: SharpCandidate, quality: u32, max_side: u32) -> Option<Frame> {
+        let current = || {
+            self.raster_sequence.load(Ordering::Acquire) == candidate.raster_sequence
+                && self.gate.spatial_revision() == Some(candidate.revision)
+        };
+        if !current() || candidate.page_scale != 1.0 || candidate.zoom != 1.0 {
+            return None;
+        }
+        let guard = self.gate.acquire(GateUse::Frame, Instant::now()).ok()?;
+        let pane = guard.view().applied_pane?;
+        let dpr = pane.device_scale_factor?;
+        let viewport = candidate.viewport;
+        if !current()
+            || dpr <= 1.0
+            || (dpr - viewport.device_scale_factor).abs() > 0.0001
+            || (f64::from(pane.width) - viewport.width).abs() > 0.01
+            || (f64::from(pane.height) - viewport.height).abs() > 0.01
+        {
+            return None;
+        }
+        let scale = sharp_scale(pane.width, pane.height, dpr, max_side);
+        if (viewport.width.max(viewport.height) * dpr * scale).round()
+            <= f64::from(candidate.width.max(candidate.height))
+        {
+            return None;
+        }
+        let data = within(SHARP_DEADLINE, || {
+            let layout = self.tab.call_method(Page::GetLayoutMetrics(None)).ok()?;
+            let visual = layout.css_visual_viewport;
+            if !current() || visual.scale != 1.0 || visual.zoom.unwrap_or(1.0) != 1.0 {
+                return None;
+            }
+            self.tab
+                .call_method(Page::CaptureScreenshot {
+                    format: Some(Page::CaptureScreenshotFormatOption::Jpeg),
+                    quality: Some(quality),
+                    clip: Some(Page::Viewport {
+                        x: visual.page_x,
+                        y: visual.page_y,
+                        width: viewport.width,
+                        height: viewport.height,
+                        scale,
+                    }),
+                    from_surface: Some(true),
+                    capture_beyond_viewport: Some(false),
+                    optimize_for_speed: Some(true),
+                })
+                .ok()
+                .map(|shot| shot.data)
+        })?;
+        drop(guard);
+        if !current() || data.len() > MAX_BASE64_BYTES {
+            return None;
+        }
+        let jpeg = base64::prelude::BASE64_STANDARD.decode(data).ok()?;
+        let (width, height) = jpeg_dimensions(&jpeg)?;
+        if !current()
+            || jpeg.len() > MAX_JPEG_BYTES
+            || width.max(height) > max_side
+            || width.max(height) <= candidate.width.max(candidate.height)
+            || (f64::from(width) - viewport.width * dpr * scale).abs() > 1.0
+            || (f64::from(height) - viewport.height * dpr * scale).abs() > 1.0
+        {
+            return None;
+        }
+        Some(Frame {
+            revision: candidate.revision,
+            sharp_raster: Some(candidate.raster_sequence),
+            width,
+            height,
+            url: candidate.url,
+            title: candidate.title,
+            viewport,
+            jpeg,
+        })
+    }
+}
+
+enum FrameWatchAction {
+    Wait,
+    Prime,
+}
+
+struct FrameWatch {
+    revision: Option<u64>,
+    started: bool,
+    deadline: Option<Instant>,
+    primed: bool,
+    rejected_since: Option<Instant>,
+}
+
+impl FrameWatch {
+    fn new(revision: Option<u64>, now: Instant) -> Self {
+        Self {
+            revision,
+            started: false,
+            deadline: revision.map(|_| now + FIRST_FRAME_BUDGET),
+            primed: false,
+            rejected_since: None,
+        }
+    }
+
+    fn poll(
+        &mut self,
+        revision: Option<u64>,
+        now: Instant,
+    ) -> Result<FrameWatchAction, StreamFailure> {
+        if self.revision != revision {
+            self.revision = revision;
+            self.deadline = revision.map(|_| {
+                now + if self.started {
+                    RESUME_FRAME_BUDGET
+                } else {
+                    FIRST_FRAME_BUDGET
+                }
+            });
+            self.primed = false;
+            self.rejected_since = None;
+        }
+        if revision.is_none() {
+            return Ok(FrameWatchAction::Wait);
+        }
+        if self
+            .rejected_since
+            .is_some_and(|since| now.duration_since(since) >= FIRST_FRAME_BUDGET)
+        {
+            return Err(StreamFailure::Unavailable);
+        }
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            if self.primed || !self.started {
+                return Err(StreamFailure::Unavailable);
+            }
+            self.primed = true;
+            self.deadline = Some(now + FIRST_FRAME_BUDGET);
+            return Ok(FrameWatchAction::Prime);
+        }
+        Ok(FrameWatchAction::Wait)
+    }
+
+    fn candidate(&mut self, now: Instant) {
+        self.rejected_since.get_or_insert(now);
+    }
+
+    fn delivered(&mut self, revision: u64) {
+        self.revision = Some(revision);
+        self.started = true;
+        self.deadline = None;
+        self.rejected_since = None;
+    }
+}
+
+fn sharp_scale(width: u32, height: u32, dpr: f64, max_side: u32) -> f64 {
+    (f64::from(max_side) / (f64::from(width.max(height)) * dpr)).min(1.0)
+}
+
+struct SharpCandidate {
+    arrived: Instant,
+    raster_sequence: u64,
+    revision: u64,
+    width: u32,
+    height: u32,
+    viewport: Viewport,
+    url: String,
+    title: String,
+    page_scale: f64,
+    zoom: f64,
+}
+
+#[derive(Default)]
+struct SettledCapture {
+    candidate: Option<SharpCandidate>,
+    attempted: Option<Instant>,
+}
+
+impl SettledCapture {
+    fn take_due(&mut self) -> Option<SharpCandidate> {
+        if self.candidate.as_ref()?.arrived.elapsed() < SHARP_SETTLE
+            || self
+                .attempted
+                .is_some_and(|at| at.elapsed() < SHARP_COOLDOWN)
+        {
+            return None;
+        }
+        self.attempted = Some(Instant::now());
+        self.candidate.take()
     }
 }
 
 struct RawFrame {
+    raster_sequence: u64,
     frame_id: Arc<str>,
-    revision: u64,
+    revision: Option<u64>,
     valid_after: f64,
     session_id: u32,
     data: String,
@@ -252,6 +494,32 @@ struct Geometry {
     offset_top: f64,
     page_scale: f64,
     timestamp: Option<f64>,
+}
+
+#[derive(Default)]
+struct SurfaceBaseline(Option<(u64, Geometry, SystemTime)>);
+
+impl SurfaceBaseline {
+    fn observe(&mut self, gate: &TabGate, geometry: Geometry) -> Option<u64> {
+        let captured_at = geometry
+            .timestamp
+            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+            .and_then(|duration| UNIX_EPOCH.checked_add(duration));
+        let (baseline_revision, changed) = match self.0 {
+            Some((revision, last, captured)) => {
+                if captured_at.is_some_and(|time| time < captured) {
+                    return None;
+                }
+                (Some(revision), !last.same_surface(&geometry))
+            }
+            None => (None, false),
+        };
+        let revision = gate.admit_surface(captured_at, baseline_revision, changed)?;
+        if let Some(captured) = captured_at {
+            self.0 = Some((revision, geometry, captured));
+        }
+        Some(revision)
+    }
 }
 
 impl Geometry {
@@ -288,7 +556,7 @@ impl Geometry {
 }
 
 struct Metadata {
-    revision: u64,
+    revision: Option<u64>,
     sampled_at: Instant,
     surface: Geometry,
     url: String,
@@ -400,9 +668,8 @@ fn within<T>(duration: Duration, call: impl FnOnce() -> T) -> T {
     call()
 }
 
-fn unix_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+fn unix_seconds(now: SystemTime) -> f64 {
+    now.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
 }
@@ -423,7 +690,9 @@ impl Drop for Started<'_> {
 
 fn start(
     tab: &Tab,
-    event_revision: Arc<AtomicU64>,
+    gate: Arc<TabGate>,
+    raster_sequence: Arc<AtomicU64>,
+    surface: Arc<Mutex<SurfaceBaseline>>,
     quality: u32,
     max_side: u32,
 ) -> Result<Started<'_>, StreamFailure> {
@@ -435,41 +704,49 @@ fn start(
     let listener = tab
         .add_event_listener(Arc::new({
             let overflow = overflow.clone();
+            let raster_sequence = raster_sequence.clone();
             move |event: &Event| {
                 let mut state = page_state.lock().unwrap();
                 match event {
                     Event::PageFrameNavigated(event) if event.params.frame.parent_id.is_none() => {
-                        *state = (Arc::from(event.params.frame.id.as_str()), unix_seconds());
-                        event_revision.fetch_add(1, Ordering::AcqRel);
+                        *state = (
+                            Arc::from(event.params.frame.id.as_str()),
+                            unix_seconds(SystemTime::now()),
+                        );
+                        gate.invalidate_spatial();
                     }
                     Event::PageNavigatedWithinDocument(event)
                         if event.params.frame_id.as_str() == state.0.as_ref() =>
                     {
-                        state.1 = unix_seconds();
-                        event_revision.fetch_add(1, Ordering::AcqRel);
+                        state.1 = unix_seconds(SystemTime::now());
+                        gate.invalidate_spatial();
                     }
                     Event::PageFrameResized(_) => {
-                        event_revision.fetch_add(1, Ordering::AcqRel);
+                        gate.invalidate_spatial();
                     }
                     Event::PageScreencastFrame(event) => {
                         let params = &event.params;
                         let meta = &params.metadata;
-                        let data = (params.data.len() <= MAX_BASE64_BYTES)
+                        let geometry = Geometry {
+                            width: meta.device_width,
+                            height: meta.device_height,
+                            offset_top: meta.offset_top,
+                            page_scale: meta.page_scale_factor,
+                            timestamp: meta.timestamp,
+                        };
+                        let revision = surface.lock().unwrap().observe(&gate, geometry);
+                        let sequence = raster_sequence.fetch_add(1, Ordering::AcqRel) + 1;
+                        let data = (revision.is_some() && params.data.len() <= MAX_BASE64_BYTES)
                             .then(|| params.data.clone())
                             .unwrap_or_default();
                         let frame = RawFrame {
+                            raster_sequence: sequence,
                             data,
                             frame_id: state.0.clone(),
-                            revision: event_revision.load(Ordering::Acquire),
+                            revision,
                             valid_after: state.1,
                             session_id: params.session_id,
-                            geometry: Geometry {
-                                width: meta.device_width,
-                                height: meta.device_height,
-                                offset_top: meta.offset_top,
-                                page_scale: meta.page_scale_factor,
-                                timestamp: meta.timestamp,
-                            },
+                            geometry,
                         };
                         if let Err(TrySendError::Full(_)) = sender.try_send(frame) {
                             overflow.store(true, Ordering::Release);
@@ -521,6 +798,93 @@ fn jpeg_dimensions(mut data: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stream_watchdog_acks_during_a_long_write_then_waits_for_the_new_revision() {
+        let now = Instant::now();
+        let mut watch = FrameWatch::new(Some(1), now);
+        watch.delivered(1);
+        watch.candidate(now);
+        assert!(matches!(watch.poll(None, now), Ok(FrameWatchAction::Wait)));
+        let after_tool = now + Duration::from_secs(60);
+        assert!(matches!(
+            watch.poll(None, after_tool),
+            Ok(FrameWatchAction::Wait)
+        ));
+        assert!(matches!(
+            watch.poll(Some(2), after_tool),
+            Ok(FrameWatchAction::Wait)
+        ));
+        assert!(matches!(
+            watch.poll(Some(2), after_tool + RESUME_FRAME_BUDGET),
+            Ok(FrameWatchAction::Prime)
+        ));
+        assert!(matches!(
+            watch.poll(
+                Some(2),
+                after_tool + RESUME_FRAME_BUDGET + FIRST_FRAME_BUDGET
+            ),
+            Err(StreamFailure::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn changed_surface_without_capture_time_revokes_input_until_timestamped_recovery() {
+        let gate = Arc::new(TabGate::default());
+        gate.invalidate_spatial();
+        let old = gate.spatial_revision().unwrap();
+        let since = gate.spatial_since(old).unwrap();
+        let mut baseline = SurfaceBaseline::default();
+        let geometry = |width, timestamp| Geometry {
+            width,
+            height: 480.0,
+            offset_top: 0.0,
+            page_scale: 1.0,
+            timestamp,
+        };
+        let confirmed = unix_seconds(since + Duration::from_secs(1));
+        let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
+
+        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), None);
+        assert_eq!(
+            baseline.observe(&gate, geometry(640.0, Some(confirmed))),
+            Some(old)
+        );
+        assert!(gate.publish_spatial(old));
+        assert!(input.accepts_spatial(&old.to_string()));
+        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), Some(old));
+
+        assert_eq!(baseline.observe(&gate, geometry(800.0, None)), None);
+        assert!(!input.accepts_spatial(&old.to_string()));
+        assert!(!gate.publish_spatial(old));
+        let next = gate.spatial_revision().unwrap();
+        assert_ne!(next, old);
+        assert_eq!(baseline.observe(&gate, geometry(800.0, None)), None);
+        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), None);
+        assert_eq!(gate.spatial_revision(), Some(next));
+        let after_ambiguity = gate.spatial_since(next).unwrap();
+        let stale = unix_seconds(after_ambiguity - Duration::from_secs(1));
+        assert_eq!(baseline.observe(&gate, geometry(800.0, Some(stale))), None);
+        assert!(!input.accepts_spatial(&next.to_string()));
+
+        let recovered =
+            (confirmed + 1.0).max(unix_seconds(after_ambiguity + Duration::from_secs(1)));
+        assert_eq!(
+            baseline.observe(&gate, geometry(800.0, Some(recovered))),
+            Some(next)
+        );
+        assert!(!input.accepts_spatial(&next.to_string()));
+        assert!(gate.publish_spatial(next));
+        assert!(input.accepts_spatial(&next.to_string()));
+        assert!(!input.accepts_spatial(&old.to_string()));
+    }
+
+    #[test]
+    fn sharp_scale_keeps_fractional_device_pixels_bounded() {
+        assert_eq!(sharp_scale(641, 479, 1.25, 2560), 1.0);
+        assert_eq!(sharp_scale(1301, 851, 2.0, 2560) * 2602.0, 2560.0);
+        assert_eq!(sharp_scale(479, 641, 2.0, 640) * 1282.0, 640.0);
+    }
+
     use super::*;
 
     #[test]
@@ -545,7 +909,7 @@ mod tests {
             timestamp: Some(15.0),
         };
         let sample = Metadata {
-            revision: 2,
+            revision: Some(2),
             sampled_at: Instant::now(),
             surface: geometry,
             url: "about:blank".into(),

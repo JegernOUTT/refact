@@ -26,6 +26,7 @@ const TEXT_ENTRY_INPUT_TYPES = new Set([
 
 function ownsWorkspaceShortcut(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return false;
+  if (target.matches("textarea[data-browser-page-input]")) return false;
   if (target instanceof HTMLElement && target.isContentEditable) return true;
   if (
     target.closest(
