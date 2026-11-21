@@ -58,6 +58,19 @@ refact ui
 
 The installer updates both your user `PATH` and the current PowerShell session.
 
+### Uninstall on Linux
+
+For the standalone binary installed at `~/.refact/bin/refact`, run
+`refact uninstall` to preview the changes. Save your work and close any Refact
+clients before running `refact uninstall --apply` from a separate terminal.
+It stops the local daemon before removing the binary and the shell setup it can
+identify as installer-created. It leaves settings, credentials, caches, and
+project data intact.
+
+If you installed with npm, use `npm uninstall --global refact-ai`. For Homebrew,
+use `brew uninstall refact`. Remove IDE plugins from the IDE's extension or
+plugin manager.
+
 > [!WARNING]
 > The resident **daemon** is an early preview and may be buggy or change without notice. The IDE plugins (VS Code/JetBrains) and core engine are the stable surfaces. Please report issues.
 

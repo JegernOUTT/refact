@@ -17,6 +17,11 @@ use crate::daemon::supervisor::WorkerState;
 use refact_self_update::runtime_selection::{RuntimeSelection, SelectionSpec};
 use crate::daemon::runtime_coordinator::{RevisionRequest, SelectRequest, StageKey};
 
+#[cfg(target_os = "linux")]
+mod uninstall;
+
+const UNINSTALL_MANUAL: &str = "Use the package manager or IDE extension manager that installed Refact. For a manual installation, stop its daemon and remove only its executable and PATH entries yourself.";
+
 #[cfg(not(test))]
 const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 #[cfg(test)]
@@ -68,6 +73,10 @@ pub enum CliCommand {
     Stop {
         target: Option<String>,
         daemon: bool,
+        json: bool,
+    },
+    Uninstall {
+        apply: bool,
         json: bool,
     },
     Logs {
@@ -196,6 +205,9 @@ impl CliOptions {
             | CliCommand::Stop {
                 json, ..
             }
+            | CliCommand::Uninstall {
+                json, ..
+            }
             | CliCommand::Logs {
                 json, ..
             }
@@ -302,6 +314,12 @@ pub fn parse_cli_args(args: &[std::ffi::OsString]) -> Result<CliOptions, String>
         "projects" => parse_projects(&mut args)?,
         "restart" => parse_restart_stop(&mut args, true)?,
         "stop" => parse_restart_stop(&mut args, false)?,
+        "uninstall" => CliOptions {
+            command: CliCommand::Uninstall {
+                apply: take_flag(&mut args, "--apply")?,
+                json: take_flag(&mut args, "--json")?,
+            },
+        },
         "logs" => parse_logs(&mut args)?,
         "events" => parse_events(&mut args)?,
         "status" => CliOptions {
@@ -809,6 +827,20 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             json,
             ..
         } => stop_daemon(json, out).await,
+        CliCommand::Uninstall {
+            apply,
+            json,
+        } => {
+            #[cfg(target_os = "linux")]
+            return uninstall::run(apply, json, out).await;
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (apply, json, out);
+                Err(CliError::runtime(format!(
+                    "Built-in uninstall supports only Linux standalone installations. {UNINSTALL_MANUAL}"
+                )))
+            }
+        }
         CliCommand::Ps {
             json,
         } => {
@@ -2426,6 +2458,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
         "cron" => Some("refact cron [--json] <list|add|run|rm|pause|resume> [--project <id|path>]\n\nManage worker scheduler jobs through the daemon proxy."),
         "restart" => Some("refact restart [--json] (--daemon|<id|path>)\n\nRestart a project worker or the daemon."),
         "stop" => Some("refact stop [--json] (--daemon|<id|path>)\n\nStop a project worker or the daemon."),
+        "uninstall" => Some("refact uninstall [--apply] [--json]\n\nPreview removal of the Linux standalone installation in ~/.refact/bin.\n\nOPTIONS:\n    --apply                     Stop the matching local daemon, then remove the binary\n                                and recognized installer PATH entries\n    --json                      Emit JSON output\n\nWithout --apply, no daemon is contacted and no files are changed. Configuration,\ncache, credentials and project data are kept. Package and IDE installs are managed separately."),
         "logs" => Some("refact logs [--json] [-f] [--daemon|<id|path>]\n\nPrint daemon or worker logs.\n\nOPTIONS:\n    --daemon                    Print daemon logs\n    -f, --follow                Follow log output\n    --json                      Emit the current log as JSON; incompatible with follow"),
         "events" => Some("refact events [--json] [-f] [--kind <kind>]\n\nPrint daemon events.\n\nOPTIONS:\n    --kind <kind>               Filter by event kind\n    -f, --follow                Follow event output\n    --json                      Emit events as JSON; incompatible with follow"),
         "status" => Some("refact status [--json]\n\nPrint daemon health."),
