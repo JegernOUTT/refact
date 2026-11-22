@@ -1250,6 +1250,7 @@ impl BrowserRuntime {
             &browser.get_ws_url(),
             downloads_dir.clone(),
         )?);
+        options.log_gpu_info(&browser, &runtime_id);
 
         info!(
             "BrowserRuntime {} launched {} (gpu {}) with profile {:?}",

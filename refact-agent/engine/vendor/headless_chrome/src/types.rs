@@ -42,9 +42,12 @@ where
         return Err(error.into());
     }
 
-    let result: T = serde_json::from_value(response.result.unwrap())?;
+    let result = response
+        .result
+        .filter(|value| !value.is_null())
+        .ok_or_else(|| anyhow::anyhow!("CDP response has no result or error"))?;
 
-    Ok(result)
+    Ok(serde_json::from_value(result)?)
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -289,6 +292,18 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn response_without_result_or_error_is_rejected() {
+        let response = serde_json::from_value(json!({"id": 1})).unwrap();
+        assert!(parse_response::<Value>(response).is_err());
+    }
+
+    #[test]
+    fn response_with_null_result_is_rejected() {
+        let response = serde_json::from_value(json!({"id": 1, "result": null})).unwrap();
+        assert!(parse_response::<Value>(response).is_err());
+    }
 
     #[test]
     fn pass_through_channel() {

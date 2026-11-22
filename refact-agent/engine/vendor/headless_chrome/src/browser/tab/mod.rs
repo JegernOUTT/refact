@@ -55,8 +55,7 @@ use crate::util;
 
 use crate::types::{Bounds, CurrentBounds, PrintToPdfOptions, RemoteError};
 
-use super::transport::SessionId;
-use crate::browser::transport::Transport;
+use super::transport::{PendingTargetCall, SessionId, Transport};
 use std::thread::sleep;
 
 pub mod dialog;
@@ -531,6 +530,14 @@ impl Tab {
             result_string.chars().take(70).collect::<String>()
         );
         result
+    }
+
+    pub fn send_method<C>(&self, method: C) -> Result<PendingTargetCall<'_, C>>
+    where
+        C: Method + serde::Serialize,
+    {
+        self.transport
+            .send_method_on_target(&self.session_id, method)
     }
 
     pub fn wait_until_navigated(&self) -> Result<&Self> {

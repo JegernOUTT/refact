@@ -377,6 +377,7 @@ pub(super) async fn subscribe(
                 Update::Frame(frame) if guard.identity.is_current_frame(&frame) => {
                     let Some(record) = encode_frame(&frame, &runtime_id, &post.tab_id) else {
                         drop(receive);
+                        tracing::warn!("frame record encoding failed");
                         if let Some(bytes) = encode_error(StreamFailure::Unavailable) {
                             yield Ok(bytes);
                         }

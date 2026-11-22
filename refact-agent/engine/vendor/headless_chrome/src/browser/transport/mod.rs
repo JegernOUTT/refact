@@ -108,6 +108,63 @@ impl Drop for CommandDeadlineGuard {
     }
 }
 
+struct PendingResponse<'a> {
+    registry: &'a WaitingCallRegistry,
+    call_id: CallId,
+    receiver: Receiver<Result<crate::types::Response>>,
+}
+
+impl<'a> PendingResponse<'a> {
+    fn new(registry: &'a WaitingCallRegistry, call_id: CallId) -> Self {
+        Self {
+            registry,
+            call_id,
+            receiver: registry.register_call(call_id),
+        }
+    }
+
+    fn wait(self, deadline: Instant, method: &'static str) -> Result<crate::types::Response> {
+        match self
+            .receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(response) => response,
+            Err(RecvTimeoutError::Timeout) => Err(CommandTimeout {
+                method,
+                effect_unknown: true,
+            }
+            .into()),
+            Err(RecvTimeoutError::Disconnected) => Err(ConnectionClosed {}.into()),
+        }
+    }
+}
+
+impl Drop for PendingResponse<'_> {
+    fn drop(&mut self) {
+        self.registry.unregister_call(self.call_id);
+    }
+}
+
+#[must_use = "wait for the response to confirm the command's outcome"]
+pub struct PendingTargetCall<'a, C: Method> {
+    outer: PendingResponse<'a>,
+    inner: PendingResponse<'a>,
+    deadline: Instant,
+    _method: PhantomData<C>,
+    _profile: ProfileCommand,
+}
+
+impl<C: Method> PendingTargetCall<'_, C> {
+    pub fn wait(self) -> Result<C::ReturnObject> {
+        let deadline = CommandDeadlineGuard::current_deadline()
+            .map_or(self.deadline, |current| self.deadline.min(current));
+        parse_response::<<Target::SendMessageToTarget as Method>::ReturnObject>(
+            self.outer.wait(deadline, C::NAME)?,
+        )?;
+        parse_response::<C::ReturnObject>(self.inner.wait(deadline, C::NAME)?)
+    }
+}
+
 /// Cloneable connection-generation cancellation. Closes only the CDP socket, not Chrome.
 #[derive(Clone)]
 pub struct CancellationHandle {
@@ -406,6 +463,65 @@ impl Transport {
             } else {
                 error
             }
+        })
+    }
+
+    pub fn send_method_on_target<C>(
+        &self,
+        session_id: &SessionId,
+        method: C,
+    ) -> Result<PendingTargetCall<'_, C>>
+    where
+        C: Method + serde::Serialize,
+    {
+        let deadline = self.command_deadline();
+        let profile = ProfileCommand::new(C::NAME);
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(ConnectionClosed {}.into());
+        }
+        if Instant::now() >= deadline {
+            return Err(CommandTimeout {
+                method: C::NAME,
+                effect_unknown: false,
+            }
+            .into());
+        }
+        let inner_id = self.unique_call_id();
+        let outer_id = self.unique_call_id();
+        let message = serde_json::to_string(&method.to_method_call(inner_id))?;
+        let message = serde_json::to_string(
+            &Target::SendMessageToTarget {
+                target_id: None,
+                session_id: Some(session_id.0.clone()),
+                message,
+            }
+            .to_method_call(outer_id),
+        )?;
+        let inner = PendingResponse::new(&self.waiting_call_registry, inner_id);
+        let outer = PendingResponse::new(&self.waiting_call_registry, outer_id);
+        if !self.open.load(Ordering::SeqCst) {
+            return Err(ConnectionClosed {}.into());
+        }
+        let _outer_profile = ProfileCommand::new(Target::SendMessageToTarget::NAME);
+        self.web_socket_connection
+            .send_message(&message, deadline)
+            .map_err(|error| {
+                if let Some(timeout) = error.downcast_ref::<CommandTimeout>() {
+                    CommandTimeout {
+                        method: C::NAME,
+                        effect_unknown: timeout.effect_unknown,
+                    }
+                    .into()
+                } else {
+                    error
+                }
+            })?;
+        Ok(PendingTargetCall {
+            outer,
+            inner,
+            deadline,
+            _method: PhantomData,
+            _profile: profile,
         })
     }
 
@@ -857,6 +973,114 @@ mod deadline_tests {
                 .product,
             "fake"
         );
+        transport.shutdown();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn target_commands_can_be_sent_before_either_response() {
+        let (transport, server) = fixture(|mut ws| {
+            let calls = [read_call(&mut ws), read_call(&mut ws)];
+            for (call, product) in calls.into_iter().zip(["first", "second"]).rev() {
+                assert_eq!(call["method"], "Target.sendMessageToTarget");
+                assert_eq!(call["params"]["sessionId"], "test");
+                let inner: Value =
+                    serde_json::from_str(call["params"]["message"].as_str().unwrap()).unwrap();
+                assert_eq!(inner["method"], "Browser.getVersion");
+                let ack = json!({"id":call["id"], "result":{}});
+                if product == "first" {
+                    send_json(&mut ws, ack.clone());
+                }
+                send_json(
+                    &mut ws,
+                    json!({"method":"Target.receivedMessageFromTarget", "params":{
+                        "sessionId":"test", "message": json!({"id": inner["id"], "result":{
+                            "protocolVersion":"1.3", "product":product, "revision":"test",
+                            "userAgent":"fake", "jsVersion":"1"
+                        }}).to_string()
+                    }}),
+                );
+                if product == "second" {
+                    send_json(&mut ws, ack);
+                }
+            }
+            let _ = ws.read();
+        });
+        let session = SessionId::from("test".to_owned());
+        let _deadline = CommandDeadlineGuard::new(Instant::now() + Duration::from_secs(3));
+        let first = transport
+            .send_method_on_target(&session, GetVersion(None))
+            .unwrap();
+        let second = transport
+            .send_method_on_target(&session, GetVersion(None))
+            .unwrap();
+        assert_eq!(first.wait().unwrap().product, "first");
+        assert_eq!(second.wait().unwrap().product, "second");
+        empty(&transport);
+        transport.shutdown();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn target_send_after_shutdown_is_not_dispatched_and_registers_no_waiters() {
+        let (transport, server) = fixture(|mut ws| {
+            while let Ok(message) = ws.read() {
+                assert!(
+                    !message.is_text() && !message.is_binary(),
+                    "unexpected CDP call"
+                );
+            }
+        });
+        let session = SessionId::from("test".to_owned());
+        transport.shutdown();
+        let next_id = transport.call_id_counter.load(Ordering::SeqCst);
+
+        let error = transport
+            .send_method_on_target(&session, GetVersion(None))
+            .err()
+            .expect("closed transport accepted a target call");
+        assert!(error.is::<ConnectionClosed>(), "wrong error: {error:#}");
+        assert_eq!(transport.call_id_counter.load(Ordering::SeqCst), next_id);
+        empty(&transport);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn target_send_expiry_timeout_and_drop_clean_waiters() {
+        let (seen, received) = mpsc::channel();
+        let (transport, server) = fixture(move |mut ws| {
+            for _ in 0..2 {
+                let call = read_call(&mut ws);
+                assert_eq!(call["method"], "Target.sendMessageToTarget");
+                seen.send(()).unwrap();
+            }
+            let _ = ws.read();
+        });
+        let session = SessionId::from("test".to_owned());
+        let first = transport
+            .send_method_on_target(&session, GetVersion(None))
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(transport.waiting_call_registry.calls_len(), 2);
+        drop(first);
+        empty(&transport);
+        let second = transport
+            .send_method_on_target(&session, GetVersion(None))
+            .unwrap();
+        received.recv_timeout(Duration::from_secs(3)).unwrap();
+        let _deadline = CommandDeadlineGuard::new(Instant::now());
+        let error = second.wait().unwrap_err();
+        let timeout = error.downcast_ref::<CommandTimeout>().unwrap();
+        assert!(timeout.effect_unknown);
+        assert_eq!(timeout.method, "Browser.getVersion");
+        empty(&transport);
+        let Err(error) = transport.send_method_on_target(&session, GetVersion(None)) else {
+            panic!("sent a command after its deadline");
+        };
+        let timeout = error.downcast_ref::<CommandTimeout>().unwrap();
+        assert!(!timeout.effect_unknown);
+        assert_eq!(timeout.method, "Browser.getVersion");
+        empty(&transport);
         transport.shutdown();
         server.join().unwrap();
     }

@@ -1278,6 +1278,17 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn worker_shutdown_closes_and_reaps_the_exact_owned_child() {
+        check_worker_shutdown_with_gpu_probe(true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_shutdown_closes_and_reaps_child_after_gpu_probe_error() {
+        check_worker_shutdown_with_gpu_probe(false).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_worker_shutdown_with_gpu_probe(probe_succeeds: bool) {
         use futures::{SinkExt, StreamExt};
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
@@ -1321,6 +1332,29 @@ mod tests {
                 .unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let _downloads = accept_async(stream).await.unwrap();
+            let call: serde_json::Value =
+                serde_json::from_str(browser.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(call["method"], "SystemInfo.getInfo");
+            let reply = if probe_succeeds {
+                serde_json::json!({
+                    "id": call["id"],
+                    "result": {"gpu": {"devices": [], "featureStatus": {
+                        "webgl": "disabled_off",
+                        "gpu_compositing": "disabled_software",
+                        "rasterization": "disabled_software"
+                    }}}
+                })
+            } else {
+                serde_json::json!({
+                    "id": call["id"],
+                    "error": {"code": -32601, "message": "Method not found"}
+                })
+            };
+            browser
+                .send(Message::text(reply.to_string()))
+                .await
+                .unwrap();
             let call: serde_json::Value =
                 serde_json::from_str(browser.next().await.unwrap().unwrap().to_text().unwrap())
                     .unwrap();

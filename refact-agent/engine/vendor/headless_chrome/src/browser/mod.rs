@@ -524,7 +524,7 @@ impl Browser {
     /// Call a browser method.
     ///
     /// See the `cdtp` module documentation for available methods.
-    fn call_method<C>(&self, method: C) -> Result<C::ReturnObject>
+    pub fn call_method<C>(&self, method: C) -> Result<C::ReturnObject>
     where
         C: Method + serde::Serialize,
     {

@@ -34,6 +34,11 @@ pub enum StreamFailure {
     Stopped,
 }
 
+fn unavailable(reason: &'static str) -> StreamFailure {
+    tracing::warn!(reason, "Project Browser frame stream unavailable");
+    StreamFailure::Unavailable
+}
+
 pub struct ProjectFrameStream {
     tab: Arc<Tab>,
     epoch: u64,
@@ -63,7 +68,7 @@ impl StreamIdentity {
             return Err(StreamFailure::Closed);
         }
         if !self.owner.is_connected() {
-            return Err(StreamFailure::Unavailable);
+            return Err(unavailable("browser disconnected"));
         }
         Ok(())
     }
@@ -182,7 +187,7 @@ impl ProjectFrameStream {
                 }
             }
             if started.overflow.load(Ordering::Acquire) {
-                return Err(StreamFailure::Unavailable);
+                return Err(unavailable("screencast frame queue overflow"));
             }
             let raw = match started.frames.recv_timeout(POLL) {
                 Ok(raw) => raw,
@@ -198,11 +203,13 @@ impl ProjectFrameStream {
                     }
                     continue;
                 }
-                Err(RecvTimeoutError::Disconnected) => return Err(StreamFailure::Unavailable),
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(unavailable("screencast frame channel closed"));
+                }
             };
             if within(CDP_BUDGET, || self.tab.ack_screencast(raw.session_id)).is_err() {
                 check()?;
-                return Err(StreamFailure::Unavailable);
+                return Err(unavailable("screencast frame acknowledgement failed"));
             }
             let Some(revision) = raw.revision else {
                 continue;
@@ -219,25 +226,23 @@ impl ProjectFrameStream {
             if let Some(time) = raw.geometry.timestamp {
                 last_timestamp = time;
             }
-            if sample
-                .as_ref()
-                .is_none_or(|cached| cached.needs_refresh(&raw))
-            {
-                match Metadata::read(&self.tab, &self.world, &raw) {
-                    Some(next) => sample = Some(next),
-                    None if sample.as_ref().is_some_and(|cached| cached.matches(&raw)) => {
-                        // A slow renderer must not turn a known stationary geometry into
-                        // a metadata RPC on every frame.
-                        if let Some(cached) = &mut sample {
-                            cached.sampled_at = Instant::now();
-                        }
+            if let Some(cached) = sample.as_mut().filter(|cached| cached.matches(&raw)) {
+                if cached.sampled_at.elapsed() >= METADATA_REFRESH {
+                    match Metadata::read(&self.tab, &self.world, &raw) {
+                        Ok(next) => *cached = next,
+                        Err(_) => cached.sampled_at = Instant::now(),
                     }
-                    None => continue,
+                }
+            } else {
+                match Metadata::read(&self.tab, &self.world, &raw) {
+                    Ok(next) => sample = Some(next),
+                    Err(reason) => {
+                        watch.last_rejection = reason;
+                        continue;
+                    }
                 }
             }
-            let Some(sample) = sample.as_ref() else {
-                continue;
-            };
+            let sample = sample.as_ref().expect("accepted metadata");
             if !identity.is_current_revision(revision) {
                 continue;
             }
@@ -245,20 +250,22 @@ impl ProjectFrameStream {
                 .decode(raw.data)
                 .ok()
                 .filter(|data| data.len() <= MAX_JPEG_BYTES)
-                .ok_or(StreamFailure::Unavailable)?;
-            let (width, height) = jpeg_dimensions(&jpeg).ok_or(StreamFailure::Unavailable)?;
+                .ok_or_else(|| unavailable("invalid or oversized screencast JPEG"))?;
+            let (width, height) = jpeg_dimensions(&jpeg)
+                .ok_or_else(|| unavailable("invalid screencast JPEG dimensions"))?;
             // Chromium may finish encoding an old surface after its geometry changed.
             // Do not pair it with the new viewport, even if it arrived last.
             if !raw.geometry.matches_image(width, height) {
+                watch.last_rejection = "screencast image geometry mismatch";
                 continue;
             }
             if width.max(height) > max_side {
-                return Err(StreamFailure::Unavailable);
+                return Err(unavailable("oversized screencast JPEG dimensions"));
             }
             let viewport = raw
                 .geometry
                 .css_viewport(sample)
-                .ok_or(StreamFailure::Unavailable)?;
+                .ok_or_else(|| unavailable("invalid screencast viewport"))?;
             let frame = Frame {
                 revision,
                 sharp_raster: None,
@@ -378,6 +385,7 @@ struct FrameWatch {
     deadline: Option<Instant>,
     primed: bool,
     rejected_since: Option<Instant>,
+    last_rejection: &'static str,
 }
 
 impl FrameWatch {
@@ -388,6 +396,7 @@ impl FrameWatch {
             deadline: revision.map(|_| now + FIRST_FRAME_BUDGET),
             primed: false,
             rejected_since: None,
+            last_rejection: "stale screencast frame",
         }
     }
 
@@ -415,11 +424,18 @@ impl FrameWatch {
             .rejected_since
             .is_some_and(|since| now.duration_since(since) >= FIRST_FRAME_BUDGET)
         {
-            return Err(StreamFailure::Unavailable);
+            return Err(unavailable(self.last_rejection));
         }
         if self.deadline.is_some_and(|deadline| now >= deadline) {
             if self.primed || !self.started {
-                return Err(StreamFailure::Unavailable);
+                let reason = if self.rejected_since.is_some() {
+                    self.last_rejection
+                } else if self.primed {
+                    "no screencast frame after resuming"
+                } else {
+                    "no initial screencast frame"
+                };
+                return Err(unavailable(reason));
             }
             self.primed = true;
             self.deadline = Some(now + FIRST_FRAME_BUDGET);
@@ -430,6 +446,7 @@ impl FrameWatch {
 
     fn candidate(&mut self, now: Instant) {
         self.rejected_since.get_or_insert(now);
+        self.last_rejection = "stale screencast frame";
     }
 
     fn delivered(&mut self, revision: u64) {
@@ -604,7 +621,7 @@ struct DocumentMetadata {
 }
 
 impl Metadata {
-    fn read(tab: &Tab, world: &WorldManager, raw: &RawFrame) -> Option<Self> {
+    fn read(tab: &Tab, world: &WorldManager, raw: &RawFrame) -> Result<Self, &'static str> {
         let DocumentMetadata {
             url,
             title,
@@ -619,21 +636,22 @@ impl Metadata {
             let value =
                 world.eval_project_stream_metadata(tab, &raw.frame_id, METADATA_EXPRESSION)?;
             serde_json::from_value(value).ok()
-        })?;
+        })
+        .ok_or("screencast document metadata unavailable")?;
         if !dpr.is_finite() || dpr <= 0.0 || !view_scale.is_finite() || view_scale <= 0.0 {
-            return None;
+            return Err("invalid screencast metadata geometry");
         }
         if raw
             .geometry
             .timestamp
             .is_some_and(|timestamp| timestamp < origin)
         {
-            return None;
+            return Err("screencast frame predates document metadata");
         }
         let metrics = within(METADATA_BUDGET, || {
             tab.call_method(Page::GetLayoutMetrics(None))
         })
-        .ok()?;
+        .map_err(|_| "screencast layout metadata unavailable")?;
         let zoom = metrics.css_visual_viewport.zoom.unwrap_or(1.0);
         let full_width = (view_width * view_scale + gutter_x.max(0.0)) * zoom;
         let full_height = (view_height * view_scale + gutter_y.max(0.0)) * zoom;
@@ -641,9 +659,9 @@ impl Metadata {
             || (raw.geometry.height - raw.geometry.offset_top - full_height).abs() > 2.0
             || (view_scale - raw.geometry.page_scale).abs() > 0.01
         {
-            return None;
+            return Err("screencast metadata geometry mismatch");
         }
-        Some(Self {
+        Ok(Self {
             revision: raw.revision,
             sampled_at: Instant::now(),
             surface: raw.geometry,
@@ -656,10 +674,6 @@ impl Metadata {
 
     fn matches(&self, raw: &RawFrame) -> bool {
         self.revision == raw.revision && self.surface.same_surface(&raw.geometry)
-    }
-
-    fn needs_refresh(&self, raw: &RawFrame) -> bool {
-        !self.matches(raw) || self.sampled_at.elapsed() >= METADATA_REFRESH
     }
 }
 
@@ -697,7 +711,7 @@ fn start(
     max_side: u32,
 ) -> Result<Started<'_>, StreamFailure> {
     let tree = within(CDP_BUDGET, || tab.call_method(Page::GetFrameTree(None)))
-        .map_err(|_| StreamFailure::Unavailable)?;
+        .map_err(|_| unavailable("screencast frame tree unavailable"))?;
     let page_state = Mutex::new((Arc::<str>::from(tree.frame_tree.frame.id), 0.0));
     let (sender, frames) = mpsc::sync_channel(4);
     let overflow = Arc::new(AtomicBool::new(false));
@@ -756,7 +770,7 @@ fn start(
                 }
             }
         }))
-        .map_err(|_| StreamFailure::Unavailable)?;
+        .map_err(|_| unavailable("screencast listener failed"))?;
     let started = Started {
         tab,
         listener,
@@ -766,7 +780,7 @@ fn start(
     within(CDP_BUDGET, || {
         screencast::start_screencast(tab, quality, Some(max_side), Some(max_side))
     })
-    .map_err(|_| StreamFailure::Unavailable)?;
+    .map_err(|_| unavailable("screencast start failed"))?;
     Ok(started)
 }
 
