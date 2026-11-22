@@ -1,4 +1,5 @@
 import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
 import { QueryStatus } from "@reduxjs/toolkit/query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -16,7 +17,10 @@ import {
   screen,
   waitFor,
 } from "../../utils/test-utils";
-import { browserApi } from "../../services/refact/browser";
+import {
+  browserApi,
+  type ProjectBrowserInputHealth,
+} from "../../services/refact/browser";
 import { applyChatEvent } from "../Chat/Thread/actions";
 import { useProjectBrowserAutoOpen } from "../Workspace/useProjectBrowserAutoOpen";
 import {
@@ -67,6 +71,52 @@ const liveStatus = {
     tab("tab-b", frame.url, frame.title),
   ],
 };
+
+const ackTimeout = { state: "stalled", reason: "ack_timeout" } as const;
+const backlog = { state: "stalled", reason: "backlog" } as const;
+const unavailable = {
+  state: "unavailable",
+  reason: "connection_lost",
+} as const;
+const inputHealth = (
+  revision: number,
+  state:
+    | { state: "ready"; reason: null }
+    | typeof ackTimeout
+    | typeof backlog
+    | typeof unavailable = {
+    state: "ready",
+    reason: null,
+  },
+  extra: Partial<
+    Pick<ProjectBrowserInputHealth, "connection_epoch" | "last_error">
+  > = {},
+): ProjectBrowserInputHealth => ({
+  ...state,
+  pending_events: state.state === "stalled" ? 1 : 0,
+  oldest_pending_ms: state.state === "stalled" ? 1000 : null,
+  revision,
+  connection_epoch: 1,
+  last_error: null,
+  ...extra,
+});
+
+const inputTarget = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
+const inputReceipt = (health = inputHealth(1), target = inputTarget) =>
+  HttpResponse.json(
+    { ok: true, ...target, input_delivery: "sent", input: health },
+    { status: 202 },
+  );
+const refusal = (health = inputHealth(2, ackTimeout), target = inputTarget) =>
+  HttpResponse.json(
+    {
+      code: "page_not_responding",
+      detail: "The page has not confirmed its earlier input",
+      ...target,
+      input: health,
+    },
+    { status: 409 },
+  );
 
 const originalVisibility = Object.getOwnPropertyDescriptor(
   document,
@@ -170,7 +220,7 @@ describe("Project browser tab surface", () => {
       ),
       http.post("*/v1/browser/project/input", async ({ request }) => {
         inputs.push(await request.json());
-        return HttpResponse.json({ ok: true });
+        return inputReceipt(inputHealth(inputs.length));
       }),
     );
     render(<ProjectBrowserTabSurface tabId="tab-b" />);
@@ -479,7 +529,9 @@ const paneView = (active: boolean) => (
   </PaneSurfaceActivityProvider>
 );
 
-function inputGate() {
+function inputGate(
+  response = (count: number) => inputReceipt(inputHealth(count)),
+) {
   const requests: {
     text?: string;
     x?: number;
@@ -496,7 +548,7 @@ function inputGate() {
     http.post("*/v1/browser/project/input", async ({ request }) => {
       requests.push((await request.json()) as (typeof requests)[number]);
       await gate;
-      return HttpResponse.json({ ok: true });
+      return response(requests.length);
     }),
   );
   return { requests, release };
@@ -516,6 +568,465 @@ const clickInFrame = () => {
   );
   fireEvent.click(image, { clientX: 400, clientY: 200 });
 };
+
+async function openInputSurface(
+  tabHealth?: ProjectBrowserInputHealth,
+  otherHealth?: ProjectBrowserInputHealth,
+) {
+  const { subscriptions, resizes } = controlledStreams();
+  let statuses = 0;
+  server.use(
+    http.post("*/v1/browser/project/status", () => {
+      statuses += 1;
+      return HttpResponse.json({
+        ...liveStatus,
+        tabs: [
+          { ...liveStatus.tabs[0], input: otherHealth },
+          { ...liveStatus.tabs[1], input: tabHealth },
+        ],
+      });
+    }),
+  );
+  const surface = render(paneView(true));
+  const { store } = surface;
+  await waitFor(() => expect(subscriptions).toHaveLength(1));
+  subscriptions[0].write(frameRecord());
+  const image = await screen.findByRole("img", { name: "Browser page" });
+  return {
+    ...surface,
+    setStatusHealth: (health: ProjectBrowserInputHealth) => {
+      tabHealth = health;
+    },
+    subscriptions,
+    resizes,
+    image,
+    statuses: () => statuses,
+    publishHealth: async (
+      own: ProjectBrowserInputHealth | undefined,
+      other?: ProjectBrowserInputHealth,
+    ) => {
+      tabHealth = own;
+      otherHealth = other;
+      await act(async () => {
+        await store
+          .dispatch(
+            browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
+              forceRefetch: true,
+              subscribe: false,
+            }),
+          )
+          .unwrap();
+      });
+    },
+  };
+}
+
+describe("Project browser input health", () => {
+  it("keeps the frame stream on a refusal, drops unsent input, and recovers only from newer same-tab ready health", async () => {
+    const gate = inputGate((count) =>
+      count === 1 ? refusal() : inputReceipt(inputHealth(4)),
+    );
+    const { image, subscriptions, statuses, publishHealth, resizes } =
+      await openInputSurface(inputHealth(1), inputHealth(10, backlog));
+    const sink = sinkByName();
+    expect(sink).not.toHaveAttribute("readonly");
+    act(() => sink.focus());
+    sendText("refused");
+    sendText("queued and discarded");
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([{ text: "refused" }]),
+    );
+    const before = statuses();
+    gate.release();
+    await screen.findByText("Page not responding to input");
+    const region = document.getElementById(
+      sink.getAttribute("aria-describedby") ?? "",
+    );
+    expect(region).toHaveAttribute("role", "status");
+    expect(region).toHaveAttribute("aria-live", "polite");
+    expect(region).toHaveTextContent(
+      "New input is paused. Earlier input may still take effect.",
+    );
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(sink).toHaveFocus();
+    expect(sink).toHaveAttribute("readonly");
+    expect(sink).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Reload" })).toBeEnabled();
+    await waitFor(() => expect(statuses()).toBeGreaterThan(before));
+    expect(resizes).toHaveLength(1);
+    expect(image).toBeInTheDocument();
+
+    sendText("blocked");
+    fireEvent.keyDown(sink, { key: "Enter" });
+    fireEvent.paste(sink, {
+      clipboardData: { getData: () => "blocked paste" },
+    });
+    fireEvent.compositionStart(sink);
+    fireEvent.compositionEnd(sink, { data: "blocked composition" });
+    clickInFrame();
+    fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
+
+    await publishHealth(inputHealth(2), inputHealth(11));
+    expect(sink).toHaveAttribute("readonly");
+    await publishHealth(inputHealth(99, undefined, { connection_epoch: 0 }));
+    expect(sink).toHaveAttribute("readonly");
+    await publishHealth({ ...inputHealth(99), pending_events: -1 });
+    expect(sink).toHaveAttribute("readonly");
+    await publishHealth(undefined, inputHealth(12));
+    expect(sink).toHaveAttribute("readonly");
+    expect(gate.requests).toHaveLength(1);
+
+    subscriptions[0].write(
+      frameRecord({ url: "https://example.test/during-stall" }),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("textbox", { name: "Address" })).toHaveValue(
+        "https://example.test/during-stall",
+      ),
+    );
+    await publishHealth(inputHealth(3));
+    expect(sink).not.toHaveAttribute("readonly");
+    expect(sink).toHaveFocus();
+    expect(region).toHaveTextContent("Page input resumed.");
+    expect(
+      screen.queryByText("Page not responding to input"),
+    ).not.toBeInTheDocument();
+    await publishHealth(inputHealth(2, ackTimeout), inputHealth(13, backlog));
+    expect(sink).not.toHaveAttribute("readonly");
+    sendText("new gesture");
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([
+        { text: "refused" },
+        { text: "new gesture" },
+      ]),
+    );
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0].signal.aborted).toBe(false);
+  });
+
+  it("preserves receipt health across a same-store remount while newer status is held", async () => {
+    const gate = inputGate(() => refusal());
+    const { store, unmount, subscriptions, statuses } = await openInputSurface(
+      inputHealth(1),
+    );
+    sendText("refused");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    const beforeEntry = statuses();
+    gate.release();
+    await screen.findByText("Page not responding to input");
+    await waitFor(() => {
+      expect(statuses()).toBeGreaterThan(beforeEntry);
+      expect(
+        browserApi.endpoints.projectBrowserStatus.select(undefined)(
+          store.getState(),
+        ).isSuccess,
+      ).toBe(true);
+    });
+    unmount();
+
+    let releaseStatus: () => void = () => undefined;
+    const deferredStatus = new Promise<void>((resolve) => {
+      releaseStatus = resolve;
+    });
+    const entered = vi.fn();
+    server.use(
+      http.post("*/v1/browser/project/status", async () => {
+        entered();
+        await deferredStatus;
+        return HttpResponse.json({
+          ...liveStatus,
+          tabs: [
+            liveStatus.tabs[0],
+            { ...liveStatus.tabs[1], input: inputHealth(3) },
+          ],
+        });
+      }),
+    );
+    try {
+      render(paneView(true), { store });
+      await waitFor(() => expect(entered).toHaveBeenCalled());
+      await waitFor(() => expect(subscriptions).toHaveLength(2));
+      subscriptions[1].write(frameRecord());
+      await screen.findByRole("img", { name: "Browser page" });
+      expect(sinkByName()).toHaveAttribute("readonly");
+      expect(
+        screen.getByText("Page not responding to input"),
+      ).toBeInTheDocument();
+      sendText("still blocked");
+    } finally {
+      releaseStatus();
+    }
+    await waitFor(() => expect(sinkByName()).not.toHaveAttribute("readonly"));
+    expect(gate.requests).toHaveLength(1);
+    expect(subscriptions).toHaveLength(2);
+  });
+
+  it("recovers through the two-second status poll without restarting the frame stream", async () => {
+    const gate = inputGate(() => refusal());
+    const { store, subscriptions, statuses, setStatusHealth } =
+      await openInputSurface(inputHealth(1));
+    sendText("refused");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    const beforeEntry = statuses();
+    gate.release();
+    await screen.findByText("Page not responding to input");
+    await waitFor(() => {
+      expect(statuses()).toBeGreaterThan(beforeEntry);
+      expect(
+        browserApi.endpoints.projectBrowserStatus.select(undefined)(
+          store.getState(),
+        ).isSuccess,
+      ).toBe(true);
+    });
+    expect(sinkByName()).toHaveAttribute("readonly");
+    const afterEntry = statuses();
+    setStatusHealth(inputHealth(3));
+    await screen.findByText("Page input resumed.", undefined, {
+      timeout: 3500,
+    });
+    expect(statuses()).toBe(afterEntry + 1);
+    expect(sinkByName()).not.toHaveAttribute("readonly");
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0].signal.aborted).toBe(false);
+  });
+
+  it("latches the stall reason and does not reannounce recovery on pane reactivation", async () => {
+    const { publishHealth, rerender } = await openInputSurface(inputHealth(1));
+    await publishHealth(inputHealth(2, backlog));
+    const stall = screen.getByText("Waiting for the page to catch up");
+    const region = stall.closest('[role="status"]');
+    if (!region) throw new Error("Expected an input status region");
+    const onStatusChange = vi.fn<() => void>();
+    const observer = new MutationObserver(() => onStatusChange());
+    observer.observe(region, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    try {
+      await publishHealth(inputHealth(3, ackTimeout));
+      expect(screen.getByText("Waiting for the page to catch up")).toBe(stall);
+      expect(onStatusChange).not.toHaveBeenCalled();
+    } finally {
+      observer.disconnect();
+    }
+    await publishHealth(inputHealth(4));
+    expect(region).toHaveTextContent("Page input resumed.");
+    rerender(paneView(false));
+    rerender(paneView(true));
+    expect(region).not.toHaveTextContent("Page input resumed.");
+  });
+
+  it("pauses on a 202 receipt with backlog and announces the unconfirmed warning once", async () => {
+    const last_error = {
+      code: "input_unconfirmed",
+      detail: "Earlier input could not be confirmed",
+    } as const;
+    const gate = inputGate(() =>
+      inputReceipt(inputHealth(1, backlog, { last_error })),
+    );
+    const { publishHealth, subscriptions, rerender } = await openInputSurface();
+    sendText("written to Chrome");
+    sendText("queued but not written");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    gate.release();
+    await screen.findByText("Waiting for the page to catch up");
+    const warning = screen.getByText(last_error.detail);
+    const warningRegion = warning.closest('[role="status"]');
+    expect(warningRegion).toHaveAttribute("aria-live", "polite");
+    const onWarningChange = vi.fn<() => void>();
+    const observer = new MutationObserver(() => onWarningChange());
+    if (!warningRegion) throw new Error("Expected a warning region");
+    observer.observe(warningRegion, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    try {
+      await publishHealth({
+        ...inputHealth(2, backlog, { last_error }),
+        pending_events: 3,
+      });
+      expect(screen.getAllByText(last_error.detail)).toHaveLength(1);
+      expect(screen.getByText(last_error.detail)).toBe(warning);
+      expect(onWarningChange).not.toHaveBeenCalled();
+    } finally {
+      observer.disconnect();
+    }
+    rerender(paneView(false));
+    rerender(paneView(true));
+    expect(screen.getByText(last_error.detail)).toBeVisible();
+    expect(warningRegion).not.toHaveTextContent(last_error.detail);
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    subscriptions[1].write(frameRecord());
+    await waitFor(() => expect(sinkByName()).not.toBeDisabled());
+    await publishHealth(inputHealth(3));
+    expect(sinkByName()).not.toHaveAttribute("readonly");
+    expect(screen.queryByText(last_error.detail)).not.toBeInTheDocument();
+    await publishHealth(inputHealth(4, undefined, { last_error }));
+    expect(warningRegion).toHaveTextContent(last_error.detail);
+    await publishHealth(
+      inputHealth(0, undefined, { connection_epoch: 2, last_error }),
+    );
+    expect(warningRegion).toHaveTextContent(last_error.detail);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(gate.requests).toMatchObject([{ text: "written to Chrome" }]);
+    expect(subscriptions).toHaveLength(2);
+  });
+
+  it.each([
+    ["an older ready receipt", () => inputReceipt(inputHealth(2))],
+    ["a legacy 200 receipt", () => HttpResponse.json({ ok: true })],
+  ] as const)("does not clear a newer stall on %s", async (_label, reply) => {
+    const gate = inputGate(reply);
+    const { publishHealth, subscriptions } = await openInputSurface(
+      inputHealth(1),
+    );
+    sendText("in flight");
+    sendText("discarded");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    await publishHealth(inputHealth(3, ackTimeout));
+    gate.release();
+    await screen.findByText("Page not responding to input");
+    await publishHealth(undefined);
+    sendText("still blocked");
+    expect(sinkByName()).toHaveAttribute("readonly");
+    expect(gate.requests).toHaveLength(1);
+    expect(subscriptions).toHaveLength(1);
+  });
+
+  it("drops only gestures queued before the recovery when a stalled response arrives late", async () => {
+    const gate = inputGate((count) =>
+      count === 1 ? refusal() : inputReceipt(inputHealth(5)),
+    );
+    const { publishHealth, subscriptions } = await openInputSurface(
+      inputHealth(1),
+    );
+    sendText("refused");
+    sendText("must not send");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    await publishHealth(inputHealth(3));
+    sendText("new input");
+    expect(gate.requests).toMatchObject([{ text: "refused" }]);
+    gate.release();
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([
+        { text: "refused" },
+        { text: "new input" },
+      ]),
+    );
+    expect(sinkByName()).not.toHaveAttribute("readonly");
+    expect(subscriptions).toHaveLength(1);
+  });
+
+  it("uses the reconnect flow for unavailable input and accepts a newer connection epoch", async () => {
+    const gate = inputGate(() => inputReceipt(inputHealth(2, unavailable)));
+    const { publishHealth, subscriptions } = await openInputSurface(
+      inputHealth(1),
+    );
+    sendText("connection lost");
+    sendText("unsent");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    gate.release();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Browser input connection was lost",
+    );
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    subscriptions[1].write(frameRecord());
+    await waitFor(() => expect(sinkByName()).toBeDisabled());
+    await publishHealth(inputHealth(0, undefined, { connection_epoch: 2 }));
+    await waitFor(() => expect(sinkByName()).toBeEnabled());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(gate.requests).toHaveLength(1);
+  });
+
+  it("keeps the serial queue flowing on legacy 200 receipts and status without health", async () => {
+    const gate = inputGate(() => HttpResponse.json({ ok: true }));
+    const { subscriptions } = await openInputSurface();
+    sendText("first");
+    sendText("second");
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([{ text: "first" }]),
+    );
+    gate.release();
+    await waitFor(() =>
+      expect(gate.requests).toMatchObject([
+        { text: "first" },
+        { text: "second" },
+      ]),
+    );
+    expect(sinkByName()).not.toHaveAttribute("readonly");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(subscriptions).toHaveLength(1);
+  });
+
+  it.each([
+    [
+      "a receipt for another tab",
+      () =>
+        inputReceipt(inputHealth(2, backlog), {
+          ...inputTarget,
+          tab_id: "tab-a",
+        }),
+    ],
+    [
+      "a refusal for another runtime",
+      () =>
+        refusal(inputHealth(2, backlog), {
+          ...inputTarget,
+          runtime_id: "wrong-runtime",
+        }),
+    ],
+    ["an invalid 202 receipt", () => inputReceipt(inputHealth(-1, backlog))],
+  ] as const)("does not trust %s", async (_label, reply) => {
+    const gate = inputGate(reply);
+    const { subscriptions } = await openInputSurface(inputHealth(1));
+    sendText("uncertain");
+    sendText("dropped");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    gate.release();
+    await screen.findByRole("alert");
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(
+      screen.queryByText("Waiting for the page to catch up"),
+    ).not.toBeInTheDocument();
+    expect(gate.requests).toHaveLength(1);
+  });
+
+  it("shows the shutdown detail without sending more queued input", async () => {
+    const detail = "Input was not sent because the engine is stopping";
+    const gate = inputGate(() =>
+      HttpResponse.json(
+        { code: "engine_shutting_down", detail },
+        { status: 503 },
+      ),
+    );
+    const { subscriptions } = await openInputSurface();
+    sendText("not sent");
+    sendText("dropped");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    gate.release();
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    expect(gate.requests).toHaveLength(1);
+    expect(subscriptions).toHaveLength(1);
+    expect(subscriptions[0].signal.aborted).toBe(false);
+  });
+
+  it("reconnects for an unrelated 503 even if its detail matches the old shutdown text", async () => {
+    const detail = "the engine is shutting down; the input was not sent";
+    const gate = inputGate(() =>
+      HttpResponse.json({ detail, code: "unavailable" }, { status: 503 }),
+    );
+    const { subscriptions } = await openInputSurface(inputHealth(1));
+    sendText("uncertain");
+    sendText("dropped");
+    await waitFor(() => expect(gate.requests).toHaveLength(1));
+    gate.release();
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    await waitFor(() => expect(subscriptions).toHaveLength(2));
+    expect(gate.requests).toHaveLength(1);
+  });
+});
 
 describe("Project browser live frame lifetime", () => {
   it.each(["deactivate", "hide"])(

@@ -1,5 +1,13 @@
-import { createSlice, PayloadAction } from "@reduxjs/toolkit";
-import { RootState } from "../../app/store";
+import { createSlice, original, PayloadAction } from "@reduxjs/toolkit";
+import type { RootState } from "../../app/store";
+import {
+  browserApi,
+  isProjectBrowserInputNewer,
+  isProjectBrowserTabGone,
+  projectBrowserInputStall,
+  type ProjectBrowserInputFence,
+  type ProjectBrowserInputHealth,
+} from "../../services/refact/browser";
 import { applyChatEvent } from "../Chat/Thread/actions";
 
 export type DiffBox = {
@@ -83,9 +91,27 @@ export type BrowserRuntime = {
   pending_toolbar_actions: BrowserToolbarActionType[];
 };
 
+type ProjectTabInput = {
+  health?: ProjectBrowserInputHealth;
+  lastBlocked?: ProjectBrowserInputHealth;
+  stallReason?: Extract<
+    ProjectBrowserInputHealth,
+    { state: "stalled" }
+  >["reason"];
+  recovery?: ProjectBrowserInputHealth;
+  recoveryAnnounced?: boolean;
+  warningEpisode?: ProjectBrowserInputHealth;
+  warningAnnounced?: boolean;
+  closed?: boolean;
+};
+
 export type BrowserState = {
   runtimes: Record<string, BrowserRuntime | undefined>;
   browserUiOpen: Record<string, boolean>;
+  projectInput?: {
+    runtimeId: string;
+    tabs: Record<string, ProjectTabInput | undefined>;
+  };
 };
 
 const initialState: BrowserState = {
@@ -135,10 +161,93 @@ export function makeBrowserRuntime(runtime_id: string): BrowserRuntime {
   };
 }
 
+function projectTabKey(tabId: string) {
+  return `tab:${tabId}`;
+}
+
+function projectTabInput(
+  state: BrowserState,
+  runtimeId: string,
+  tabId: string,
+) {
+  if (state.projectInput?.runtimeId === runtimeId)
+    return state.projectInput.tabs[projectTabKey(tabId)];
+}
+
+function acceptInputHealth(
+  tab: ProjectTabInput,
+  next: ProjectBrowserInputHealth,
+) {
+  if (tab.closed) return;
+  if (
+    next.state !== "ready" &&
+    isProjectBrowserInputNewer(next, tab.lastBlocked)
+  ) {
+    tab.lastBlocked = next;
+  }
+  if (!isProjectBrowserInputNewer(next, tab.health)) return;
+  const previous = tab.health;
+  tab.health = next;
+  if (next.state === "stalled") {
+    tab.stallReason ??= next.reason;
+    delete tab.recovery;
+    delete tab.recoveryAnnounced;
+  } else if (next.state === "ready" && tab.stallReason) {
+    delete tab.stallReason;
+    tab.recovery = next;
+    tab.recoveryAnnounced = false;
+  }
+  if (!next.last_error) {
+    delete tab.warningEpisode;
+    delete tab.warningAnnounced;
+  } else if (
+    next.connection_epoch !== previous?.connection_epoch ||
+    next.last_error.detail !== previous.last_error?.detail
+  ) {
+    tab.warningEpisode = next;
+    tab.warningAnnounced = false;
+  }
+}
+
+function retireProjectTab(
+  state: BrowserState,
+  fence: ProjectBrowserInputFence,
+) {
+  if (
+    state.projectInput?.runtimeId === fence.runtime_id &&
+    projectTabInput(state, fence.runtime_id, fence.tab_id)
+  ) {
+    state.projectInput.tabs[projectTabKey(fence.tab_id)] = { closed: true };
+  }
+}
+
 export const browserSlice = createSlice({
   name: "browser",
   initialState,
   reducers: {
+    projectBrowserInputNoticesAnnounced(
+      state,
+      action: PayloadAction<
+        ProjectBrowserInputFence & {
+          recovery?: ProjectBrowserInputHealth;
+          warning?: ProjectBrowserInputHealth;
+        }
+      >,
+    ) {
+      const { runtime_id, tab_id, recovery, warning } = action.payload;
+      const tab = projectTabInput(state, runtime_id, tab_id);
+      if (!tab) return;
+      if (recovery && original(tab)?.recovery === recovery)
+        tab.recoveryAnnounced = true;
+      if (warning && original(tab)?.warningEpisode === warning)
+        tab.warningAnnounced = true;
+    },
+    projectBrowserInputTargetClosed(
+      state,
+      action: PayloadAction<ProjectBrowserInputFence>,
+    ) {
+      retireProjectTab(state, action.payload);
+    },
     setBrowserRuntime(
       state,
       action: PayloadAction<{ chatId: string; runtime: BrowserRuntime }>,
@@ -455,10 +564,60 @@ export const browserSlice = createSlice({
         }
       }
     });
+    builder
+      .addMatcher(
+        browserApi.endpoints.projectBrowserStatus.matchFulfilled,
+        (state, { payload }) => {
+          if (!payload.running) {
+            delete state.projectInput;
+            return;
+          }
+          const runtimeId = payload.runtime_id;
+          if (!runtimeId) return;
+          const project: NonNullable<BrowserState["projectInput"]> =
+            state.projectInput?.runtimeId === runtimeId
+              ? state.projectInput
+              : (state.projectInput = { runtimeId, tabs: {} });
+          if (payload.busy) return;
+          const tabs: typeof project.tabs = {};
+          for (const { tab_id, input } of payload.tabs) {
+            const key = projectTabKey(tab_id);
+            const tab = (tabs[key] = project.tabs[key] ?? {});
+            if (input) acceptInputHealth(tab, input);
+          }
+          project.tabs = payload.connected
+            ? tabs
+            : { ...project.tabs, ...tabs };
+        },
+      )
+      .addMatcher(
+        browserApi.endpoints.projectBrowserInput.matchFulfilled,
+        (state, action) => {
+          const { runtime_id, tab_id } = action.meta.arg.originalArgs;
+          const tab = projectTabInput(state, runtime_id, tab_id);
+          if (tab && action.payload.kind === "sent")
+            acceptInputHealth(tab, action.payload.input);
+        },
+      )
+      .addMatcher(
+        browserApi.endpoints.projectBrowserInput.matchRejected,
+        (state, action) => {
+          const fence = action.meta.arg.originalArgs;
+          if (isProjectBrowserTabGone(action.payload))
+            retireProjectTab(state, fence);
+          else {
+            const tab = projectTabInput(state, fence.runtime_id, fence.tab_id);
+            const stalled = projectBrowserInputStall(action.payload, fence);
+            if (tab && stalled) acceptInputHealth(tab, stalled);
+          }
+        },
+      );
   },
 });
 
 export const {
+  projectBrowserInputNoticesAnnounced,
+  projectBrowserInputTargetClosed,
   setBrowserRuntime,
   updateBrowserStatus,
   updateBrowserFrame,
@@ -519,3 +678,10 @@ export const selectBrowserUiOpen = (
   state: RootState,
   chatId: string,
 ): boolean => !!state.browser.browserUiOpen[chatId];
+
+export const selectProjectTabInput = (
+  state: RootState,
+  runtimeId: string | null | undefined,
+  tabId: string,
+): ProjectTabInput | undefined =>
+  runtimeId ? projectTabInput(state.browser, runtimeId, tabId) : undefined;

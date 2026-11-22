@@ -666,6 +666,19 @@ export const BROWSER_PROJECT_FRAME = "/v1/browser/project/frame";
 export const BROWSER_PROJECT_FRAMES_SUBSCRIBE =
   "/v1/browser/project/frames/subscribe";
 
+type ProjectBrowserInputState =
+  | { state: "ready"; reason: null }
+  | { state: "stalled"; reason: "ack_timeout" | "backlog" }
+  | { state: "unavailable"; reason: "connection_lost" };
+
+export type ProjectBrowserInputHealth = ProjectBrowserInputState & {
+  pending_events: number;
+  oldest_pending_ms: number | null;
+  revision: number;
+  connection_epoch: number;
+  last_error: { code: "input_unconfirmed"; detail: string } | null;
+};
+
 export type ProjectBrowserTab = {
   tab_id: string;
   url: string;
@@ -675,6 +688,7 @@ export type ProjectBrowserTab = {
   opened_by_chat: string | null;
   last_chat: string | null;
   last_used_ms: number | null;
+  input?: ProjectBrowserInputHealth;
 };
 
 export type ProjectBrowserViewport = { width: number; height: number };
@@ -701,6 +715,10 @@ export type ProjectBrowserNavigateRequest =
 export type ProjectBrowserModifier = "Alt" | "Ctrl" | "Meta" | "Shift";
 
 export type ProjectBrowserInputFence = { runtime_id: string; tab_id: string };
+
+type ProjectBrowserInputReceipt =
+  | { kind: "legacy" }
+  | { kind: "sent"; input: ProjectBrowserInputHealth };
 
 export type ProjectBrowserInputRequest = ProjectBrowserInputFence &
   (
@@ -754,6 +772,82 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 const isPositiveSize = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0;
 
+const isNonnegativeInteger = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+function isProjectBrowserInputHealth(
+  value: unknown,
+): value is ProjectBrowserInputHealth {
+  if (!isRecord(value)) return false;
+  const {
+    state,
+    reason,
+    pending_events,
+    oldest_pending_ms,
+    revision,
+    connection_epoch,
+    last_error,
+  } = value;
+  return (
+    ((state === "ready" && reason === null) ||
+      (state === "stalled" &&
+        (reason === "ack_timeout" || reason === "backlog")) ||
+      (state === "unavailable" && reason === "connection_lost")) &&
+    isNonnegativeInteger(pending_events) &&
+    (oldest_pending_ms === null || isNonnegativeInteger(oldest_pending_ms)) &&
+    isNonnegativeInteger(revision) &&
+    isNonnegativeInteger(connection_epoch) &&
+    (last_error === null ||
+      (isRecord(last_error) &&
+        last_error.code === "input_unconfirmed" &&
+        typeof last_error.detail === "string"))
+  );
+}
+
+const matchesInputFence = (
+  value: Record<string, unknown>,
+  fence: ProjectBrowserInputFence,
+) => value.runtime_id === fence.runtime_id && value.tab_id === fence.tab_id;
+
+export function projectBrowserInputStall(
+  error: unknown,
+  fence: ProjectBrowserInputFence,
+) {
+  if (!isRecord(error) || error.status !== 409 || !isRecord(error.data)) return;
+  const data = error.data;
+  if (
+    data.code === "page_not_responding" &&
+    typeof data.detail === "string" &&
+    matchesInputFence(data, fence) &&
+    isProjectBrowserInputHealth(data.input) &&
+    data.input.state === "stalled"
+  )
+    return data.input;
+}
+
+export const isProjectBrowserInputShutdown = (error: unknown): boolean =>
+  isRecord(error) &&
+  error.status === 503 &&
+  isRecord(error.data) &&
+  error.data.code === "engine_shutting_down";
+
+export type ProjectBrowserInputVersion = Pick<
+  ProjectBrowserInputHealth,
+  "connection_epoch" | "revision"
+>;
+
+export function isProjectBrowserInputNewer(
+  next: ProjectBrowserInputVersion,
+  current: ProjectBrowserInputVersion | undefined,
+): boolean {
+  return (
+    !current ||
+    next.connection_epoch > current.connection_epoch ||
+    (next.connection_epoch === current.connection_epoch &&
+      next.revision > current.revision)
+  );
+}
+
 const optionalString = (value: unknown): string | null | undefined =>
   value === undefined || value === null
     ? null
@@ -792,6 +886,7 @@ function normalizeProjectBrowserTab(value: unknown): ProjectBrowserTab | null {
       typeof last_used_ms === "number" && Number.isFinite(last_used_ms)
         ? last_used_ms
         : null,
+    ...(isProjectBrowserInputHealth(value.input) ? { input: value.input } : {}),
   };
 }
 
@@ -919,8 +1014,6 @@ async function postProjectBrowser<T>(
     };
   return { data };
 }
-
-const acceptAnyBody = (): true => true;
 
 export const projectBrowserStatusPublishing = createAction<string>(
   "browserApi/projectBrowserStatusPublishing",
@@ -1278,15 +1371,45 @@ export const browserApi = createApi({
         ),
       onQueryStarted: publishProjectBrowserStatus,
     }),
-    projectBrowserInput: builder.mutation<true, ProjectBrowserInputRequest>({
-      queryFn: (args, api, _extraOptions, baseQuery) =>
-        postProjectBrowser(
-          api,
-          baseQuery,
-          BROWSER_PROJECT_INPUT,
-          args,
-          acceptAnyBody,
-        ),
+    projectBrowserInput: builder.mutation<
+      ProjectBrowserInputReceipt,
+      ProjectBrowserInputRequest
+    >({
+      async queryFn(args, api, _extraOptions, baseQuery) {
+        const state = api.getState() as RootState;
+        const response = await baseQuery({
+          url: buildApiUrlFromState(state, BROWSER_PROJECT_INPUT),
+          method: "POST",
+          body: args,
+        });
+        if (response.error) return { error: response.error };
+        const status = response.meta?.response?.status;
+        const data = response.data;
+        if (isRecord(data) && data.ok === true) {
+          if (
+            status === 200 &&
+            data.input === undefined &&
+            data.input_delivery === undefined &&
+            (data.runtime_id === undefined ||
+              data.runtime_id === args.runtime_id) &&
+            (data.tab_id === undefined || data.tab_id === args.tab_id)
+          )
+            return { data: { kind: "legacy" } };
+          if (
+            status === 202 &&
+            data.input_delivery === "sent" &&
+            matchesInputFence(data, args) &&
+            isProjectBrowserInputHealth(data.input)
+          )
+            return { data: { kind: "sent", input: data.input } };
+        }
+        return {
+          error: {
+            status: "CUSTOM_ERROR",
+            error: `Unexpected response from ${BROWSER_PROJECT_INPUT}`,
+          },
+        };
+      },
     }),
     projectBrowserResize: builder.mutation<
       { applied: boolean; toolOverride: boolean },

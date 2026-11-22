@@ -90,23 +90,51 @@
   color: var(--rf-color-muted);
 }
 
-.notice,
-.error {
+.feedback {
   position: absolute;
   inset-block-start: 0;
   inset-inline: 0;
   z-index: 1;
+  pointer-events: none;
+}
+
+.notice,
+.error,
+.inputNotice {
   padding: var(--rf-space-2) var(--rf-space-3);
   overflow-wrap: anywhere;
   background: var(--rf-bg);
 }
 
 .notice {
-  pointer-events: none;
   color: var(--rf-color-muted);
 }
 
 .error {
+  pointer-events: auto;
   color: var(--rf-color-danger);
   background: var(--rf-color-danger-soft);
+}
+
+.inputNotice {
+  border-inline-start: var(--rf-hairline) solid var(--rf-color-warning);
+  color: var(--rf-color-fg);
+  background: linear-gradient(
+      var(--rf-color-warning-soft),
+      var(--rf-color-warning-soft)
+    ),
+    var(--rf-bg);
+}
+
+.inputNotice strong {
+  font-weight: var(--rf-weight-semibold);
+}
+
+.srOnly {
+  position: absolute;
+  width: var(--rf-hairline);
+  height: var(--rf-hairline);
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

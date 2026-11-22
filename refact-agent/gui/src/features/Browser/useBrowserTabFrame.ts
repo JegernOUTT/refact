@@ -1,21 +1,28 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { useAppDispatch } from "../../hooks";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../app/store";
+import { useAppSelector } from "../../hooks/useAppSelector";
 import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import {
   browserApi,
+  isProjectBrowserInputShutdown,
   isProjectBrowserTabGone,
+  isProjectBrowserInputNewer,
   projectBrowserErrorMessage,
-  type ProjectBrowserInputFence,
+  projectBrowserInputStall,
   type ProjectBrowserInputRequest,
   type ProjectBrowserStatus,
 } from "../../services/refact/browser";
+import {
+  projectBrowserInputTargetClosed,
+  selectProjectTabInput,
+} from "./browserSlice";
+import { selectProjectBrowserStatus } from "./browserViews";
 import { useBrowserFrameStream } from "./useBrowserFrameStream";
 import { useBrowserViewport } from "./useBrowserViewport";
 
 const MAX_PENDING_INPUTS = 32;
-
-const hasTab = (status: ProjectBrowserStatus | undefined, tabId: string) =>
-  Boolean(status?.tabs.some((tab) => tab.tab_id === tabId));
+const useAppStore = useStore.withTypes<AppStore>();
 
 export function useBrowserTabFrame(
   tabId: string,
@@ -25,19 +32,20 @@ export function useBrowserTabFrame(
   navigating = false,
 ) {
   const visible = useIsDocumentVisible();
-  const dispatch = useAppDispatch();
+  const store = useAppStore();
   const [revision, refreshStream] = useState(0);
   const [input] = browserApi.useProjectBrowserInputMutation();
-  const [closedTarget, setClosedTarget] = useState<ProjectBrowserInputFence>();
   const [inputError, setInputError] = useState<string>();
-  const statusRef = useRef(status);
-  statusRef.current = status;
   const generation = useRef(0);
   const lifetime = useRef(0);
   const inputQueue = useRef(Promise.resolve());
   const pendingInputs = useRef(0);
   const runtimeId = status?.runtime_id;
-  const inStatus = hasTab(status, tabId);
+  const listedTab = status?.tabs.find((tab) => tab.tab_id === tabId);
+  const inStatus = listedTab !== undefined;
+  const current = useAppSelector((state) =>
+    selectProjectTabInput(state, runtimeId, tabId),
+  );
   const tabListed = awaitingStatus
     ? undefined
     : status && !status.running
@@ -45,9 +53,7 @@ export function useBrowserTabFrame(
       : status?.connected && !status.busy
         ? inStatus
         : undefined;
-  const closed =
-    tabListed === false ||
-    (closedTarget?.tab_id === tabId && closedTarget.runtime_id === runtimeId);
+  const closed = tabListed === false || current?.closed === true;
   const streamEnabled =
     active &&
     visible &&
@@ -61,8 +67,14 @@ export function useBrowserTabFrame(
   }, []);
   const markClosed = useCallback(() => {
     generation.current += 1;
-    if (runtimeId) setClosedTarget({ runtime_id: runtimeId, tab_id: tabId });
-  }, [runtimeId, tabId]);
+    if (runtimeId)
+      store.dispatch(
+        projectBrowserInputTargetClosed({
+          runtime_id: runtimeId,
+          tab_id: tabId,
+        }),
+      );
+  }, [runtimeId, store, tabId]);
 
   const {
     content,
@@ -88,8 +100,15 @@ export function useBrowserTabFrame(
     cancelInput,
     markClosed,
   );
-  const inputEnabled =
-    streamEnabled && !status.busy && !navigating && Boolean(pane) && fresh;
+  const unavailable = current?.health?.state === "unavailable";
+  const stalled = current?.health?.state === "stalled";
+  const frameInputEnabled =
+    streamEnabled &&
+    !status.busy &&
+    !navigating &&
+    Boolean(pane) &&
+    fresh &&
+    !unavailable;
   useLayoutEffect(
     () => cancelInput,
     [
@@ -100,15 +119,42 @@ export function useBrowserTabFrame(
       frame?.spatial_revision,
     ],
   );
-  const refresh = useCallback(() => {
-    refreshStream((n) => n + 1);
-    void dispatch(
+  const refreshStatus = useCallback(() => {
+    void store.dispatch(
       browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
         forceRefetch: true,
         subscribe: false,
       }),
     );
-  }, [dispatch]);
+  }, [store]);
+  const refreshStatusAndStream = useCallback(() => {
+    refreshStream((n) => n + 1);
+    refreshStatus();
+  }, [refreshStatus]);
+
+  const stallReason = current?.stallReason;
+  const unavailableEpoch = unavailable
+    ? current.health?.connection_epoch
+    : undefined;
+  useLayoutEffect(() => {
+    if (stallReason && !closed) {
+      setInputError(undefined);
+      refreshStatus();
+    }
+  }, [closed, runtimeId, tabId, stallReason, refreshStatus]);
+  useLayoutEffect(() => {
+    if (unavailableEpoch !== undefined && !closed) {
+      cancelInput();
+      refreshStatusAndStream();
+    }
+  }, [
+    closed,
+    runtimeId,
+    tabId,
+    unavailableEpoch,
+    cancelInput,
+    refreshStatusAndStream,
+  ]);
 
   useLayoutEffect(
     () => () => {
@@ -118,11 +164,23 @@ export function useBrowserTabFrame(
   );
   useLayoutEffect(() => {
     setInputError(undefined);
-  }, [runtimeId, tabId]);
+  }, [runtimeId, tabId, closed]);
 
   const sendInput = useCallback(
     (request: ProjectBrowserInputRequest) => {
-      if (!inputEnabled) return;
+      const readTarget = () =>
+        selectProjectTabInput(
+          store.getState(),
+          request.runtime_id,
+          request.tab_id,
+        );
+      const enqueued = readTarget()?.health;
+      if (
+        !frameInputEnabled ||
+        stalled ||
+        (enqueued && enqueued.state !== "ready")
+      )
+        return;
       if (pendingInputs.current >= MAX_PENDING_INPUTS) {
         setInputError(
           "Browser input queue is full. Wait for the page to catch up.",
@@ -134,20 +192,34 @@ export function useBrowserTabFrame(
       pendingInputs.current += 1;
       inputQueue.current = inputQueue.current.then(async () => {
         try {
-          const snapshot = statusRef.current;
+          const snapshot = selectProjectBrowserStatus(store.getState());
+          const target = readTarget();
+          const health = target?.health;
+          const lastBlocked = target?.lastBlocked;
           if (
+            owner !== lifetime.current ||
             epoch !== generation.current ||
+            target?.closed === true ||
+            (health !== undefined && health.state !== "ready") ||
+            (lastBlocked !== undefined &&
+              isProjectBrowserInputNewer(lastBlocked, enqueued)) ||
             document.visibilityState === "hidden" ||
             !snapshot?.connected ||
             snapshot.busy ||
             snapshot.runtime_id !== request.runtime_id ||
             request.tab_id !== tabId ||
-            !hasTab(snapshot, tabId)
+            !snapshot.tabs.some((item) => item.tab_id === request.tab_id)
           )
             return;
           await input(request).unwrap();
-          if (epoch === generation.current) setInputError(undefined);
+          const latest = readTarget()?.health;
+          if (
+            epoch === generation.current &&
+            (!latest || latest.state === "ready")
+          )
+            setInputError(undefined);
         } catch (error) {
+          if (projectBrowserInputStall(error, request)) return;
           // A navigation paint can invalidate queued input before the triggering click responds.
           if (
             owner === lifetime.current &&
@@ -157,7 +229,8 @@ export function useBrowserTabFrame(
             if (isProjectBrowserTabGone(error)) markClosed();
             else {
               setInputError(projectBrowserErrorMessage(error));
-              refresh();
+              if (!isProjectBrowserInputShutdown(error))
+                refreshStatusAndStream();
             }
           }
         } finally {
@@ -165,7 +238,15 @@ export function useBrowserTabFrame(
         }
       });
     },
-    [inputEnabled, input, tabId, markClosed, refresh],
+    [
+      frameInputEnabled,
+      stalled,
+      input,
+      tabId,
+      markClosed,
+      refreshStatusAndStream,
+      store,
+    ],
   );
 
   const invalidate = useCallback(async () => {
@@ -187,12 +268,19 @@ export function useBrowserTabFrame(
         ? frame
         : undefined,
     closed,
-    error: inputError ?? streamError ?? resizeError,
+    error:
+      inputError ??
+      streamError ??
+      resizeError ??
+      (unavailable ? "Browser input connection was lost" : undefined),
     sendInput,
     invalidate,
     markClosed,
-    inputEnabled,
+    frameInputEnabled,
+    inputStallReason: stalled ? stallReason : undefined,
+    inputNotices: current,
+    runtimeId,
     reconnecting,
-    refresh,
+    refreshStatusAndStream,
   };
 }

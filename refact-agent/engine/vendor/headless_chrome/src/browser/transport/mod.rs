@@ -108,18 +108,26 @@ impl Drop for CommandDeadlineGuard {
     }
 }
 
-struct PendingResponse<'a> {
-    registry: &'a WaitingCallRegistry,
+struct PendingResponse {
+    registry: Arc<WaitingCallRegistry>,
     call_id: CallId,
     receiver: Receiver<Result<crate::types::Response>>,
 }
 
-impl<'a> PendingResponse<'a> {
-    fn new(registry: &'a WaitingCallRegistry, call_id: CallId) -> Self {
+impl PendingResponse {
+    fn new(registry: &Arc<WaitingCallRegistry>, call_id: CallId) -> Self {
         Self {
-            registry,
+            registry: registry.clone(),
             call_id,
             receiver: registry.register_call(call_id),
+        }
+    }
+
+    fn try_receive(&self) -> Option<Result<crate::types::Response>> {
+        match self.receiver.try_recv() {
+            Ok(response) => Some(response),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(ConnectionClosed {}.into())),
         }
     }
 
@@ -139,29 +147,67 @@ impl<'a> PendingResponse<'a> {
     }
 }
 
-impl Drop for PendingResponse<'_> {
+impl Drop for PendingResponse {
     fn drop(&mut self) {
         self.registry.unregister_call(self.call_id);
     }
 }
 
-#[must_use = "wait for the response to confirm the command's outcome"]
-pub struct PendingTargetCall<'a, C: Method> {
-    outer: PendingResponse<'a>,
-    inner: PendingResponse<'a>,
-    deadline: Instant,
-    _method: PhantomData<C>,
-    _profile: ProfileCommand,
+enum TargetReply<T> {
+    Pending(PendingResponse),
+    Confirmed(T),
 }
 
-impl<C: Method> PendingTargetCall<'_, C> {
+impl<T: serde::de::DeserializeOwned + std::fmt::Debug> TargetReply<T> {
+    fn poll(&mut self) -> Result<()> {
+        if let Self::Pending(pending) = self {
+            if let Some(response) = pending.try_receive() {
+                *self = Self::Confirmed(parse_response(response?)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(self, deadline: Instant, method: &'static str) -> Result<T> {
+        match self {
+            Self::Pending(pending) => parse_response(pending.wait(deadline, method)?),
+            Self::Confirmed(value) => Ok(value),
+        }
+    }
+}
+
+#[must_use = "poll or wait for the response to confirm the command's outcome"]
+pub struct PendingTargetCall<C: Method> {
+    outer: TargetReply<<Target::SendMessageToTarget as Method>::ReturnObject>,
+    inner: TargetReply<C::ReturnObject>,
+    deadline: Instant,
+}
+
+#[must_use]
+pub enum TargetCallPoll<C: Method> {
+    Pending(PendingTargetCall<C>),
+    Settled(Result<C::ReturnObject>),
+}
+
+impl<C: Method> PendingTargetCall<C> {
+    /// A rejection settles immediately. Success requires both replies, in either order.
+    pub fn poll(mut self) -> TargetCallPoll<C> {
+        if let Err(error) = self.outer.poll().and_then(|()| self.inner.poll()) {
+            return TargetCallPoll::Settled(Err(error));
+        }
+        if matches!(self.outer, TargetReply::Confirmed(_))
+            && matches!(self.inner, TargetReply::Confirmed(_))
+        {
+            return TargetCallPoll::Settled(self.wait());
+        }
+        TargetCallPoll::Pending(self)
+    }
+
     pub fn wait(self) -> Result<C::ReturnObject> {
         let deadline = CommandDeadlineGuard::current_deadline()
             .map_or(self.deadline, |current| self.deadline.min(current));
-        parse_response::<<Target::SendMessageToTarget as Method>::ReturnObject>(
-            self.outer.wait(deadline, C::NAME)?,
-        )?;
-        parse_response::<C::ReturnObject>(self.inner.wait(deadline, C::NAME)?)
+        self.outer.wait(deadline, C::NAME)?;
+        self.inner.wait(deadline, C::NAME)
     }
 }
 
@@ -344,6 +390,10 @@ impl Transport {
         }
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
+
     pub fn ws_url(&self) -> &Url {
         &self.ws_url
     }
@@ -470,12 +520,12 @@ impl Transport {
         &self,
         session_id: &SessionId,
         method: C,
-    ) -> Result<PendingTargetCall<'_, C>>
+    ) -> Result<PendingTargetCall<C>>
     where
         C: Method + serde::Serialize,
     {
         let deadline = self.command_deadline();
-        let profile = ProfileCommand::new(C::NAME);
+        let _profile = ProfileCommand::new(C::NAME);
         if !self.open.load(Ordering::SeqCst) {
             return Err(ConnectionClosed {}.into());
         }
@@ -517,11 +567,9 @@ impl Transport {
                 }
             })?;
         Ok(PendingTargetCall {
-            outer,
-            inner,
+            outer: TargetReply::Pending(outer),
+            inner: TargetReply::Pending(inner),
             deadline,
-            _method: PhantomData,
-            _profile: profile,
         })
     }
 
@@ -1019,6 +1067,104 @@ mod deadline_tests {
         empty(&transport);
         transport.shutdown();
         server.join().unwrap();
+    }
+
+    fn pending_for_test(registry: &Arc<WaitingCallRegistry>) -> PendingTargetCall<GetVersion> {
+        PendingTargetCall {
+            outer: TargetReply::Pending(PendingResponse::new(registry, 1)),
+            inner: TargetReply::Pending(PendingResponse::new(registry, 2)),
+            deadline: Instant::now(),
+        }
+    }
+
+    fn resolve_test_reply(registry: &WaitingCallRegistry, reply: Value) {
+        registry
+            .resolve_call(serde_json::from_value(reply).unwrap())
+            .unwrap();
+    }
+
+    #[test]
+    fn polling_requires_both_target_replies_in_either_order() {
+        let outer = json!({"id": 1, "result": {}});
+        let inner = json!({"id": 2, "result": {
+            "protocolVersion":"1.3", "product":"fake", "revision":"test",
+            "userAgent":"fake", "jsVersion":"1"
+        }});
+        for (first, second) in [(&outer, &inner), (&inner, &outer)] {
+            let registry = Arc::new(WaitingCallRegistry::new());
+            let pending = pending_for_test(&registry);
+            let TargetCallPoll::Pending(pending) = pending.poll() else {
+                panic!("settled without replies")
+            };
+            resolve_test_reply(&registry, first.clone());
+            let TargetCallPoll::Pending(pending) = pending.poll() else {
+                panic!("settled after only the first reply: {first}")
+            };
+            assert_eq!(registry.calls_len(), 1);
+            resolve_test_reply(&registry, second.clone());
+            let TargetCallPoll::Settled(result) = pending.poll() else {
+                panic!("did not settle with both replies")
+            };
+            assert_eq!(result.unwrap().product, "fake");
+            assert_eq!(registry.calls_len(), 0);
+        }
+    }
+
+    #[test]
+    fn outer_rejection_or_inner_error_settles_without_the_other_reply() {
+        for errored in [1, 2] {
+            let registry = Arc::new(WaitingCallRegistry::new());
+            let pending = pending_for_test(&registry);
+            resolve_test_reply(
+                &registry,
+                json!({"id": errored, "error": {"code": -32000, "message": "rejected"}}),
+            );
+            let TargetCallPoll::Settled(result) = pending.poll() else {
+                panic!("reply {errored} did not reject")
+            };
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<crate::types::RemoteError>()
+                    .unwrap()
+                    .code,
+                -32000
+            );
+            assert_eq!(registry.calls_len(), 0);
+            resolve_test_reply(&registry, json!({"id": 3 - errored, "result": {}}));
+            assert_eq!(registry.calls_len(), 0);
+        }
+    }
+
+    #[test]
+    fn cancelled_target_call_polls_as_connection_closed() {
+        let registry = Arc::new(WaitingCallRegistry::new());
+        let pending = pending_for_test(&registry);
+        resolve_test_reply(&registry, json!({"id": 1, "result": {}}));
+        let TargetCallPoll::Pending(pending) = pending.poll() else {
+            panic!("settled before cancellation")
+        };
+        assert_eq!(registry.calls_len(), 1);
+
+        registry.cancel_outstanding_method_calls();
+        let TargetCallPoll::Settled(Err(error)) = pending.poll() else {
+            panic!("cancelled call did not settle with an error")
+        };
+        assert!(error.is::<ConnectionClosed>(), "wrong error: {error:#}");
+        assert_eq!(registry.calls_len(), 0);
+    }
+
+    #[test]
+    fn dropping_a_partly_confirmed_call_releases_the_remaining_waiter() {
+        let registry = Arc::new(WaitingCallRegistry::new());
+        let pending = pending_for_test(&registry);
+        resolve_test_reply(&registry, json!({"id": 1, "result": {}}));
+        let TargetCallPoll::Pending(pending) = pending.poll() else {
+            panic!("settled after outer only")
+        };
+        assert_eq!(registry.calls_len(), 1);
+        drop(pending);
+        assert_eq!(registry.calls_len(), 0);
     }
 
     #[test]

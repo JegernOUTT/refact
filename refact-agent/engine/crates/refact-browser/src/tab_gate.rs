@@ -4,9 +4,11 @@
 //! Lock order: a gate is always acquired before the runtime mutex, never while holding it.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateUse {
@@ -34,9 +36,172 @@ struct GateState {
     spatial_write: bool,
 }
 
+const INPUT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
+const INPUT_CAPACITY: usize = 64;
+const INPUT_LOW_WATER: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputState {
+    #[default]
+    Ready,
+    Stalled,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputReason {
+    AckTimeout,
+    Backlog,
+    ConnectionLost,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InputHealth {
+    pub state: InputState,
+    pub reason: Option<InputReason>,
+    pub pending_events: u32,
+    pub oldest_pending_ms: Option<u64>,
+    pub revision: u64,
+    pub connection_epoch: u64,
+    pub last_error: Option<InputError>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct InputError {
+    code: &'static str,
+    detail: &'static str,
+}
+
+const INPUT_UNCONFIRMED: InputError = InputError {
+    code: "input_unconfirmed",
+    detail: "Chrome did not confirm earlier browser input; it may have been partly applied.",
+};
+
+pub enum InputAcknowledgment {
+    Confirmed,
+    Rejected,
+    ConnectionLost,
+}
+
+pub type InputReply = Box<dyn FnMut() -> Poll<InputAcknowledgment> + Send>;
+
+struct PendingInput {
+    seq: u64,
+    kind: &'static str,
+    sent_at: Instant,
+    reply: InputReply,
+}
+
+#[derive(Default)]
+struct ProjectInputLedger {
+    pending: VecDeque<PendingInput>,
+    closed: bool,
+    connection_lost: bool,
+    backlog: bool,
+    reason: Option<InputReason>,
+    last_error: Option<InputError>,
+    next_seq: u64,
+    error_seq: u64,
+    revision: u64,
+}
+
+impl ProjectInputLedger {
+    fn set_reason(&mut self, reason: Option<InputReason>) {
+        if self.reason != reason {
+            self.revision += 1;
+            self.reason = reason;
+        }
+    }
+
+    fn mark_unconfirmed(&mut self) {
+        self.error_seq = self.next_seq;
+        if self.last_error != Some(INPUT_UNCONFIRMED) {
+            self.revision += 1;
+            self.last_error = Some(INPUT_UNCONFIRMED);
+        }
+    }
+
+    fn drain(&mut self, now: Instant, connected: bool) {
+        let mut rejected = false;
+        let mut confirmed_after_error = false;
+        if !self.closed && !self.connection_lost {
+            self.pending.retain_mut(|pending| match (pending.reply)() {
+                Poll::Pending => true,
+                Poll::Ready(InputAcknowledgment::Confirmed) => {
+                    confirmed_after_error |= pending.seq >= self.error_seq;
+                    false
+                }
+                Poll::Ready(InputAcknowledgment::Rejected) => {
+                    tracing::warn!(
+                        event = pending.kind,
+                        "Project Browser input was not confirmed"
+                    );
+                    rejected = true;
+                    false
+                }
+                Poll::Ready(InputAcknowledgment::ConnectionLost) => {
+                    self.connection_lost = true;
+                    rejected = true;
+                    false
+                }
+            });
+        }
+        self.connection_lost |= !connected;
+        if self.closed || self.connection_lost {
+            rejected |= !self.pending.is_empty();
+            self.pending.clear();
+        }
+        if rejected {
+            self.mark_unconfirmed();
+        } else if confirmed_after_error && self.last_error.take().is_some() {
+            self.revision += 1;
+        }
+        let expired = self
+            .oldest_age(now)
+            .is_some_and(|age| age >= INPUT_ACK_TIMEOUT);
+        if self.pending.len() <= INPUT_LOW_WATER && !expired {
+            self.backlog = false;
+        }
+        self.set_reason(if self.closed || self.connection_lost {
+            Some(InputReason::ConnectionLost)
+        } else if expired {
+            Some(InputReason::AckTimeout)
+        } else if self.backlog {
+            Some(InputReason::Backlog)
+        } else {
+            None
+        });
+    }
+
+    fn oldest_age(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .front()
+            .map(|event| now.saturating_duration_since(event.sent_at))
+    }
+
+    fn health(&self, now: Instant, connection_epoch: u64) -> InputHealth {
+        InputHealth {
+            state: match self.reason {
+                None => InputState::Ready,
+                Some(InputReason::ConnectionLost) => InputState::Unavailable,
+                Some(_) => InputState::Stalled,
+            },
+            reason: self.reason,
+            pending_events: self.pending.len() as u32,
+            oldest_pending_ms: self.oldest_age(now).map(|age| age.as_millis() as u64),
+            revision: self.revision,
+            connection_epoch,
+            last_error: self.last_error,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct TabGate {
     state: Mutex<GateState>,
+    input: Mutex<ProjectInputLedger>,
     released: Condvar,
     retired: std::sync::atomic::AtomicBool,
     waiters: std::sync::atomic::AtomicUsize,
@@ -169,8 +334,24 @@ impl TabGate {
     }
 
     pub(crate) fn retire(&self) {
-        self.retired
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.retired.store(true, Ordering::Release);
+        let mut ledger = self.input_ledger();
+        if !ledger.pending.is_empty() {
+            ledger.mark_unconfirmed();
+        }
+        ledger.pending.clear();
+        ledger.closed = true;
+        ledger.set_reason(Some(InputReason::ConnectionLost));
+    }
+
+    fn input_ledger(&self) -> MutexGuard<'_, ProjectInputLedger> {
+        self.input.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub fn input_health(&self, now: Instant, epoch: u64, connected: bool) -> InputHealth {
+        let mut ledger = self.input_ledger();
+        ledger.drain(now, connected);
+        ledger.health(now, epoch)
     }
 
     #[doc(hidden)]
@@ -184,6 +365,53 @@ impl TabGate {
 }
 
 impl TabGateGuard {
+    /// The exclusive input permit keeps other gestures from using the reserved budget.
+    pub fn admit_input(
+        &self,
+        count: usize,
+        now: Instant,
+        epoch: u64,
+        connected: bool,
+    ) -> Result<(), InputHealth> {
+        let mut ledger = self.gate.input_ledger();
+        ledger.drain(now, connected);
+        if ledger.reason.is_none() && ledger.pending.len() + count > INPUT_CAPACITY {
+            ledger.backlog = true;
+            ledger.set_reason(Some(InputReason::Backlog));
+        }
+        if ledger.reason.is_some() {
+            return Err(ledger.health(now, epoch));
+        }
+        Ok(())
+    }
+
+    pub fn track_input(&self, kind: &'static str, sent_at: Instant, reply: InputReply) {
+        let mut ledger = self.gate.input_ledger();
+        if ledger.closed {
+            return;
+        }
+        if ledger.connection_lost {
+            ledger.mark_unconfirmed();
+            return;
+        }
+        debug_assert!(ledger.pending.len() < INPUT_CAPACITY);
+        let seq = ledger.next_seq;
+        ledger.next_seq += 1;
+        ledger.pending.push_back(PendingInput {
+            seq,
+            kind,
+            sent_at,
+            reply,
+        });
+    }
+
+    pub fn mark_input_unconfirmed(&self) {
+        let mut ledger = self.gate.input_ledger();
+        if !ledger.closed {
+            ledger.mark_unconfirmed();
+        }
+    }
+
     pub fn begin_pane_write(&self) -> PaneWrite<'_> {
         self.gate.state().begin_spatial_write();
         PaneWrite(self)
@@ -377,6 +605,65 @@ pub fn gate_use_label(user: GateUse) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retired_input_ledger_drops_waiters_and_rejects_stale_insertions() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        input.admit_input(2, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(move || {
+                assert!(rx.try_recv().is_err());
+                Poll::Pending
+            }),
+        );
+        assert_eq!(gate.input_health(now, 4, true).pending_events, 1);
+        gate.retire();
+        input.track_input(
+            "stale",
+            now,
+            Box::new(move || {
+                assert!(stale_rx.try_recv().is_err());
+                Poll::Pending
+            }),
+        );
+        assert!(tx.send(()).is_err());
+        assert!(stale_tx.send(()).is_err());
+        let health = input.admit_input(1, now, 4, true).unwrap_err();
+        assert_eq!(health.state, InputState::Unavailable);
+        assert_eq!(health.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(health.pending_events, 0);
+        assert_eq!(health.last_error, Some(INPUT_UNCONFIRMED));
+        let new_gate = TabGate::default();
+        let fresh = new_gate.input_health(now, 5, true);
+        assert_eq!(fresh.state, InputState::Ready);
+        assert_eq!(fresh.connection_epoch, 5);
+        assert_eq!(fresh.last_error, None);
+    }
+
+    #[test]
+    fn lost_transport_drops_outstanding_replies_and_cannot_recover_in_the_same_gate() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        input.admit_input(1, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(|| Poll::Ready(InputAcknowledgment::ConnectionLost)),
+        );
+        let lost = gate.input_health(now, 4, true);
+        assert_eq!(lost.state, InputState::Unavailable);
+        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(lost.pending_events, 0);
+        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
+        assert_eq!(input.admit_input(1, now, 4, true), Err(lost));
+    }
+
     #[test]
     fn only_published_spatial_revisions_authorize_input() {
         let gate = Arc::new(TabGate::default());

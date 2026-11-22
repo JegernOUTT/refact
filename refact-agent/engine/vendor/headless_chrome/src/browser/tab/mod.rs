@@ -532,7 +532,11 @@ impl Tab {
         result
     }
 
-    pub fn send_method<C>(&self, method: C) -> Result<PendingTargetCall<'_, C>>
+    pub fn is_transport_open(&self) -> bool {
+        self.transport.is_open()
+    }
+
+    pub fn send_method<C>(&self, method: C) -> Result<PendingTargetCall<C>>
     where
         C: Method + serde::Serialize,
     {

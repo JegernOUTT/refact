@@ -1,11 +1,12 @@
 import { ArrowLeft, ArrowRight, Globe, RotateCw } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useState } from "react";
 import { Button, FieldText, Icon, IconButton } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import {
   browserApi,
   isProjectBrowserTabGone,
   projectBrowserErrorMessage,
+  type ProjectBrowserInputHealth,
   type ProjectBrowserNavigateRequest,
 } from "../../services/refact/browser";
 import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
@@ -13,6 +14,7 @@ import { makeBrowserTabSurfaceKey } from "../Workspace/surfaceKey";
 import { closeTab, selectBrowserViewOwners } from "../Workspace/workspaceSlice";
 import { browserAddress } from "./browserAddress";
 import { BrowserTabFrame } from "./BrowserTabFrame";
+import { projectBrowserInputNoticesAnnounced } from "./browserSlice";
 import {
   selectBrowserShowInProgress,
   selectBrowserTabAwaitingStatus,
@@ -46,6 +48,46 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const [address, setAddress] = useState<string>();
   const [busy, setBusy] = useState(false);
   const view = useBrowserTabFrame(tabId, status, active, awaitingStatus, busy);
+  const inputStatusId = useId();
+  const { inputNotices, runtimeId } = view;
+  const { recovery, recoveryAnnounced, warningEpisode, warningAnnounced } =
+    inputNotices ?? {};
+  const warning = warningEpisode?.last_error?.detail;
+  const announceInput = active && !view.closed && Boolean(runtimeId);
+  const [liveRecovery, setLiveRecovery] = useState<ProjectBrowserInputHealth>();
+  const [liveWarning, setLiveWarning] = useState<ProjectBrowserInputHealth>();
+  useLayoutEffect(() => {
+    if (!announceInput || !runtimeId) {
+      setLiveRecovery(undefined);
+      setLiveWarning(undefined);
+      return;
+    }
+    const newRecovery = recoveryAnnounced ? undefined : recovery;
+    const newWarning = warningAnnounced ? undefined : warningEpisode;
+    if (!newRecovery && !newWarning) return;
+    if (newRecovery) setLiveRecovery(newRecovery);
+    if (newWarning) setLiveWarning(newWarning);
+    dispatch(
+      projectBrowserInputNoticesAnnounced({
+        runtime_id: runtimeId,
+        tab_id: tabId,
+        recovery: newRecovery,
+        warning: newWarning,
+      }),
+    );
+  }, [
+    announceInput,
+    dispatch,
+    recovery,
+    recoveryAnnounced,
+    runtimeId,
+    tabId,
+    warningAnnounced,
+    warningEpisode,
+  ]);
+  const warningIsLive =
+    warningEpisode !== undefined && liveWarning === warningEpisode;
+  const showRecovery = recovery !== undefined && liveRecovery === recovery;
   const [commandError, setCommandError] = useState<string>();
   const tab = status?.tabs.find((item) => item.tab_id === tabId);
   const live = status?.connected === true && Boolean(tab) && !view.closed;
@@ -64,7 +106,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
       if (isProjectBrowserTabGone(cause)) view.markClosed();
       else setCommandError(projectBrowserErrorMessage(cause));
     } finally {
-      view.refresh();
+      view.refreshStatusAndStream();
       setBusy(false);
     }
   };
@@ -136,22 +178,55 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
         </form>
       )}
       <div className={styles.content} ref={view.content}>
-        {shownError && !view.closed && (
-          <div className={styles.error} role="alert">
-            {shownError}
-          </div>
-        )}
-        {view.frame &&
-          !view.closed &&
-          !shownError &&
-          !view.inputEnabled &&
-          active && (
-            <div role="status" className={styles.notice}>
-              {view.reconnecting
-                ? "Reconnecting to browser…"
-                : "Waiting for a fresh browser frame…"}
+        <div className={styles.feedback}>
+          {shownError && !view.closed && (
+            <div className={styles.error} role="alert">
+              {shownError}
             </div>
           )}
+          {view.frame &&
+            !view.closed &&
+            !shownError &&
+            !view.frameInputEnabled &&
+            active && (
+              <div role="status" className={styles.notice}>
+                {view.reconnecting
+                  ? "Reconnecting to browser…"
+                  : "Waiting for a fresh browser frame…"}
+              </div>
+            )}
+          <div id={inputStatusId} role="status" aria-live="polite">
+            {!view.closed &&
+              active &&
+              (view.inputStallReason ? (
+                <div className={styles.inputNotice}>
+                  <strong>
+                    {view.inputStallReason === "backlog"
+                      ? "Waiting for the page to catch up"
+                      : "Page not responding to input"}
+                  </strong>
+                  <div>
+                    New input is paused. Earlier input may still take effect.
+                  </div>
+                </div>
+              ) : showRecovery ? (
+                <span className={styles.srOnly}>Page input resumed.</span>
+              ) : null)}
+          </div>
+          <div role="status" aria-live="polite">
+            {announceInput && warningIsLive && warning && (
+              <div
+                className={styles.inputNotice}
+                key={warningEpisode.connection_epoch}
+              >
+                {warning}
+              </div>
+            )}
+          </div>
+          {announceInput && !warningIsLive && warning && (
+            <div className={styles.inputNotice}>{warning}</div>
+          )}
+        </div>
         {view.closed ? (
           <div className={styles.message}>
             <Icon icon={Globe} size="lg" tone="muted" />
@@ -184,7 +259,9 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
         ) : view.frame ? (
           <BrowserTabFrame
             frame={view.frame}
-            disabled={!view.inputEnabled}
+            disabled={!view.frameInputEnabled}
+            inputPaused={Boolean(view.inputStallReason)}
+            inputStatusId={view.inputStallReason ? inputStatusId : undefined}
             onInput={view.sendInput}
           />
         ) : (

@@ -54,12 +54,17 @@ const editingKeys = new Set([
 export function BrowserTabFrame({
   frame,
   disabled,
+  inputPaused = false,
+  inputStatusId,
   onInput,
 }: {
   frame: DisplayedBrowserFrame;
   disabled: boolean;
+  inputPaused?: boolean;
+  inputStatusId?: string;
   onInput: (request: ProjectBrowserInputRequest) => void;
 }) {
+  const blocked = disabled || inputPaused;
   const holder = useRef<HTMLDivElement>(null);
   const sink = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
@@ -70,8 +75,8 @@ export function BrowserTabFrame({
     committed.current = undefined;
   };
   useLayoutEffect(() => {
-    if (disabled) clearDraft();
-  }, [disabled]);
+    if (blocked) clearDraft();
+  }, [blocked]);
 
   useLayoutEffect(() => {
     const element = holder.current;
@@ -86,7 +91,7 @@ export function BrowserTabFrame({
   useLayoutEffect(() => {
     const element = holder.current;
     const wheel = (event: WheelEvent) => {
-      if (disabled || event.ctrlKey || event.metaKey) return;
+      if (blocked || event.ctrlKey || event.metaKey) return;
       const point = framePosition(
         frame,
         frame.image.getBoundingClientRect(),
@@ -115,11 +120,11 @@ export function BrowserTabFrame({
     };
     element?.addEventListener("wheel", wheel, { passive: false });
     return () => element?.removeEventListener("wheel", wheel);
-  }, [disabled, frame, onInput]);
+  }, [blocked, frame, onInput]);
 
   const fence = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
   const click = (event: MouseEvent<HTMLDivElement>) => {
-    if (disabled) return;
+    if (blocked) return;
     const point = framePosition(
       frame,
       frame.image.getBoundingClientRect(),
@@ -140,7 +145,7 @@ export function BrowserTabFrame({
     });
   };
   const sendText = (text: string) => {
-    if (!disabled && text) onInput({ ...fence, kind: "text", text });
+    if (!blocked && text) onInput({ ...fence, kind: "text", text });
   };
   const keyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (disabled || event.nativeEvent.isComposing || composing.current) return;
@@ -149,6 +154,7 @@ export function BrowserTabFrame({
       event.currentTarget.blur();
       return;
     }
+    if (inputPaused) return;
     const selectAll =
       (event.ctrlKey || event.metaKey) &&
       !event.altKey &&
@@ -183,8 +189,11 @@ export function BrowserTabFrame({
         data-browser-page-input
         ref={sink}
         aria-label="Browser page input"
+        aria-describedby={inputStatusId}
+        aria-disabled={inputPaused || undefined}
         className={styles.inputSink}
         disabled={disabled}
+        readOnly={inputPaused}
         rows={1}
         autoCapitalize="off"
         autoComplete="off"
@@ -192,6 +201,7 @@ export function BrowserTabFrame({
         onBlur={clearDraft}
         onKeyDown={keyDown}
         onCompositionStart={() => {
+          if (blocked) return;
           composing.current = true;
           committed.current = undefined;
         }}
@@ -218,6 +228,7 @@ export function BrowserTabFrame({
           event.preventDefault();
           event.stopPropagation();
           clearDraft();
+          if (blocked) return;
           sendText(
             boundedPaste(fence, event.clipboardData.getData("text/plain")),
           );
