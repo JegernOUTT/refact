@@ -1,7 +1,17 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
+import { http, HttpResponse } from "msw";
 import { describe, test, expect } from "vitest";
+import { setUpStore } from "../../app/store";
+import {
+  browserApi,
+  type ProjectBrowserInputHealth,
+  type ProjectBrowserStatus,
+  type ProjectBrowserTab,
+} from "../../services/refact/browser";
+import { server } from "../../utils/mockServer";
 import {
   browserSlice,
+  selectProjectTabInput,
   setBrowserRuntime,
   updateBrowserStatus,
   updateBrowserFrame,
@@ -485,6 +495,154 @@ describe("browserSlice", () => {
       }),
     );
     expect(state.runtimes["chat-1"]).toBeUndefined();
+  });
+});
+
+describe("browserSlice project input health", () => {
+  const health = (
+    revision: number,
+    connection_epoch = 1,
+  ): ProjectBrowserInputHealth => ({
+    state: "ready",
+    reason: null,
+    pending_events: 0,
+    oldest_pending_ms: null,
+    revision,
+    connection_epoch,
+    last_error: null,
+  });
+
+  const tab = (
+    tab_id: string,
+    input: ProjectBrowserInputHealth,
+  ): ProjectBrowserTab => ({
+    tab_id,
+    input,
+    url: "about:blank",
+    title: "",
+    active: false,
+    name: null,
+    opened_by_chat: null,
+    last_chat: null,
+    last_used_ms: null,
+  });
+
+  function setup() {
+    const store = setUpStore();
+    return {
+      store,
+      input: (tabId = "tab-a", runtimeId = "rt-1") =>
+        selectProjectTabInput(store.getState(), runtimeId, tabId),
+      publish: (overrides: Partial<ProjectBrowserStatus>) =>
+        store.dispatch(
+          browserApi.util.upsertQueryData("projectBrowserStatus", undefined, {
+            project_id: "project-1",
+            running: true,
+            connected: true,
+            busy: false,
+            runtime_id: "rt-1",
+            active_tab: null,
+            new_tab_id: null,
+            tabs: [],
+            ...overrides,
+          }),
+        ),
+    };
+  }
+
+  test("merges health by connection epoch, then revision", async () => {
+    const { input, publish } = setup();
+    await publish({ tabs: [tab("tab-a", health(1))] });
+    await publish({ tabs: [tab("tab-a", health(3))] });
+    expect(input()?.health).toEqual(health(3));
+
+    await publish({ tabs: [tab("tab-a", health(2))] });
+    expect(input()?.health).toEqual(health(3));
+
+    await publish({ tabs: [tab("tab-a", health(0, 2))] });
+    expect(input()?.health).toEqual(health(0, 2));
+
+    await publish({ tabs: [tab("tab-a", health(9))] });
+    expect(input()?.health).toEqual(health(0, 2));
+  });
+
+  test("prunes omitted tabs on a connected non-busy status", async () => {
+    const { input, publish } = setup();
+    await publish({ tabs: [tab("tab-a", health(2)), tab("tab-b", health(1))] });
+    expect(input("tab-b")?.health).toEqual(health(1));
+
+    await publish({ tabs: [tab("tab-a", health(1))] });
+    expect(input("tab-b")).toBeUndefined();
+    expect(input()?.health).toEqual(health(2));
+  });
+
+  test("resets health for the same tab id under a new runtime id", async () => {
+    const { input, publish } = setup();
+    await publish({ tabs: [tab("tab-a", health(9, 2))] });
+    expect(input()?.health).toEqual(health(9, 2));
+
+    await publish({ runtime_id: "rt-2", tabs: [tab("tab-a", health(0))] });
+    expect(input()).toBeUndefined();
+    expect(input("tab-a", "rt-2")?.health).toEqual(health(0));
+  });
+
+  test("deletes project input when the browser stops running", async () => {
+    const { input, publish, store } = setup();
+    await publish({ tabs: [tab("tab-a", health(1))] });
+    expect(input()?.health).toEqual(health(1));
+
+    await publish({ running: false, connected: false, runtime_id: null });
+    expect(store.getState().browser.projectInput).toBeUndefined();
+  });
+
+  test("merges disconnected statuses without dropping omitted tabs", async () => {
+    const { input, publish } = setup();
+    await publish({ tabs: [tab("tab-a", health(1)), tab("tab-b", health(1))] });
+    const lost: ProjectBrowserInputHealth = {
+      ...health(2),
+      state: "unavailable",
+      reason: "connection_lost",
+    };
+
+    await publish({ connected: false, tabs: [tab("tab-a", lost)] });
+    expect(input()?.health).toEqual(lost);
+    expect(input("tab-b")?.health).toEqual(health(1));
+  });
+
+  test("ignores health updates and tab omissions in a busy status", async () => {
+    const { input, publish } = setup();
+    await publish({ tabs: [tab("tab-a", health(1)), tab("tab-b", health(1))] });
+
+    await publish({ busy: true, tabs: [tab("tab-a", health(2))] });
+    expect(input()?.health).toEqual(health(1));
+    expect(input("tab-b")?.health).toEqual(health(1));
+  });
+
+  test("latches a 410 for the current runtime before the first non-busy status", async () => {
+    const { input, publish, store } = setup();
+    server.use(
+      http.post("*/v1/browser/project/input", () =>
+        HttpResponse.json({ detail: "Tab closed" }, { status: 410 }),
+      ),
+    );
+    await publish({ busy: true });
+    const sendInput = (runtime_id: string) =>
+      store.dispatch(
+        browserApi.endpoints.projectBrowserInput.initiate({
+          runtime_id,
+          tab_id: "tab-a",
+          kind: "text",
+          text: "queued input",
+        }),
+      );
+
+    await sendInput("rt-2");
+    expect(input()).toBeUndefined();
+    await sendInput("rt-1");
+    expect(input()).toEqual({ closed: true });
+
+    await publish({ tabs: [tab("tab-a", health(1))] });
+    expect(input()).toEqual({ closed: true });
   });
 });
 

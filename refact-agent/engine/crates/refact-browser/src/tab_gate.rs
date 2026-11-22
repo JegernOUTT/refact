@@ -155,7 +155,11 @@ impl ProjectInputLedger {
         }
         if rejected {
             self.mark_unconfirmed();
-        } else if confirmed_after_error && self.last_error.take().is_some() {
+        } else if confirmed_after_error
+            && !self.connection_lost
+            && !self.closed
+            && self.last_error.take().is_some()
+        {
             self.revision += 1;
         }
         let expired = self
@@ -662,6 +666,26 @@ mod tests {
         assert_eq!(lost.pending_events, 0);
         assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
         assert_eq!(input.admit_input(1, now, 4, true), Err(lost));
+    }
+
+    #[test]
+    fn confirmed_reply_does_not_clear_warning_when_the_connection_is_lost() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        input.mark_input_unconfirmed();
+        input.admit_input(1, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(|| Poll::Ready(InputAcknowledgment::Confirmed)),
+        );
+
+        let lost = gate.input_health(now, 4, false);
+        assert_eq!(lost.state, InputState::Unavailable);
+        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(lost.pending_events, 0);
+        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
     }
 
     #[test]

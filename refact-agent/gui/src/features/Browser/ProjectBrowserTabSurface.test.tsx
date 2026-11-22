@@ -16,6 +16,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "../../utils/test-utils";
 import {
   browserApi,
@@ -836,7 +837,8 @@ describe("Project browser input health", () => {
     expect(warningRegion).toHaveAttribute("aria-live", "polite");
     const onWarningChange = vi.fn<() => void>();
     const observer = new MutationObserver(() => onWarningChange());
-    if (!warningRegion) throw new Error("Expected a warning region");
+    if (!(warningRegion instanceof HTMLElement))
+      throw new Error("Expected a warning region");
     observer.observe(warningRegion, {
       childList: true,
       subtree: true,
@@ -850,6 +852,11 @@ describe("Project browser input health", () => {
       expect(screen.getAllByText(last_error.detail)).toHaveLength(1);
       expect(screen.getByText(last_error.detail)).toBe(warning);
       expect(onWarningChange).not.toHaveBeenCalled();
+
+      await publishHealth(inputHealth(3, undefined, { last_error }));
+      expect(sinkByName()).not.toHaveAttribute("readonly");
+      expect(within(warningRegion).getByText(last_error.detail)).toBe(warning);
+      expect(onWarningChange).not.toHaveBeenCalled();
     } finally {
       observer.disconnect();
     }
@@ -860,15 +867,30 @@ describe("Project browser input health", () => {
     await waitFor(() => expect(subscriptions).toHaveLength(2));
     subscriptions[1].write(frameRecord());
     await waitFor(() => expect(sinkByName()).not.toBeDisabled());
-    await publishHealth(inputHealth(3));
+    await publishHealth(inputHealth(4));
     expect(sinkByName()).not.toHaveAttribute("readonly");
     expect(screen.queryByText(last_error.detail)).not.toBeInTheDocument();
-    await publishHealth(inputHealth(4, undefined, { last_error }));
-    expect(warningRegion).toHaveTextContent(last_error.detail);
+    await publishHealth(inputHealth(5, undefined, { last_error }));
+    const beforeEpoch = within(warningRegion).getByText(last_error.detail);
     await publishHealth(
       inputHealth(0, undefined, { connection_epoch: 2, last_error }),
     );
-    expect(warningRegion).toHaveTextContent(last_error.detail);
+    const afterEpoch = within(warningRegion).getByText(last_error.detail);
+    expect(afterEpoch).not.toBe(beforeEpoch);
+
+    const changedError = {
+      ...last_error,
+      detail: "Later input was not confirmed",
+    };
+    await publishHealth(
+      inputHealth(1, undefined, {
+        connection_epoch: 2,
+        last_error: changedError,
+      }),
+    );
+    expect(within(warningRegion).getByText(changedError.detail)).not.toBe(
+      afterEpoch,
+    );
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(gate.requests).toMatchObject([{ text: "written to Chrome" }]);
     expect(subscriptions).toHaveLength(2);

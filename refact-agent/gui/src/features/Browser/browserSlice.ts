@@ -213,10 +213,7 @@ function retireProjectTab(
   state: BrowserState,
   fence: ProjectBrowserInputFence,
 ) {
-  if (
-    state.projectInput?.runtimeId === fence.runtime_id &&
-    projectTabInput(state, fence.runtime_id, fence.tab_id)
-  ) {
+  if (state.projectInput?.runtimeId === fence.runtime_id) {
     state.projectInput.tabs[projectTabKey(fence.tab_id)] = { closed: true };
   }
 }
