@@ -66,6 +66,7 @@ pub struct Transport {
     command_timeout: Mutex<Duration>,
     incoming_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     ws_url: Url,
+    command_dispatch: Arc<CommandDispatchRecorder>,
 }
 
 #[derive(Debug, Error)]
@@ -237,6 +238,7 @@ pub struct ProfileCounters {
     pub call_function: u64,
     pub input: u64,
     pub frame_tree: u64,
+    pub layout_metrics: u64,
     pub other: u64,
     /// Inclusive command duration buckets: <=1,5,10,20,50,100,500ms, then overflow.
     pub latency_buckets: [u64; 8],
@@ -244,7 +246,7 @@ pub struct ProfileCounters {
 thread_local! {
     static PROFILE_COUNTERS: Cell<ProfileCounters> = const { Cell::new(ProfileCounters {
         commands: 0, command_us: 0, send_us: 0, target_acks: 0,
-        evaluate: 0, call_function: 0, input: 0, frame_tree: 0, other: 0, latency_buckets: [0; 8],
+        evaluate: 0, call_function: 0, input: 0, frame_tree: 0, layout_metrics: 0, other: 0, latency_buckets: [0; 8],
     }) };
 }
 pub fn profiling_enabled() -> bool {
@@ -254,6 +256,46 @@ pub fn profiling_enabled() -> bool {
 pub fn profile_counters() -> ProfileCounters {
     PROFILE_COUNTERS.with(Cell::get)
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommandDispatchCounts {
+    pub runtime: u64,
+    pub frame_tree: u64,
+    pub layout_metrics: u64,
+    pub start_screencast: u64,
+    pub input: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CommandDispatchSnapshot {
+    pub before_publication: Option<CommandDispatchCounts>,
+    pub total: CommandDispatchCounts,
+}
+
+#[derive(Debug, Default)]
+struct CommandDispatchRecorder {
+    armed: AtomicBool,
+    recording: Mutex<Option<(SessionId, CommandDispatchSnapshot)>>,
+}
+
+/// Opt-in test receipt for one transport and one tab's first HTTP publication.
+/// All calling threads share the counters; no command names, params or replies are kept.
+pub struct CommandDispatchRecording(Arc<CommandDispatchRecorder>);
+
+impl CommandDispatchRecording {
+    pub fn snapshot(&self) -> CommandDispatchSnapshot {
+        self.0.recording.lock().unwrap().as_ref().unwrap().1
+    }
+}
+
+impl Drop for CommandDispatchRecording {
+    fn drop(&mut self) {
+        let mut recording = self.0.recording.lock().unwrap();
+        *recording = None;
+        self.0.armed.store(false, Ordering::Release);
+    }
+}
+
 struct ProfileCommand(Option<Instant>);
 impl ProfileCommand {
     fn new(method: &str) -> Self {
@@ -268,6 +310,7 @@ impl ProfileCommand {
                 "Runtime.evaluate" => c.evaluate = c.evaluate.saturating_add(1),
                 "Runtime.callFunctionOn" => c.call_function = c.call_function.saturating_add(1),
                 "Page.getFrameTree" => c.frame_tree = c.frame_tree.saturating_add(1),
+                "Page.getLayoutMetrics" => c.layout_metrics = c.layout_metrics.saturating_add(1),
                 "Input.dispatchMouseEvent"
                 | "Input.dispatchKeyEvent"
                 | "Input.insertText"
@@ -345,6 +388,7 @@ impl Transport {
             command_timeout: Mutex::new(Duration::from_secs(30)),
             incoming_thread: Mutex::new(Some(incoming_thread)),
             ws_url,
+            command_dispatch: Arc::new(CommandDispatchRecorder::default()),
         })
     }
 
@@ -398,6 +442,52 @@ impl Transport {
         &self.ws_url
     }
 
+    pub(crate) fn record_command_dispatches(
+        &self,
+        session: &SessionId,
+    ) -> CommandDispatchRecording {
+        let mut recording = self.command_dispatch.recording.lock().unwrap();
+        assert!(
+            recording.is_none(),
+            "only one dispatch recording per transport"
+        );
+        *recording = Some((session.clone(), CommandDispatchSnapshot::default()));
+        self.command_dispatch.armed.store(true, Ordering::Release);
+        CommandDispatchRecording(self.command_dispatch.clone())
+    }
+
+    pub(crate) fn seal_command_dispatch_recording(&self, session: &SessionId) {
+        if !self.command_dispatch.armed.load(Ordering::Acquire) {
+            return;
+        }
+        let mut recording = self.command_dispatch.recording.lock().unwrap();
+        if let Some((armed_session, snapshot)) = recording.as_mut() {
+            if armed_session == session && snapshot.before_publication.is_none() {
+                snapshot.before_publication = Some(snapshot.total);
+            }
+        }
+    }
+
+    fn note_command_dispatch(&self, method: &str) {
+        if self.command_dispatch.armed.load(Ordering::Acquire) {
+            let mut recording = self.command_dispatch.recording.lock().unwrap();
+            if let Some((_, snapshot)) = recording.as_mut() {
+                let counts = &mut snapshot.total;
+                let counter = match method {
+                    "Page.getFrameTree" => Some(&mut counts.frame_tree),
+                    "Page.getLayoutMetrics" => Some(&mut counts.layout_metrics),
+                    "Page.startScreencast" => Some(&mut counts.start_screencast),
+                    _ if method.starts_with("Runtime.") => Some(&mut counts.runtime),
+                    _ if method.starts_with("Input.") => Some(&mut counts.input),
+                    _ => None,
+                };
+                if let Some(counter) = counter {
+                    *counter = counter.saturating_add(1);
+                }
+            }
+        }
+    }
+
     /// One absolute deadline includes queueing, sending, outer target ACK and inner response.
     pub fn call_method_with_deadline<C>(
         &self,
@@ -411,8 +501,14 @@ impl Transport {
         let _profile = ProfileCommand::new(C::NAME);
         let call_id = self.unique_call_id();
         let message_text = serde_json::to_string(&method.to_method_call(call_id))?;
-        let response =
-            self.call_serialized(call_id, message_text, destination, deadline, C::NAME)?;
+        let response = self.call_serialized(
+            call_id,
+            message_text,
+            destination,
+            deadline,
+            C::NAME,
+            C::NAME,
+        )?;
         parse_response::<C::ReturnObject>(response)
     }
 
@@ -440,6 +536,7 @@ impl Transport {
             MethodDestination::Browser,
             deadline,
             "raw CDP",
+            method,
         )?;
         if let Some(error) = response.error {
             return Err(error.into());
@@ -454,6 +551,7 @@ impl Transport {
         destination: MethodDestination,
         deadline: Instant,
         method_name: &'static str,
+        dispatch_method: &str,
     ) -> Result<crate::types::Response> {
         if !self.open.load(Ordering::SeqCst) {
             return Err(ConnectionClosed {}.into());
@@ -471,6 +569,7 @@ impl Transport {
             if !self.open.load(Ordering::SeqCst) {
                 return Err(ConnectionClosed {}.into());
             }
+            self.note_command_dispatch(dispatch_method);
             match destination {
                 MethodDestination::Target(session_id) => {
                     self.call_method_with_deadline(
@@ -553,6 +652,7 @@ impl Transport {
             return Err(ConnectionClosed {}.into());
         }
         let _outer_profile = ProfileCommand::new(Target::SendMessageToTarget::NAME);
+        self.note_command_dispatch(C::NAME);
         self.web_socket_connection
             .send_message(&message, deadline)
             .map_err(|error| {
@@ -814,6 +914,67 @@ mod deadline_tests {
             "targetId":id, "type":"page", "title":"fixture", "url":"about:blank",
             "attached":false, "canAccessOpener":false
         }}})
+    }
+
+    #[test]
+    fn command_dispatch_receipt_seals_once_across_threads_and_resets_on_drop() {
+        use crate::protocol::cdp::Page;
+
+        let (transport, server) = fixture(|mut ws| {
+            let outer = read_call(&mut ws);
+            assert_eq!(outer["method"], "Target.sendMessageToTarget");
+            let inner: Value =
+                serde_json::from_str(outer["params"]["message"].as_str().unwrap()).unwrap();
+            assert_eq!(inner["method"], "Page.getLayoutMetrics");
+            let raw = read_call(&mut ws);
+            assert_eq!(raw["method"], "Runtime.getIsolateId");
+            send_json(&mut ws, json!({"id":raw["id"], "result":{"id":"fixture"}}));
+            let _ = ws.read();
+        });
+        let session = SessionId::from("page".to_string());
+        let recording = transport.record_command_dispatches(&session);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    drop(
+                        transport
+                            .send_method_on_target(&session, Page::GetLayoutMetrics(None))
+                            .unwrap(),
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        transport.seal_command_dispatch_recording(&SessionId::from("other-page".to_string()));
+        assert!(recording.snapshot().before_publication.is_none());
+        transport.seal_command_dispatch_recording(&session);
+        assert_eq!(
+            transport
+                .call_method_json("Runtime.getIsolateId", Value::Null, Some(session.as_str()))
+                .unwrap()["id"],
+            "fixture"
+        );
+        transport.seal_command_dispatch_recording(&session);
+        let sealed = CommandDispatchCounts {
+            layout_metrics: 1,
+            ..Default::default()
+        };
+        let snapshot = recording.snapshot();
+        assert_eq!(snapshot.before_publication, Some(sealed));
+        assert_eq!(
+            snapshot.total,
+            CommandDispatchCounts {
+                runtime: 1,
+                ..sealed
+            }
+        );
+        drop(recording);
+        let recording = transport.record_command_dispatches(&session);
+        assert_eq!(recording.snapshot().total, CommandDispatchCounts::default());
+        assert!(recording.snapshot().before_publication.is_none());
+        empty(&transport);
+        transport.shutdown();
+        server.join().unwrap();
     }
 
     #[test]

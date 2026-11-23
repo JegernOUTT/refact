@@ -25,6 +25,34 @@ pub struct TabView {
     pub applied_pane: Option<crate::PaneMetrics>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum EffectiveEmulation {
+    #[default]
+    Unknown,
+    Pane(crate::PaneMetrics),
+    ToolContext {
+        dpr: f64,
+    },
+    ToolTabDevice {
+        dpr: f64,
+    },
+}
+
+impl EffectiveEmulation {
+    pub(crate) fn dpr(self) -> Option<f64> {
+        match self {
+            Self::Unknown => None,
+            Self::Pane(pane) => pane.device_scale_factor,
+            Self::ToolContext {
+                dpr,
+            }
+            | Self::ToolTabDevice {
+                dpr,
+            } => (dpr.is_finite() && dpr > 0.0).then_some(dpr),
+        }
+    }
+}
+
 #[derive(Default)]
 struct GateState {
     holder: Option<GateUse>,
@@ -33,7 +61,9 @@ struct GateState {
     spatial_revision: u64,
     spatial_since: Option<SystemTime>,
     published_revision: u64,
+    mapping_until: Option<Instant>,
     spatial_write: bool,
+    emulation: EffectiveEmulation,
 }
 
 const INPUT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -209,6 +239,9 @@ pub struct TabGate {
     released: Condvar,
     retired: std::sync::atomic::AtomicBool,
     waiters: std::sync::atomic::AtomicUsize,
+    auxiliary: Arc<std::sync::atomic::AtomicBool>,
+    title_probe: Arc<std::sync::atomic::AtomicBool>,
+    title_probe_after: Mutex<Option<Instant>>,
 }
 
 pub struct TabGateGuard {
@@ -223,6 +256,8 @@ impl GateState {
     fn invalidate_spatial(&mut self) {
         self.spatial_revision = NEXT_SPATIAL_REVISION.fetch_add(1, Ordering::Relaxed);
         self.spatial_since = Some(SystemTime::now());
+        self.published_revision = 0;
+        self.mapping_until = None;
     }
 
     fn begin_spatial_write(&mut self) {
@@ -286,6 +321,78 @@ impl TabGate {
         (!state.spatial_write && state.spatial_revision != 0).then_some(state.spatial_revision)
     }
 
+    pub(crate) fn display_revision(&self) -> u64 {
+        self.state().spatial_revision
+    }
+
+    pub(crate) fn effective_emulation(&self, revision: u64) -> EffectiveEmulation {
+        let state = self.state();
+        if state.spatial_write || state.spatial_revision != revision {
+            EffectiveEmulation::Unknown
+        } else {
+            state.emulation
+        }
+    }
+
+    pub(crate) fn invalidate_mapping(&self, revision: u64) -> Option<u64> {
+        let mut state = self.state();
+        if state.spatial_revision != revision {
+            return None;
+        }
+        state.invalidate_spatial();
+        Some(state.spatial_revision)
+    }
+
+    pub(crate) fn refresh_mapping(&self, revision: u64, until: Instant) -> bool {
+        let mut state = self.state();
+        let now = Instant::now();
+        if state.spatial_write
+            || state.spatial_revision != revision
+            || until <= now
+            || state.mapping_until.is_some_and(|previous| previous <= now)
+        {
+            return false;
+        }
+        state.mapping_until = Some(until);
+        true
+    }
+
+    pub(crate) fn mapping_is_recent(&self, revision: u64, now: Instant) -> bool {
+        let state = self.state();
+        !state.spatial_write
+            && state.spatial_revision == revision
+            && state.mapping_until.is_some_and(|until| now < until)
+    }
+
+    pub(crate) fn try_schedule_title(
+        &self,
+        now: Instant,
+        cooldown: Duration,
+    ) -> Option<AuxiliaryPermit> {
+        let mut after = self.title_probe_after.lock().unwrap();
+        if after.is_some_and(|after| now < after) {
+            return None;
+        }
+        let permit = AuxiliaryPermit::acquire(&self.title_probe)?;
+        *after = Some(now + cooldown);
+        Some(permit)
+    }
+
+    pub fn set_effective_emulation(&self, emulation: EffectiveEmulation) {
+        let mut state = self.state();
+        if state.emulation != emulation {
+            state.emulation = emulation;
+            state.invalidate_spatial();
+        }
+        if !matches!(emulation, EffectiveEmulation::Pane(_)) {
+            state.view.applied_pane = None;
+        }
+    }
+
+    pub(crate) fn try_auxiliary(&self) -> Option<AuxiliaryPermit> {
+        AuxiliaryPermit::acquire(&self.auxiliary)
+    }
+
     pub fn spatial_since(&self, revision: u64) -> Option<SystemTime> {
         let state = self.state();
         (!state.spatial_write && state.spatial_revision == revision)
@@ -294,12 +401,38 @@ impl TabGate {
     }
 
     pub fn publish_spatial(&self, revision: u64) -> bool {
+        self.publish_spatial_inner(revision, false)
+    }
+
+    pub(crate) fn publish_recent_spatial(&self, revision: u64) -> bool {
+        self.publish_spatial_inner(revision, true)
+    }
+
+    fn publish_spatial_inner(&self, revision: u64, require_recent: bool) -> bool {
         let mut state = self.state();
-        if state.spatial_write || state.spatial_revision != revision {
+        if state.spatial_write
+            || state.spatial_revision != revision
+            || (require_recent
+                && !state
+                    .mapping_until
+                    .is_some_and(|until| Instant::now() < until))
+        {
             return false;
         }
         state.published_revision = revision;
         true
+    }
+
+    pub(crate) fn revoke_ambiguous_surface(&self, captured_at: Option<SystemTime>) {
+        let mut state = self.state();
+        if state.published_revision != 0 || state.mapping_until.is_some() {
+            if !captured_at
+                .zip(state.spatial_since)
+                .is_some_and(|(at, since)| at < since)
+            {
+                state.invalidate_spatial();
+            }
+        }
     }
 
     pub(crate) fn admit_surface(
@@ -309,9 +442,6 @@ impl TabGate {
         changed: bool,
     ) -> Option<u64> {
         let mut state = self.state();
-        if state.spatial_write {
-            return None;
-        }
         let since = state.spatial_since?;
         let has_current_baseline = baseline_revision == Some(state.spatial_revision);
         match captured_at {
@@ -335,6 +465,13 @@ impl TabGate {
 
     pub fn invalidate_spatial(&self) {
         self.state().invalidate_spatial();
+    }
+
+    pub(crate) fn invalidate_spatial_at(&self, cutoff: SystemTime) {
+        let mut state = self.state();
+        let since = state.spatial_since;
+        state.invalidate_spatial();
+        state.spatial_since = Some(since.map_or(cutoff, |since| since.max(cutoff)));
     }
 
     pub(crate) fn retire(&self) {
@@ -417,15 +554,22 @@ impl TabGateGuard {
     }
 
     pub fn begin_pane_write(&self) -> PaneWrite<'_> {
-        self.gate.state().begin_spatial_write();
+        let mut state = self.gate.state();
+        state.begin_spatial_write();
+        state.emulation = EffectiveEmulation::Unknown;
         PaneWrite(self)
     }
 
     pub fn accepts_spatial(&self, revision: &str) -> bool {
+        self.accepts_spatial_at(revision, Instant::now())
+    }
+
+    fn accepts_spatial_at(&self, revision: &str, now: Instant) -> bool {
         let state = self.gate.state();
         !state.spatial_write
             && state.published_revision != 0
             && state.published_revision == state.spatial_revision
+            && state.mapping_until.is_none_or(|until| now < until)
             && state.published_revision.to_string() == revision
     }
 
@@ -435,6 +579,30 @@ impl TabGateGuard {
 
     pub fn update_view(&self, update: impl FnOnce(&mut TabView)) {
         update(&mut self.gate.state().view);
+    }
+}
+
+pub(crate) struct AuxiliaryPermit(Arc<std::sync::atomic::AtomicBool>);
+
+impl AuxiliaryPermit {
+    fn acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(Self(flag.clone()))
+    }
+}
+
+impl Drop for AuxiliaryPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl PaneWrite<'_> {
+    pub fn acknowledge(&self, size: crate::PaneMetrics) {
+        self.0
+            .gate
+            .set_effective_emulation(EffectiveEmulation::Pane(size));
     }
 }
 
@@ -707,6 +875,22 @@ mod tests {
         assert_ne!(first, second);
         assert!(!resize.accepts_spatial(&first.to_string()));
         assert!(!resize.accepts_spatial(&second.to_string()));
+    }
+
+    #[test]
+    fn published_spatial_token_hard_expires_independent_of_stream_polling() {
+        let gate = Arc::new(TabGate::default());
+        gate.invalidate_spatial();
+        let rev = gate.display_revision();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3);
+        assert!(!gate.publish_recent_spatial(rev));
+        assert!(gate.refresh_mapping(rev, deadline));
+        assert!(gate.publish_recent_spatial(rev));
+        let guard = gate.acquire(GateUse::Input, now).unwrap();
+        assert!(guard.accepts_spatial_at(&rev.to_string(), now));
+        assert!(!guard.accepts_spatial_at(&rev.to_string(), deadline));
+        assert!(!guard.accepts_spatial_at(&rev.to_string(), deadline + Duration::from_secs(1)));
     }
 
     use super::*;

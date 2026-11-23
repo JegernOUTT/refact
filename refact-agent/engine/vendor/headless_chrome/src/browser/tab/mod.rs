@@ -282,6 +282,11 @@ impl Tab {
         Ok(self.get_target_info()?.browser_context_id)
     }
 
+    pub fn cached_target_info(&self) -> TargetInfo {
+        self.target_info.lock().unwrap().clone()
+    }
+
+    /// The URL from the browser's latest target info event; sends no command.
     pub fn get_url(&self) -> String {
         let info = self.target_info.lock().unwrap();
         info.url.clone()
@@ -534,6 +539,19 @@ impl Tab {
 
     pub fn is_transport_open(&self) -> bool {
         self.transport.is_open()
+    }
+
+    /// Arm a bounded test receipt for dispatch attempts across this tab's CDP transport.
+    #[doc(hidden)]
+    pub fn record_command_dispatches(&self) -> super::transport::CommandDispatchRecording {
+        self.transport.record_command_dispatches(&self.session_id)
+    }
+
+    /// Snapshot the armed recording just before publishing this tab's first HTTP frame.
+    #[doc(hidden)]
+    pub fn seal_command_dispatch_recording(&self) {
+        self.transport
+            .seal_command_dispatch_recording(&self.session_id);
     }
 
     pub fn send_method<C>(&self, method: C) -> Result<PendingTargetCall<C>>

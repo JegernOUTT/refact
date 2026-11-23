@@ -35,6 +35,7 @@ use refact_browser::tab_gate::{
     gate_use_label, GateUse, InputAcknowledgment, InputHealth, InputReason, InputReply, TabGate,
     TabGateGuard,
 };
+use refact_browser::visibility::{LeaseKind, VisibilityLease};
 use refact_browser::{
     KeyEventPayload, KeyEventType, Keyboard, KeyboardDispatch, KeyboardDispatcher, MouseButton,
     MouseEventPayload, MouseEventType, PaneMetrics,
@@ -215,7 +216,7 @@ fn apply_pane_viewport(
     guard: &TabGateGuard,
     size: PaneMetrics,
 ) -> Result<(), RendererFailure> {
-    let _pane_write = guard.begin_pane_write();
+    let pane_write = guard.begin_pane_write();
     tab.call_method(
         headless_chrome::protocol::cdp::Emulation::SetDeviceMetricsOverride {
             width: size.width,
@@ -234,27 +235,35 @@ fn apply_pane_viewport(
             device_posture: None,
         },
     )
-    .map(|_| ())
+    .map(|_| pane_write.acknowledge(size))
     .map_err(RendererFailure::from_cdp)
 }
 
-/// Pane sync while the runtime lock is held: never waits for the tab's gate, so a busy tab is
-/// left to its next frame.
-fn sync_pane_now(rt: &mut BrowserRuntime, tab: &headless_chrome::Tab) -> Result<(), ScratchError> {
-    let tab_id = tab.get_target_id().to_string();
-    let Ok(guard) = rt
-        .tab_gate(&tab_id)
-        .acquire(GateUse::Resize, Instant::now())
-    else {
+/// Sync a pending pane after visibility admission. A busy tab is left to its next frame.
+async fn sync_admitted_pane(
+    runtime: &RuntimeArc,
+    fence: &TabFence,
+    gate: &Arc<TabGate>,
+) -> Result<(), ScratchError> {
+    let tab_id = fence.tab.get_target_id();
+    let Ok(guard) = gate.acquire(GateUse::Resize, Instant::now()) else {
         return Ok(());
     };
-    let Some(size) = pane_to_apply(rt, &guard, &tab_id) else {
+    let size = {
+        let rt = fence.lock(runtime, "").await?;
+        pane_to_apply(&rt, &guard, tab_id)
+    };
+    let Some(size) = size else {
         return Ok(());
     };
-    let applied = blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(tab, &guard, size));
-    guard.update_view(|view| view.applied_pane = applied.as_ref().ok().map(|_| size));
+    let applied = blocking_within(RENDERER_DEADLINE, || {
+        apply_pane_viewport(&fence.tab, &guard, size)
+    });
+    guard.update_view(|view| view.applied_pane = None);
     applied.map_err(|failure| renderer_failure_status(failure, &RESIZE_FAILURE))?;
-    rt.pane.keep_tab_size(&tab_id, size);
+    let mut rt = fence.lock(runtime, "").await?;
+    rt.pane.keep_tab_size(tab_id, size);
+    guard.update_view(|view| view.applied_pane = Some(size));
     Ok(())
 }
 
@@ -292,7 +301,7 @@ pub fn modifier_mask(modifiers: &[String]) -> Result<u32, String> {
                 return Err(format!(
                     "unknown modifier '{}'",
                     other.chars().take(16).collect::<String>()
-                ))
+                ));
             }
         };
     }
@@ -615,12 +624,25 @@ async fn handle_start(
     let ensured = ensure_project_runtime(&app, &scope, options, Instant::now() + START_DEADLINE)
         .await
         .map_err(|error| fail(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    let capture = {
+    let pending = {
         let mut rt = lock_runtime(&ensured.runtime).await?;
-        if let Some(tab) = rt.get_active_tab() {
-            sync_pane_now(&mut rt, &tab)?;
+        let pending = rt.get_active_tab().and_then(|tab| {
+            let tab_id = tab.get_target_id();
+            let gate = rt.tab_gate(tab_id);
+            let guard = gate.acquire(GateUse::Resize, Instant::now()).ok()?;
+            pane_to_apply(&rt, &guard, tab_id)?;
+            Some((TabFence::new(&rt, tab), gate))
+        });
+        pending.ok_or_else(|| capture_status(&mut rt, &ensured.runtime_id))
+    };
+    let capture = match pending {
+        Ok((fence, gate)) => {
+            let _visibility = fence.lease(LeaseKind::Operation)?;
+            sync_admitted_pane(&ensured.runtime, &fence, &gate).await?;
+            let mut rt = fence.lock(&ensured.runtime, "").await?;
+            capture_status(&mut rt, &ensured.runtime_id)
         }
-        capture_status(&mut rt, &ensured.runtime_id)
+        Err(capture) => capture,
     };
     let mut value = status_after_mutation(&app, &scope, capture).await?;
     value["launched"] = serde_json::json!(ensured.launched);
@@ -682,11 +704,11 @@ async fn handle_tab(
     let url = checked_url(post.url.as_deref())?;
     let scope = scope(&app).await?;
     let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
-    let (new_tab_id, capture) = {
-        let mut rt = lock_runtime(&runtime).await?;
-        rt.touch();
-        let new_tab_id = match post.tab_id.as_deref() {
-            None => {
+    let value = match post.tab_id.as_deref() {
+        None => {
+            let (fence, gate) = {
+                let mut rt = lock_runtime(&runtime).await?;
+                rt.touch();
                 let tab = blocking(|| {
                     crate::integrations::browser_runtime::project_browser::open_project_tab(
                         &mut rt,
@@ -694,13 +716,50 @@ async fn handle_tab(
                     )
                 })
                 .map_err(cdp)?;
-                sync_pane_now(&mut rt, &tab)?;
+                let gate = rt.tab_gate(tab.get_target_id());
+                (TabFence::new(&rt, tab), gate)
+            };
+            let tab_id = fence.tab.get_target_id();
+            let _visibility = fence.lease(LeaseKind::Operation).map_err(|error| {
+                opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent)
+            })?;
+            sync_admitted_pane(&runtime, &fence, &gate)
+                .await
+                .map_err(|error| {
+                    opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent)
+                })?;
+            let capture = {
+                let _guard = if url.is_some() {
+                    Some(
+                        take_gate(&gate, GateUse::Navigate, NAVIGATE_SKIPPED).map_err(|error| {
+                            opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent)
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                let mut rt = fence.lock(&runtime, "").await.map_err(|error| {
+                    opened_tab_followup_error(tab_id, error, OpenNavigation::NotSent)
+                })?;
                 if let Some(url) = &url {
-                    blocking(|| navigate_tab(&tab, url))?;
+                    blocking(|| navigate_tab(&fence.tab, url)).map_err(|error| {
+                        opened_tab_followup_error(tab_id, error, OpenNavigation::Unknown)
+                    })?;
                 }
-                Some(tab.get_target_id().to_string())
-            }
-            Some(tab_id) => {
+                // Capture the acknowledged mutation before a queued peer can take the runtime.
+                capture_status(&mut rt, &runtime_id)
+            };
+            let navigation = if url.is_some() {
+                OpenNavigation::Acknowledged
+            } else {
+                OpenNavigation::NotSent
+            };
+            new_tab_status(&scope, capture, tab_id, navigation)?
+        }
+        Some(tab_id) => {
+            let capture = {
+                let mut rt = lock_runtime(&runtime).await?;
+                rt.touch();
                 let tab = tab_by_id(&rt, tab_id).ok_or_else(stale_tab)?;
                 if rt.live_tabs().len() <= 1 {
                     return Err(fail(
@@ -715,44 +774,68 @@ async fn handle_tab(
                     ));
                 }
                 rt.select_tab_after_close(tab_id);
-                None
-            }
-        };
-        (new_tab_id, capture_status(&mut rt, &runtime_id))
-    };
-    let value = match new_tab_id {
-        Some(new_tab_id) => new_tab_status(&scope, capture, &new_tab_id)?,
-        None => status_after_mutation(&app, &scope, capture).await?,
+                capture_status(&mut rt, &runtime_id)
+            };
+            status_after_mutation(&app, &scope, capture).await?
+        }
     };
     Ok(json_response(StatusCode::OK, value))
 }
 
-/// The status after `op: new`, from the inventory captured under the lock the tab was opened
-/// with. It names the new tab unless that runtime generation was replaced meanwhile or the
-/// inventory does not list the tab.
+#[derive(Clone, Copy)]
+enum OpenNavigation {
+    NotSent,
+    Acknowledged,
+    Unknown,
+}
+
+fn opened_tab_followup_error(
+    tab_id: &str,
+    error: ScratchError,
+    navigation: OpenNavigation,
+) -> ScratchError {
+    let navigation = match navigation {
+        OpenNavigation::NotSent => "Navigation was not dispatched.",
+        OpenNavigation::Acknowledged => "Chrome acknowledged the navigation request.",
+        OpenNavigation::Unknown => "Navigation may have been applied.",
+    };
+    fail(error.status_code, format!("The tab {tab_id} was already created. {navigation} Refresh project browser status before opening another tab. {}", error.message))
+}
+
+/// Names the opened tab unless its runtime was replaced or the inventory no longer lists it.
 fn new_tab_status(
     scope: &ProjectBrowserScope,
     capture: StatusCapture,
     new_tab_id: &str,
+    navigation: OpenNavigation,
 ) -> Result<serde_json::Value, ScratchError> {
     let (mut value, current) = render_status(scope, capture);
-    if !current {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "the project browser was replaced while opening the tab; open it again",
-        ));
-    }
     let listed = value["tabs"]
         .as_array()
         .is_some_and(|tabs| tabs.iter().any(|tab| tab["tab_id"] == new_tab_id));
-    if !listed {
-        return Err(fail(
-            StatusCode::CONFLICT,
-            "the new tab closed before it could be shown; open it again",
-        ));
-    }
+    require_open_tab_status(current, listed, new_tab_id, navigation)?;
     value["new_tab_id"] = serde_json::json!(new_tab_id);
     Ok(value)
+}
+
+fn require_open_tab_status(
+    current: bool,
+    listed: bool,
+    tab_id: &str,
+    navigation: OpenNavigation,
+) -> Result<(), ScratchError> {
+    let detail = if !current {
+        "The project browser was replaced before the tab could be shown."
+    } else if !listed {
+        "The new tab closed before it could be shown."
+    } else {
+        return Ok(());
+    };
+    Err(opened_tab_followup_error(
+        tab_id,
+        fail(StatusCode::CONFLICT, detail),
+        navigation,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -885,6 +968,7 @@ async fn handle_navigate(
         let fence = TabFence::new(&rt, tab.clone());
         (tab, gate, fence)
     };
+    let _visibility = fence.lease(LeaseKind::Operation)?;
     let guard = take_gate(&gate, GateUse::Navigate, NAVIGATE_SKIPPED)?;
     let fallback = {
         let mut rt = fence.lock(&runtime, "").await?;
@@ -1565,6 +1649,23 @@ impl TabFence {
         }
     }
 
+    // Admission may restore a minimized window. Call without either runtime or tab lock, then
+    // validate this same fence under the runtime lock after taking the dispatch gate.
+    fn lease(&self, kind: LeaseKind) -> Result<Option<VisibilityLease>, ScratchError> {
+        let budget = refact_browser::visibility::ADMISSION_BUDGET;
+        blocking_within(budget, || {
+            self.ownership
+                .acquire_visibility(self.epoch, &self.tab, kind, Instant::now() + budget)
+        })
+        .map_err(|error| {
+            if !self.ownership.is_connection_epoch(self.epoch) {
+                self.replaced("; the action was not dispatched")
+            } else {
+                fail(StatusCode::SERVICE_UNAVAILABLE, error)
+            }
+        })
+    }
+
     fn replaced(&self, effect: &str) -> ScratchError {
         fail(
             StatusCode::CONFLICT,
@@ -1722,7 +1823,16 @@ async fn handle_input(
         let fence = TabFence::new(&rt, tab.clone());
         (tab, gate, fence)
     };
-    let guard = take_gate(&gate, GateUse::Input, INPUT_SKIPPED)?;
+    let visibility = fence.lease(LeaseKind::Operation);
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(shutdown_input_response());
+    }
+    let _visibility = visibility?;
+    let guard = take_gate(&gate, GateUse::Input, INPUT_SKIPPED);
+    if shutdown.load(Ordering::Relaxed) {
+        return Ok(shutdown_input_response());
+    }
+    let guard = guard?;
     fence.lock(&runtime, "").await?.touch();
     if let Some(expected) = post.spatial_revision.as_deref() {
         if !plan.spatial() {
@@ -1759,7 +1869,7 @@ async fn handle_input(
                 return Err(renderer_failure_status(
                     RendererFailure::from_cdp(ConnectionClosed {}),
                     &INPUT_UNSENT_FAILURE,
-                ))
+                ));
             }
         };
         return Ok(stalled_input_response(
@@ -1863,24 +1973,38 @@ async fn handle_resize(
         (tab, gate, fence)
     };
     let tab_id = tab.get_target_id().to_string();
-    let guard = take_gate(&gate, GateUse::Resize, RESIZE_SKIPPED)?;
-    {
-        let mut rt = fence.lock(&runtime, "").await?;
-        if tool_override_active(&rt, Some(&tab_id)) {
+    let remember_without_dispatch = |rt: &mut BrowserRuntime, guard: &TabGateGuard| {
+        if tool_override_active(rt, Some(&tab_id)) {
             guard.update_view(|view| view.applied_pane = None);
             rt.pane.remember(Some(&tab_id), size);
-            return Ok(resize_response(
+            Some(resize_response(
                 &runtime_id,
                 size,
                 false,
                 Some("tool_viewport_override_active"),
-            ));
+            ))
+        } else if guard.view().applied_pane == Some(size) {
+            rt.pane.remember(Some(&tab_id), size);
+            Some(resize_response(&runtime_id, size, true, None))
+        } else {
+            None
+        }
+    };
+    // A cached resize or a tool override just updates pane bookkeeping and need not wake Chrome.
+    {
+        let guard = take_gate(&gate, GateUse::Resize, RESIZE_SKIPPED)?;
+        let mut rt = fence.lock(&runtime, "").await?;
+        if let Some(response) = remember_without_dispatch(&mut rt, &guard) {
+            return Ok(response);
         }
     }
-    if guard.view().applied_pane == Some(size) {
+    let _visibility = fence.lease(LeaseKind::Operation)?;
+    let guard = take_gate(&gate, GateUse::Resize, RESIZE_SKIPPED)?;
+    {
         let mut rt = fence.lock(&runtime, "").await?;
-        rt.pane.remember(Some(&tab_id), size);
-        return Ok(resize_response(&runtime_id, size, true, None));
+        if let Some(response) = remember_without_dispatch(&mut rt, &guard) {
+            return Ok(response);
+        }
     }
     if let Err(failure) = blocking_within(RENDERER_DEADLINE, || {
         apply_pane_viewport(&tab, &guard, size)
@@ -1951,6 +2075,7 @@ async fn handle_frame(
         (tab, gate, fence)
     };
     let tab_id = tab.get_target_id().to_string();
+    let _visibility = fence.lease(LeaseKind::Operation)?;
     let guard = take_gate(&gate, GateUse::Frame, FRAME_SKIPPED)?;
     let pane_size = {
         let rt = fence.lock(&runtime, "").await?;
@@ -1989,7 +2114,7 @@ async fn handle_frame(
     let (data, css_width, css_height, url, title) = match captured {
         Ok(captured) => captured,
         Err(failure) => {
-            return Err(failure_status(&runtime, &fence, failure, &FRAME_FAILURE, "").await)
+            return Err(failure_status(&runtime, &fence, failure, &FRAME_FAILURE, "").await);
         }
     };
     let raw = base64::prelude::BASE64_STANDARD
@@ -2057,6 +2182,43 @@ mod tests {
     use axum::http::Request;
     use hyper::body::to_bytes;
     use tower::ServiceExt;
+
+    #[test]
+    fn open_followup_refusal_acknowledges_creation_and_not_navigation() {
+        let error = opened_tab_followup_error(
+            "new-target",
+            fail(StatusCode::SERVICE_UNAVAILABLE, "visibility unavailable"),
+            OpenNavigation::NotSent,
+        );
+        assert_eq!(error.status_code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(error.message.contains("tab new-target was already created"));
+        assert!(error.message.contains("Navigation was not dispatched"));
+        assert!(error.message.contains("Refresh project browser status"));
+    }
+
+    #[test]
+    fn trailing_tab_status_failure_preserves_the_id_and_navigation_receipt() {
+        for (current, listed) in [(false, true), (true, false)] {
+            for (navigation, expected) in [
+                (OpenNavigation::NotSent, "Navigation was not dispatched."),
+                (
+                    OpenNavigation::Acknowledged,
+                    "Chrome acknowledged the navigation request.",
+                ),
+                (OpenNavigation::Unknown, "Navigation may have been applied."),
+            ] {
+                let error =
+                    require_open_tab_status(current, listed, "target-7", navigation).unwrap_err();
+                assert_eq!(error.status_code, StatusCode::CONFLICT);
+                assert!(error.message.contains("tab target-7 was already created"));
+                assert!(error.message.contains(expected));
+                assert!(error
+                    .message
+                    .contains("Refresh project browser status before opening another tab"));
+                assert!(!error.message.contains("open it again"));
+            }
+        }
+    }
 
     #[test]
     fn navigate_urls_are_limited_to_http_https_and_blank() {
@@ -2907,7 +3069,7 @@ mod tests {
                     if value.value.as_ref().and_then(serde_json::Value::as_str)
                         == Some(expected) =>
                 {
-                    return
+                    return;
                 }
                 Ok(value) if Instant::now() >= deadline => {
                     assert_eq!(
@@ -3236,7 +3398,7 @@ mod tests {
             (opened, active, capture_status(&mut rt, &runtime_id))
         };
         let opened_id = opened.get_target_id().to_string();
-        let value = new_tab_status(&scope, capture, &opened_id).unwrap();
+        let value = new_tab_status(&scope, capture, &opened_id, OpenNavigation::NotSent).unwrap();
         assert_eq!(value["new_tab_id"], opened_id.as_str());
         ensured
             .runtime
@@ -3244,7 +3406,13 @@ mod tests {
             .await
             .select_tab_after_close(&opened_id);
         tokio::task::block_in_place(|| opened.close(false).unwrap());
-        let gone = new_tab_status(&scope, capture_now().await, &opened_id).unwrap_err();
+        let gone = new_tab_status(
+            &scope,
+            capture_now().await,
+            &opened_id,
+            OpenNavigation::NotSent,
+        )
+        .unwrap_err();
         assert_eq!(gone.status_code, StatusCode::CONFLICT, "{}", gone.message);
         assert!(gone.message.contains("closed"), "{}", gone.message);
 
@@ -3254,7 +3422,13 @@ mod tests {
             .await
             .expect("a dispatched mutation must not fail on its trailing status");
         assert_eq!(after["running"], false, "{after}");
-        let replaced = new_tab_status(&scope, capture_now().await, &active).unwrap_err();
+        let replaced = new_tab_status(
+            &scope,
+            capture_now().await,
+            &active,
+            OpenNavigation::NotSent,
+        )
+        .unwrap_err();
         assert_eq!(replaced.status_code, StatusCode::CONFLICT);
         assert!(
             replaced.message.contains("replaced"),
@@ -3337,6 +3511,278 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn render_demand_wakes_only_the_watched_or_operated_window_with_real_chrome() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let scheduler = tokio::spawn(
+            crate::integrations::browser_runtime::browser_visibility_background_task(
+                live.app.clone(),
+            ),
+        );
+        const PAGE: &str = r#"<!doctype html><body style="margin:0;background:rgb(0,0,0)"><button id="hit" onclick="clicks++">Count</button><script>
+            window.paint = 0;
+            window.timer = 0;
+            window.clicks = 0;
+            requestAnimationFrame(function loop() {
+                paint++;
+                document.body.style.background = window.marker ?? `rgb(${paint * 13 % 128}, ${paint * 29 % 128}, 0)`;
+                requestAnimationFrame(loop);
+            });
+            setInterval(() => timer++, 25);
+        </script>"#;
+        let (first, first_server, _) = busy_page(&live, PAGE).await;
+        let (second, second_server, _) = busy_page(&live, PAGE).await;
+        let subscribe = |tab: Arc<headless_chrome::Tab>| {
+            let router = live.router.clone();
+            let runtime_id = live.ensured.runtime_id.clone();
+            async move {
+                let response = router.oneshot(request("frames/subscribe", Body::from(serde_json::json!({
+                    "runtime_id": runtime_id, "tab_id": tab.get_target_id(), "max_side": 480,
+                }).to_string()))).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response.into_body()
+            }
+        };
+        let probe = |tab: &headless_chrome::Tab| -> (String, u64, u64, u64) {
+            let sample = blocking(|| {
+                eval_string(
+                    tab,
+                    "JSON.stringify([document.visibilityState,paint,timer,clicks])",
+                )
+            });
+            serde_json::from_str(&sample).unwrap()
+        };
+        let hidden = |tab: Arc<headless_chrome::Tab>, budget| {
+            let router = live.router.clone();
+            async move {
+                tokio::time::timeout(budget, async {
+                    loop {
+                        let (status, report) = post(&router, "status", serde_json::json!({})).await;
+                        assert_eq!(status, StatusCode::OK, "{report}");
+                        if probe(&tab).0 == "hidden" {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                })
+                .await
+                .expect("unwatched page is minimized despite status polling");
+            }
+        };
+        async fn fresh_frame(
+            body: &mut axum::body::BoxBody,
+            matches: impl Fn(&[u8]) -> bool,
+        ) -> hyper::body::Bytes {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let (record, bytes) = stream_record(body).await;
+                    assert_ne!(record["type"], "error", "{record}");
+                    if record["type"] == "frame" {
+                        assert_eq!(record["mime"], "image/jpeg");
+                        assert!(bytes.starts_with(&[0xff, 0xd8]));
+                        if matches(&bytes) {
+                            return bytes;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("stream produces the expected JPEG")
+        }
+
+        fn marker_pixel(jpeg: &[u8], [r, g, b]: [u8; 3]) -> bool {
+            let image = image::load_from_memory(jpeg).unwrap().to_rgb8();
+            let pixel = image.get_pixel(image.width() / 2, image.height() / 2);
+            [r, g, b]
+                .into_iter()
+                .zip(pixel.0)
+                .all(|(expected, actual)| expected.abs_diff(actual) <= 12)
+        }
+
+        let dock_grace_budget = Duration::from_secs(12);
+        let mut first_frames = subscribe(first.clone()).await;
+        fresh_frame(&mut first_frames, |_| true).await;
+        hidden(second.clone(), dock_grace_budget).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let settled = probe(&second);
+        // Select B in the runtime inventory without bringing its Chrome window to the front.
+        live.ensured
+            .runtime
+            .lock()
+            .await
+            .set_active_tab_target_id(second.get_target_id().clone());
+        for _ in 0..5 {
+            let (status, report) = post(&live.router, "status", serde_json::json!({})).await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            assert_eq!(report["active_tab"], second.get_target_id().as_str());
+            assert_eq!(
+                probe(&second).0,
+                "hidden",
+                "status must not restore the selected B"
+            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let passive = tool_batch(
+            &live.ensured.runtime,
+            second.get_target_id(),
+            serde_json::json!([
+                {"action":"switch_tab","tab":{"type":"id","id":second.get_target_id()}},
+                {"action":"list_tabs"},
+                {"action":"tab_log"},
+                {"action":"network_requests"}
+            ]),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(passive.ok, "{:?}", passive.steps);
+        let still = probe(&second);
+        assert_eq!(still.0, "hidden");
+        assert_eq!(still.1, settled.1, "rAF does not advance while minimized");
+        assert!(still.2 > settled.2, "timers still advance while minimized");
+        assert_eq!(probe(&first).0, "visible");
+
+        let mut second_frames = subscribe(second.clone()).await;
+        let second_image = fresh_frame(&mut second_frames, |_| true).await;
+        fresh_frame(&mut second_frames, |bytes| bytes != second_image.as_ref()).await;
+        assert_eq!(probe(&second).0, "visible");
+        drop(second_frames);
+        hidden(second.clone(), dock_grace_budget).await;
+
+        // Stop Chrome's cast without releasing the HTTP stream's ownership; an invalidated
+        // spatial revision can get a live frame only if its watchdog restarts the cast.
+        blocking(|| first.stop_screencast()).unwrap();
+        gate_of(&live.ensured.runtime, first.get_target_id())
+            .await
+            .invalidate_spatial();
+        blocking(|| eval_string(&first, "window.marker = 'rgb(0,0,240)'"));
+        fresh_frame(&mut first_frames, |bytes| marker_pixel(bytes, [0, 0, 240])).await;
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(
+            probe(&first).0,
+            "visible",
+            "viewer survives the cast restart"
+        );
+        assert_eq!(probe(&second).0, "hidden");
+
+        let action = tool_batch(
+            &live.ensured.runtime,
+            second.get_target_id(),
+            serde_json::json!([
+                {"action":"wait_for_function", "expression": r#"() => {
+                    window.firstAgentPaint ??= new Promise(resolve => requestAnimationFrame(() => {
+                        window.atRenderBarrier = true;
+                        resolve();
+                    }));
+                    return window.firstAgentPaint.then(() => window.releaseBarrier === true);
+                }"#, "timeout_ms": 25_000},
+                {"action":"click", "locator":{"by":"css","value":"#hit"}}
+            ]),
+        )
+        .await;
+        observe_page(&second, "String(window.atRenderBarrier)", "true").await;
+        assert_eq!(probe(&second).0, "visible");
+        // Keep B behind the barrier past the dock viewer/operation graces. Only then arm a
+        // color that cannot occur in a queued JPEG from A.
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            !action.is_finished(),
+            "B must still be at the fixture barrier"
+        );
+        assert_eq!(
+            probe(&second).0,
+            "visible",
+            "live agent lease did not expire"
+        );
+        assert_eq!(probe(&second).3, 0);
+        blocking(|| eval_string(&first, "window.marker = 'rgb(0,240,0)'"));
+        fresh_frame(&mut first_frames, |bytes| marker_pixel(bytes, [0, 240, 0])).await;
+        assert!(
+            !action.is_finished(),
+            "A delivered a live JPEG before B was released"
+        );
+        blocking(|| eval_string(&second, "String(window.releaseBarrier = true)"));
+        let report = tokio::time::timeout(Duration::from_secs(10), action)
+            .await
+            .expect("action returns after the fixture releases B")
+            .unwrap();
+        assert!(report.ok, "{:?}", report.steps);
+        assert_eq!(probe(&second).3, 1);
+        assert_eq!(probe(&first).0, "visible");
+        assert_eq!(
+            probe(&second).0,
+            "visible",
+            "operation grace begins at release"
+        );
+        hidden(second.clone(), dock_grace_budget).await;
+        assert_eq!(
+            probe(&first).0,
+            "visible",
+            "A is still watched after B's operation grace"
+        );
+        drop(first_frames);
+        hidden(first.clone(), dock_grace_budget).await;
+        first_server.abort();
+        second_server.abort();
+        live.app.gcx.shutdown_flag.store(true, Ordering::Relaxed);
+        scheduler.await.unwrap();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn tool_screencast_auto_stop_releases_render_demand_with_real_chrome() {
+        use refact_browser::screencast::MAX_SESSION_DURATION_MS;
+
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime = &live.ensured.runtime;
+        let scheduler = tokio::spawn(
+            crate::integrations::browser_runtime::browser_visibility_background_task(
+                live.app.clone(),
+            ),
+        );
+        let (cast, server, _) = busy_page(&live, "<!doctype html><body>Static cast fixture").await;
+        observe_page(&cast, "document.visibilityState", "hidden").await;
+
+        let started = Instant::now();
+        let report = tool_batch(
+            runtime,
+            cast.get_target_id(),
+            serde_json::json!([{"action": "screencast_start", "max_width": 320, "max_height": 240}]),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(report.ok, "{:?}", report.steps);
+        let visibility = || blocking(|| eval_string(&cast, "document.visibilityState"));
+        assert_eq!(visibility(), "visible");
+        tokio::time::timeout(Duration::from_secs(40), async {
+            while visibility() != "hidden" {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .expect("the cast releases its lease on auto-stop without an explicit stop");
+        assert!(
+            started.elapsed() >= Duration::from_millis(MAX_SESSION_DURATION_MS),
+            "cast must hold its visibility lease until the static fixture reaches the time cap"
+        );
+
+        let rt = runtime.lock().await;
+        let stopped = blocking(|| rt.screencast_manager.stop(&cast)).unwrap();
+        assert!(stopped.auto_stopped);
+        assert!(!stopped.frames.is_empty());
+        drop(rt);
+        server.abort();
+        live.app.gcx.shutdown_flag.store(true, Ordering::Relaxed);
+        scheduler.await.unwrap();
+        drop(cast);
+        live.stop().await;
+    }
+
     async fn stream_record(
         body: &mut axum::body::BoxBody,
     ) -> (serde_json::Value, hyper::body::Bytes) {
@@ -3354,6 +3800,20 @@ mod tests {
             chunk.slice(8 + header..),
         )
     }
+    async fn wait_for_page_string(tab: &headless_chrome::Tab, expression: &str, expected: &str) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let value = blocking(|| tab.evaluate(expression, false).ok()?.value);
+                if value.as_ref().and_then(serde_json::Value::as_str) == Some(expected) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the page observed the expected semantic effect");
+    }
+
     async fn busy_page(
         live: &LiveProject,
         html: &'static str,
@@ -3417,6 +3877,154 @@ mod tests {
                 .unwrap();
         });
         (tab, server, busy)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn frame_stream_delivers_on_a_busy_page_with_real_chrome() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let (tab, server, busy) = busy_page(
+            &live,
+            r#"<!doctype html><title>Busy compositor</title>
+                <style>
+                    body { background: #254; }
+                    button { position:absolute; top:0; left:0; width:80px; height:80px; }
+                    div { width: 80px; height: 80px; background: white; will-change: transform;
+                          margin-top:100px; animation: slide .4s linear infinite alternate; }
+                    @keyframes slide { to { transform: translateX(200px); } }
+                </style><div></div>
+                <button onclick="document.body.dataset.clicks=+(document.body.dataset.clicks||0)+1">Target</button>
+                <script>
+                    const worker = new Worker(URL.createObjectURL(new Blob([
+                        'onmessage = (e) => fetch(e.data)'
+                    ], {type: 'text/javascript'})));
+                    window.startBusyAnimation = (duration) => {
+                        let count = 0;
+                        requestAnimationFrame(function tick() {
+                            const until = performance.now() + duration;
+                            if (!count) worker.postMessage(location.origin + '/busy');
+                            while (performance.now() < until) {}
+                            if (++count < 8) requestAnimationFrame(tick);
+                        });
+                    };
+                </script>"#,
+        )
+        .await;
+        let task_ms = std::env::var("REFACT_BROWSER_BUSY_TASK_MS")
+            .map_or(1500, |value| value.parse::<u64>().unwrap());
+        let task_scheduled = Instant::now();
+        blocking(|| {
+            tab.evaluate(&format!("startBusyAnimation({task_ms}); 0"), false)
+                .unwrap();
+        });
+        tokio::time::timeout(Duration::from_secs(3), busy.notified())
+            .await
+            .expect("worker signalled from inside the renderer task");
+        let dispatch = tab.record_command_dispatches();
+        let subscribe = || async {
+            let response = live
+                .router
+                .clone()
+                .oneshot(request(
+                    "frames/subscribe",
+                    Body::from(
+                        serde_json::json!({
+                            "runtime_id": live.ensured.runtime_id,
+                            "tab_id": tab.get_target_id(),
+                        })
+                        .to_string(),
+                    ),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.into_body()
+        };
+        let click = |revision: serde_json::Value| {
+            post(
+                &live.router,
+                "input",
+                serde_json::json!({
+                    "runtime_id": live.ensured.runtime_id, "tab_id": tab.get_target_id(),
+                    "kind": "click", "x": 24, "y": 24,
+                    "spatial_revision": revision,
+                }),
+            )
+        };
+        let mut body = subscribe().await;
+        for index in 0..2 {
+            let (frame, jpeg) = stream_record(&mut body).await;
+            assert_eq!(
+                frame["type"],
+                "frame",
+                "after {:?}: {frame}",
+                task_scheduled.elapsed()
+            );
+            assert!(jpeg.starts_with(&[0xff, 0xd8]));
+            if index == 0 {
+                assert!(task_scheduled.elapsed() < Duration::from_millis(task_ms));
+                assert_eq!(frame["spatial_input"], false);
+                assert!(frame["spatial_revision"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("display-"));
+                let before = dispatch
+                    .snapshot()
+                    .before_publication
+                    .expect("first frame sealed the dispatch receipt");
+                assert_eq!(
+                    before.start_screencast, 1,
+                    "the transport recorder must observe the cast start: {before:?}"
+                );
+                assert_eq!(
+                    (before.runtime, before.frame_tree, before.layout_metrics),
+                    (0, 0, 0),
+                    "renderer probes preceded the first HTTP frame: {before:?}"
+                );
+                let (status, rejection) = click(frame["spatial_revision"].clone()).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{rejection}");
+                assert_eq!(
+                    rejection["detail"],
+                    "stale browser frame; the input was not sent"
+                );
+                assert_eq!(
+                    dispatch.snapshot().total.input,
+                    0,
+                    "a rejected click must not reach CDP"
+                );
+            }
+        }
+        drop(body);
+        let mut reconnected = subscribe().await;
+        let (frame, jpeg) = stream_record(&mut reconnected).await;
+        assert_eq!(frame["type"], "frame", "reconnect: {frame}");
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        let gate = gate_of(&live.ensured.runtime, tab.get_target_id()).await;
+        let authorized = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut frame = frame;
+            loop {
+                assert_ne!(frame["type"], "error", "reconnect: {frame}");
+                if frame["spatial_input"] != false
+                    && frame["spatial_revision"]
+                        .as_str()
+                        .and_then(|rev| rev.parse().ok())
+                        .is_some_and(|revision| gate.spatial_revision() == Some(revision))
+                {
+                    break frame;
+                }
+                (frame, _) = stream_record(&mut reconnected).await;
+            }
+        })
+        .await
+        .expect("reconnect must eventually deliver a current authorizing frame");
+        let (status, accepted) = click(authorized["spatial_revision"].clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        assert!(dispatch.snapshot().total.input > 0);
+        observe_page(&tab, "document.body.dataset.clicks", "1").await;
+        drop(reconnected);
+        server.abort();
+        live.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3485,8 +4093,10 @@ mod tests {
             expected
         );
         for (index, range) in [0..4, 4..9, 9..10].into_iter().enumerate() {
-            assert!(events[range].iter().all(|(_, at)| *at >= sent_at[index]),
-                "gesture {index} was handled before HTTP 202: sent at {sent_at:?}; page events {events:?}");
+            assert!(
+                events[range].iter().all(|(_, at)| *at >= sent_at[index]),
+                "gesture {index} was handled before HTTP 202: sent at {sent_at:?}; page events {events:?}"
+            );
         }
         assert_eq!(
             blocking(|| eval_string(&tab, "document.querySelector('input').value")),
@@ -3494,6 +4104,121 @@ mod tests {
         );
         drop(tab);
         server.abort();
+        live.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn frame_stream_displays_unapplied_and_omitted_dpr_panes_with_real_chrome() {
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime = &live.ensured.runtime;
+        let runtime_id = &live.ensured.runtime_id;
+        let tab = open_served_tab(
+            runtime,
+            concat!(
+                "data:text/html,<!doctype html><title>Pending pane</title>",
+                "<div id=sample></div><script>let n=0;function tick(){",
+                "sample.textContent=String(++n); requestAnimationFrame(tick)",
+                "}requestAnimationFrame(tick)</script>"
+            )
+            .into(),
+        )
+        .await;
+        let tab_id = tab.get_target_id();
+        let gate = gate_of(runtime, tab_id).await;
+        let held = gate.acquire(GateUse::Tool, Instant::now()).unwrap();
+        let pending = validate_pane(619, 431, Some(1.0)).unwrap();
+        assert!(held.view().applied_pane.is_none());
+        runtime.lock().await.pane.remember(Some(tab_id), pending);
+        let response = live
+            .router
+            .clone()
+            .oneshot(request(
+                "frames/subscribe",
+                Body::from(
+                    serde_json::json!({"runtime_id": runtime_id, "tab_id": tab_id}).to_string(),
+                ),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let (frame, jpeg) = stream_record(&mut body).await;
+        assert_eq!(frame["type"], "frame", "{frame}");
+        assert_eq!(frame["spatial_input"], false, "{frame}");
+        assert_ne!(
+            frame["viewport"]["width"],
+            f64::from(pending.width),
+            "an unapplied request must not describe the shown pixels"
+        );
+        assert!(jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(held.view().applied_pane.is_none());
+        drop(held);
+        let trusted = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let (frame, _) = stream_record(&mut body).await;
+                assert_ne!(frame["type"], "error", "{frame}");
+                if frame["viewport"]["width"] == f64::from(pending.width)
+                    && frame["spatial_input"] != false
+                {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .expect("the same stream authorizes after the explicit DPR pane is applied");
+        let (status, resized) = post(
+            &live.router,
+            "resize",
+            serde_json::json!({
+                "runtime_id": runtime_id, "tab_id": tab_id, "width": 613, "height": 433,
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{resized}");
+        assert_eq!(resized["applied"], true, "{resized}");
+        assert!(
+            resized["viewport"].get("device_scale_factor").is_none(),
+            "{resized}"
+        );
+        let (status, stale) = post(
+            &live.router,
+            "input",
+            serde_json::json!({
+                "runtime_id": runtime_id, "tab_id": tab_id, "kind": "click", "x": 20, "y": 20,
+                "spatial_revision": trusted["spatial_revision"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let mut first_omitted_frame = None::<Instant>;
+            loop {
+                let (frame, _) = stream_record(&mut body).await;
+                assert_ne!(frame["type"], "error", "{frame}");
+                if frame["viewport"]["width"] == 613.0 && frame["viewport"]["height"] == 433.0 {
+                    assert_eq!(
+                        frame["spatial_input"], false,
+                        "an omitted DPR must stay display-only: {frame}"
+                    );
+                    assert!(frame["spatial_revision"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("display-"));
+                    if first_omitted_frame
+                        .get_or_insert_with(Instant::now)
+                        .elapsed()
+                        >= Duration::from_secs(1)
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the omitted-DPR pane keeps delivering display-only records");
+        drop(body);
         live.stop().await;
     }
 
@@ -3700,7 +4425,7 @@ mod tests {
         let rt = &live.ensured.runtime;
         let runtime = &live.ensured.runtime_id;
         let title_prefix = format!("🎞{}", "x".repeat(509));
-        let (tab, world) = {
+        let tab = {
             let mut rt = rt.lock().await;
             blocking(|| {
                 let tab = crate::integrations::browser_runtime::project_browser::open_project_tab(
@@ -3710,7 +4435,7 @@ mod tests {
                 let url = format!(
                     concat!(
                         "data:text/html;charset=utf-8,<!doctype html><title>{}🎞Static frame</title>",
-                        "<style>html::-webkit-scrollbar{{width:80px}}body{{height:2000px}}</style>",
+                        "<style>html::-webkit-scrollbar{{width:80px}}body{{height:2000px;background:#c31}}</style>",
                         "<h1>Static</h1><!--{}-->"
                     ),
                     title_prefix,
@@ -3720,7 +4445,7 @@ mod tests {
                     .unwrap()
                     .wait_until_navigated()
                     .unwrap();
-                (tab, rt.world_manager.clone())
+                tab
             })
         };
         let tab_id = tab.get_target_id().as_str();
@@ -3745,7 +4470,7 @@ mod tests {
             post(
                 &live.router,
                 "resize",
-                serde_json::json!({"width":width,"height":height,"tab_id":tab_id}),
+                serde_json::json!({"width":width,"height":height,"tab_id":tab_id,"device_scale_factor":1}),
             )
         };
         assert_eq!(resize(640, 480).await.0, StatusCode::OK);
@@ -3766,20 +4491,24 @@ mod tests {
         );
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
         let mut body = response.into_body();
-        let (frame, jpeg) = stream_record(&mut body).await;
-        assert_eq!(frame["type"], "frame", "{frame}");
-        assert_eq!(frame["runtime_id"], runtime.as_str());
-        assert_eq!(frame["tab_id"], tab_id);
-        assert_eq!(
-            frame["title"],
-            format!("{title_prefix}\u{fffd}…"),
-            "the sampler preserves intact Unicode and replaces a split surrogate before adding the ellipsis"
+        let expected_title = format!("{title_prefix}\u{fffd}…");
+        let (frame, jpeg) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (frame, jpeg) = stream_record(&mut body).await;
+                assert_eq!(frame["type"], "frame", "{frame}");
+                assert_eq!(frame["runtime_id"], runtime.as_str());
+                assert_eq!(frame["tab_id"], tab_id);
+                assert_eq!(frame["url"], "", "oversized source URLs are omitted whole");
+                assert_eq!(frame["viewport"]["width"], 640.0);
+                if frame["title"] == expected_title {
+                    return (frame, jpeg);
+                }
+            }
+        })
+        .await
+        .expect(
+            "eventual title preserves Unicode and replaces a split surrogate before the ellipsis",
         );
-        assert_eq!(
-            frame["url"], "",
-            "the sampler omits an oversized source URL whole"
-        );
-        assert_eq!(frame["viewport"]["width"], 640.0);
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (400, 300));
         assert_eq!(
@@ -3818,74 +4547,181 @@ mod tests {
             "{report:?}"
         );
         assert_eq!(resize(500, 600).await.0, StatusCode::OK);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut current, _) = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let (frame, _) = stream_record(&mut body).await;
+                let (frame, jpeg) = stream_record(&mut body).await;
                 assert_ne!(frame["type"], "error", "{frame}");
-                if frame["viewport"]["width"] == 500.0 {
+                if frame["viewport"]["width"] == 500.0 && frame["spatial_input"] != false {
                     assert_eq!(frame["viewport"]["height"], 600.0, "{frame}");
-                    break;
+                    return (frame, jpeg);
                 }
             }
         })
         .await
-        .expect("resize was reflected in stream metadata on a static page");
+        .expect("the resized static page has a verified input mapping");
 
-        let main_context = || {
-            let tree = world.frame_tree(tab_id)?;
-            tree.frame(tree.main_frame_id()?)?.utility_context.clone()
-        };
-        let initial_context = main_context().expect("the sampler evaluated in the isolated world");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let destination = format!("http://{}/destination", listener.local_addr().unwrap());
+        let document = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server = tokio::spawn(
             axum::Server::from_tcp(listener).unwrap().serve(
                 Router::new()
                     .route(
                         "/destination",
-                        axum::routing::get(|| async {
-                            axum::response::Html(
-                                "<!doctype html><title>Destination</title><h1 id=details>Details</h1>",
-                            )
+                        axum::routing::get(move || {
+                            let version = document.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            async move {
+                                let (title, color) = if version == 0 {
+                                    ("Destination before reload", "#1c3")
+                                } else {
+                                    ("Destination after reload", "#c31")
+                                };
+                                (
+                                    [(header::CACHE_CONTROL, "no-store")],
+                                    axum::response::Html(format!(concat!(
+                                        "<!doctype html><title>{}</title><style>",
+                                        "body{{background:{}}}button{{position:absolute;top:0;left:0;width:80px;height:80px}}",
+                                        "iframe{{position:absolute;top:100px;left:0}}</style>",
+                                        r#"<button onclick="document.body.dataset.clicks=+(document.body.dataset.clicks||0)+1">target</button>"#,
+                                        "<iframe srcdoc='initial'></iframe>"
+                                    ), title, color)),
+                                )
+                            }
                         }),
                     )
+                    .route("/child", axum::routing::get(|| async { "child" }))
                     .into_make_service(),
             ),
         );
-        blocking(|| {
-            tab.navigate_to(&destination)
-                .unwrap()
-                .wait_until_navigated()
-                .unwrap();
-        });
-        let mut destination_context = None;
-        for suffix in ["", "#details"] {
-            if !suffix.is_empty() {
-                blocking(|| tab.evaluate("location.hash = 'details'", false).unwrap());
+        let gate = gate_of(rt, tab_id).await;
+        let click = |revision: serde_json::Value| {
+            post(
+                &live.router,
+                "input",
+                serde_json::json!({
+                    "runtime_id": runtime, "tab_id": tab_id, "kind": "click", "x": 32, "y": 32,
+                    "spatial_revision": revision,
+                }),
+            )
+        };
+        let new_paint = |jpeg: &hyper::body::Bytes, channel: usize| {
+            let image = image::load_from_memory(jpeg).unwrap().to_rgb8();
+            let color = image.get_pixel(image.width() - 10, 10).0;
+            color[channel] > 130
+                && i16::from(color[channel]) > i16::from(color[(channel + 1) % 3]) + 50
+        };
+        for (transition, suffix, channel, title) in [
+            ("navigate", "", 1, "Destination before reload"),
+            ("reload", "", 0, "Destination after reload"),
+            ("pushState", "?spa", 2, "Destination after reload"),
+        ] {
+            let old = current["spatial_revision"].clone();
+            let old_revision = old.as_str().unwrap().parse::<u64>().unwrap();
+            match transition {
+                "navigate" => blocking(|| {
+                    tab.navigate_to(&destination)
+                        .unwrap()
+                        .wait_until_navigated()
+                        .unwrap();
+                }),
+                "reload" => {
+                    let (status, reloaded) = post(
+                        &live.router,
+                        "navigate",
+                        serde_json::json!({
+                            "op": "reload", "tab_id": tab_id,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{reloaded}");
+                }
+                _ => blocking(|| {
+                    tab.evaluate(
+                        concat!(
+                            "document.body.style.background = '#13c'; ",
+                            "document.body.dataset.clicks = '0'; history.pushState({}, '', '?spa'); 0"
+                        ),
+                        false,
+                    )
+                    .unwrap();
+                }),
             }
-            let url = format!("{destination}{suffix}");
-            tokio::time::timeout(Duration::from_secs(6), async {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while gate.spatial_revision() == Some(old_revision) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("a top-level transition invalidates the old token even at the same size");
+            assert_eq!(click(old.clone()).await.0, StatusCode::CONFLICT);
+            if transition == "reload" {
+                wait_for_page_string(&tab, "document.title", title).await;
+            }
+            assert_eq!(
+                blocking(|| eval_string(&tab, "document.body.dataset.clicks || '0'")),
+                "0"
+            );
+            let expected_url = format!("{destination}{suffix}");
+            current = tokio::time::timeout(Duration::from_secs(6), async {
                 loop {
-                    let (frame, _) = stream_record(&mut body).await;
+                    let (frame, jpeg) = stream_record(&mut body).await;
                     assert_ne!(frame["type"], "error", "{frame}");
-                    if frame["url"] == url {
-                        assert_eq!(frame["title"], "Destination");
+                    if frame["url"] == expected_url {
+                        let wire_revision = frame["spatial_revision"].as_str().unwrap();
+                        let revision: u64 = wire_revision
+                            .trim_start_matches("display-")
+                            .parse()
+                            .unwrap();
+                        if revision <= old_revision {
+                            continue;
+                        }
+                        assert!(
+                            new_paint(&jpeg, channel),
+                            "old pixels published at a new revision after {transition}: {frame}"
+                        );
+                        if transition == "reload" {
+                            assert_ne!(
+                                frame["title"], "Destination before reload",
+                                "old document title on new pixels: {frame}"
+                            );
+                        }
                         assert_eq!(frame["viewport"]["width"], 500.0);
-                        break;
+                        if frame["spatial_input"] != false && frame["title"] == title {
+                            return frame;
+                        }
                     }
                 }
             })
             .await
-            .unwrap_or_else(|_| panic!("the same subscription must report {url}"));
-            let context = main_context().expect("the sampler evaluated in the isolated world");
-            if let Some(previous) = &destination_context {
-                assert_eq!(&context, previous, "a fragment change keeps its world");
-            } else {
-                assert_ne!(context, initial_context, "a new document gets a new world");
-                destination_context = Some(context);
-            }
+            .expect("the existing subscription delivers an interactive frame and eventual title");
+            assert_ne!(current["spatial_revision"], old);
+            assert_eq!(
+                click(current["spatial_revision"].clone()).await.0,
+                StatusCode::ACCEPTED
+            );
+            wait_for_page_string(&tab, "document.body.dataset.clicks", "1").await;
         }
+        let revision = gate.spatial_revision();
+        blocking(|| {
+            tab.evaluate("document.querySelector('iframe').removeAttribute('srcdoc'); document.querySelector('iframe').src = '/child'; 0", false).unwrap();
+        });
+        wait_for_page_string(
+            &tab,
+            "document.querySelector('iframe').contentDocument.body.textContent",
+            "child",
+        )
+        .await;
+        assert_eq!(
+            gate.spatial_revision(),
+            revision,
+            "a child document cannot change the root revision"
+        );
+        assert_eq!(
+            click(current["spatial_revision"].clone()).await.0,
+            StatusCode::ACCEPTED
+        );
+        wait_for_page_string(&tab, "document.body.dataset.clicks", "2").await;
 
         drop(body);
         let (response, (resize_status, resized)) =
@@ -4370,6 +5206,66 @@ mod tests {
                 .await
                 .unwrap()
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "requires REFACT_BROWSER_E2E=1 and Chrome"]
+    async fn admitted_unadopted_target_inherits_retained_clock_and_init_scripts() {
+        use crate::integrations::browser_controller::dispatch_late_target_fanout_for_test;
+        use crate::integrations::browser_models::{BrowserStep, ClockTicks};
+
+        assert_eq!(std::env::var("REFACT_BROWSER_E2E").as_deref(), Ok("1"));
+        let live = LiveProject::start().await;
+        let runtime = live.ensured.runtime.clone();
+        let original = runtime.lock().await.get_active_tab().unwrap();
+        let setup = tool_batch(
+            &runtime,
+            original.get_target_id(),
+            serde_json::json!([
+                {"action":"add_init_script", "content":"globalThis.initSequence = ['old']"},
+                {"action":"clock_install", "time":"2020-02-02T00:00:00Z"},
+                {"action":"clock_pause_at", "time":"2020-02-02T00:10:00Z"}
+            ]),
+        )
+        .await
+        .await
+        .unwrap();
+        assert!(setup.ok, "{:?}", setup.steps);
+        let before = blocking(|| eval_string(&original, "String(Date.now())"));
+        let expected = (before.parse::<i64>().unwrap() + 1000).to_string();
+        let late = {
+            let rt = runtime.lock().await;
+            blocking(|| rt.open_tab()).unwrap()
+        };
+        let script = dispatch_late_target_fanout_for_test(
+            &runtime,
+            &late,
+            &BrowserStep::AddInitScript {
+                content: "globalThis.initSequence = [...(globalThis.initSequence || []), 'new']"
+                    .into(),
+            },
+        )
+        .await;
+        let init_sequence = blocking(|| {
+            late.navigate_to("data:text/html,<title>late</title>")
+                .unwrap()
+                .wait_until_navigated()
+                .unwrap();
+            eval_string(&late, "JSON.stringify(globalThis.initSequence)")
+        });
+        let clock = dispatch_late_target_fanout_for_test(
+            &runtime,
+            &late,
+            &BrowserStep::ClockRunFor {
+                ticks: ClockTicks::Millis(1000),
+            },
+        )
+        .await;
+        let late_time = blocking(|| eval_string(&late, "String(Date.now())"));
+        drop((late, original, runtime));
+        live.stop().await;
+        assert!(script.ok && clock.ok && init_sequence == r#"["old","new"]"# && late_time == expected,
+            "script={script:?} clock={clock:?} init_sequence={init_sequence:?} late_time={late_time} expected={expected}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5610,7 +6506,10 @@ mod tests {
         observe_page(&second_tab, "getComputedStyle(document.body).backgroundColor+'|'+document.getElementById('i').value", "rgb(255, 0, 0)|hello").await;
         tokio::task::block_in_place(|| {
             assert_eq!(
-                eval_string(&first_tab, "getComputedStyle(document.body).backgroundColor+'|'+document.getElementById('i').value"),
+                eval_string(
+                    &first_tab,
+                    "getComputedStyle(document.body).backgroundColor+'|'+document.getElementById('i').value"
+                ),
                 "rgba(0, 0, 0, 0)|"
             );
         });

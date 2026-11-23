@@ -174,12 +174,16 @@ pub async fn register_browser_runtime(
         }
     }
     index_runtime_owner(&ownership);
+    let managed = ownership.render_on_demand();
     drop(ownership);
     app.integrations
         .browser_runtimes
         .lock()
         .await
         .insert(runtime_id.clone(), Arc::new(AMutex::new(runtime)));
+    if managed {
+        wake_visibility_scheduler();
+    }
     runtime_id
 }
 
@@ -1453,6 +1457,7 @@ async fn relaunch_owned_runtime_before_deadline(
     };
 
     let mut previous_pid = None;
+    let mut render_on_demand = false;
     let previous_emitter_active = match before_deadline(
         deadline,
         find_runtime_for_recovery(&app, chat_id),
@@ -1463,6 +1468,7 @@ async fn relaunch_owned_runtime_before_deadline(
             // Capture ownership before waiting for the execution lock. Socket failure alone
             // must never authorize killing a live owned process.
             let owner = runtime_owner_record(&runtime_id);
+            render_on_demand = owner.as_ref().is_some_and(|owner| owner.render_on_demand());
             let original_alive = owner
                 .as_ref()
                 .is_some_and(|o| o.process_id().is_some_and(pid_is_alive));
@@ -1532,6 +1538,9 @@ async fn relaunch_owned_runtime_before_deadline(
         launch_with_lock_recovery_before_deadline(profile_dir, options, previous_pid, deadline)
             .await
             .map_err(|error| format!("Failed to relaunch browser in {mode} mode: {error}"))?;
+    if render_on_demand && project_browser::is_project_owner_id(chat_id) {
+        runtime.enable_project_visibility(app.gcx.shutdown_flag.clone(), wake_visibility_scheduler);
+    }
     runtime.reattach(chat_id);
     runtime.fence_after_relaunch(RELAUNCH_FENCE);
     // Configure before publication, retaining ownership on any deadline failure.
@@ -1565,6 +1574,9 @@ async fn relaunch_owned_runtime_before_deadline(
     }
     runtimes.insert(runtime_id.clone(), Arc::new(AMutex::new(runtime)));
     drop(runtimes);
+    if render_on_demand {
+        wake_visibility_scheduler();
+    }
     if previous_emitter_active {
         tokio::spawn(
             crate::http::routers::v1::v1_browser::browser_frame_emission_task(
@@ -1777,6 +1789,79 @@ async fn check_busy_runtime(runtime_id: &str, ownership: Arc<RuntimeOwnership>) 
         launch_options: ownership.launch_options().clone(),
         frame_emitter_active: false,
     })
+}
+
+static VISIBILITY_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(super) fn wake_visibility_scheduler() {
+    VISIBILITY_CHANGED.notify_one();
+}
+
+pub(crate) async fn browser_visibility_background_task(app: crate::app_state::AppState) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelTicks(Arc<AtomicBool>);
+    impl Drop for CancelTicks {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let mut ticks = tokio::task::JoinSet::new();
+    let cancel = CancelTicks(Arc::new(AtomicBool::new(false)));
+    let mut in_flight = HashSet::new();
+    let mut runtime_by_task = HashMap::new();
+    while !app.gcx.shutdown_flag.load(Ordering::Relaxed) {
+        let changed = VISIBILITY_CHANGED.notified();
+        let owners = registered_runtime_owners(&app).await;
+        let now = Instant::now();
+        let mut next = None;
+        for owner in owners {
+            if in_flight.contains(owner.runtime_id()) {
+                continue;
+            }
+            let Some(at) = owner.next_visibility_tick() else {
+                continue;
+            };
+            if at <= now {
+                let runtime_id = owner.runtime_id().to_owned();
+                in_flight.insert(runtime_id.clone());
+                let cancelled = cancel.0.clone();
+                let task = ticks.spawn(async move {
+                    tokio::task::block_in_place(|| owner.visibility_tick(&cancelled));
+                });
+                runtime_by_task.insert(task.id(), runtime_id);
+            } else {
+                next = Some(next.map_or(at, |earliest: Instant| earliest.min(at)));
+            }
+        }
+        tokio::select! {
+            _ = crate::background_tasks::wait_for_shutdown(app.gcx.clone()) => break,
+            Some(result) = ticks.join_next_with_id(), if !ticks.is_empty() => {
+                let id = match result {
+                    Ok((id, ())) => id,
+                    Err(error) => {
+                        warn!(panicked = error.is_panic(), "project browser visibility worker stopped");
+                        error.id()
+                    }
+                };
+                if let Some(runtime_id) = runtime_by_task.remove(&id) {
+                    in_flight.remove(&runtime_id);
+                }
+            }
+            _ = changed => {},
+            _ = async {
+                if let Some(at) = next {
+                    tokio::time::sleep_until(at.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {},
+        }
+    }
+    // Drain workers on shutdown. Holder abort drops the JoinSet and fences further commands.
+    drop(cancel);
+    ticks.shutdown().await;
 }
 
 pub async fn browser_monitor_background_task(app: crate::app_state::AppState) {

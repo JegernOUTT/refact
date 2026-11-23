@@ -347,6 +347,11 @@ pub async fn start_background_tasks(
                     crate::app_state::AppState::from_gcx(gcx.clone()).await,
                 ),
             ),
+            tokio::spawn(
+                crate::integrations::browser_runtime::browser_visibility_background_task(
+                    crate::app_state::AppState::from_gcx(gcx.clone()).await,
+                ),
+            ),
             tokio::spawn(crate::stats::writer::stats_writer_task(
                 gcx_for_stats,
                 stats_rx,

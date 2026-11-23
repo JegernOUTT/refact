@@ -310,6 +310,7 @@ pub async fn ensure_project_runtime(
                     redact_profile_path(&error, &profile_dir)
                 )
             })?;
+    runtime.enable_project_visibility(app.gcx.shutdown_flag.clone(), wake_visibility_scheduler);
     runtime.reattach(&owner);
     if let Err(error) = command_before(deadline, || setup_recording_for_runtime(&mut runtime)) {
         warn!("Project browser recording setup failed (non-fatal): {error}");

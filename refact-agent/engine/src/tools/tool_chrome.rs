@@ -2170,13 +2170,24 @@ fn set_device_metrics_method(
 }
 
 async fn session_open_tab(
-    chrome_session: &mut ChromeSession,
+    chrome_session: &Arc<AMutex<Box<dyn IntegrationSession>>>,
     gcx: Arc<GlobalContext>,
     tab_id: &String,
     device: &DeviceType,
     settings_chrome: &SettingsChrome,
 ) -> Result<String, String> {
-    match chrome_session.tabs.get(tab_id) {
+    let (runtime_id, existing) = {
+        let mut session = chrome_session.lock().await;
+        let session = session
+            .as_any_mut()
+            .downcast_mut::<ChromeSession>()
+            .ok_or("Failed to downcast to ChromeSession")?;
+        (
+            session.runtime_id.clone(),
+            session.tabs.get(tab_id).cloned(),
+        )
+    };
+    match existing {
         Some(tab) => {
             let tab_lock = tab.lock().await;
             Err(format!(
@@ -2185,22 +2196,42 @@ async fn session_open_tab(
             ))
         }
         None => {
-            let headless_tab = {
-                let runtime_arc = {
-                    let browser_runtimes = gcx.browser_runtimes.clone();
-                    let browser_runtimes = browser_runtimes.lock().await;
-                    browser_runtimes
-                        .get(&chrome_session.runtime_id)
-                        .ok_or_else(|| {
-                            format!(
-                                "BrowserRuntime {} not found. Browser may have been closed.",
-                                chrome_session.runtime_id
-                            )
-                        })?
-                        .clone()
-                };
-                let runtime_lock = runtime_arc.lock().await;
-                runtime_lock.open_tab()?
+            let runtime_arc = gcx
+                .browser_runtimes
+                .lock()
+                .await
+                .get(&runtime_id)
+                .cloned()
+                .ok_or_else(|| {
+                    format!("BrowserRuntime {runtime_id} not found. Browser may have been closed.")
+                })?;
+            let (headless_tab, owner, epoch) = {
+                let runtime = runtime_arc.lock().await;
+                let owner = runtime.ownership.clone();
+                let epoch = owner.connection_epoch();
+                let tab = runtime.open_tab()?;
+                (tab, owner, epoch)
+            };
+            let _visibility = tokio::task::block_in_place(|| {
+                owner.acquire_visibility(
+                    epoch,
+                    &headless_tab,
+                    refact_browser::visibility::LeaseKind::Operation,
+                    Instant::now() + LEGACY_DISPATCH_DEADLINE,
+                )
+            });
+            let mut runtime = runtime_arc.lock().await;
+            if owner.render_on_demand() {
+                legacy_target_fence(&runtime, &owner, epoch, &headless_tab)?;
+            }
+            let _visibility = match _visibility {
+                Ok(lease) => lease,
+                Err(error) => {
+                    if headless_tab.close(false).is_ok_and(|closed| closed) {
+                        runtime.select_tab_after_close(headless_tab.get_target_id());
+                    }
+                    return Err(error);
+                }
             };
             let current_settings = browser_settings::current();
             let browser_viewport = &current_settings.viewport;
@@ -2260,8 +2291,7 @@ async fn session_open_tab(
             headless_tab
                 .call_method(method)
                 .map_err(|e| e.to_string())?;
-            let tab = Arc::new(AMutex::new(ChromeTab::new(headless_tab, device, tab_id)));
-            let tab_lock = tab.lock().await;
+            let tab_lock = ChromeTab::new(headless_tab, device, tab_id);
             let tab_log = Arc::clone(&tab_lock.tab_log);
             tab_lock
                 .headless_tab
@@ -2290,20 +2320,29 @@ async fn session_open_tab(
                     }
                 }))
                 .map_err(|e| e.to_string())?;
-            chrome_session.tabs.insert(tab_id.clone(), tab.clone());
             let target_id = tab_lock.headless_tab.get_target_id().to_string();
-            let runtime_tab = tab_lock.headless_tab.clone();
-            drop(tab_lock);
-            {
-                let browser_runtimes = gcx.browser_runtimes.clone();
-                let browser_runtimes = browser_runtimes.lock().await;
-                if let Some(rt_arc) = browser_runtimes.get(&chrome_session.runtime_id).cloned() {
-                    let mut rt = rt_arc.lock().await;
-                    let _ = setup_recording_for_tab(&mut rt, runtime_tab.clone());
-                    rt.set_active_tab_target_id(target_id.clone());
-                    rt.recording_tab_target_id = Some(target_id);
-                }
+            if !runtime.adopted_tab_target_ids.contains(&target_id) {
+                let _ = setup_recording_for_tab(&mut runtime, tab_lock.headless_tab.clone());
             }
+            runtime.set_active_tab_target_id(target_id.clone());
+            runtime.recording_tab_target_id = Some(target_id);
+            drop(runtime);
+            let mut session = chrome_session.lock().await;
+            let session = session
+                .as_any_mut()
+                .downcast_mut::<ChromeSession>()
+                .ok_or("Failed to downcast to ChromeSession")?;
+            if session.runtime_id != runtime_id
+                || !owner.is_connection_epoch(epoch)
+                || session.tabs.contains_key(tab_id)
+            {
+                return Err(
+                    "Browser session or tab alias changed before publishing the new tab".into(),
+                );
+            }
+            session
+                .tabs
+                .insert(tab_id.clone(), Arc::new(AMutex::new(tab_lock)));
             Ok(format!("Opened a new tab: {}\n", tab_id))
         }
     }
@@ -2332,11 +2371,28 @@ async fn session_get_tab_arc(
     }
 }
 
-/// Runs a legacy command's blocking CDP work with the tab's dispatch gate available to it.
+fn legacy_target_fence(
+    runtime: &BrowserRuntime,
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    epoch: u64,
+    target: &Arc<headless_chrome::Tab>,
+) -> Result<(), String> {
+    if Arc::ptr_eq(&runtime.ownership, owner)
+        && owner.is_connection_epoch(epoch)
+        && runtime
+            .find_tab(target.get_target_id())
+            .is_some_and(|live| Arc::ptr_eq(&live, target))
+    {
+        Ok(())
+    } else {
+        Err("The browser connection or selected tab changed; nothing was dispatched".into())
+    }
+}
+
 async fn run_legacy_tab_dispatch<T>(
     gcx: &Arc<GlobalContext>,
     chrome_session: &Arc<AMutex<Box<dyn IntegrationSession>>>,
-    tab: &headless_chrome::Tab,
+    tab: &Arc<headless_chrome::Tab>,
     work: impl FnOnce() -> T,
 ) -> Result<T, String> {
     let runtime_id = {
@@ -2350,11 +2406,37 @@ async fn run_legacy_tab_dispatch<T>(
     };
     let runtime = gcx.browser_runtimes.lock().await.get(&runtime_id).cloned();
     let target_id = tab.get_target_id().to_string();
-    let gate = match runtime {
-        Some(runtime) => Some(runtime.lock().await.tab_gate(&target_id)),
-        None => None,
-    };
     let deadline = Instant::now() + LEGACY_DISPATCH_DEADLINE;
+    let mut visibility = None;
+    let gate = if let Some(runtime) = runtime {
+        let (owner, epoch) = {
+            let rt = runtime.lock().await;
+            (rt.ownership.clone(), rt.ownership.connection_epoch())
+        };
+        if owner.render_on_demand() {
+            visibility = tokio::task::block_in_place(|| {
+                owner.acquire_visibility(
+                    epoch,
+                    tab,
+                    refact_browser::visibility::LeaseKind::Operation,
+                    deadline,
+                )
+            })?;
+        }
+        let mut rt = runtime.lock().await;
+        if owner.render_on_demand() {
+            legacy_target_fence(&rt, &owner, epoch, tab)?;
+        }
+        Some(rt.tab_gate(&target_id))
+    } else if crate::integrations::browser_runtime::runtime_owner_record(&runtime_id)
+        .is_some_and(|owner| owner.render_on_demand())
+        || !tab.is_transport_open()
+    {
+        return Err("Browser runtime retired; nothing was dispatched".into());
+    } else {
+        None
+    };
+    let _visibility = visibility;
     Ok(tokio::task::block_in_place(|| {
         let _gates = refact_browser::tab_gate::enter_step_gates(
             gate.map(|gate| (target_id, gate)).into_iter().collect(),
@@ -3611,15 +3693,14 @@ async fn chrome_command_exec(
             tab_id,
             device,
         } => {
-            let log = {
-                let mut chrome_session_locked = chrome_session.lock().await;
-                let chrome_session = chrome_session_locked
-                    .as_any_mut()
-                    .downcast_mut::<ChromeSession>()
-                    .ok_or("Failed to downcast to ChromeSession")?;
-                session_open_tab(chrome_session, gcx.clone(), tab_id, device, settings_chrome)
-                    .await?
-            };
+            let log = session_open_tab(
+                &chrome_session,
+                gcx.clone(),
+                tab_id,
+                device,
+                settings_chrome,
+            )
+            .await?;
             tool_log.push(log);
         }
         BrowserAction::ClickAtPoint {
@@ -3642,6 +3723,8 @@ async fn chrome_command_exec(
                     y: y / tab_lock.screenshot_scale_factor,
                 };
                 let headless_tab = tab_lock.headless_tab.clone();
+                let state = tab_lock.state_string();
+                drop(tab_lock);
                 let clicked = run_legacy_tab_dispatch(&gcx, &chrome_session, &headless_tab, || {
                     refact_browser::tab_gate::with_tab_dispatch(
                         headless_tab.get_target_id(),
@@ -3656,16 +3739,10 @@ async fn chrome_command_exec(
                 .await?;
                 match clicked {
                     Ok(_) => {
-                        format!("clicked `{} {}` at {}", x, y, tab_lock.state_string())
+                        format!("clicked `{} {}` at {}", x, y, state)
                     }
                     Err(e) => {
-                        format!(
-                            "clicked `{} {}` failed at {}: {}",
-                            x,
-                            y,
-                            tab_lock.state_string(),
-                            e
-                        )
+                        format!("clicked `{} {}` failed at {}: {}", x, y, state, e)
                     }
                 }
             };
@@ -3686,6 +3763,8 @@ async fn chrome_command_exec(
             let log = {
                 let tab_lock = tab.lock().await;
                 let headless_tab = tab_lock.headless_tab.clone();
+                let state = tab_lock.state_string();
+                drop(tab_lock);
                 let typed = run_legacy_tab_dispatch(&gcx, &chrome_session, &headless_tab, || {
                     refact_browser::tab_gate::with_tab_dispatch(
                         headless_tab.get_target_id(),
@@ -3700,10 +3779,10 @@ async fn chrome_command_exec(
                 .await?;
                 match typed {
                     Ok(_) => {
-                        format!("type `{}` at {}", text, tab_lock.state_string())
+                        format!("type `{}` at {}", text, state)
                     }
                     Err(e) => {
-                        format!("type text failed at {}: {}", tab_lock.state_string(), e)
+                        format!("type text failed at {}: {}", state, e)
                     }
                 }
             };

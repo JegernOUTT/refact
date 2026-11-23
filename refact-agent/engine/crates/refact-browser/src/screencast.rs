@@ -448,7 +448,12 @@ impl ScreencastManager {
             .unwrap_or(true)
     }
 
-    pub fn start(&self, tab: &Arc<Tab>, options: ScreencastSessionOptions) -> Result<(), String> {
+    pub fn start(
+        &self,
+        tab: &Arc<Tab>,
+        options: ScreencastSessionOptions,
+        viewer: Option<crate::visibility::VisibilityLease>,
+    ) -> Result<(), String> {
         let mut active = self
             .active
             .lock()
@@ -478,6 +483,7 @@ impl ScreencastManager {
             frames.clone(),
             auto_stopped.clone(),
             finished.clone(),
+            viewer,
         );
         *active = Some(ActiveScreencast {
             _lease: lease,
@@ -539,8 +545,8 @@ impl ScreencastManager {
     }
 
     fn finish(&self, session: &mut ActiveScreencast, tab: &Tab) -> ScreencastStopped {
-        session.finished.store(true, Ordering::Relaxed);
         let _ = stop_screencast(tab);
+        session.finished.store(true, Ordering::Relaxed);
         if let Some(drain) = session.drain.take() {
             let _ = drain.join();
         }
@@ -565,8 +571,10 @@ fn spawn_screencast_drain(
     frames: Arc<Mutex<Vec<CapturedFrame>>>,
     auto_stopped: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    viewer: Option<crate::visibility::VisibilityLease>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
+        let _viewer = viewer;
         let deadline = started + Duration::from_millis(MAX_SESSION_DURATION_MS);
         while !finished.load(Ordering::Relaxed) {
             match receiver.recv_timeout(Duration::from_millis(SCREENCAST_POLL_MS)) {

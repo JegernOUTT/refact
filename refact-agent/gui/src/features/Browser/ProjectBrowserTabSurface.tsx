@@ -49,6 +49,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const [busy, setBusy] = useState(false);
   const view = useBrowserTabFrame(tabId, status, active, awaitingStatus, busy);
   const inputStatusId = useId();
+  const spatialNoticeId = useId();
   const { inputNotices, runtimeId } = view;
   const { recovery, recoveryAnnounced, warningEpisode, warningAnnounced } =
     inputNotices ?? {};
@@ -121,6 +122,14 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   }, [dispatch, tabId]);
 
   const shownError = commandError ?? view.error ?? error;
+  const showSpatialNotice =
+    active && view.frame && view.frameInputEnabled && !view.spatialInputEnabled;
+  const inputDescription = [
+    view.inputStallReason ? inputStatusId : undefined,
+    showSpatialNotice ? spatialNoticeId : undefined,
+  ]
+    .filter(Boolean)
+    .join(" ");
 
   return (
     <section
@@ -195,6 +204,12 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
                   : "Waiting for a fresh browser frame…"}
               </div>
             )}
+          {showSpatialNotice && (
+            <div id={spatialNoticeId} className={styles.spatialNotice}>
+              Browser geometry is not yet verified. Clicking and scrolling are
+              unavailable for this frame.
+            </div>
+          )}
           <div id={inputStatusId} role="status" aria-live="polite">
             {!view.closed &&
               active &&
@@ -261,7 +276,8 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
             frame={view.frame}
             disabled={!view.frameInputEnabled}
             inputPaused={Boolean(view.inputStallReason)}
-            inputStatusId={view.inputStallReason ? inputStatusId : undefined}
+            inputStatusId={inputDescription || undefined}
+            readSpatialEpoch={view.readSpatialEpoch}
             onInput={view.sendInput}
           />
         ) : (

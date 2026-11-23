@@ -34,6 +34,7 @@ pub mod sessions;
 mod snapshot;
 pub mod tab_gate;
 mod us_keyboard_layout;
+pub mod visibility;
 pub mod webauthn;
 pub mod websocket;
 #[cfg(windows)]
@@ -635,6 +636,7 @@ pub struct RuntimeOwnership {
     state: Mutex<RuntimeOwnershipState>,
     probe_in_flight: std::sync::atomic::AtomicBool,
     invalidated: std::sync::atomic::AtomicBool,
+    visibility: std::sync::OnceLock<Arc<visibility::Visibility>>,
 }
 
 impl std::fmt::Debug for RuntimeOwnership {
@@ -675,12 +677,16 @@ impl RuntimeOwnership {
             }),
             probe_in_flight: std::sync::atomic::AtomicBool::new(false),
             invalidated: std::sync::atomic::AtomicBool::new(false),
+            visibility: std::sync::OnceLock::new(),
         })
     }
 
     pub fn invalidate(&self) {
         self.invalidated
             .store(true, std::sync::atomic::Ordering::Release);
+        if let Some(visibility) = self.visibility.get() {
+            visibility.stop();
+        }
     }
 
     pub fn is_current_generation(&self) -> bool {
@@ -799,6 +805,48 @@ impl RuntimeOwnership {
 
     pub fn is_connection_epoch(&self, epoch: u64) -> bool {
         self.is_current_generation() && self.connection_epoch() == epoch
+    }
+
+    pub fn render_on_demand(&self) -> bool {
+        self.visibility.get().is_some()
+    }
+
+    fn visibility_connection(&self, epoch: u64) -> Option<Browser> {
+        let connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
+        self.is_connection_epoch(epoch).then(|| connection.clone())
+    }
+
+    pub fn next_visibility_tick(&self) -> Option<Instant> {
+        self.is_current_generation().then_some(())?;
+        self.visibility.get()?.next_tick()
+    }
+
+    pub fn visibility_tick(&self, cancelled: &std::sync::atomic::AtomicBool) {
+        if let Some(visibility) = self.visibility.get() {
+            visibility.tick(self, cancelled);
+        }
+    }
+
+    pub fn acquire_visibility(
+        self: &Arc<Self>,
+        epoch: u64,
+        tab: &Arc<headless_chrome::Tab>,
+        kind: visibility::LeaseKind,
+        deadline: Instant,
+    ) -> Result<Option<visibility::VisibilityLease>, String> {
+        let Some(visibility) = self.visibility.get() else {
+            return Ok(None);
+        };
+        let unavailable = || "browser visibility unavailable; action was not dispatched".to_owned();
+        if !self.is_connection_epoch(epoch) || !self.has_stream_tab(tab) {
+            return Err(unavailable());
+        }
+        let deadline = deadline.min(Instant::now() + visibility::ADMISSION_BUDGET);
+        let lease = visibility.acquire(self, epoch, tab.get_target_id(), kind, deadline)?;
+        if !self.is_connection_epoch(epoch) || !self.has_stream_tab(tab) {
+            return Err(unavailable());
+        }
+        Ok(Some(lease))
     }
 
     pub(crate) fn has_stream_tab(&self, expected: &Arc<headless_chrome::Tab>) -> bool {
@@ -1042,21 +1090,32 @@ impl BrowserRuntime {
         }
         // Original owning Browser stays in RuntimeOwnership until actual runtime shutdown.
         // Retire the old transport before publishing a new connection or its callbacks.
+        if let Some(visibility) = self.ownership.visibility.get() {
+            visibility.before_reconnect();
+        }
         self.browser.disconnect_transport();
         self.websocket_registry.prepare_reconnect();
-        self.ownership
-            .connection_epoch
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         for (_, gate) in self.tab_gates.drain() {
             gate.retire();
         }
         self.tab_devices.clear();
         self.browser = connection;
-        *self
-            .ownership
-            .connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = self.browser.clone();
+        {
+            let mut published = self
+                .ownership
+                .connection
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let epoch = self
+                .ownership
+                .connection_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                + 1;
+            *published = self.browser.clone();
+            if let Some(visibility) = self.ownership.visibility.get() {
+                visibility.reconnect(epoch);
+            }
+        }
         let refs = self.world_manager.refs.clone();
         for target in &self.adopted_tab_target_ids {
             refs.top_level_navigation(target);
@@ -1217,6 +1276,18 @@ impl BrowserRuntime {
         self.artifact_store
             .get_or_init(|| artifact_store::ArtifactStore::new(&self.artifacts_dir).map(Arc::new))
             .clone()
+    }
+
+    pub fn enable_project_visibility(
+        &mut self,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
+        wake_scheduler: fn(),
+    ) {
+        if self.launch_options.headless && self.ownership.owns_browser_process() {
+            self.ownership
+                .visibility
+                .get_or_init(|| Arc::new(visibility::Visibility::new(shutdown, wake_scheduler)));
+        }
     }
 
     pub fn launch(profile_dir: PathBuf, options: BrowserLaunchOptions) -> Result<Self, String> {
@@ -1552,15 +1623,13 @@ impl BrowserRuntime {
         Ok(())
     }
 
-    pub fn set_block_service_workers(&mut self, block: bool) -> Result<(), String> {
-        let tabs = self
-            .browser
-            .get_tabs()
-            .lock()
-            .map_err(|error| format!("Failed to list tabs: {error}"))?
-            .clone();
+    pub fn set_block_service_workers_for_tabs(
+        &mut self,
+        block: bool,
+        tabs: &[Arc<headless_chrome::Tab>],
+    ) -> Result<(), String> {
         for tab in tabs {
-            if let Err(error) = context_state::apply_block_service_workers(&tab, block) {
+            if let Err(error) = context_state::apply_block_service_workers(tab, block) {
                 self.context_state_dirty = true;
                 return Err(error);
             }
@@ -1574,8 +1643,6 @@ impl BrowserRuntime {
         username: String,
         password: String,
     ) -> Result<(), String> {
-        let mut candidate = self.context_state.clone();
-        candidate.http_credentials = Some((username, password));
         let tabs = self
             .browser
             .get_tabs()
@@ -1583,16 +1650,19 @@ impl BrowserRuntime {
             .map_err(|error| format!("Failed to list tabs: {error}"))?
             .clone();
         for tab in tabs {
-            if let Err(error) = candidate.apply_to_tab(&tab) {
+            if let Err(error) = tab.authenticate(Some(username.clone()), Some(password.clone())) {
                 self.context_state_dirty = true;
-                return Err(error);
+                return Err(format!("Failed to set HTTP credentials: {error}"));
             }
         }
         // Interception needs the prospective credentials. Failure retains known-good config,
         // but cannot undo live authentication already applied to earlier tabs.
-        let previous = std::mem::replace(&mut self.context_state, candidate);
+        let previous = self
+            .context_state
+            .http_credentials
+            .replace((username, password));
         if let Err(error) = self.reconcile_route_interception() {
-            self.context_state = previous;
+            self.context_state.http_credentials = previous;
             self.context_state_dirty = true;
             return Err(error);
         }
@@ -1783,6 +1853,9 @@ impl BrowserRuntime {
     }
 
     pub fn remove_tab_metadata(&mut self, target_id: &str) {
+        if let Some(visibility) = self.ownership.visibility.get() {
+            visibility.close(target_id);
+        }
         screencast::retire_project_screencast(target_id);
         self.adopted_tab_target_ids
             .retain(|adopted| adopted != target_id);
@@ -2368,7 +2441,20 @@ pub fn setup_recording_for_tab(
     if runtime.websocket_registry.route_count() > 0 {
         install_websocket_router(&tab, runtime.websocket_registry.clone())?;
     }
+    let gate = runtime.tab_gate(tab.get_target_id());
+    runtime
+        .world_manager
+        .observe_project_page(tab.get_target_id(), &gate);
+    let viewport = runtime.context_state.viewport.as_ref();
+    if viewport.is_some() {
+        gate.set_effective_emulation(tab_gate::EffectiveEmulation::Unknown);
+    }
     runtime.context_state.apply_to_tab(&tab)?;
+    if let Some(viewport) = viewport {
+        gate.set_effective_emulation(tab_gate::EffectiveEmulation::ToolContext {
+            dpr: viewport.device_scale_factor,
+        });
+    }
     runtime.clock.apply_to_tab(&tab)?;
     runtime.init_scripts.apply_to_tab(&tab)?;
     if runtime.route_interception_enabled() {

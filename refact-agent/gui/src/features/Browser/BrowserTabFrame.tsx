@@ -56,15 +56,20 @@ export function BrowserTabFrame({
   disabled,
   inputPaused = false,
   inputStatusId,
+  readSpatialEpoch = () => 0,
   onInput,
 }: {
   frame: DisplayedBrowserFrame;
   disabled: boolean;
   inputPaused?: boolean;
   inputStatusId?: string;
+  readSpatialEpoch?: () => number | undefined;
   onInput: (request: ProjectBrowserInputRequest) => void;
 }) {
   const blocked = disabled || inputPaused;
+  const spatialBlocked = blocked || frame.spatial_input === false;
+  const localEpoch = useRef(0);
+  const press = useRef<{ local: number; receipt: number | undefined }>();
   const holder = useRef<HTMLDivElement>(null);
   const sink = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
@@ -77,6 +82,15 @@ export function BrowserTabFrame({
   useLayoutEffect(() => {
     if (blocked) clearDraft();
   }, [blocked]);
+  useLayoutEffect(() => {
+    localEpoch.current += 1;
+  }, [
+    spatialBlocked,
+    frame.spatial_revision,
+    frame.runtime_id,
+    frame.tab_id,
+    frame.url,
+  ]);
 
   useLayoutEffect(() => {
     const element = holder.current;
@@ -91,7 +105,13 @@ export function BrowserTabFrame({
   useLayoutEffect(() => {
     const element = holder.current;
     const wheel = (event: WheelEvent) => {
-      if (blocked || event.ctrlKey || event.metaKey) return;
+      if (
+        spatialBlocked ||
+        readSpatialEpoch() === undefined ||
+        event.ctrlKey ||
+        event.metaKey
+      )
+        return;
       const point = framePosition(
         frame,
         frame.image.getBoundingClientRect(),
@@ -120,11 +140,20 @@ export function BrowserTabFrame({
     };
     element?.addEventListener("wheel", wheel, { passive: false });
     return () => element?.removeEventListener("wheel", wheel);
-  }, [blocked, frame, onInput]);
+  }, [spatialBlocked, frame, onInput, readSpatialEpoch]);
 
   const fence = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
   const click = (event: MouseEvent<HTMLDivElement>) => {
-    if (blocked) return;
+    const started = press.current;
+    press.current = undefined;
+    const receipt = readSpatialEpoch();
+    if (
+      spatialBlocked ||
+      receipt === undefined ||
+      (started &&
+        (started.local !== localEpoch.current || started.receipt !== receipt))
+    )
+      return;
     const point = framePosition(
       frame,
       frame.image.getBoundingClientRect(),
@@ -181,6 +210,15 @@ export function BrowserTabFrame({
       <div
         className={styles.frameHolder}
         ref={holder}
+        onPointerDown={() => {
+          press.current = {
+            local: localEpoch.current,
+            receipt: readSpatialEpoch(),
+          };
+        }}
+        onPointerCancel={() => {
+          press.current = undefined;
+        }}
         onClick={click}
         onAuxClick={click}
         onContextMenu={(e) => e.preventDefault()}

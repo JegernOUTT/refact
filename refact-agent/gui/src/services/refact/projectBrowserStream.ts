@@ -11,6 +11,7 @@ const IDLE_TIMEOUT_MS = 30_000;
 export type BrowserFrameHeader = ProjectBrowserInputFence & {
   type: "frame";
   spatial_revision?: string;
+  spatial_input?: boolean;
   mime: "image/jpeg";
   url: string;
   title: string;
@@ -48,6 +49,8 @@ function frameHeader(
     (value.spatial_revision !== undefined &&
       (typeof value.spatial_revision !== "string" ||
         !value.spatial_revision)) ||
+    (value.spatial_input !== undefined &&
+      typeof value.spatial_input !== "boolean") ||
     value.mime !== "image/jpeg" ||
     value.runtime_id !== target.runtime_id ||
     value.tab_id !== target.tab_id ||
@@ -68,6 +71,9 @@ function frameHeader(
     tab_id: target.tab_id,
     ...(typeof value.spatial_revision === "string"
       ? { spatial_revision: value.spatial_revision }
+      : {}),
+    ...(typeof value.spatial_input === "boolean"
+      ? { spatial_input: value.spatial_input }
       : {}),
     type: "frame",
     mime: "image/jpeg",
@@ -119,7 +125,10 @@ export async function subscribeProjectBrowserFrames(
   target: ProjectBrowserInputFence,
   signal: AbortSignal,
   onFrame: (frame: ReceivedBrowserFrame) => void,
-  maxSide?: number,
+  options: {
+    maxSide?: number;
+    onHeader?: (header: BrowserFrameHeader) => void;
+  } = {},
 ) {
   signal.throwIfAborted();
   const controller = new AbortController();
@@ -150,7 +159,7 @@ export async function subscribeProjectBrowserFrames(
     const response = await fetch(url, {
       method: "POST",
       headers,
-      body: JSON.stringify({ ...target, max_side: maxSide }),
+      body: JSON.stringify({ ...target, max_side: options.maxSide }),
       signal: controller.signal,
     });
     reader = response.body?.getReader();
@@ -184,6 +193,8 @@ export async function subscribeProjectBrowserFrames(
       if (header.type === "frame") {
         const frame = frameHeader(header, target);
         if (payloadLength < 4) throw invalid();
+        controller.signal.throwIfAborted();
+        options.onHeader?.(frame);
         const bytes = await read(payloadLength);
         if (
           bytes[0] !== 0xff ||

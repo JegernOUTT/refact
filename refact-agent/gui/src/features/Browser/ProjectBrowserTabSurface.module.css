@@ -99,6 +99,7 @@
 }
 
 .notice,
+.spatialNotice,
 .error,
 .inputNotice {
   padding: var(--rf-space-2) var(--rf-space-3);
@@ -106,8 +107,13 @@
   background: var(--rf-bg);
 }
 
-.notice {
+.notice,
+.spatialNotice {
   color: var(--rf-color-muted);
+}
+
+.spatialNotice {
+  font-size: var(--rf-text-2);
 }
 
 .error {

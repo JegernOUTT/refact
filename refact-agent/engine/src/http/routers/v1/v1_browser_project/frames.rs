@@ -8,7 +8,7 @@ use serde::Serialize;
 use std::convert::Infallible;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tokio::sync::watch;
 
@@ -45,6 +45,8 @@ enum Record<'a> {
         title: &'a str,
         viewport: Viewport,
         spatial_revision: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spatial_input: Option<bool>,
     },
     Heartbeat,
     Error {
@@ -113,7 +115,12 @@ fn encode_frame(frame: &Frame, runtime_id: &str, tab_id: &str) -> Option<Bytes> 
             url,
             title: &title,
             viewport: frame.viewport,
-            spatial_revision: frame.revision.to_string(),
+            spatial_revision: if frame.spatial_input {
+                frame.revision.to_string()
+            } else {
+                format!("display-{}", frame.revision)
+            },
+            spatial_input: (!frame.spatial_input).then_some(false),
         },
         &frame.jpeg,
     )
@@ -217,7 +224,12 @@ where
     .map_err(|_| conflict(ScreencastBusy::ProjectView))?
 }
 
-fn sync_pending_pane(runtime: &RuntimeArc, fence: &TabFence, tab_gate: &Arc<TabGate>) {
+fn sync_pending_pane(
+    runtime: &RuntimeArc,
+    fence: &TabFence,
+    tab_gate: &Arc<TabGate>,
+    active: &AtomicBool,
+) {
     let Ok(gate) = tab_gate.acquire(GateUse::Resize, Instant::now()) else {
         return;
     };
@@ -229,11 +241,13 @@ fn sync_pending_pane(runtime: &RuntimeArc, fence: &TabFence, tab_gate: &Arc<TabG
         }
         pane_to_apply(&rt, &gate, tab_id)
     };
-    let Some(size) = size else { return };
+    let Some(size) = size.filter(|_| active.load(Ordering::Acquire)) else {
+        return;
+    };
     let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(
         Instant::now() + PANE_SYNC_INTERVAL,
     );
-    if apply_pane_viewport(&fence.tab, &gate, size).is_ok() {
+    if apply_pane_viewport(&fence.tab, &gate, size).is_ok() && active.load(Ordering::Acquire) {
         if let Ok(mut rt) = runtime.try_lock() {
             if fence.validate(&rt, "").is_ok() {
                 rt.pane.keep_tab_size(tab_id, size);
@@ -278,6 +292,7 @@ pub(super) async fn subscribe(
         let fence = TabFence::new(&rt, tab.clone());
         (tab, gate, fence)
     };
+    let viewer = fence.lease(LeaseKind::Viewer)?;
     let stream = reserve_after_viewer(|| async {
         check_scope()?;
         let rt = fence.lock(&runtime, "").await?;
@@ -290,20 +305,6 @@ pub(super) async fn subscribe(
         ))
     })
     .await?;
-    let gate = take_gate(&tab_gate, GateUse::Frame, FRAME_SKIPPED)?;
-    let pane_size = {
-        let rt = fence.lock(&runtime, "").await?;
-        pane_to_apply(&rt, &gate, &post.tab_id)
-    };
-    if let Some(size) = pane_size {
-        check_scope()?;
-        blocking_within(RENDERER_DEADLINE, || apply_pane_viewport(&tab, &gate, size))
-            .map_err(|failure| renderer_failure_status(failure, &RESIZE_FAILURE))?;
-        let mut rt = fence.lock(&runtime, "").await?;
-        rt.pane.keep_tab_size(&post.tab_id, size);
-        gate.update_view(|view| view.applied_pane = Some(size));
-    }
-    drop(gate);
     let guard = Arc::new(StreamGuard {
         identity: stream.identity(),
         scope: scope_fence,
@@ -320,9 +321,12 @@ pub(super) async fn subscribe(
     })?;
 
     let (updates, mut receive) = watch::channel(Update::Pending);
+    let active = Arc::new(AtomicBool::new(true));
     let worker_guard = guard.clone();
     let worker = tokio::task::spawn_blocking(move || {
-        let mut next_pane_sync = Instant::now() + PANE_SYNC_INTERVAL;
+        let _viewer = viewer;
+        let maintenance_active = active.clone();
+        let maintenance_guard = worker_guard.clone();
         let result = stream.run(
             STREAM_JPEG_QUALITY,
             max_side,
@@ -332,10 +336,9 @@ pub(super) async fn subscribe(
                 }
                 worker_guard.check()
             },
-            || {
-                if Instant::now() >= next_pane_sync {
-                    sync_pending_pane(&runtime, &fence, &tab_gate);
-                    next_pane_sync = Instant::now() + PANE_SYNC_INTERVAL;
+            move || {
+                if maintenance_guard.check().is_ok() {
+                    sync_pending_pane(&runtime, &fence, &tab_gate, &maintenance_active);
                 }
             },
             |frame| {
@@ -344,6 +347,7 @@ pub(super) async fn subscribe(
                     .map_err(|_| StreamFailure::Stopped)
             },
         );
+        active.store(false, Ordering::Release);
         if let Err(failure) = result {
             let _ = updates.send(Update::Terminal(failure));
         }
@@ -389,7 +393,7 @@ pub(super) async fn subscribe(
                         }
                         break;
                     }
-                    if guard.identity.is_current_frame(&frame) && guard.identity.publish_spatial(frame.revision) {
+                    if guard.identity.admit_publication(&frame) {
                         yield Ok(record);
                     }
                 }
@@ -513,6 +517,7 @@ mod tests {
             url,
             title: "Käse",
             spatial_revision: "3".into(),
+            spatial_input: None,
             viewport: Viewport {
                 width: 2.0,
                 height: 2.0,
@@ -534,6 +539,7 @@ mod tests {
     #[test]
     fn long_page_metadata_does_not_end_the_jpeg_stream_or_forge_a_url() {
         let frame = Frame {
+            spatial_input: true,
             revision: 3,
             sharp_raster: None,
             width: 4,
@@ -545,7 +551,7 @@ mod tests {
                 height: 3.0,
                 device_scale_factor: 1.0,
             },
-            jpeg: vec![0xff, 0xd8, 0xff, 0xd9],
+            jpeg: Arc::from([0xff, 0xd8, 0xff, 0xd9]),
         };
         let encoded = encode_frame(&frame, "rt", "t").unwrap();
         let (header, payload) = decode(&encoded);
@@ -554,6 +560,18 @@ mod tests {
         let title = header["title"].as_str().unwrap();
         assert!(title.len() <= MAX_FRAME_TITLE_BYTES && title.ends_with('…'));
         assert!(frame.title.starts_with(title.trim_end_matches('…')));
-        assert_eq!(payload, frame.jpeg);
+        assert_eq!(payload, frame.jpeg.as_ref());
+        assert!(header.get("spatial_input").is_none());
+        assert_eq!(header["spatial_revision"], "3");
+
+        let display = Frame {
+            spatial_input: false,
+            ..frame
+        };
+        let encoded = encode_frame(&display, "rt", "t").unwrap();
+        let (header, payload) = decode(&encoded);
+        assert_eq!(header["spatial_input"], false);
+        assert_eq!(header["spatial_revision"], "display-3");
+        assert_eq!(payload, display.jpeg.as_ref());
     }
 }

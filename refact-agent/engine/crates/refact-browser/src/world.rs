@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::SystemTime;
 
 use headless_chrome::Tab;
 use headless_chrome::protocol::cdp::types::Event;
 use headless_chrome::protocol::cdp::{DOM, Page, Runtime, Target};
 use serde_json::Value;
 
+use crate::tab_gate::TabGate;
 use crate::{ElementHandle, FrameTree, HandleError, HandleRegistry, RefRegistry, wrapped_bootstrap};
 
 pub const UTILITY_WORLD_NAME: &str = "__refact_utility__";
@@ -76,11 +78,102 @@ struct TabWorldState {
     installed: bool,
     main_world_created: bool,
     frames: FrameTree,
+    project_page: ProjectPage,
+    project_gate: Weak<TabGate>,
     frame_contexts: HashMap<Page::FrameId, Runtime::ExecutionContextId>,
     context_frames: HashMap<Runtime::ExecutionContextId, Page::FrameId>,
     utility_contexts: HashSet<Runtime::ExecutionContextId>,
-    utility_context_unique_ids: HashMap<Runtime::ExecutionContextId, String>,
+    project_title_contexts: HashMap<Page::FrameId, ProjectTitleContext>,
     initialized_contexts: HashSet<Runtime::ExecutionContextId>,
+}
+
+struct ProjectTitleContext {
+    numeric_id: Runtime::ExecutionContextId,
+    unique_id: String,
+    loader: Option<Arc<str>>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ProjectPage {
+    root: Option<Arc<str>>,
+    loader: Option<Arc<str>>,
+    same_document: u64,
+    pub(crate) url: Arc<str>,
+    pub(crate) cutoff: Option<SystemTime>,
+}
+
+impl ProjectPage {
+    pub(crate) fn has_root(&self) -> bool {
+        self.root.is_some() && self.loader.is_some()
+    }
+
+    fn seed(&mut self, id: &str, loader: &str, url: &str, fragment: Option<&str>) -> bool {
+        if self.root.is_some() || self.cutoff.is_some() {
+            return false;
+        }
+        self.root = Some(Arc::from(id));
+        self.loader = Some(Arc::from(loader));
+        self.url = bounded_url(url, fragment);
+        true
+    }
+
+    fn committed(
+        &mut self,
+        id: &str,
+        loader: &str,
+        parent: Option<&str>,
+        url: &str,
+        fragment: Option<&str>,
+        received: SystemTime,
+    ) -> bool {
+        if parent.is_some() || self.cutoff.is_some_and(|cutoff| received < cutoff) {
+            return false;
+        }
+        self.root = Some(Arc::from(id));
+        self.loader = Some(Arc::from(loader));
+        self.same_document = 0;
+        self.url = bounded_url(url, fragment);
+        self.cutoff = Some(received);
+        true
+    }
+
+    fn within_document(&mut self, id: &str, url: &str, received: SystemTime) -> bool {
+        if self.root.as_deref() != Some(id) || self.cutoff.is_some_and(|cutoff| received < cutoff) {
+            return false;
+        }
+        self.same_document += 1;
+        self.url = bounded_url(url, None);
+        self.cutoff = Some(received);
+        true
+    }
+
+    fn detached(&mut self, id: &str, received: SystemTime) -> bool {
+        if self.root.as_deref() != Some(id) || self.cutoff.is_some_and(|cutoff| received < cutoff) {
+            return false;
+        }
+        *self = Self {
+            cutoff: Some(received),
+            ..Self::default()
+        };
+        true
+    }
+}
+
+pub(crate) fn bounded_url(url: &str, fragment: Option<&str>) -> Arc<str> {
+    let fragment = fragment.unwrap_or_default();
+    if url
+        .encode_utf16()
+        .chain(fragment.encode_utf16())
+        .take(8193)
+        .count()
+        > 8192
+    {
+        Arc::from("")
+    } else if fragment.is_empty() {
+        Arc::from(url)
+    } else {
+        Arc::from(format!("{url}{fragment}"))
+    }
 }
 
 #[derive(Default)]
@@ -318,38 +411,6 @@ impl WorldManager {
             ));
         }
         Ok(result.result.value.unwrap_or(Value::Null))
-    }
-
-    pub(crate) fn eval_project_stream_metadata(
-        &self,
-        tab: &Tab,
-        frame_id: &str,
-        expression: &str,
-    ) -> Option<Value> {
-        let context_id = self.utility_world_for_frame(tab, frame_id).ok()?;
-        let unique_id =
-            self.utility_context_unique_id(tab.get_target_id(), frame_id, context_id)?;
-        let result = tab
-            .call_method(Runtime::CallFunctionOn {
-                function_declaration: format!("function() {{ return {expression}; }}"),
-                object_id: None,
-                arguments: None,
-                silent: Some(true),
-                return_by_value: Some(true),
-                generate_preview: None,
-                user_gesture: None,
-                await_promise: Some(false),
-                execution_context_id: None,
-                object_group: None,
-                throw_on_side_effect: None,
-                unique_context_id: Some(unique_id),
-                serialization_options: None,
-            })
-            .ok()?;
-        if result.exception_details.is_some() {
-            return None;
-        }
-        result.result.value
     }
 
     pub fn call_injected(&self, tab: &Tab, method: &str, args: Value) -> Result<Value, String> {
@@ -877,6 +938,81 @@ impl WorldManager {
         Ok(())
     }
 
+    pub(crate) fn observe_project_page(&self, target_id: &str, gate: &Arc<TabGate>) {
+        self.state
+            .lock()
+            .unwrap()
+            .tabs
+            .entry(target_id.to_string())
+            .or_default()
+            .project_gate = Arc::downgrade(gate);
+    }
+
+    pub(crate) fn project_page(&self, target_id: &str) -> ProjectPage {
+        self.state
+            .lock()
+            .unwrap()
+            .tabs
+            .get(target_id)
+            .map(|tab| tab.project_page.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn cached_project_title_context(
+        &self,
+        target_id: &str,
+        page: &ProjectPage,
+    ) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let tab = state.tabs.get(target_id)?;
+        if &tab.project_page != page {
+            return None;
+        }
+        let context = tab.project_title_contexts.get(page.root.as_deref()?)?;
+        (Some(page.loader.as_ref()?) == context.loader.as_ref()).then(|| context.unique_id.clone())
+    }
+
+    fn project_navigation(&self, target_id: &str, event: &Event, received: SystemTime) {
+        let mut state = self.state.lock().unwrap();
+        let tab = state.tabs.entry(target_id.to_string()).or_default();
+        let transition = match event {
+            Event::PageFrameNavigated(event) => {
+                let frame = &event.params.frame;
+                let committed = tab.project_page.committed(
+                    &frame.id,
+                    &frame.loader_id,
+                    frame.parent_id.as_deref(),
+                    &frame.url,
+                    frame.url_fragment.as_deref(),
+                    received,
+                );
+                if committed {
+                    // Frame ids can be reused on reload. Require a fresh isolated context event.
+                    tab.project_title_contexts.clear();
+                }
+                committed
+            }
+            Event::PageNavigatedWithinDocument(event) => tab.project_page.within_document(
+                &event.params.frame_id,
+                &event.params.url,
+                received,
+            ),
+            Event::PageFrameDetached(event) => {
+                let detached = tab.project_page.detached(&event.params.frame_id, received);
+                if detached {
+                    tab.project_title_contexts.clear();
+                }
+                detached
+            }
+            _ => false,
+        };
+        if transition {
+            if let Some(gate) = tab.project_gate.upgrade() {
+                gate.invalidate_spatial_at(received);
+            }
+        }
+    }
+
     fn handle_event(&self, target_id: &str, event: &Event) {
         match event {
             Event::RuntimeExecutionContextCreated(event) => self.context_created(
@@ -884,29 +1020,34 @@ impl WorldManager {
                 event.params.context.id,
                 &event.params.context.name,
                 &event.params.context.unique_id,
+                event.params.context.aux_data.as_ref(),
             ),
-            Event::RuntimeExecutionContextDestroyed(event) => {
-                self.forget_utility_context_unique_id(
-                    target_id,
-                    event.params.execution_context_id,
-                    &event.params.execution_context_unique_id,
-                );
-                self.context_destroyed(target_id, event.params.execution_context_id)
-            }
+            Event::RuntimeExecutionContextDestroyed(event) => self.context_destroyed(
+                target_id,
+                event.params.execution_context_id,
+                &event.params.execution_context_unique_id,
+            ),
             Event::RuntimeExecutionContextsCleared(_) => self.contexts_cleared(target_id),
             Event::PageFrameAttached(event) => self.frame_attached(
                 target_id,
                 &event.params.frame_id,
                 &event.params.parent_frame_id,
             ),
-            Event::PageFrameDetached(event) => {
-                self.frame_detached(target_id, &event.params.frame_id)
+            Event::PageFrameDetached(detachment) => {
+                self.project_navigation(target_id, event, SystemTime::now());
+                self.frame_detached(target_id, &detachment.params.frame_id);
             }
-            Event::PageFrameNavigated(event) => self.frame_navigated(
-                target_id,
-                &event.params.frame.id,
-                event.params.frame.parent_id.is_none(),
-            ),
+            Event::PageFrameNavigated(navigation) => {
+                self.project_navigation(target_id, event, SystemTime::now());
+                self.frame_navigated(
+                    target_id,
+                    &navigation.params.frame.id,
+                    navigation.params.frame.parent_id.is_none(),
+                );
+            }
+            Event::PageNavigatedWithinDocument(_) => {
+                self.project_navigation(target_id, event, SystemTime::now());
+            }
             Event::RuntimeBindingCalled(event) if event.params.name == BINDING_NAME => self
                 .dispatch_binding(
                     target_id,
@@ -1050,52 +1191,35 @@ impl WorldManager {
         context_id: Runtime::ExecutionContextId,
         context_name: &str,
         unique_id: &str,
+        aux_data: Option<&Value>,
     ) {
         let mut state = self.state.lock().unwrap();
+        let tab = state.tabs.entry(target_id.to_string()).or_default();
+        // A renderer may recycle its numeric ids; the title cache is safe only with a unique id.
+        tab.project_title_contexts.retain(|_, context| {
+            context.numeric_id != context_id || context.unique_id == unique_id
+        });
         if context_name == UTILITY_WORLD_NAME {
-            let tab = state.tabs.entry(target_id.to_string()).or_default();
             tab.utility_contexts.insert(context_id);
-            if !unique_id.is_empty() {
-                tab.utility_context_unique_ids
-                    .insert(context_id, unique_id.to_string());
-            } else {
-                tab.utility_context_unique_ids.remove(&context_id);
-            }
-        } else if let Some(tab) = state.tabs.get_mut(target_id) {
-            tab.utility_context_unique_ids.remove(&context_id);
-        }
-    }
-
-    fn utility_context_unique_id(
-        &self,
-        target_id: &str,
-        frame_id: &str,
-        context_id: Runtime::ExecutionContextId,
-    ) -> Option<String> {
-        let state = self.state.lock().unwrap();
-        let tab = state.tabs.get(target_id)?;
-        if tab.frame_contexts.get(frame_id) != Some(&context_id) {
-            return None;
-        }
-        tab.utility_context_unique_ids.get(&context_id).cloned()
-    }
-
-    fn forget_utility_context_unique_id(
-        &self,
-        target_id: &str,
-        context_id: Runtime::ExecutionContextId,
-        unique_id: &str,
-    ) {
-        let mut state = self.state.lock().unwrap();
-        if let Some(tab) = state.tabs.get_mut(target_id) {
-            if unique_id.is_empty()
-                || tab
-                    .utility_context_unique_ids
-                    .get(&context_id)
-                    .map(String::as_str)
-                    == Some(unique_id)
-            {
-                tab.utility_context_unique_ids.remove(&context_id);
+            let frame_id = aux_data
+                .filter(|data| data.get("type").and_then(Value::as_str) == Some("isolated"))
+                .and_then(|data| data.get("frameId").and_then(Value::as_str));
+            if let Some(frame_id) = frame_id.filter(|id| !id.is_empty() && !unique_id.is_empty()) {
+                let page = &tab.project_page;
+                // During adoption Runtime events can precede the initial frame-tree seed. Once
+                // a root is known, track only its world; a detached root waits for a new commit.
+                if page.root.as_deref() == Some(frame_id)
+                    || (page.root.is_none() && page.cutoff.is_none())
+                {
+                    tab.project_title_contexts.insert(
+                        frame_id.to_string(),
+                        ProjectTitleContext {
+                            numeric_id: context_id,
+                            unique_id: unique_id.to_string(),
+                            loader: page.loader.clone(),
+                        },
+                    );
+                }
             }
         }
     }
@@ -1122,7 +1246,12 @@ impl WorldManager {
             .set_utility_context(&frame_id, None, i64::from(context_id));
     }
 
-    fn context_destroyed(&self, target_id: &str, context_id: Runtime::ExecutionContextId) {
+    fn context_destroyed(
+        &self,
+        target_id: &str,
+        context_id: Runtime::ExecutionContextId,
+        unique_id: &str,
+    ) {
         let _ = self
             .handles
             .context_destroyed(target_id, i64::from(context_id));
@@ -1130,6 +1259,10 @@ impl WorldManager {
         let Some(tab) = state.tabs.get_mut(target_id) else {
             return;
         };
+        tab.project_title_contexts.retain(|_, context| {
+            context.numeric_id != context_id
+                || (!unique_id.is_empty() && context.unique_id != unique_id)
+        });
         tab.frames.destroy_context(None, i64::from(context_id));
         tab.utility_contexts.remove(&context_id);
         tab.initialized_contexts.remove(&context_id);
@@ -1166,19 +1299,29 @@ impl WorldManager {
         tab.frame_contexts.clear();
         tab.context_frames.clear();
         tab.utility_contexts.clear();
-        tab.utility_context_unique_ids.clear();
+        tab.project_title_contexts.clear();
         tab.initialized_contexts.clear();
     }
 
     fn record_frame_tree(&self, target_id: &str, frame_tree: &Page::FrameTree) {
-        self.state
-            .lock()
-            .unwrap()
-            .tabs
-            .entry(target_id.to_string())
-            .or_default()
-            .frames
-            .record_cdp_tree(frame_tree);
+        let mut state = self.state.lock().unwrap();
+        let tab = state.tabs.entry(target_id.to_string()).or_default();
+        let frame = &frame_tree.frame;
+        if tab.project_page.seed(
+            &frame.id,
+            &frame.loader_id,
+            &frame.url,
+            frame.url_fragment.as_deref(),
+        ) {
+            tab.project_title_contexts.retain(|id, context| {
+                let root = id == &frame.id;
+                if root {
+                    context.loader = tab.project_page.loader.clone();
+                }
+                root
+            });
+        }
+        tab.frames.record_cdp_tree(frame_tree);
     }
 
     fn frame_attached(&self, target_id: &str, frame_id: &str, parent_frame_id: &str) {
@@ -1198,6 +1341,7 @@ impl WorldManager {
             .tabs
             .get_mut(target_id)
             .map(|tab| {
+                tab.project_title_contexts.remove(frame_id);
                 let invalidation = tab.frames.detach(frame_id);
                 Self::remove_invalidated_contexts(tab, &invalidation);
                 invalidation
@@ -1350,6 +1494,53 @@ mod tests {
 
     const TAB: &str = "tab";
     const FRAME: &str = "frame";
+    const URL: &str = "https://example.test/";
+
+    fn project_frame(id: &str, loader: &str) -> Value {
+        serde_json::json!({
+            "id": id,
+            "loaderId": loader,
+            "url": URL,
+            "secureContextType": "Secure",
+            "crossOriginIsolatedContextType": "NotIsolated",
+            "gatedAPIFeatures": [],
+        })
+    }
+
+    fn dispatch_event(manager: &WorldManager, method: &str, params: Value) {
+        let event = serde_json::from_value(serde_json::json!({"method": method, "params": params}))
+            .unwrap();
+        manager.handle_event(TAB, &event);
+    }
+
+    fn commit_project_frame(manager: &WorldManager, id: &str, loader: &str) {
+        dispatch_event(
+            manager,
+            "Page.frameNavigated",
+            serde_json::json!({"frame": project_frame(id, loader), "type": "Navigation"}),
+        );
+    }
+
+    fn project_context_created(
+        manager: &WorldManager,
+        name: &str,
+        unique_id: &str,
+        aux_data: Option<Value>,
+    ) {
+        let mut context = serde_json::json!({"id": 7, "name": name, "uniqueId": unique_id});
+        if let Some(aux_data) = aux_data {
+            context["auxData"] = aux_data;
+        }
+        dispatch_event(
+            manager,
+            "Runtime.executionContextCreated",
+            serde_json::json!({"context": context}),
+        );
+    }
+
+    fn isolated_frame(frame: &str) -> Value {
+        serde_json::json!({"frameId": frame, "type": "isolated", "isDefault": false})
+    }
 
     #[derive(Clone, Default)]
     struct RecordingReleaser {
@@ -1397,7 +1588,7 @@ mod tests {
     #[test]
     fn closing_a_tab_forgets_its_world_and_ref_state() {
         let manager = WorldManager::default();
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "world-seven");
+        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "", None);
         manager.record_context(TAB, FRAME.to_string(), 7);
         manager.refs.top_level_navigation(TAB);
         assert_eq!(manager.refs.ref_prefix(TAB).as_deref(), Some("f1"));
@@ -1408,32 +1599,165 @@ mod tests {
     }
 
     #[test]
-    fn stream_context_identity_requires_a_live_named_utility_world_for_the_frame() {
+    fn project_page_reduces_root_commits_and_same_document_changes_only() {
+        let start = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        let step = |seconds| start + std::time::Duration::from_secs(seconds);
+        let mut page = ProjectPage::default();
+        assert!(!page.has_root());
+        assert!(!page.within_document("target-id", "https://example.test/#unknown", start));
+        assert!(!page.committed("child", "child-loader", Some("root"), "child", None, start));
+        assert!(page.committed(
+            "root",
+            "loader-one",
+            None,
+            "https://example.test/",
+            Some("#old"),
+            step(1)
+        ));
+        assert_eq!(page.url.as_ref(), "https://example.test/#old");
+        assert!(page.has_root());
+        assert!(!page.within_document("child", "child#fragment", step(2)));
+        assert_eq!(page.cutoff, Some(step(1)));
+        assert!(page.within_document("root", "https://example.test/?spa", step(3)));
+        assert_eq!(page.loader.as_deref(), Some("loader-one"));
+        assert_eq!(page.same_document, 1);
+        assert!(!page.committed("root", "out-of-order", None, "old", None, step(2)));
+        assert_eq!(page.url.as_ref(), "https://example.test/?spa");
+        assert!(page.committed(
+            "root",
+            "loader-two",
+            None,
+            "https://example.test/?spa",
+            None,
+            step(4)
+        ));
+        assert_eq!(page.cutoff, Some(step(4)));
+        assert_eq!(page.loader.as_deref(), Some("loader-two"));
+        assert_eq!(page.same_document, 0);
+        assert!(page.committed("new-root", "loader-three", None, "new", None, step(5)));
+        assert!(!page.within_document("root", "stale", step(6)));
+        assert_eq!(page.url.as_ref(), "new");
+    }
+
+    #[test]
+    fn root_detach_invalidates_project_page_until_a_new_commit() {
         let manager = WorldManager::default();
-        let identity = || manager.utility_context_unique_id(TAB, FRAME, 7);
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "world-seven");
-        assert_eq!(identity(), None);
-        manager.record_context(TAB, FRAME.to_string(), 7);
-        assert_eq!(identity().as_deref(), Some("world-seven"));
-        manager.forget_utility_context_unique_id(TAB, 7, "world-seven");
-        assert_eq!(identity(), None);
-        manager.context_created(TAB, 7, "", "main-world");
-        assert_eq!(identity(), None);
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "");
-        assert_eq!(identity(), None);
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "replacement-world");
-        manager.forget_utility_context_unique_id(TAB, 7, "world-seven");
-        assert_eq!(identity().as_deref(), Some("replacement-world"));
+        let gate = Arc::new(TabGate::default());
+        manager.observe_project_page(TAB, &gate);
+        commit_project_frame(&manager, FRAME, "loader-one");
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "world",
+            Some(isolated_frame(FRAME)),
+        );
+        let page = manager.project_page(TAB);
+        let revision = gate.display_revision();
+        assert_eq!(
+            manager.cached_project_title_context(TAB, &page).as_deref(),
+            Some("world")
+        );
+
+        dispatch_event(
+            &manager,
+            "Page.frameDetached",
+            serde_json::json!({"frameId": "child", "reason": "remove"}),
+        );
+        assert!(manager.project_page(TAB) == page);
+        assert_eq!(gate.display_revision(), revision);
+
+        dispatch_event(
+            &manager,
+            "Page.frameDetached",
+            serde_json::json!({"frameId": FRAME, "reason": "swap"}),
+        );
+        let detached = manager.project_page(TAB);
+        assert!(!detached.has_root());
+        assert!(detached.url.is_empty());
+        assert!(detached.cutoff >= page.cutoff);
+        assert_ne!(gate.display_revision(), revision);
+        assert!(manager.cached_project_title_context(TAB, &page).is_none());
+        assert!(manager
+            .cached_project_title_context(TAB, &detached)
+            .is_none());
+
+        let stale_tree = serde_json::from_value(
+            serde_json::json!({"frame": project_frame(FRAME, "loader-one")}),
+        )
+        .unwrap();
+        manager.record_frame_tree(TAB, &stale_tree);
+        assert!(!manager.project_page(TAB).has_root());
+        commit_project_frame(&manager, "new-root", "loader-two");
+        assert!(manager.project_page(TAB).has_root());
+    }
+
+    #[test]
+    fn project_title_cache_requires_named_isolated_root_context_and_current_loader() {
+        let manager = WorldManager::default();
+        commit_project_frame(&manager, FRAME, "loader-one");
+        let first = manager.project_page(TAB);
+        for (name, unique, aux) in [
+            ("", "main", Some(isolated_frame(FRAME))),
+            (UTILITY_WORLD_NAME, "no-aux", None),
+            (UTILITY_WORLD_NAME, "child", Some(isolated_frame("child"))),
+            (
+                UTILITY_WORLD_NAME,
+                "not-isolated",
+                Some(serde_json::json!({"frameId": FRAME, "type": "default"})),
+            ),
+            (UTILITY_WORLD_NAME, "", Some(isolated_frame(FRAME))),
+        ] {
+            project_context_created(&manager, name, unique, aux);
+            assert!(manager.cached_project_title_context(TAB, &first).is_none());
+        }
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "first-world",
+            Some(isolated_frame(FRAME)),
+        );
+        assert_eq!(
+            manager.cached_project_title_context(TAB, &first).as_deref(),
+            Some("first-world")
+        );
+
+        commit_project_frame(&manager, FRAME, "loader-two");
+        let second = manager.project_page(TAB);
+        assert_eq!(first.url, second.url);
+        assert!(manager.cached_project_title_context(TAB, &first).is_none());
+        assert!(manager.cached_project_title_context(TAB, &second).is_none());
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "second-world",
+            Some(isolated_frame(FRAME)),
+        );
+        manager.context_destroyed(TAB, 7, "first-world");
+        assert!(manager.cached_project_title_context(TAB, &first).is_none());
+        assert_eq!(
+            manager
+                .cached_project_title_context(TAB, &second)
+                .as_deref(),
+            Some("second-world")
+        );
+        manager.context_destroyed(TAB, 7, "second-world");
+        assert!(manager.cached_project_title_context(TAB, &second).is_none());
+
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "fresh-world",
+            Some(isolated_frame(FRAME)),
+        );
         manager.contexts_cleared(TAB);
-        manager.record_context(TAB, FRAME.to_string(), 7);
-        assert_eq!(identity(), None);
+        assert!(manager.cached_project_title_context(TAB, &second).is_none());
     }
 
     #[test]
     fn destroyed_context_removes_frame_mapping() {
         let manager = WorldManager::default();
         manager.record_context(TAB, FRAME.to_string(), 7);
-        manager.context_destroyed(TAB, 7);
+        manager.context_destroyed(TAB, 7, "");
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
     }
 
@@ -1442,7 +1766,7 @@ mod tests {
         let manager = WorldManager::default();
         manager.record_context(TAB, FRAME.to_string(), 7);
         manager.record_context(TAB, FRAME.to_string(), 8);
-        manager.context_destroyed(TAB, 7);
+        manager.context_destroyed(TAB, 7, "");
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), Some(8));
     }
 
@@ -1510,7 +1834,7 @@ mod tests {
     #[test]
     fn detaching_a_frame_drops_its_utility_world_context() {
         let manager = WorldManager::default();
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "world-seven");
+        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "", None);
         manager.record_context(TAB, FRAME.to_string(), 7);
 
         manager.frame_detached(TAB, FRAME);
@@ -1527,7 +1851,7 @@ mod tests {
             "record",
             Arc::new(move |call| callback_calls.lock().unwrap().push(call)),
         );
-        manager.context_created(TAB, 9, UTILITY_WORLD_NAME, "world-nine");
+        manager.context_created(TAB, 9, UTILITY_WORLD_NAME, "", None);
         manager.dispatch_binding(TAB, 9, r#"{"name":"record","payload":{"ok":true}}"#);
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);

@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { subscribeProjectBrowserFrames } from "./projectBrowserStream";
+import {
+  subscribeProjectBrowserFrames,
+  type BrowserFrameHeader,
+} from "./projectBrowserStream";
 
 const streamUrl =
   "https://example.test/project/example/v1/browser/project/frames/subscribe";
@@ -74,6 +77,7 @@ function mockStream({
 
 function subscribe(apiKey?: string | null) {
   const abort = new AbortController();
+  const onHeader = vi.fn<(header: BrowserFrameHeader) => void>();
   const onFrame = vi.fn<Parameters<typeof subscribeProjectBrowserFrames>[4]>();
   const subscription = subscribeProjectBrowserFrames(
     streamUrl,
@@ -81,8 +85,9 @@ function subscribe(apiKey?: string | null) {
     target,
     abort.signal,
     onFrame,
+    { onHeader },
   );
-  return { abort, onFrame, subscription };
+  return { abort, onHeader, onFrame, subscription };
 }
 
 afterEach(() => {
@@ -91,17 +96,48 @@ afterEach(() => {
 });
 
 describe("subscribeProjectBrowserFrames", () => {
+  it("delivers a validated header while waiting for its JPEG bytes", async () => {
+    const { controller } = mockStream();
+    const { abort, onHeader, onFrame, subscription } = subscribe();
+    const settled = subscription.catch(() => undefined);
+    const header = {
+      ...frameHeader,
+      spatial_input: false,
+      spatial_revision: "r2",
+    };
+    const record = encodeRecord(header, jpeg);
+    const endOfHeader = record.length - jpeg.length;
+    try {
+      controller.enqueue(record.subarray(0, endOfHeader));
+      await vi.waitFor(() => expect(onHeader).toHaveBeenCalledWith(header));
+      expect(onFrame).not.toHaveBeenCalled();
+      controller.enqueue(record.subarray(endOfHeader));
+      await vi.waitFor(() =>
+        expect(onFrame).toHaveBeenCalledWith({ ...header, bytes: jpeg }),
+      );
+    } finally {
+      abort.abort();
+      await settled;
+    }
+  });
+
   it("posts the target with bearer auth and preserves split/coalesced frames until EOF", async () => {
     const { controller, reading, fetchMock } = mockStream();
-    const { subscription, onFrame } = subscribe("test-token");
+    const { subscription, onHeader, onFrame } = subscribe("test-token");
     const settled = vi.fn();
     void subscription.then(settled, settled);
     const second = {
       ...metadata,
       title: "Second frame",
       spatial_revision: "r2",
+      spatial_input: false,
     };
-    const third = { ...metadata, title: "Third frame", width: 600 };
+    const third = {
+      ...metadata,
+      title: "Third frame",
+      width: 600,
+      spatial_input: true,
+    };
     const firstRecord = encodeRecord(frameHeader, jpeg);
     const utf8Split = firstRecord.indexOf(0xe2) + 1;
     const splits = [0, 1, 5, 8, utf8Split, firstRecord.length - 2];
@@ -123,11 +159,17 @@ describe("subscribeProjectBrowserFrames", () => {
     controller.close();
 
     await expect(subscription).rejects.toThrow();
+    expect(onHeader.mock.calls.map(([header]) => header)).toEqual([
+      frameHeader,
+      { type: "frame", ...second },
+      { type: "frame", ...third },
+    ]);
     expect(onFrame.mock.calls.map(([frame]) => frame)).toMatchObject([
       { ...metadata, bytes: jpeg },
       { ...second, bytes: nextJpeg },
       { ...third, bytes: jpeg },
     ]);
+    expect(onFrame.mock.calls[0][0]).not.toHaveProperty("spatial_input");
     expect(onFrame.mock.calls[0][0].bytes).toBeInstanceOf(Uint8Array);
     expect(fetchMock).toHaveBeenCalledOnce();
     const [url, options] = fetchMock.mock.calls[0];
@@ -184,6 +226,14 @@ describe("subscribeProjectBrowserFrames", () => {
     ["a bad frame width", encodeRecord({ ...frameHeader, width: "640" }, jpeg)],
     ["a bad viewport", encodeRecord({ ...frameHeader, viewport: null }, jpeg)],
     [
+      "a non-boolean spatial input flag",
+      encodeRecord({ ...frameHeader, spatial_input: "false" }, jpeg),
+    ],
+    [
+      "a null spatial input flag",
+      encodeRecord({ ...frameHeader, spatial_input: null }, jpeg),
+    ],
+    [
       "a bad frame MIME",
       encodeRecord({ ...frameHeader, mime: "image/png" }, jpeg),
     ],
@@ -194,14 +244,17 @@ describe("subscribeProjectBrowserFrames", () => {
     ["a foreign tab", encodeRecord({ ...frameHeader, tab_id: "other" }, jpeg)],
   ] as const)(
     "rejects %s and cancels the open reader",
-    async (_name, record) => {
+    async (name, record) => {
       const { controller, cancel } = mockStream();
-      const { subscription, onFrame } = subscribe();
+      const { subscription, onHeader, onFrame } = subscribe();
       controller.enqueue(record);
 
       await expect(subscription).rejects.toThrow();
       await expect(subscription).rejects.not.toHaveProperty("status");
       expect(onFrame).not.toHaveBeenCalled();
+      expect(onHeader).toHaveBeenCalledTimes(
+        name === "an invalid JPEG marker" ? 1 : 0,
+      );
       expect(cancel).toHaveBeenCalledOnce();
     },
   );

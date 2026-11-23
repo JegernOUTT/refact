@@ -32,6 +32,7 @@ test.skip(
 
 const browserEndpoint = "/v1/browser/project/";
 const baseline = process.env.REFACT_PROJECT_BROWSER_BASELINE === "1";
+const acceptedInputStatus = baseline ? 200 : 202;
 
 type BrowserFrame = {
   runtime_id: string;
@@ -1005,7 +1006,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         "alpha-user".length,
       );
       expect(
-        inputs.filter((input) => input.status !== 200),
+        inputs.filter((input) => input.status !== acceptedInputStatus),
         "every input is accepted",
       ).toEqual([]);
       expect(
@@ -1364,9 +1365,9 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         await expect
           .poll(() => inputs().map((input) => [input.kind, input.status]))
           .toEqual([
-            ["click", 200],
-            ...Array.from("alpha-user", () => ["text", 200]),
-            ["click", 200],
+            ["click", acceptedInputStatus],
+            ...Array.from("alpha-user", () => ["text", acceptedInputStatus]),
+            ["click", acceptedInputStatus],
           ]);
         await expect
           .poll(() => net.frame(tabA)?.url)
@@ -1921,7 +1922,7 @@ for (const authEnabled of [false, true]) {
                 request.tab_id === tab &&
                 request.route === "input" &&
                 request.startAt >= started &&
-                request.status === 200,
+                request.status === acceptedInputStatus,
             ).length,
         )
         .toBeGreaterThanOrEqual("daemon-user".length + 2);
@@ -2163,7 +2164,7 @@ for (const kind of ["same", "cross"] as const) {
                 request.kind === "click" &&
                 request.tab_id === tab &&
                 request.startAt >= started &&
-                request.status === 200,
+                request.status === acceptedInputStatus,
             ),
           { timeout: 20_000 },
         )
@@ -2265,9 +2266,10 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     observers.push(net);
     await context.tracing.start({ screenshots: true, snapshots: true });
     await page.goto(`${worker.origin}/?chat=${chat}`);
+    const url = `${site.origin}/regression${baseline ? "" : "?trace"}`;
     const script = site.script("inputregression", {
       tab_name: "Input fixture",
-      steps: [{ action: "navigate", url: `${site.origin}/regression` }],
+      steps: [{ action: "navigate", url }],
     });
     await browseAndExpectAutoOpen(page, site, script, {
       title: "Input fixture",
@@ -2276,24 +2278,35 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     const tab = await visibleBrowserTab(
       page,
       net,
-      (frame) => frame.url === `${site.origin}/regression`,
+      (frame) => frame.url === url,
     );
     const image = frameImage(page).filter({ visible: true });
     await expect(image).toHaveCount(1);
-    if (!baseline)
-      await expect(
-        browserView(page).getByRole("textbox", { name: "Browser page input" }),
-      ).toBeEnabled({ timeout: 20_000 });
+    const sink = browserView(page).getByRole("textbox", {
+      name: "Browser page input",
+    });
+    if (!baseline) await expect(sink).toBeEnabled({ timeout: 20_000 });
     const fresh = net.frame(tab);
     if (!fresh) throw new Error("No fresh input frame");
     const point = await framePoint(image, fresh, 100, 128);
-    const events = () =>
-      site.visits
-        .filter((visit) => visit.path === "/regression-event" && visit.user)
-        .map(
-          (visit) =>
-            JSON.parse(visit.user!) as { kind: string; value: unknown },
-        );
+    type InputEvent = { kind: string; value: unknown };
+    const events = (): InputEvent[] =>
+      baseline
+        ? site.visits.flatMap(({ path, user }) =>
+            path === "/regression-event" && user
+              ? [JSON.parse(user) as InputEvent]
+              : [],
+          )
+        : (JSON.parse(
+            site.lastVisit("/input-trace")?.user ?? "[]",
+          ) as InputEvent[]);
+    const inputRequests = () =>
+      net.requests.filter(
+        (request) => request.route === "input" && request.tab_id === tab,
+      );
+    const accepted = (kind: string) => ({ kind, status: acceptedInputStatus });
+    const sent = () =>
+      inputRequests().map(({ kind, status }) => ({ kind, status }));
     await page.mouse.click(point.x, point.y);
     await expect
       .poll(
@@ -2310,20 +2323,107 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     await page.keyboard.press("ArrowLeft");
     await page.keyboard.press("Backspace");
     await page.keyboard.insertText("漢🙂");
+    const initialTrace = [
+      { kind: "click", value: expect.objectContaining({ id: "entry" }) },
+      { kind: "input", value: "a" },
+      { kind: "input", value: "ab" },
+      { kind: "input", value: "abc" },
+      { kind: "keydown", value: "ArrowLeft" },
+      { kind: "keyup", value: "ArrowLeft" },
+      { kind: "keydown", value: "Backspace" },
+      { kind: "input", value: "ac" },
+      { kind: "keyup", value: "Backspace" },
+      { kind: "input", value: "a漢🙂c" },
+    ];
     await expect
       .poll(
         () =>
           events()
-            .filter((event) => event.kind === "input")
+            .filter(({ kind }) => kind === "input")
             .at(-1)?.value,
         { timeout: 20_000 },
       )
       .toBe("a漢🙂c");
     expect(
       events()
-        .filter((event) => event.kind === "keydown")
-        .map((event) => event.value),
+        .filter(({ kind }) => kind === "keydown")
+        .map(({ value }) => value),
     ).toEqual(expect.arrayContaining(["ArrowLeft", "Backspace"]));
+    if (!baseline) {
+      const initialAccepted = [
+        "click",
+        "text",
+        "text",
+        "text",
+        "key",
+        "key",
+        "text",
+      ].map(accepted);
+      await expect.poll(sent, { timeout: 20_000 }).toEqual(initialAccepted);
+      await expect.poll(events, { timeout: 20_000 }).toEqual(initialTrace);
+
+      const subscriptions = () =>
+        net.requests.filter(
+          (request) =>
+            request.route === "frames/subscribe" && request.tab_id === tab,
+        );
+      const activeStream = subscriptions().at(-1);
+      expect(activeStream).toMatchObject({ status: 200, endAt: null });
+      const attempts = subscriptions().length;
+      const paused = browserView(page).getByText(
+        "Page not responding to input",
+        { exact: true },
+      );
+      const beforePause = [...initialAccepted, accepted("key")];
+      try {
+        await expect(sink).toBeFocused();
+        const [written] = await Promise.all([
+          page.waitForResponse(
+            (response) => {
+              const request = response.request();
+              return (
+                new URL(request.url()).pathname === `${browserEndpoint}input` &&
+                request.postDataJSON()?.key === "Enter"
+              );
+            },
+            { timeout: 10_000 },
+          ),
+          page.keyboard.press("Enter"),
+          expect
+            .poll(() => site.lastVisit("/input-blocked"), { timeout: 10_000 })
+            .toBeDefined(),
+        ]);
+        expect(written.status()).toBe(202);
+        expect(await written.json()).toMatchObject({ input_delivery: "sent" });
+        await expect.poll(sent, { timeout: 10_000 }).toEqual(beforePause);
+        await expect(paused).toBeVisible({ timeout: 12_000 });
+        await expect(sink).toBeDisabled();
+        await expect(sink).toBeFocused();
+        await page.keyboard.press("Backspace");
+        expect(sent()).toEqual(beforePause);
+      } finally {
+        site.releaseInputBlock();
+      }
+      await expect(paused).toBeHidden({ timeout: 20_000 });
+      await expect(sink).toBeEditable({ timeout: 20_000 });
+      await sink.focus();
+      await page.keyboard.insertText("!");
+      await expect
+        .poll(sent, { timeout: 20_000 })
+        .toEqual([...beforePause, accepted("text")]);
+      await expect
+        .poll(events, { timeout: 20_000 })
+        .toEqual([
+          ...initialTrace,
+          { kind: "keydown", value: "Enter" },
+          { kind: "unblocked", value: true },
+          { kind: "keyup", value: "Enter" },
+          { kind: "input", value: "a漢🙂!c" },
+        ]);
+      expect(subscriptions()).toHaveLength(attempts);
+      expect(activeStream).toMatchObject({ status: 200, endAt: null });
+      expect(net.streamErrors).toEqual([]);
+    }
     await picture(page, info, "input-unicode");
   } catch (error) {
     if (page && !page.isClosed()) await picture(page, info, "failure-input");
@@ -2375,7 +2475,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
     observers.push(net);
     await context.tracing.start({ screenshots: true, snapshots: true });
     await page.goto(`${worker.origin}/?chat=${chat}`);
-    const urlA = `${site.origin}/cycle?label=A`;
+    const urlA = `${site.origin}/cycle?label=A${baseline ? "" : "&observe"}`;
     const urlB = `${site.origin}/cycle?label=B`;
     const script = site.script("cyclereg", {
       tab_name: "Cycle A",
@@ -2386,6 +2486,79 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
       railText: "Cycle A",
     });
     const a = await visibleBrowserTab(page, net, (frame) => frame.url === urlA);
+    const cycleStates = () =>
+      site.visits.flatMap((visit) =>
+        visit.path === "/cycle-tick" && visit.user
+          ? [
+              JSON.parse(visit.user) as {
+                ticks: number;
+                frames: number;
+                phase: number;
+                visibility: DocumentVisibilityState;
+              },
+            ]
+          : [],
+      );
+    const cyclePixel = () =>
+      frameImage(page!)
+        .filter({ visible: true })
+        .evaluate((element) => {
+          const img = element as HTMLImageElement;
+          if (!img.complete || !img.naturalWidth) return null;
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 1;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("No canvas context");
+          ctx.drawImage(
+            img,
+            Math.floor(img.naturalWidth * 0.84),
+            Math.floor(img.naturalHeight * 0.21),
+            1,
+            1,
+            0,
+            0,
+            1,
+            1,
+          );
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          if (r > g + 60 && b > g + 60) return 0;
+          if (r > b + 60 && g > b + 60) return 1;
+          if (g > r + 60 && b > r + 60) return 2;
+          return null;
+        });
+    if (!baseline) {
+      await expect
+        .poll(cyclePixel, {
+          timeout: 20_000,
+          message:
+            "opening the busy canvas tab must display actual canvas pixels",
+        })
+        .toBe(0);
+      await page
+        .getByRole("button", { name: "Close Cycle A", exact: true })
+        .click();
+      await expect(browserView(page)).toHaveCount(0);
+      const closedTick = cycleStates().at(-1)?.ticks ?? 0;
+      site.setCyclePhase(1);
+      await expect
+        .poll(
+          () =>
+            cycleStates().some(
+              ({ ticks, phase }) => ticks > closedTick && phase === 1,
+            ),
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      await openFromRail(page, "Cycle A");
+      await expect(browserView(page)).toHaveAttribute("data-browser-tab-id", a);
+      await expect
+        .poll(cyclePixel, {
+          timeout: 20_000,
+          message:
+            "reopening the busy canvas tab must display pixels painted for the new phase",
+        })
+        .toBe(1);
+    }
     await railButton(page).click();
     await dockPanel(page)
       .getByRole("button", { name: "New tab", exact: true })
@@ -2406,6 +2579,54 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
     await expect(workspaceTab(page, titleB)).toBeVisible({
       timeout: 30_000,
     });
+    if (!baseline) {
+      const switchedTick = cycleStates().at(-1)?.ticks ?? 0;
+      const hidden = () =>
+        cycleStates().find(
+          ({ ticks, visibility }) =>
+            ticks > switchedTick && visibility === "hidden",
+        );
+      await expect.poll(hidden, { timeout: 20_000 }).toBeDefined();
+      const slept = hidden()!;
+      site.setCyclePhase(2);
+      const sinceHidden = () =>
+        cycleStates().filter(({ ticks }) => ticks >= slept.ticks);
+      await expect
+        .poll(() => sinceHidden().filter(({ phase }) => phase === 2).length, {
+          timeout: 20_000,
+          message:
+            "the unselected tab must be hidden, but its independent timer must still tick",
+        })
+        .toBeGreaterThanOrEqual(3);
+      const asleep = sinceHidden();
+      expect(
+        asleep.map(({ frames, visibility }) => ({ frames, visibility })),
+        "animation frames must not run while the hidden page's timer advances",
+      ).toEqual(
+        asleep.map(() => ({ frames: slept.frames, visibility: "hidden" })),
+      );
+      await workspaceTab(page, "Cycle A").click();
+      await expect(browserView(page)).toHaveAttribute("data-browser-tab-id", a);
+      await expect
+        .poll(
+          () =>
+            cycleStates().some(
+              ({ ticks, frames, visibility }) =>
+                ticks > asleep.at(-1)!.ticks &&
+                frames > asleep.at(-1)!.frames &&
+                visibility === "visible",
+            ),
+          { timeout: 20_000 },
+        )
+        .toBe(true);
+      await expect
+        .poll(cyclePixel, {
+          timeout: 20_000,
+          message:
+            "reselecting the tab must show the canvas phase set while hidden, not cached pixels",
+        })
+        .toBe(2);
+    }
     for (let round = 1; round <= 10; round++) {
       for (const [id, title, url] of [
         [a, "Cycle A", urlA],

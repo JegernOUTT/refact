@@ -92,6 +92,8 @@ export function useBrowserTabFrame(
     error: streamError,
     fresh,
     reconnecting,
+    spatialInputEnabled,
+    readSpatialEpoch,
   } = useBrowserFrameStream(
     status?.connected && !closed ? runtimeId : undefined,
     tabId,
@@ -111,13 +113,7 @@ export function useBrowserTabFrame(
     !unavailable;
   useLayoutEffect(
     () => cancelInput,
-    [
-      cancelInput,
-      streamEnabled,
-      status?.busy,
-      frame?.url,
-      frame?.spatial_revision,
-    ],
+    [cancelInput, streamEnabled, status?.busy, frame?.url],
   );
   const refreshStatus = useCallback(() => {
     void store.dispatch(
@@ -175,8 +171,11 @@ export function useBrowserTabFrame(
           request.tab_id,
         );
       const enqueued = readTarget()?.health;
+      const spatial = request.kind === "click" || request.kind === "wheel";
+      const spatialEpoch = spatial ? readSpatialEpoch() : undefined;
       if (
         !frameInputEnabled ||
+        (spatial && spatialEpoch === undefined) ||
         stalled ||
         (enqueued && enqueued.state !== "ready")
       )
@@ -199,6 +198,7 @@ export function useBrowserTabFrame(
           if (
             owner !== lifetime.current ||
             epoch !== generation.current ||
+            (spatial && spatialEpoch !== readSpatialEpoch()) ||
             target?.closed === true ||
             (health !== undefined && health.state !== "ready") ||
             (lastBlocked !== undefined &&
@@ -240,6 +240,7 @@ export function useBrowserTabFrame(
     },
     [
       frameInputEnabled,
+      readSpatialEpoch,
       stalled,
       input,
       tabId,
@@ -277,6 +278,8 @@ export function useBrowserTabFrame(
     invalidate,
     markClosed,
     frameInputEnabled,
+    spatialInputEnabled,
+    readSpatialEpoch,
     inputStallReason: stalled ? stallReason : undefined,
     inputNotices: current,
     runtimeId,

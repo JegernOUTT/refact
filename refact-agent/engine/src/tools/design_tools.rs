@@ -1654,6 +1654,44 @@ fn screenshot_artifact_from_step(data: &Value) -> Result<ImageArtifact, String> 
         .map_err(|error| format!("failed to parse screenshot artifact: {error}"))
 }
 
+async fn lock_runtime_for_screenshot(
+    runtime: &Arc<AMutex<BrowserRuntime>>,
+) -> Result<
+    (
+        tokio::sync::MutexGuard<'_, BrowserRuntime>,
+        Option<refact_browser::visibility::VisibilityLease>,
+    ),
+    String,
+> {
+    let mut locked = runtime.lock().await;
+    let owner = locked.ownership.clone();
+    if !owner.render_on_demand() {
+        return Ok((locked, None));
+    }
+    let epoch = owner.connection_epoch();
+    let target = browser_controller::session_tab(&mut locked)?;
+    drop(locked);
+    let deadline = std::time::Instant::now() + refact_browser::visibility::ADMISSION_BUDGET;
+    let lease = tokio::task::block_in_place(|| {
+        owner.acquire_visibility(
+            epoch,
+            &target,
+            refact_browser::visibility::LeaseKind::Operation,
+            deadline,
+        )
+    })?;
+    let mut locked = tokio::time::timeout_at(deadline.into(), runtime.lock())
+        .await
+        .map_err(|_| "Screenshot runtime stayed busy; action was not dispatched".to_string())?;
+    if !Arc::ptr_eq(&locked.ownership, &owner)
+        || !owner.is_connection_epoch(epoch)
+        || !Arc::ptr_eq(&browser_controller::session_tab(&mut locked)?, &target)
+    {
+        return Err("Screenshot target or connection changed; action was not dispatched".into());
+    }
+    Ok((locked, lease))
+}
+
 fn capture_runtime_screenshot(
     runtime: &mut BrowserRuntime,
     policy: &ImagePolicy,
@@ -2484,7 +2522,7 @@ impl Tool for ToolMarkElements {
         let (app, lookup, model_id, _) = tool_context(&ccx).await;
         let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
         let runtime = attached_runtime(app, &lookup).await?;
-        let mut runtime = runtime.lock().await;
+        let (mut runtime, _visibility) = lock_runtime_for_screenshot(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
         let root_handle = selector
             .map(|selector| {
@@ -2844,7 +2882,7 @@ impl Tool for ToolVisualDiff {
         }
         let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
         let runtime = attached_runtime(app, &lookup).await?;
-        let mut runtime = runtime.lock().await;
+        let (mut runtime, _visibility) = lock_runtime_for_screenshot(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
         let viewport = resolve_capture_viewport(
             requested_viewport,

@@ -1,3 +1,4 @@
+use refact_browser::tab_gate::EffectiveEmulation;
 use std::cmp::Ordering;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -1130,6 +1131,143 @@ fn apply_permission_state(
     granted
 }
 
+use refact_browser::visibility::{LeaseKind, VisibilityLease};
+
+fn validate_browser_dispatch(
+    runtime: &BrowserRuntime,
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    epoch: u64,
+    tab: Option<&Arc<Tab>>,
+) -> Result<(), String> {
+    if !Arc::ptr_eq(&runtime.ownership, owner) || !owner.is_connection_epoch(epoch) {
+        return Err("Browser connection changed; action was not dispatched".into());
+    }
+    if tab.is_some_and(|expected| {
+        !runtime
+            .find_tab(expected.get_target_id())
+            .is_some_and(|live| Arc::ptr_eq(&live, expected))
+    }) {
+        return Err("The selected tab closed or changed; nothing was dispatched".into());
+    }
+    Ok(())
+}
+
+async fn lock_browser_dispatch<'a>(
+    runtime: &'a Arc<AMutex<BrowserRuntime>>,
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    epoch: u64,
+    tab: Option<&Arc<Tab>>,
+    deadline: Instant,
+) -> Result<tokio::sync::MutexGuard<'a, BrowserRuntime>, String> {
+    let locked = lock_browser_before(runtime, deadline).await?;
+    validate_browser_dispatch(&locked, owner, epoch, tab)?;
+    Ok(locked)
+}
+
+fn admit_target(
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    epoch: u64,
+    tab: Option<&Arc<Tab>>,
+    kind: LeaseKind,
+    deadline: Instant,
+) -> Result<Option<VisibilityLease>, String> {
+    let Some(tab) = tab.filter(|_| owner.render_on_demand()) else {
+        return Ok(None);
+    };
+    browser_block_in_place(deadline, || {
+        owner.acquire_visibility(epoch, tab, kind, deadline)
+    })
+}
+
+enum InterruptedStep {
+    BeforeDispatch,
+    PossiblyDispatched,
+    Observed(StepResult),
+}
+
+fn interrupted_browser_report(
+    mut steps: Vec<StepResult>,
+    total: usize,
+    generation: &str,
+    error: String,
+    interrupted: InterruptedStep,
+) -> ExecutionReport {
+    let effect_unknown = match interrupted {
+        InterruptedStep::Observed(step) => {
+            let unknown = step.outcome.as_deref() == Some("effect_unknown");
+            steps.push(step);
+            unknown
+        }
+        InterruptedStep::BeforeDispatch | InterruptedStep::PossiblyDispatched => {
+            let unknown = matches!(interrupted, InterruptedStep::PossiblyDispatched);
+            if steps.len() < total {
+                let (outcome, detail) = if unknown {
+                    ("effect_unknown", "Browser work already began; its effect could not be confirmed. No action was retried.")
+                } else {
+                    ("not_dispatched", error.as_str())
+                };
+                let mut failed =
+                    StepResult::failure(steps.len(), "Browser request interrupted", detail);
+                failed.outcome = Some(outcome.to_owned());
+                steps.push(failed);
+            }
+            unknown
+        }
+    } || steps
+        .iter()
+        .any(|step| step.outcome.as_deref() == Some("effect_unknown"));
+    mark_unexecuted_steps_skipped(&mut steps, total);
+    ExecutionReport {
+        session_generation: Some(generation.to_owned()),
+        recovery: Some(BrowserRecovery {
+            incomplete: true,
+            state_lost: false,
+            effect_unknown,
+            retry_safe: false,
+        }),
+        ok: false,
+        steps,
+        warnings: vec![error],
+        ..ExecutionReport::default()
+    }
+}
+
+fn visibility_failure(index: usize, error: String) -> StepResult {
+    let mut failed = StepResult::failure(index, "Browser visibility", error);
+    failed.outcome = Some("not_dispatched".to_string());
+    failed
+}
+
+fn step_needs_visibility(step: &BrowserStep) -> bool {
+    !matches!(
+        step,
+        BrowserStep::CdpSend {
+            target: CdpTarget::Browser,
+            ..
+        }
+    ) && !matches!(
+        step,
+        BrowserStep::ListTabs
+            | BrowserStep::SwitchTab { .. }
+            | BrowserStep::OpenTab { .. }
+            | BrowserStep::CloseTab { .. }
+            | BrowserStep::TabLog
+            | BrowserStep::ListRoutes
+            | BrowserStep::ListDevices { .. }
+            | BrowserStep::NetworkRequests { .. }
+            | BrowserStep::NetworkRequest { .. }
+            | BrowserStep::ReadArtifact { .. }
+            | BrowserStep::HandleDialog { .. }
+            | BrowserStep::CancelDownload { .. }
+            | BrowserStep::ScreencastStop { .. }
+            | BrowserStep::WaitForPopup { .. }
+            | BrowserStep::HttpRequest { .. }
+            | BrowserStep::GetCookies { .. }
+            | BrowserStep::SetCookies { .. }
+            | BrowserStep::ClearCookies { .. }
+    )
+}
+
 fn open_tab_for_device(
     runtime: &BrowserRuntime,
     device: &Option<String>,
@@ -1143,16 +1281,23 @@ fn open_tab_for_device(
 
 fn prepare_project_tab(
     runtime: &mut BrowserRuntime,
-    device: &Option<String>,
-    name: &Option<String>,
+    tab: Arc<Tab>,
+    descriptor: &'static refact_browser::DeviceDescriptor,
+    device_override: bool,
+    name: Option<&str>,
     project_chat: Option<&str>,
 ) -> Result<(Arc<Tab>, Arc<refact_browser::tab_gate::TabGate>, String), String> {
-    let name = name.as_deref().map(validate_tab_name).transpose()?;
-    let (descriptor, tab) = open_tab_for_device(runtime, device)?;
     let id = tab.get_target_id().clone();
     let setup = (|| {
-        crate::integrations::browser_runtime::setup_recording_for_tab(runtime, tab.clone())?;
-        if device.is_some() {
+        if !runtime.adopted_tab_target_ids.contains(&id) {
+            crate::integrations::browser_runtime::setup_recording_for_tab(runtime, tab.clone())?;
+        }
+        if device_override {
+            let gate = runtime.tab_gate(&id);
+            let write = gate
+                .acquire(refact_browser::tab_gate::GateUse::Tool, Instant::now())
+                .map_err(|_| "New browser tab is already busy")?;
+            gate.set_effective_emulation(EffectiveEmulation::Unknown);
             refact_browser::context_state::apply_viewport(&tab, &descriptor.viewport)?;
             tab.set_user_agent(
                 &descriptor.user_agent,
@@ -1163,18 +1308,16 @@ fn prepare_project_tab(
             runtime
                 .tab_devices
                 .insert(id.clone(), descriptor.viewport.clone());
+            gate.set_effective_emulation(EffectiveEmulation::ToolTabDevice {
+                dpr: descriptor.viewport.device_scale_factor,
+            });
+            drop(write);
         }
-        Ok::<(), String>(())
+        Ok::<_, String>(())
     })();
-    if let Err(error) = setup {
-        if matches!(tab.close(false), Ok(true)) {
-            runtime.world_manager.tab_closed(&id);
-            runtime.select_tab_after_close(&id);
-        }
-        return Err(error);
-    }
+    setup?;
     if let Some(name) = name {
-        runtime.tab_meta.entry(id.clone()).or_default().name = Some(name);
+        runtime.tab_meta.entry(id.clone()).or_default().name = Some(name.to_owned());
     }
     if let Some(chat_id) = project_chat {
         refact_browser::record_chat_tab_use(
@@ -1188,6 +1331,165 @@ fn prepare_project_tab(
     }
     runtime.set_active_tab_target_id(id.clone());
     Ok((tab, runtime.tab_gate(&id), descriptor.name.clone()))
+}
+
+#[derive(Clone, Copy)]
+enum OpenTabCleanup {
+    NotAttempted,
+    Closed,
+    Rejected,
+    NotConfirmed,
+    TransportLost,
+}
+
+fn open_tab_cleanup_outcome(response: Result<bool, bool>) -> OpenTabCleanup {
+    match response {
+        Ok(true) => OpenTabCleanup::Closed,
+        Ok(false) => OpenTabCleanup::Rejected,
+        Err(false) => OpenTabCleanup::NotConfirmed,
+        Err(true) => OpenTabCleanup::TransportLost,
+    }
+}
+
+fn cleanup_opened_tab(runtime: &mut BrowserRuntime, tab: &Arc<Tab>) -> OpenTabCleanup {
+    use headless_chrome::browser::transport::ConnectionClosed;
+    let response = tab.close(false).map_err(|error| {
+        error.downcast_ref::<ConnectionClosed>().is_some() || !tab.is_transport_open()
+    });
+    let cleanup = open_tab_cleanup_outcome(response);
+    if matches!(cleanup, OpenTabCleanup::Closed) {
+        runtime.world_manager.tab_closed(tab.get_target_id());
+        runtime.select_tab_after_close(tab.get_target_id());
+    }
+    cleanup
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpenTabSession {
+    Current,
+    TransportLost,
+    Retired,
+}
+
+impl OpenTabSession {
+    fn observed(epoch_current: bool, transport_open: bool, cleanup: OpenTabCleanup) -> Self {
+        if !epoch_current {
+            Self::Retired
+        } else if !transport_open || matches!(cleanup, OpenTabCleanup::TransportLost) {
+            Self::TransportLost
+        } else {
+            Self::Current
+        }
+    }
+}
+
+struct ManagedOpenTabFailure {
+    step: StepResult,
+    session: OpenTabSession,
+    cleanup: OpenTabCleanup,
+}
+
+enum ProjectOpenTabError {
+    Ordinary(StepResult),
+    Partial(ManagedOpenTabFailure),
+}
+
+fn managed_open_tab_failure(
+    idx: usize,
+    id: &str,
+    reason: &str,
+    cleanup: OpenTabCleanup,
+    session: OpenTabSession,
+) -> ManagedOpenTabFailure {
+    let (cleanup_code, availability) = match cleanup {
+        OpenTabCleanup::NotAttempted => ("not_attempted", "unverified"),
+        OpenTabCleanup::Closed => ("closed", "closed"),
+        OpenTabCleanup::Rejected => ("rejected", "unverified"),
+        OpenTabCleanup::NotConfirmed | OpenTabCleanup::TransportLost => {
+            ("not_confirmed", "unverified")
+        }
+    };
+    let step = StepResult::failure(idx, "OpenTab", format!(
+        "Chrome acknowledged creation of tab {id}; navigation was not started. {reason}. Cleanup: {cleanup_code}. Inspect the tab inventory before opening another tab; no action was retried."
+    )).with_data(serde_json::json!({
+        "tab_id": id,
+        "creation": "acknowledged",
+        "navigation": "not_started",
+        "cleanup": cleanup_code,
+        "availability": availability,
+    }));
+    ManagedOpenTabFailure {
+        step,
+        session,
+        cleanup,
+    }
+}
+
+fn finish_managed_open_tab_failure(
+    mut steps: Vec<StepResult>,
+    total: usize,
+    generation: &str,
+    popup_wait: Option<PendingPopupWait>,
+    mut failure: ManagedOpenTabFailure,
+) -> ExecutionReport {
+    if let Some(wait) = popup_wait {
+        if let Some(result) = steps.get_mut(wait.result_index) {
+            *result = StepResult::failure(
+                wait.step_index,
+                "Wait for popup canceled",
+                "Popup was not observed before the OpenTab failure ended the batch",
+            );
+        }
+    }
+    let state_lost = failure.session != OpenTabSession::Current;
+    let effect_unknown = state_lost || matches!(failure.cleanup, OpenTabCleanup::NotConfirmed);
+    if effect_unknown {
+        failure.step.outcome = Some("effect_unknown".to_owned());
+    }
+    let detail = match failure.session {
+        OpenTabSession::Retired => {
+            Some(" The browser session generation or connection was retired.")
+        }
+        OpenTabSession::TransportLost => Some(" The browser transport was lost."),
+        OpenTabSession::Current => None,
+    };
+    if let (Some(message), Some(detail)) = (&mut failure.step.error, detail) {
+        message.push_str(detail);
+    }
+    steps.push(failure.step);
+    mark_unexecuted_steps_skipped(&mut steps, total);
+    ExecutionReport {
+        session_generation: Some(generation.to_owned()),
+        recovery: Some(BrowserRecovery {
+            incomplete: true,
+            state_lost,
+            effect_unknown,
+            retry_safe: false,
+        }),
+        ok: false,
+        steps,
+        ..ExecutionReport::default()
+    }
+}
+
+fn mark_replaced_during_dispatch(result: &mut StepResult) {
+    result.ok = false;
+    result.outcome = Some("effect_unknown".to_owned());
+    let retired = "Browser session generation replaced during dispatch; effect unknown; no action was retried";
+    result.error = Some(
+        if result
+            .data
+            .as_ref()
+            .is_some_and(|data| data["creation"] == "acknowledged")
+        {
+            match result.error.take() {
+                Some(error) => format!("{error} {retired}"),
+                None => retired.to_owned(),
+            }
+        } else {
+            retired.to_owned()
+        },
+    );
 }
 
 fn open_tab_result(
@@ -1230,6 +1532,11 @@ fn apply_context_to_tabs(
 ) -> Result<(), String> {
     if candidate.viewport.is_some() {
         runtime.tab_devices.clear();
+        for tab in tabs {
+            runtime
+                .tab_gate(tab.get_target_id())
+                .set_effective_emulation(EffectiveEmulation::Unknown);
+        }
     }
     runtime.context_state.apply_candidate(
         candidate.clone(),
@@ -1240,7 +1547,17 @@ fn apply_context_to_tabs(
             }
             Ok(())
         },
-    )
+    )?;
+    if let Some(viewport) = &candidate.viewport {
+        for tab in tabs {
+            runtime
+                .tab_gate(tab.get_target_id())
+                .set_effective_emulation(EffectiveEmulation::ToolContext {
+                    dpr: viewport.device_scale_factor,
+                });
+        }
+    }
+    Ok(())
 }
 
 fn context_summary(runtime: &BrowserRuntime) -> BrowserContextSummary {
@@ -1867,23 +2184,24 @@ fn execute_init_script_step(
     runtime: &mut BrowserRuntime,
     step: &BrowserStep,
     idx: usize,
+    tabs: &[Arc<Tab>],
 ) -> StepResult {
-    let tabs = runtime
-        .browser
-        .get_tabs()
-        .lock()
-        .map(|tabs| tabs.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
     match step {
         BrowserStep::AddInitScript {
             content,
         } => {
-            for tab in &tabs {
+            let managed = runtime.ownership.render_on_demand();
+            for tab in tabs {
+                if managed {
+                    if let Err(error) = runtime.init_scripts.apply_to_tab(tab) {
+                        return StepResult::failure(idx, "Apply retained init scripts", error);
+                    }
+                }
                 if let Err(error) = runtime.world_manager.ensure_utility_world(tab) {
                     return StepResult::failure(idx, "Add init script", error);
                 }
             }
-            match runtime.init_scripts.add(&tabs, content.clone()) {
+            match runtime.init_scripts.add(tabs, content.clone()) {
                 Ok(id) => StepResult::success(idx, format!("Added init script {id}"))
                     .with_data(serde_json::json!({"id": id})),
                 Err(error) => StepResult::failure(idx, "Add init script", error),
@@ -1891,7 +2209,7 @@ fn execute_init_script_step(
         }
         BrowserStep::RemoveInitScript {
             id,
-        } => match runtime.init_scripts.remove(&tabs, id) {
+        } => match runtime.init_scripts.remove(tabs, id) {
             Ok(()) => StepResult::success(idx, format!("Removed init script {id}"))
                 .with_data(serde_json::json!({"id": id})),
             Err(error) => StepResult::failure(idx, "Remove init script", error),
@@ -2020,6 +2338,11 @@ fn execute_reset_step(runtime: &mut BrowserRuntime, idx: usize, tabs: &[Arc<Tab>
             clock,
             service_worker_block,
         )?;
+        for tab in tabs {
+            runtime
+                .tab_gate(tab.get_target_id())
+                .set_effective_emulation(EffectiveEmulation::Unknown);
+        }
         runtime.context_state.clear_overrides(tabs)?;
         Ok(counts)
     })();
@@ -2099,6 +2422,24 @@ fn cdp_send_result(
     .with_data(data)
 }
 
+fn is_raw_emulation_write(method: &str) -> bool {
+    method.starts_with("Emulation.")
+        || matches!(
+            method,
+            "Page.setDeviceMetricsOverride" | "Page.clearDeviceMetricsOverride"
+        )
+}
+
+fn fence_raw_emulation(runtime: &mut BrowserRuntime, method: &str, target_id: Option<&str>) {
+    if is_raw_emulation_write(method) {
+        if let Some(id) = target_id {
+            runtime
+                .tab_gate(id)
+                .set_effective_emulation(EffectiveEmulation::Unknown);
+        }
+    }
+}
+
 fn execute_cdp_send_step(
     runtime: &mut BrowserRuntime,
     method: &str,
@@ -2106,8 +2447,9 @@ fn execute_cdp_send_step(
     target: CdpTarget,
     idx: usize,
 ) -> StepResult {
-    let own_target_id = runtime
-        .get_active_tab()
+    let active_tab = runtime.get_active_tab();
+    let own_target_id = active_tab
+        .as_ref()
         .map(|tab| tab.get_target_id().to_string());
     let warnings = match classify_cdp_command(method, params, own_target_id.as_deref()) {
         CdpGuardrail::Denied {
@@ -2119,6 +2461,26 @@ fn execute_cdp_send_step(
             warnings,
         } => warnings,
     };
+    if runtime.ownership.render_on_demand()
+        && (method.starts_with("Target.")
+            && !matches!(
+                method,
+                "Target.getTargetInfo" | "Target.getTargets" | "Target.getBrowserContexts"
+            )
+            || matches!(
+                method,
+                "Browser.setWindowBounds"
+                    | "Browser.setContentsSize"
+                    | "Page.bringToFront"
+                    | "Page.close"
+                    | "Page.setWebLifecycleState"
+                    | "Page.startScreencast"
+                    | "Page.stopScreencast"
+            ))
+    {
+        return StepResult::failure(idx, format!("cdp_send {method} blocked"),
+            "This method conflicts with managed project visibility; use the typed tab, viewport, or screencast action instead");
+    }
     let target_id = match target {
         CdpTarget::Page => match own_target_id {
             Some(target_id) => Some(target_id),
@@ -2136,6 +2498,7 @@ fn execute_cdp_send_step(
         Ok(store) => store,
         Err(error) => return StepResult::failure(idx, "cdp_send artifact store", error),
     };
+    fence_raw_emulation(runtime, method, target_id.as_deref());
     let session = match runtime.cdp_session() {
         Ok(session) => session,
         Err(error) => return StepResult::failure(idx, "cdp_send", error),
@@ -2282,6 +2645,7 @@ fn execute_screencast_step(
     step: &BrowserStep,
     idx: usize,
     image_policy: &ImagePolicy,
+    viewer: Option<VisibilityLease>,
 ) -> StepResult {
     let result: Result<StepResult, String> = (|| {
         let tab = runtime
@@ -2352,6 +2716,7 @@ fn execute_screencast_step(
                         max_width: *max_width,
                         max_height: *max_height,
                     },
+                    viewer,
                 )?;
                 Ok(StepResult::success(
                     idx,
@@ -2559,16 +2924,21 @@ fn clock_op_from_step(step: &BrowserStep) -> Result<ClockOp, String> {
     }
 }
 
-fn execute_clock_step(runtime: &mut BrowserRuntime, step: &BrowserStep, idx: usize) -> StepResult {
-    let tabs = runtime
-        .browser
-        .get_tabs()
-        .lock()
-        .map(|tabs| tabs.iter().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
+fn execute_clock_step(
+    runtime: &mut BrowserRuntime,
+    step: &BrowserStep,
+    idx: usize,
+    tabs: &[Arc<Tab>],
+) -> StepResult {
     let result: Result<ClockOp, String> = (|| {
         let op = clock_op_from_step(step)?;
-        runtime.clock.run(&tabs, op, current_wall_ms())?;
+        if runtime.ownership.render_on_demand() {
+            runtime.clock.state().validate(&op)?;
+            for tab in tabs {
+                runtime.clock.apply_to_tab(tab)?;
+            }
+        }
+        runtime.clock.run(tabs, op, current_wall_ms())?;
         Ok(op)
     })();
     match result {
@@ -3248,7 +3618,7 @@ fn rewrites_tab_state(step: &BrowserStep) -> bool {
             method, ..
         } => {
             method.starts_with("Input.")
-                || method.starts_with("Emulation.")
+                || is_raw_emulation_write(method)
                 || matches!(
                     method.as_str(),
                     "Page.navigate"
@@ -3263,25 +3633,49 @@ fn rewrites_tab_state(step: &BrowserStep) -> bool {
 }
 
 type TabWriteGuards = Vec<refact_browser::tab_gate::TabGateGuard>;
+type BrowserWrites<'a> = (
+    tokio::sync::MutexGuard<'a, BrowserRuntime>,
+    Vec<Arc<Tab>>,
+    TabWriteGuards,
+    Vec<VisibilityLease>,
+);
 
-/// Revalidate against Chrome's tab list after acquiring the sorted gates. A new target after
-/// this snapshot inherits the committed context at adoption; it is not in this write set.
-async fn lock_tab_writes(
-    runtime_arc: &Arc<AMutex<BrowserRuntime>>,
+async fn lock_tab_writes<'a>(
+    runtime_arc: &'a Arc<AMutex<BrowserRuntime>>,
+    owner: &Arc<refact_browser::RuntimeOwnership>,
+    epoch: u64,
+    selected: Option<&Arc<Tab>>,
     deadline: Instant,
-    connection_epoch: u64,
-) -> Result<
-    (
-        tokio::sync::MutexGuard<'_, BrowserRuntime>,
-        Vec<Arc<Tab>>,
-        TabWriteGuards,
-    ),
-    String,
-> {
+    gate_writes: bool,
+    render_fanout: bool,
+) -> Result<BrowserWrites<'a>, String> {
     for _ in 0..4 {
-        let gates = lock_browser_before(runtime_arc, deadline)
-            .await?
-            .open_tab_gates();
+        let (tabs, gates) = {
+            let mut rt =
+                lock_browser_dispatch(runtime_arc, owner, epoch, selected, deadline).await?;
+            (
+                rt.open_tabs(),
+                if gate_writes {
+                    rt.open_tab_gates()
+                } else {
+                    Vec::new()
+                },
+            )
+        };
+        let mut leases = Vec::new();
+        if render_fanout && owner.render_on_demand() {
+            let admission_deadline =
+                deadline.min(Instant::now() + refact_browser::visibility::ADMISSION_BUDGET);
+            for tab in &tabs {
+                leases.extend(admit_target(
+                    owner,
+                    epoch,
+                    Some(tab),
+                    LeaseKind::BackgroundOperation,
+                    admission_deadline,
+                )?);
+            }
+        }
         let guards = browser_block_in_place(deadline, || {
             gates.iter().map(|(_, gate)| {
                 gate.acquire(refact_browser::tab_gate::GateUse::Tool, deadline)
@@ -3291,24 +3685,51 @@ async fn lock_tab_writes(
                     ))
             }).collect::<Result<Vec<_>, _>>()
         })?;
-        let mut runtime = lock_browser_before(runtime_arc, deadline).await?;
-        if !runtime.ownership.is_connection_epoch(connection_epoch) {
-            return Err(
-                "Browser connection changed while waiting for tabs; nothing was dispatched".into(),
-            );
-        }
-        let tabs = runtime.open_tabs();
-        if tabs.iter().all(|tab| {
-            let id = tab.get_target_id();
-            gates
-                .binary_search_by(|(candidate, _)| candidate.cmp(id))
-                .ok()
-                .is_some_and(|index| Arc::ptr_eq(&gates[index].1, &runtime.tab_gate(id)))
+        let mut runtime =
+            lock_browser_dispatch(runtime_arc, owner, epoch, selected, deadline).await?;
+        let live = runtime.open_tabs();
+        if live.iter().all(|tab| {
+            (!render_fanout || tabs.iter().any(|expected| Arc::ptr_eq(expected, tab)))
+                && (!gate_writes
+                    || gates
+                        .binary_search_by(|(id, _)| id.cmp(tab.get_target_id()))
+                        .ok()
+                        .is_some_and(|i| {
+                            Arc::ptr_eq(&gates[i].1, &runtime.tab_gate(tab.get_target_id()))
+                        }))
         }) {
-            return Ok((runtime, tabs, guards));
+            return Ok((runtime, live, guards, leases));
         }
     }
     Err("The browser's tabs kept changing; nothing was dispatched".into())
+}
+
+#[cfg(test)]
+pub(crate) async fn dispatch_late_target_fanout_for_test(
+    runtime: &Arc<AMutex<BrowserRuntime>>,
+    late: &Arc<Tab>,
+    step: &BrowserStep,
+) -> StepResult {
+    let (owner, epoch) = {
+        let rt = runtime.lock().await;
+        (rt.ownership.clone(), rt.ownership.connection_epoch())
+    };
+    assert!(owner.render_on_demand());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (mut rt, tabs, _, leases) =
+        lock_tab_writes(runtime, &owner, epoch, None, deadline, false, true)
+            .await
+            .unwrap();
+    assert!(tabs.iter().any(|tab| Arc::ptr_eq(tab, late)));
+    assert_eq!(leases.len(), tabs.len());
+    assert!(!rt.adopted_tab_target_ids.contains(late.get_target_id()));
+    browser_block_in_place(deadline, || {
+        if is_clock_step(step) {
+            execute_clock_step(&mut rt, step, 0, &tabs)
+        } else {
+            execute_init_script_step(&mut rt, step, 0, &tabs)
+        }
+    })
 }
 
 async fn lock_browser_before<'a>(
@@ -3414,7 +3835,9 @@ async fn execute_request_with_runtime_before_deadline(
         .as_deref()
         .is_some_and(crate::integrations::browser_runtime::project_browser::is_project_owner_id);
     let (initial_url, mut current_tab) = {
-        let mut rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let mut rt =
+            lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+                .await?;
         rt.touch();
         if !rt.ownership.is_current_generation() {
             return Err("Browser generation was replaced; submit a new request using the current session_generation".to_string());
@@ -3440,34 +3863,52 @@ async fn execute_request_with_runtime_before_deadline(
                 .ok_or_else(|| format!("No tab found with id={}", id))?;
             rt.set_active_tab_target_id(tab.get_target_id().to_string());
         }
-        if let Some(block) = request.block_service_workers {
-            browser_block_in_place(deadline, || rt.set_block_service_workers(block))?;
-        }
         let tab = rt.get_active_tab();
         (tab.as_ref().map(|tab| tab.get_url()), tab)
     };
+    if let Some(block) = request.block_service_workers {
+        let (mut rt, tabs, _, _visibility) = lock_tab_writes(
+            &runtime_arc,
+            &ownership,
+            connection_epoch,
+            current_tab.as_ref(),
+            deadline,
+            false,
+            ownership.render_on_demand(),
+        )
+        .await?;
+        browser_block_in_place(deadline, || {
+            rt.set_block_service_workers_for_tabs(block, &tabs)
+        })?;
+    }
     let world = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.world_manager.clone()
     };
     let handlers = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.locator_handlers.clone()
     };
     let network_monitor = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.network_monitor.clone()
     };
     let websocket_registry = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.websocket_registry.clone()
     };
     let download_monitor = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.download_monitor.clone()
     };
     let file_chooser_manager = {
-        let rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let rt = lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?;
         rt.file_chooser_manager.clone()
     };
     let armed_network_waits = request
@@ -3491,54 +3932,35 @@ async fn execute_request_with_runtime_before_deadline(
         })
         .collect::<std::collections::HashMap<_, _>>();
     let (initial_tab_ids, armed_console_cursor) = {
-        let mut rt = lock_browser_before(&runtime_arc, deadline).await?;
+        let mut rt =
+            lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+                .await?;
         browser_block_in_place(deadline, || refact_browser::adopt_new_tabs(&mut rt, None));
         rt.drain_raw_events();
         (rt.known_tab_ids(), rt.console_buffer.len())
     };
-    let mut recovery_fence = lock_browser_before(&runtime_arc, deadline)
-        .await?
-        .recovery_fence
-        .clone();
+    let mut recovery_fence =
+        lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, None, deadline)
+            .await?
+            .recovery_fence
+            .clone();
     let mut results: Vec<StepResult> = Vec::new();
-    // Preserve completed evidence when a later lock/report phase exhausts the budget.
     macro_rules! runtime_before {
-        () => {
-            match lock_browser_before(&runtime_arc, deadline).await {
+        () => { runtime_before!(@acquire None, InterruptedStep::BeforeDispatch) };
+        (@exact) => { runtime_before!(@acquire current_tab.as_ref(), InterruptedStep::BeforeDispatch) };
+        (@possibly) => { runtime_before!(@acquire None, InterruptedStep::PossiblyDispatched) };
+        (@after $step:expr) => { runtime_before!(@acquire None, InterruptedStep::Observed($step)) };
+        (@acquire $tab:expr, $interrupted:expr) => {
+            match lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, $tab, deadline).await {
                 Ok(runtime) => RequestTabLock::new(
                     runtime,
-                    pinned_target.then(|| {
-                        current_tab
-                            .as_ref()
-                            .map(|tab| tab.get_target_id().to_string())
+                    (pinned_target || ownership.render_on_demand()).then(|| {
+                        current_tab.as_ref().map(|tab| tab.get_target_id().to_string())
                     }),
                 ),
-                Err(error) => {
-                    let mut retained = std::mem::take(&mut results);
-                    if retained.len() < request.steps.len() {
-                        let mut failed = StepResult::failure(
-                            retained.len(),
-                            "Browser deadline exceeded",
-                            &error,
-                        );
-                        failed.outcome = Some("effect_unknown".to_string());
-                        retained.push(failed);
-                    }
-                    mark_unexecuted_steps_skipped(&mut retained, request.steps.len());
-                    return Ok(ExecutionReport {
-                        session_generation: Some(ownership.runtime_id().to_string()),
-                        recovery: Some(BrowserRecovery {
-                            incomplete: true,
-                            state_lost: false,
-                            effect_unknown: true,
-                            retry_safe: false,
-                        }),
-                        ok: false,
-                        steps: retained,
-                        warnings: vec![error],
-                        ..ExecutionReport::default()
-                    });
-                }
+                Err(error) => return Ok(interrupted_browser_report(
+                    std::mem::take(&mut results), request.steps.len(), ownership.runtime_id(), error, $interrupted,
+                )),
             }
         };
     }
@@ -3548,6 +3970,8 @@ async fn execute_request_with_runtime_before_deadline(
     let mut new_tabs = Vec::new();
     let mut routed_requests = Vec::new();
     let mut nested_sections = TabManagementSections::default();
+    let managed = ownership.render_on_demand();
+    let mut report_work_target = None;
     for (idx, step) in request.steps.iter().enumerate() {
         if Instant::now() >= deadline {
             all_ok = false;
@@ -3560,17 +3984,77 @@ async fn execute_request_with_runtime_before_deadline(
         }
         if !ownership.is_current_generation() || !ownership.is_connection_epoch(connection_epoch) {
             all_ok = false;
-            let mut result = StepResult::failure(
+            results.push(visibility_failure(
                 idx,
-                "Browser generation replaced",
-                "Session replaced during batch; effect unknown. Submit a new request acknowledging the current session_generation; no retry was performed.",
-            );
-            result.outcome = Some("effect_unknown".to_string());
-            results.push(result);
+                "Session replaced before this step; no action was dispatched".into(),
+            ));
             break;
         }
         let step_tab_ids = runtime_before!().known_tab_ids();
-        if recovery_fence.is_none() {
+        let fanout = matches!(
+            step,
+            BrowserStep::AddInitScript { .. }
+                | BrowserStep::RemoveInitScript { .. }
+                | BrowserStep::RouteWebSocket { .. }
+                | BrowserStep::SendWebSocketMessage { .. }
+                | BrowserStep::CloseWebSocket { .. }
+                | BrowserStep::Reset
+        ) || is_clock_step(step)
+            || (is_context_management_step(step)
+                && rewrites_tab_state(step)
+                && !matches!(
+                    step,
+                    BrowserStep::SetStorage { .. }
+                        | BrowserStep::ClearStorage { .. }
+                        | BrowserStep::SetStorageState { .. }
+                ));
+        let needs_visibility = managed && step_needs_visibility(step) && !fanout;
+        let kind = if matches!(step, BrowserStep::ScreencastStart { .. }) {
+            LeaseKind::Viewer
+        } else {
+            LeaseKind::Operation
+        };
+        let mut visibility = if needs_visibility {
+            match admit_target(
+                &ownership,
+                connection_epoch,
+                current_tab.as_ref(),
+                kind,
+                deadline,
+            ) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    results.push(visibility_failure(idx, error));
+                    all_ok = false;
+                    if !request.continue_on_error {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        if needs_visibility && current_tab.is_some() {
+            if let Err(error) = lock_browser_dispatch(
+                &runtime_arc,
+                &ownership,
+                connection_epoch,
+                current_tab.as_ref(),
+                deadline,
+            )
+            .await
+            {
+                results.push(visibility_failure(idx, error));
+                all_ok = false;
+                if !request.continue_on_error || !ownership.is_connection_epoch(connection_epoch) {
+                    break;
+                }
+                continue;
+            }
+        }
+        let operated_tab = needs_visibility.then(|| current_tab.clone()).flatten();
+        if recovery_fence.is_none() && (!managed || needs_visibility) {
             if let Some(tab) = &current_tab {
                 let _ = browser_block_in_place(deadline, || {
                     tab.evaluate(NETWORK_INFLIGHT_TRACKER_JS, false)
@@ -3583,7 +4067,7 @@ async fn execute_request_with_runtime_before_deadline(
             .filter(|_| step_needs_live_document(step))
             .map(crate::integrations::browser_runtime::recovery_fence_error);
         let touch_error = if matches!(step, BrowserStep::Tap { .. }) {
-            let rt = runtime_before!();
+            let rt = runtime_before!(@exact);
             {
                 let mut context = rt.context_state.clone();
                 if current_tab.is_some() {
@@ -3691,7 +4175,7 @@ async fn execute_request_with_runtime_before_deadline(
             options,
         } = step
         {
-            let mut rt = runtime_before!();
+            let mut rt = runtime_before!(@exact);
             let result = match rt.get_active_tab() {
                 Some(tab) => browser_block_in_place(deadline, || {
                     rt.get_store().map_or_else(
@@ -3704,7 +4188,7 @@ async fn execute_request_with_runtime_before_deadline(
             rt.touch();
             result
         } else if matches!(step, BrowserStep::PageContent) {
-            let mut rt = runtime_before!();
+            let mut rt = runtime_before!(@exact);
             let result = match rt.get_active_tab() {
                 Some(tab) => browser_block_in_place(deadline, || {
                     rt.get_store().map_or_else(
@@ -3720,11 +4204,26 @@ async fn execute_request_with_runtime_before_deadline(
             step,
             BrowserStep::AddInitScript { .. } | BrowserStep::RemoveInitScript { .. }
         ) {
-            let mut rt = runtime_before!();
-            let result =
-                browser_block_in_place(deadline, || execute_init_script_step(&mut rt, step, idx));
-            rt.touch();
-            result
+            match lock_tab_writes(
+                &runtime_arc,
+                &ownership,
+                connection_epoch,
+                None,
+                deadline,
+                false,
+                managed,
+            )
+            .await
+            {
+                Ok((mut rt, tabs, _, _visibility)) => {
+                    let result = browser_block_in_place(deadline, || {
+                        execute_init_script_step(&mut rt, step, idx, &tabs)
+                    });
+                    rt.touch();
+                    result
+                }
+                Err(error) => visibility_failure(idx, error),
+            }
         } else if matches!(
             step,
             BrowserStep::Route { .. }
@@ -3738,11 +4237,23 @@ async fn execute_request_with_runtime_before_deadline(
                 | BrowserStep::StopHarRecording
                 | BrowserStep::RouteFromHar { .. }
         ) {
-            let mut rt = runtime_before!();
-            browser_block_in_place(deadline, || {
-                execute_route_management_step(&mut rt, step, idx)
-            })
-            .unwrap()
+            match lock_tab_writes(
+                &runtime_arc,
+                &ownership,
+                connection_epoch,
+                None,
+                deadline,
+                false,
+                managed && fanout,
+            )
+            .await
+            {
+                Ok((mut rt, _, _, _visibility)) => browser_block_in_place(deadline, || {
+                    execute_route_management_step(&mut rt, step, idx)
+                })
+                .unwrap(),
+                Err(error) => visibility_failure(idx, error),
+            }
         } else if let BrowserStep::WaitForWebSocketFrame {
             pattern,
             timeout_ms,
@@ -3773,13 +4284,30 @@ async fn execute_request_with_runtime_before_deadline(
                 Err(error) => StepResult::failure(idx, "Wait for WebSocket frame", error),
             }
         } else if is_screencast_step(step) {
-            let mut rt = runtime_before!();
+            let mut rt = runtime_before!(@exact);
             browser_block_in_place(deadline, || {
-                execute_screencast_step(&mut rt, step, idx, image_policy)
+                let viewer = matches!(step, BrowserStep::ScreencastStart { .. })
+                    .then(|| visibility.take())
+                    .flatten();
+                execute_screencast_step(&mut rt, step, idx, image_policy, viewer)
             })
         } else if is_clock_step(step) {
-            let mut rt = runtime_before!();
-            browser_block_in_place(deadline, || execute_clock_step(&mut rt, step, idx))
+            match lock_tab_writes(
+                &runtime_arc,
+                &ownership,
+                connection_epoch,
+                current_tab.as_ref(),
+                deadline,
+                false,
+                managed,
+            )
+            .await
+            {
+                Ok((mut rt, tabs, _, _visibility)) => browser_block_in_place(deadline, || {
+                    execute_clock_step(&mut rt, step, idx, &tabs)
+                }),
+                Err(error) => visibility_failure(idx, error),
+            }
         } else if let BrowserStep::HttpRequest {
             options,
         } = step
@@ -3797,7 +4325,7 @@ async fn execute_request_with_runtime_before_deadline(
                     match http_client::send_http_request(&prepared.spec, &prepared.jar).await {
                         Ok(response) => {
                             let applied = {
-                                let mut rt = runtime_before!();
+                                let mut rt = runtime_before!(@possibly);
                                 browser_block_in_place(deadline, || {
                                     apply_http_response(&mut rt, &prepared.tab, &response)
                                 })
@@ -3821,7 +4349,7 @@ async fn execute_request_with_runtime_before_deadline(
             let rt = runtime_before!();
             browser_block_in_place(deadline, || execute_network_inspection(&rt, step, idx))
         } else if is_instrumentation_step(step) {
-            let mut rt = runtime_before!();
+            let mut rt = runtime_before!(@exact);
             browser_block_in_place(deadline, || {
                 execute_instrumentation_step(&mut rt, step, idx)
             })
@@ -3831,7 +4359,7 @@ async fn execute_request_with_runtime_before_deadline(
         } = step
         {
             let selected = {
-                let mut rt = runtime_before!();
+                let mut rt = runtime_before!(@exact);
                 rt.get_active_tab().map(|tab| {
                     let gate = origin.is_some().then(|| rt.tab_gate(tab.get_target_id()));
                     (tab, gate)
@@ -3862,14 +4390,91 @@ async fn execute_request_with_runtime_before_deadline(
             else {
                 unreachable!()
             };
-            let opened = {
-                let mut rt = runtime_before!();
-                browser_block_in_place(deadline, || {
-                    prepare_project_tab(&mut rt, device, name, project_chat)
+            let opened = async {
+                let failure = |error: String| {
+                    ProjectOpenTabError::Ordinary(StepResult::failure(idx, "OpenTab", error))
+                };
+                let name = name
+                    .as_deref()
+                    .map(validate_tab_name)
+                    .transpose()
+                    .map_err(failure)?;
+                let (descriptor, tab) = {
+                    let rt = lock_browser_dispatch(
+                        &runtime_arc,
+                        &ownership,
+                        connection_epoch,
+                        None,
+                        deadline,
+                    )
+                    .await
+                    .map_err(failure)?;
+                    browser_block_in_place(deadline, || open_tab_for_device(&rt, device))
+                        .map_err(failure)?
+                };
+                let partial = |reason: String, cleanup| {
+                    if managed {
+                        ProjectOpenTabError::Partial(managed_open_tab_failure(
+                            idx,
+                            tab.get_target_id(),
+                            &reason,
+                            cleanup,
+                            OpenTabSession::observed(
+                                ownership.is_connection_epoch(connection_epoch),
+                                tab.is_transport_open(),
+                                cleanup,
+                            ),
+                        ))
+                    } else {
+                        failure(reason)
+                    }
+                };
+                let admitted = admit_target(
+                    &ownership,
+                    connection_epoch,
+                    Some(&tab),
+                    LeaseKind::Operation,
+                    deadline,
+                );
+                let mut rt = lock_browser_dispatch(
+                    &runtime_arc,
+                    &ownership,
+                    connection_epoch,
+                    Some(&tab),
+                    deadline,
+                )
+                .await
+                .map_err(|error| partial(error, OpenTabCleanup::NotAttempted))?;
+                let cleanup = |rt: &mut BrowserRuntime| {
+                    if managed
+                        && validate_browser_dispatch(rt, &ownership, connection_epoch, Some(&tab))
+                            .is_err()
+                    {
+                        OpenTabCleanup::NotAttempted
+                    } else {
+                        browser_block_in_place(deadline, || cleanup_opened_tab(rt, &tab))
+                    }
+                };
+                let lease = match admitted {
+                    Ok(lease) => lease,
+                    Err(error) => return Err(partial(error, cleanup(&mut rt))),
+                };
+                let prepared = browser_block_in_place(deadline, || {
+                    prepare_project_tab(
+                        &mut rt,
+                        tab.clone(),
+                        descriptor,
+                        device.is_some(),
+                        name.as_deref(),
+                        project_chat,
+                    )
                 })
-            };
+                .map_err(|error| partial(error, cleanup(&mut rt)))?;
+                Ok::<_, ProjectOpenTabError>((prepared, lease))
+            }
+            .await;
             match opened {
-                Ok((tab, gate, device_label)) => {
+                Ok(((tab, gate, device_label), _visibility)) => {
                     let tab_id = tab.get_target_id().clone();
                     let navigation = browser_block_in_place(deadline, || {
                         let _scope = refact_browser::tab_gate::enter_step_gates(
@@ -3886,27 +4491,90 @@ async fn execute_request_with_runtime_before_deadline(
                             })
                             .transpose()
                     });
-                    current_tab = runtime_before!().find_tab(&tab_id);
-                    open_tab_result(idx, &device_label, &tab_id, navigation)
+                    let navigation_outcome = match &navigation {
+                        Ok(None) => "not_requested",
+                        Ok(Some(_)) => "acknowledged",
+                        Err(_) => "unverified",
+                    };
+                    let mut opened = open_tab_result(idx, &device_label, &tab_id, navigation);
+                    if managed {
+                        opened = merge_step_data(
+                            opened,
+                            serde_json::json!({
+                                "tab_id": tab_id,
+                                "creation": "acknowledged",
+                                "navigation": navigation_outcome,
+                            }),
+                        );
+                    }
+                    current_tab = runtime_before!(@after opened).find_tab(&tab_id);
+                    if opened.ok {
+                        report_work_target = current_tab.clone();
+                    }
+                    opened
                 }
-                Err(error) => StepResult::failure(idx, "OpenTab", error),
+                Err(ProjectOpenTabError::Ordinary(result)) => result,
+                Err(ProjectOpenTabError::Partial(mut failure)) => {
+                    if !ownership.is_connection_epoch(connection_epoch) {
+                        failure.session = OpenTabSession::Retired;
+                    }
+                    if failure.session == OpenTabSession::TransportLost {
+                        if let Ok(mut rt) = lock_browser_dispatch(
+                            &runtime_arc,
+                            &ownership,
+                            connection_epoch,
+                            None,
+                            deadline,
+                        )
+                        .await
+                        {
+                            rt.fence_after_relaunch(
+                                "Browser dispatch outcome is unknown; previous document state cannot be trusted",
+                            );
+                        }
+                        if !ownership.is_connection_epoch(connection_epoch) {
+                            failure.session = OpenTabSession::Retired;
+                        }
+                    }
+                    return Ok(finish_managed_open_tab_failure(
+                        results,
+                        request.steps.len(),
+                        ownership.runtime_id(),
+                        pending_popup_wait,
+                        failure,
+                    ));
+                }
             }
         } else if rewrites_tab_state(step)
             || is_context_management_step(step)
             || is_tab_management_step(step)
             || matches!(step, BrowserStep::CdpSend { .. })
         {
-            let locked = if rewrites_tab_state(step) {
-                lock_tab_writes(&runtime_arc, deadline, connection_epoch).await
+            let gate_writes = rewrites_tab_state(step);
+            let fanout = managed && fanout;
+            let exact = (managed && needs_visibility)
+                .then_some(current_tab.as_ref())
+                .flatten();
+            let locked = if gate_writes {
+                lock_tab_writes(
+                    &runtime_arc,
+                    &ownership,
+                    connection_epoch,
+                    exact,
+                    deadline,
+                    true,
+                    fanout,
+                )
+                .await
             } else {
-                lock_browser_before(&runtime_arc, deadline)
+                lock_browser_dispatch(&runtime_arc, &ownership, connection_epoch, exact, deadline)
                     .await
-                    .map(|rt| (rt, Vec::new(), Vec::new()))
+                    .map(|rt| (rt, Vec::new(), Vec::new(), Vec::new()))
             };
             match locked {
                 Err(error) => StepResult::failure(idx, "Browser action", error),
-                Ok((rt, write_tabs, guards)) => {
-                    let request_target = if pinned_target {
+                Ok((rt, write_tabs, guards, _visibility)) => {
+                    let request_target = if pinned_target || managed {
                         Some(current_tab.as_ref().map(|tab| tab.get_target_id().clone()))
                     } else if rewrites_tab_state(step) {
                         Some(
@@ -3964,7 +4632,7 @@ async fn execute_request_with_runtime_before_deadline(
                             if !pinned_target {
                                 rt.set_request_tab(None);
                             }
-                            current_tab = if pinned_target {
+                            current_tab = if pinned_target || managed {
                                 step_report.tab_id.as_ref().and_then(|id| rt.find_tab(id))
                             } else {
                                 rt.get_active_tab()
@@ -3993,6 +4661,9 @@ async fn execute_request_with_runtime_before_deadline(
             if current_tab.is_none() && !pinned_target {
                 let mut rt = runtime_before!();
                 rt.touch();
+                if managed {
+                    rt.set_request_tab(None);
+                }
                 current_tab = rt.get_active_tab();
                 if current_tab.is_none()
                     && recovery_fence.is_some()
@@ -4024,11 +4695,36 @@ async fn execute_request_with_runtime_before_deadline(
             match &current_tab {
                 Some(tab) => {
                     let target_id = tab.get_target_id().to_string();
+                    let additional_visibility = if needs_visibility && visibility.is_none() {
+                        match admit_target(
+                            &ownership,
+                            connection_epoch,
+                            Some(tab),
+                            LeaseKind::Operation,
+                            deadline,
+                        ) {
+                            Ok(lease) => lease,
+                            Err(error) => {
+                                results.push(visibility_failure(idx, error));
+                                all_ok = false;
+                                if !request.continue_on_error {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     let gate = {
-                        let mut rt = runtime_before!();
-                        rt.find_tab(&target_id).map(|_| rt.tab_gate(&target_id))
+                        let mut rt = runtime_before!(@acquire None,
+                            if recovery_fence.is_some() { InterruptedStep::PossiblyDispatched } else { InterruptedStep::BeforeDispatch });
+                        rt.find_tab(&target_id)
+                            .filter(|found| Arc::ptr_eq(found, tab))
+                            .map(|_| rt.tab_gate(&target_id))
                     };
                     if let Some(gate) = gate {
+                        let _additional_visibility = additional_visibility;
                         browser_block_in_place(deadline, || {
                             let _gates = refact_browser::tab_gate::enter_step_gates(
                                 vec![(target_id, gate)],
@@ -4070,8 +4766,11 @@ async fn execute_request_with_runtime_before_deadline(
                 },
             }
         };
+        if result.ok && needs_visibility {
+            report_work_target = operated_tab.or_else(|| current_tab.clone());
+        }
         if result.ok && is_image_capture_step(step) {
-            match runtime_before!().get_store() {
+            match runtime_before!(@after result).get_store() {
                 Ok(store) => result = persist_image_artifact(result, &store),
                 Err(error) => result = StepResult::failure(idx, "Image artifact store", error),
             }
@@ -4122,9 +4821,7 @@ async fn execute_request_with_runtime_before_deadline(
         }
         result.step_index = idx;
         if !ownership.is_current_generation() || !ownership.is_connection_epoch(connection_epoch) {
-            result.ok = false;
-            result.outcome = Some("effect_unknown".to_string());
-            result.error = Some("Browser session generation replaced during dispatch; effect unknown; no action was retried".to_string());
+            mark_replaced_during_dispatch(&mut result);
         }
         if terminalize_transport_result(&mut result) {
             all_ok = false;
@@ -4136,7 +4833,7 @@ async fn execute_request_with_runtime_before_deadline(
         }
         if result.ok && recovery_fence.is_some() && restores_document_after_relaunch(step) {
             recovery_fence = None;
-            runtime_before!().lift_recovery_fence();
+            runtime_before!(@after result).lift_recovery_fence();
         }
 
         let resolves_popup_wait = pending_popup_wait.is_some()
@@ -4147,7 +4844,7 @@ async fn execute_request_with_runtime_before_deadline(
                 let wait = pending_popup_wait.take().unwrap();
                 let popup = loop {
                     let popup = {
-                        let mut rt = runtime_before!();
+                        let mut rt = runtime_before!(@after result);
                         browser_block_in_place(deadline, || {
                             refact_browser::adopt_new_tabs(&mut rt, Some(idx))
                         });
@@ -4187,7 +4884,7 @@ async fn execute_request_with_runtime_before_deadline(
                         if let Some(wait_result) = results.get_mut(wait.result_index) {
                             *wait_result = popup_wait_opened_result(wait.step_index, &tab.id);
                         }
-                        let rt = runtime_before!();
+                        let rt = runtime_before!(@after result);
                         current_tab = rt.find_tab(&tab.id);
                     }
                     None => {
@@ -4200,7 +4897,7 @@ async fn execute_request_with_runtime_before_deadline(
                 }
             } else if pending_popup_wait.is_none() {
                 let adopted = {
-                    let mut rt = runtime_before!();
+                    let mut rt = runtime_before!(@after result);
                     if result.ok
                         && matches!(
                             step,
@@ -4226,7 +4923,7 @@ async fn execute_request_with_runtime_before_deadline(
         }
 
         {
-            let mut rt = runtime_before!();
+            let mut rt = runtime_before!(@after result);
             rt.touch();
             let action_type = if result.ok { "action" } else { "error" };
             rt.push_agent_action(action_type, &result.summary);
@@ -4293,7 +4990,47 @@ async fn execute_request_with_runtime_before_deadline(
     if runtime_before!().context_state_dirty {
         warnings.push("Managed browser configuration is dirty after a partial apply; the retained snapshot describes the last known-good configuration, not verified live equivalence. Explicitly reapply intended setup or reset before relying on it.".to_string());
     }
-    let (url, title, stabilized, screenshot, snapshot) = if let Some(tab) = active_tab {
+    let renderer_report = !managed
+        || matches!((active_tab.as_ref(), report_work_target.as_ref()), (Some(active), Some(work)) if Arc::ptr_eq(active, work))
+        || request
+            .page_context
+            .is_some_and(|mode| mode.includes_snapshot())
+        || report_screenshot_requested(request.attach_screenshot, page_context_mode, false);
+    let report_visibility = if managed && renderer_report {
+        active_tab
+            .as_ref()
+            .map(|tab| {
+                browser_block_in_place(deadline, || {
+                    ownership.acquire_visibility(
+                        connection_epoch,
+                        tab,
+                        refact_browser::visibility::LeaseKind::Operation,
+                        deadline,
+                    )
+                })
+            })
+            .transpose()
+    } else {
+        Ok(None)
+    };
+    let report_admitted = renderer_report
+        && report_visibility.is_ok()
+        && (!managed
+            || active_tab.as_ref().is_none_or(|tab| {
+                ownership.is_connection_epoch(connection_epoch) && tab.is_transport_open()
+            }));
+    if let Err(error) = &report_visibility {
+        warnings.push(format!("page context was not captured: {error}"));
+    }
+    let (url, title, stabilized, screenshot, snapshot) = if !report_admitted {
+        (
+            active_tab.as_ref().map(|tab| tab.get_url()),
+            None,
+            false,
+            None,
+            None,
+        )
+    } else if let Some(tab) = active_tab {
         let stabilized = browser_block_in_place(deadline, || {
             wait_for_report_stability(
                 &tab,
@@ -4405,8 +5142,12 @@ async fn execute_request_with_runtime_before_deadline(
         snapshot,
     };
     let (session_generation, context) = {
-        let runtime = runtime_before!();
-        let context = if !all_ok || recovery_fence.is_some() || runtime.context_state_dirty {
+        let runtime = runtime_before!(@exact);
+        let context = if !all_ok
+            || recovery_fence.is_some()
+            || runtime.context_state_dirty
+            || (managed && !report_admitted)
+        {
             None
         } else {
             Some(browser_block_in_place(deadline, || {
@@ -4458,7 +5199,15 @@ async fn execute_request_with_runtime_before_deadline(
                 .to_string(),
         );
     } else if report.ok {
-        let mut runtime = match lock_browser_before(&runtime_arc, deadline).await {
+        let mut runtime = match lock_browser_dispatch(
+            &runtime_arc,
+            &ownership,
+            connection_epoch,
+            current_tab.as_ref(),
+            deadline,
+        )
+        .await
+        {
             Ok(runtime) => runtime,
             Err(error) => {
                 report.warnings.push(error);
@@ -4742,14 +5491,22 @@ fn execute_steps_from_tab(
                         Ok(true) => {
                             runtime.world_manager.tab_closed(&target_id);
                             runtime.mouse_states.remove(&target_id);
-                            runtime.select_tab_after_close(&target_id);
-                            current_tab = if fallback_after_close {
-                                runtime.get_active_tab()
-                            } else {
-                                current_tab
-                                    .take()
-                                    .filter(|tab| tab.get_target_id() != &target_id)
-                            };
+                            let fallback = runtime.select_tab_after_close(&target_id);
+                            current_tab =
+                                if fallback_after_close && runtime.ownership.render_on_demand() {
+                                    current_tab
+                                        .take()
+                                        .filter(|tab| tab.get_target_id() != &target_id)
+                                        .or_else(|| {
+                                            fallback.as_deref().and_then(|id| runtime.find_tab(id))
+                                        })
+                                } else if fallback_after_close {
+                                    runtime.get_active_tab()
+                                } else {
+                                    current_tab
+                                        .take()
+                                        .filter(|tab| tab.get_target_id() != &target_id)
+                                };
                             StepResult::success(
                                 idx,
                                 format!("Closed tab {}", &target_id[..8.min(target_id.len())]),
@@ -4839,7 +5596,7 @@ fn execute_steps_from_tab(
                     target,
                 } => execute_cdp_send_step(runtime, method, params.as_ref(), *target, idx),
                 step if is_screencast_step(step) => {
-                    execute_screencast_step(runtime, step, idx, image_policy)
+                    execute_screencast_step(runtime, step, idx, image_policy, None)
                 }
                 BrowserStep::SetWindowBounds {
                     x,
@@ -4978,7 +5735,7 @@ fn execute_steps_from_tab(
                 }
                 | BrowserStep::RemoveInitScript {
                     ..
-                } => execute_init_script_step(runtime, step, idx),
+                } => execute_init_script_step(runtime, step, idx, &runtime.open_tabs()),
                 BrowserStep::Help {
                     topic,
                 } => StepResult::success(idx, "chrome help").with_data(serde_json::json!({
@@ -5120,7 +5877,10 @@ fn execute_steps_from_tab(
     mark_unexecuted_steps_skipped(&mut results, steps.len());
 
     let (url, title) = match &current_tab {
-        Some(tab) => (Some(tab.get_url()), tab.get_title().ok()),
+        Some(tab) if !runtime.ownership.render_on_demand() => {
+            (Some(tab.get_url()), tab.get_title().ok())
+        }
+        Some(tab) => (Some(tab.get_url()), None),
         None => (None, None),
     };
     let tab_id = current_tab
@@ -5163,7 +5923,11 @@ fn execute_steps_from_tab(
         tab_id,
         active_routes: runtime.route_registry.list(),
         intercepted_requests: runtime.route_registry.drain_interceptions(),
-        context: Some(context_summary(runtime)),
+        context: if runtime.ownership.render_on_demand() {
+            None
+        } else {
+            Some(context_summary(runtime))
+        },
         screenshot: None,
     }
 }
@@ -11871,6 +12635,146 @@ pub fn describe_locator(locator: &BrowserLocator) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn managed_open_tab_retired_fence_keeps_receipt_and_cancels_popup_and_tail() {
+        let cleanup = OpenTabCleanup::NotAttempted;
+        let failure = managed_open_tab_failure(
+            1,
+            "created-target",
+            "Original tab could not be verified",
+            cleanup,
+            OpenTabSession::observed(false, true, cleanup),
+        );
+        assert_eq!(failure.session, OpenTabSession::Retired);
+        let report = finish_managed_open_tab_failure(
+            vec![StepResult::success(0, "Armed popup wait")],
+            3,
+            "generation",
+            Some(PendingPopupWait::arm(0, 0, Some(5000), Default::default())),
+            failure,
+        );
+        let popup = &report.steps[0];
+        assert!(!popup.ok && !popup.skipped);
+        assert_eq!(popup.summary, "Wait for popup canceled");
+        assert!(popup.error.as_ref().unwrap().contains("not observed"));
+        let step = &report.steps[1];
+        let data = step.data.as_ref().unwrap();
+        assert_eq!(data["tab_id"], "created-target");
+        assert_eq!(data["creation"], "acknowledged");
+        assert_eq!(data["navigation"], "not_started");
+        assert_eq!(data["cleanup"], "not_attempted");
+        assert_eq!(data["availability"], "unverified");
+        assert_eq!(step.outcome.as_deref(), Some("effect_unknown"));
+        assert!(step.error.as_ref().unwrap().contains("was retired"));
+        assert!(report.steps[2].skipped);
+        let recovery = report.recovery.unwrap();
+        assert!(recovery.incomplete && recovery.state_lost && !recovery.retry_safe);
+    }
+
+    #[test]
+    fn managed_open_tab_timeout_text_does_not_classify_a_live_transport_as_lost() {
+        let timeout = "CDP command deadline exceeded: Runtime.evaluate (effect_unknown=true)";
+        for (close, cleanup_name, effect_unknown) in [
+            (Ok(true), "closed", false),
+            (Ok(false), "rejected", false),
+            (Err(false), "not_confirmed", true),
+        ] {
+            let cleanup = open_tab_cleanup_outcome(close);
+            let failure = managed_open_tab_failure(
+                0,
+                "created-target",
+                timeout,
+                cleanup,
+                OpenTabSession::observed(true, true, cleanup),
+            );
+            assert_eq!(failure.session, OpenTabSession::Current);
+            assert!(
+                step_hit_dead_transport(&failure.step),
+                "the fixture must trip the generic classifier"
+            );
+            let report = finish_managed_open_tab_failure(vec![], 2, "generation", None, failure);
+            let recovery = report.recovery.unwrap();
+            assert!(recovery.incomplete && !recovery.state_lost && !recovery.retry_safe);
+            assert_eq!(recovery.effect_unknown, effect_unknown);
+            let result = &report.steps[0];
+            assert!(!result.ok);
+            assert!(result.error.as_ref().unwrap().contains(timeout));
+            let data = result.data.as_ref().unwrap();
+            assert_eq!(data["tab_id"], "created-target");
+            assert_eq!(data["navigation"], "not_started");
+            assert_eq!(data["cleanup"], cleanup_name);
+            assert!(report.steps[1].skipped);
+        }
+    }
+
+    #[test]
+    fn managed_open_tab_transport_loss_retains_receipt_and_requires_session_recovery() {
+        for (cleanup, open) in [
+            (open_tab_cleanup_outcome(Err(true)), true),
+            (OpenTabCleanup::NotAttempted, false),
+        ] {
+            let failure = managed_open_tab_failure(
+                0,
+                "created-target",
+                "Visibility admission failed",
+                cleanup,
+                OpenTabSession::observed(true, open, cleanup),
+            );
+            assert_eq!(failure.session, OpenTabSession::TransportLost);
+            let report = finish_managed_open_tab_failure(vec![], 1, "generation", None, failure);
+            let recovery = report.recovery.unwrap();
+            assert!(recovery.incomplete && recovery.state_lost && recovery.effect_unknown);
+            assert!(!recovery.retry_safe);
+            let result = &report.steps[0];
+            assert_eq!(result.outcome.as_deref(), Some("effect_unknown"));
+            let data = result.data.as_ref().unwrap();
+            assert_eq!(data["tab_id"], "created-target");
+            assert_eq!(data["navigation"], "not_started");
+        }
+    }
+
+    #[test]
+    fn runtime_reacquire_preserves_observed_click_and_distinguishes_unsent_steps() {
+        let click = StepResult::success(0, "Clicked button")
+            .with_data(serde_json::json!({"button":"submit"}));
+        let report = interrupted_browser_report(
+            vec![],
+            2,
+            "generation",
+            "lock expired".into(),
+            InterruptedStep::Observed(click),
+        );
+        assert!(report.steps[0].ok);
+        assert_eq!(report.steps[0].data.as_ref().unwrap()["button"], "submit");
+        assert_ne!(report.steps[0].outcome.as_deref(), Some("not_dispatched"));
+        assert_eq!(report.steps[1].outcome.as_deref(), Some("skipped"));
+        let recovery = report.recovery.unwrap();
+        assert!(!recovery.retry_safe && !recovery.effect_unknown);
+        for (interrupted, unknown) in [
+            (InterruptedStep::BeforeDispatch, false),
+            (InterruptedStep::PossiblyDispatched, true),
+        ] {
+            let report = interrupted_browser_report(
+                vec![],
+                1,
+                "generation",
+                "lock expired".into(),
+                interrupted,
+            );
+            let recovery = report.recovery.unwrap();
+            assert!(!recovery.retry_safe);
+            assert_eq!(recovery.effect_unknown, unknown);
+            assert_eq!(
+                report.steps[0].outcome.as_deref(),
+                Some(if unknown {
+                    "effect_unknown"
+                } else {
+                    "not_dispatched"
+                })
+            );
+        }
+    }
+
+    #[test]
     fn pointer_delivery_unknown_is_nonretryable() {
         let error =
             super::verify_pointer_delivery(Ok(refact_browser::HitTargetResult::EffectUnknown {
@@ -12429,6 +13333,32 @@ mod tests {
             );
         }
         Mutex::new(registry)
+    }
+
+    #[test]
+    fn raw_emulation_and_page_metrics_aliases_require_tab_write_gates() {
+        for (method, invalidates_emulation, needs_write_gate) in [
+            ("Emulation.setDeviceMetricsOverride", true, true),
+            ("Emulation.clearDeviceMetricsOverride", true, true),
+            ("Emulation.setEmulatedMedia", true, true),
+            ("Page.setDeviceMetricsOverride", true, true),
+            ("Page.clearDeviceMetricsOverride", true, true),
+            ("Input.dispatchMouseEvent", false, true),
+            ("Page.navigate", false, true),
+            ("Page.getLayoutMetrics", false, false),
+        ] {
+            assert_eq!(
+                is_raw_emulation_write(method),
+                invalidates_emulation,
+                "{method}"
+            );
+            let step = BrowserStep::CdpSend {
+                method: method.to_string(),
+                params: None,
+                target: CdpTarget::Page,
+            };
+            assert_eq!(rewrites_tab_state(&step), needs_write_gate, "{method}");
+        }
     }
 
     #[test]

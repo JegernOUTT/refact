@@ -495,6 +495,8 @@ export async function startSite() {
   const llmCalls: LlmCall[] = [];
   const scripts = new Map<string, object>();
   let callCounter = 0;
+  let cyclePhase = 0;
+  let unblockInput: (() => void) | undefined;
 
   const completion = (body: string) => {
     const payload = JSON.parse(body) as {
@@ -669,6 +671,42 @@ export async function startSite() {
       cookie,
       userAgent: req.headers["user-agent"] ?? "",
     });
+    if (path === "/cycle-tick") {
+      res
+        .writeHead(200, { "Cache-Control": "no-store" })
+        .end(String(cyclePhase));
+      return;
+    }
+    if (path === "/input-blocker.js") {
+      res.writeHead(200, {
+        "Content-Type": "text/javascript",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+      }).end(`
+        onmessage = async ({data}) => {
+          const response = await fetch('/input-blocked');
+          if (response.ok) Atomics.store(new Int32Array(data), 0, 1);
+        };`);
+      return;
+    }
+    if (path === "/input-blocked") {
+      unblockInput = () => res.writeHead(204).end();
+      const limit = setTimeout(() => res.writeHead(504).end(), 30_000);
+      res.once("close", () => {
+        clearTimeout(limit);
+        unblockInput = undefined;
+      });
+      return;
+    }
+    if (path === "/input-trace") {
+      res.writeHead(204).end();
+      return;
+    }
+    const traceInput = path === "/regression" && url.searchParams.has("trace");
+    const observeCycle = path === "/cycle" && url.searchParams.has("observe");
+    if (traceInput) {
+      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+      res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+    }
     const signedIn = cookie
       .split("; ")
       .find((pair) => pair.startsWith("fixture_login="))
@@ -690,13 +728,16 @@ export async function startSite() {
       `default-src 'none'; ${
         (path === "/login" && url.searchParams.has("wait")) ||
         path === "/cadence" ||
-        path === "/regression"
+        path === "/regression" ||
+        observeCycle
           ? "connect-src 'self';"
           : ""
       } ${
         path === "/cadence" || path === "/regression" || path === "/cycle"
           ? "script-src 'unsafe-inline';"
           : ""
+      } ${
+        traceInput ? "worker-src 'self';" : ""
       } style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'`,
     );
     if (path === "/signin" && user) {
@@ -735,14 +776,42 @@ export async function startSite() {
       res.end(`<!doctype html><html><meta charset="utf-8"><title>Browser regression fixture</title>
         <style>body{margin:0;background:#1b3049;font:14px sans-serif;color:white}a,input,button{position:absolute;box-sizing:border-box;height:36px;font:14px sans-serif}a{top:20px;left:20px;width:230px;background:#d05030;color:white}#cross{top:65px}input{top:110px;left:20px;width:230px}button{top:155px;left:20px;width:230px}</style>
         <a id="same" href="/regression-target-same">Same origin target</a>
-        <a id="cross" href="${cross.origin}/regression-target-cross">Cross origin target</a>
+        <a id="cross" href="${
+          cross.origin
+        }/regression-target-cross">Cross origin target</a>
         <input id="entry" aria-label="entry"><button id="repaint">Repaint</button>
         <script>
-        const report = (kind, value) => fetch('/regression-event?user=' + encodeURIComponent(JSON.stringify({kind,value})), {keepalive:true});
+        ${
+          traceInput
+            ? `
+        const trace = [];
+        let reports = Promise.resolve();
+        const report = (kind, value) => {
+          trace.push({kind, value});
+          const snapshot = encodeURIComponent(JSON.stringify(trace));
+          reports = reports.then(() => fetch('/input-trace?user=' + snapshot));
+        };`
+            : `const report = (kind, value) => fetch('/regression-event?user=' + encodeURIComponent(JSON.stringify({kind,value})), {keepalive:true});`
+        }
         addEventListener('click', e => report('click', {id:e.target.id, x:e.clientX, y:e.clientY}), true);
         const field = document.getElementById('entry');
         field.addEventListener('input', () => report('input', field.value));
         field.addEventListener('keydown', e => report('keydown', e.key));
+        ${
+          traceInput
+            ? `
+        const worker = new Worker('/input-blocker.js');
+        const gate = new Int32Array(new SharedArrayBuffer(4));
+        field.addEventListener('keyup', e => report('keyup', e.key));
+        field.addEventListener('keydown', e => {
+          if (e.key !== 'Enter' || Atomics.load(gate, 0) !== 0) return;
+          worker.postMessage(gate.buffer);
+          const limit = performance.now() + 30_000;
+          while (!Atomics.load(gate, 0) && performance.now() < limit) {}
+          report('unblocked', Atomics.load(gate, 0) === 1);
+        });`
+            : ""
+        }
         field.addEventListener('paste', e => report('paste', {trusted:e.isTrusted, text:e.clipboardData.getData('text')}));
         document.getElementById('repaint').addEventListener('click', () => {document.body.style.background='#20d050'; report('repaint','green')});
         </script></html>`);
@@ -763,7 +832,41 @@ export async function startSite() {
       res.end(
         `<!doctype html><html><meta charset="utf-8"><title>Cycle ${label}</title><style>body{margin:0;background:${
           label === "A" ? "#c02030" : "#2040c0"
-        };color:white;font:14px sans-serif}#marker{position:fixed;left:20px;top:20px;width:200px;height:100px;background:#d02030}</style><span id="marker">${label}</span><p style="position:absolute;top:140px;font-size:12px">Twelve pixel text</p><p style="position:absolute;top:170px;font-size:14px">Fourteen pixel text</p><script>let n=0;setInterval(()=>{document.getElementById('marker').style.background=++n%2?'#20d050':'#d02030'},350)</script></html>`,
+        };color:white;font:14px sans-serif}canvas{position:fixed;inset:0;width:100%;height:100%}#marker{position:fixed;left:20px;top:20px;width:200px;height:100px;background:#d02030}</style>${
+          observeCycle
+            ? "<canvas></canvas>"
+            : `<span id="marker">${label}</span>`
+        }<p style="position:absolute;top:140px;font-size:12px">Twelve pixel text</p><p style="position:absolute;top:170px;font-size:14px">Fourteen pixel text</p><script>${
+          observeCycle
+            ? `
+          const canvas = document.querySelector('canvas');
+          const ctx = canvas.getContext('2d');
+          let ticks = 0, frames = 0, phase = 0;
+          function paint(now) {
+            frames++;
+            if (canvas.width !== innerWidth || canvas.height !== innerHeight) {
+              canvas.width = innerWidth;
+              canvas.height = innerHeight;
+            }
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.fillStyle = Math.floor(now / 350) % 2 ? '#20d050' : '#d02030';
+            ctx.fillRect(20, 20, 200, 100);
+            ctx.fillStyle = ['#d52ec4', '#f3cb26', '#19d9df'][phase];
+            ctx.fillRect(canvas.width * .74, canvas.height * .12, canvas.width * .2, canvas.height * .18);
+            const until = performance.now() + 12;
+            while (performance.now() < until) {}
+            requestAnimationFrame(paint);
+          }
+          requestAnimationFrame(paint);
+          async function tick() {
+            const state = {ticks: ++ticks, frames, phase, visibility: document.visibilityState};
+            const response = await fetch('/cycle-tick?user=' + encodeURIComponent(JSON.stringify(state)));
+            phase = Number(await response.text());
+            setTimeout(tick, 250);
+          }
+          void tick();`
+            : `let n=0;setInterval(()=>{document.getElementById('marker').style.background=++n%2?'#20d050':'#d02030'},350);`
+        }</script></html>`,
       );
       return;
     }
@@ -797,6 +900,12 @@ export async function startSite() {
     origin,
     visits,
     llmCalls,
+    setCyclePhase(phase: 1 | 2) {
+      cyclePhase = phase;
+    },
+    releaseInputBlock() {
+      unblockInput?.();
+    },
     /** Registers the chrome request the model issues for `fixture script <key>`. */
     script(key: string, request: object) {
       scripts.set(key, request);

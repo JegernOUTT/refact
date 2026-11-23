@@ -78,6 +78,7 @@ fn delta(after: ProfileCounters, before: ProfileCounters) -> ProfileCounters {
         call_function: after.call_function.saturating_sub(before.call_function),
         input: after.input.saturating_sub(before.input),
         frame_tree: after.frame_tree.saturating_sub(before.frame_tree),
+        layout_metrics: after.layout_metrics.saturating_sub(before.layout_metrics),
         other: after.other.saturating_sub(before.other),
         latency_buckets: std::array::from_fn(|i| {
             after.latency_buckets[i].saturating_sub(before.latency_buckets[i])

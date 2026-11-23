@@ -103,6 +103,8 @@ const inputHealth = (
 });
 
 const inputTarget = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
+const spatialHint =
+  "Browser geometry is not yet verified. Clicking and scrolling are unavailable for this frame.";
 const inputReceipt = (health = inputHealth(1), target = inputTarget) =>
   HttpResponse.json(
     { ok: true, ...target, input_delivery: "sent", input: health },
@@ -564,10 +566,11 @@ const sendText = (text: string) =>
   });
 const clickInFrame = () => {
   const image = screen.getByRole("img", { name: "Browser page" });
-  vi.spyOn(image, "getBoundingClientRect").mockReturnValue(
-    new DOMRect(0, 0, 800, 400),
-  );
+  const bounds = vi
+    .spyOn(image, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(0, 0, 800, 400));
   fireEvent.click(image, { clientX: 400, clientY: 200 });
+  return bounds;
 };
 
 async function openInputSurface(
@@ -1051,6 +1054,136 @@ describe("Project browser input health", () => {
 });
 
 describe("Project browser live frame lifetime", () => {
+  it("displays a mismatched viewport only when the frame disables spatial input", async () => {
+    const { subscriptions } = controlledStreams();
+    const gate = inputGate();
+    gate.release();
+    render(paneView(true));
+    await waitFor(() => expect(subscriptions).toHaveLength(1));
+    const { write } = subscriptions[0];
+    const viewport = { width: 1280, height: 720, device_scale_factor: 2 };
+    write(frameRecord({ spatial_input: false, viewport }));
+    const image = await screen.findByRole("img", { name: "Browser page" });
+    expect(screen.getByText(spatialHint)).toBeVisible();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    const sink = sinkByName();
+    expect(sink).toBeEnabled();
+    expect(sink).toHaveAccessibleDescription(spatialHint);
+    const bounds = vi
+      .spyOn(image, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 0, 800, 400));
+    fireEvent.click(image, { clientX: 400, clientY: 200 });
+    fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
+    expect(bounds).not.toHaveBeenCalled();
+    fireEvent.keyDown(sink, { key: "Enter" });
+    sendText("still available");
+    await waitFor(() =>
+      expect(gate.requests).toEqual([
+        { ...inputTarget, kind: "key", key: "Enter", modifiers: [] },
+        { ...inputTarget, kind: "text", text: "still available" },
+      ]),
+    );
+
+    write(frameRecord({ spatial_input: true, viewport }));
+    await waitFor(() => expect(sink).toBeDisabled());
+    expect(image).toBeInTheDocument();
+    expect(decoder.decode).toHaveBeenCalledTimes(1);
+    write(frameRecord({ spatial_revision: "trusted" }));
+    await waitFor(() => expect(image).not.toBeInTheDocument());
+    expect(sink).toBeEnabled();
+    expect(screen.queryByText(spatialHint)).not.toBeInTheDocument();
+    clickInFrame();
+    await waitFor(() => expect(gate.requests).toHaveLength(3));
+    expect(gate.requests[2]).toMatchObject({
+      kind: "click",
+      spatial_revision: "trusted",
+      x: 400,
+      y: 200,
+    });
+  });
+
+  it.each([
+    ["spatial input flag", { spatial_input: false, spatial_revision: "first" }],
+    ["spatial revision", { spatial_revision: "second" }],
+  ] as const)(
+    "drops queued spatial input when the header changes the %s, even without its JPEG",
+    async (_, next) => {
+      const { subscriptions } = controlledStreams();
+      const gate = inputGate();
+      render(paneView(true));
+      await waitFor(() => expect(subscriptions).toHaveLength(1));
+      const { write } = subscriptions[0];
+      write(frameRecord({ spatial_revision: "first" }));
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      sendText("in flight");
+      await waitFor(() => expect(gate.requests).toHaveLength(1));
+      clickInFrame();
+      fireEvent.wheel(first, { clientX: 400, clientY: 200, deltaY: 100 });
+      sendText("queued text");
+      const update = frameRecord(next);
+      const endOfHeader = 8 + new DataView(update.buffer).getUint32(0);
+      write(update.subarray(0, endOfHeader));
+      await screen.findByText(spatialHint);
+      expect(first).toBeInTheDocument();
+      expect(decoder.decode).toHaveBeenCalledTimes(1);
+      gate.release();
+
+      await waitFor(() =>
+        expect(gate.requests).toEqual([
+          { ...inputTarget, kind: "text", text: "in flight" },
+          { ...inputTarget, kind: "text", text: "queued text" },
+        ]),
+      );
+      write(update.subarray(endOfHeader));
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+    },
+  );
+
+  it.each([
+    [
+      "the spatial input flag changes and then recovers",
+      { spatial_input: false, spatial_revision: "first" },
+      { spatial_revision: "first" },
+    ],
+    ["the spatial revision changes", { spatial_revision: "second" }, undefined],
+  ] as const)(
+    "does not complete a press when %s",
+    async (_, next, recovered) => {
+      const { subscriptions } = controlledStreams();
+      const gate = inputGate();
+      gate.release();
+      render(paneView(true));
+      await waitFor(() => expect(subscriptions).toHaveLength(1));
+      const { write } = subscriptions[0];
+      write(frameRecord({ spatial_revision: "first" }));
+      const first = await screen.findByRole("img", { name: "Browser page" });
+      fireEvent.pointerDown(first, { clientX: 400, clientY: 200 });
+      write(frameRecord(next));
+      await waitFor(() => expect(first).not.toBeInTheDocument());
+      if (recovered) {
+        const displayOnly = screen.getByRole("img", { name: "Browser page" });
+        write(frameRecord(recovered));
+        await waitFor(() => expect(displayOnly).not.toBeInTheDocument());
+      }
+      const current = screen.getByRole("img", { name: "Browser page" });
+      const bounds = vi
+        .spyOn(current, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(0, 0, 800, 400));
+      fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
+      fireEvent.click(current, { clientX: 400, clientY: 200 });
+      expect(bounds).not.toHaveBeenCalled();
+
+      fireEvent.pointerDown(current, { clientX: 400, clientY: 200 });
+      fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
+      fireEvent.click(current, { clientX: 400, clientY: 200 });
+      await waitFor(() => expect(gate.requests).toHaveLength(1));
+      expect(gate.requests[0]).toMatchObject({
+        kind: "click",
+        spatial_revision: recovered?.spatial_revision ?? next.spatial_revision,
+      });
+    },
+  );
+
   it.each(["deactivate", "hide"])(
     "drops unsent input on %s and fences same-size resume until decode",
     async (action) => {
@@ -1101,13 +1234,14 @@ describe("Project browser live frame lifetime", () => {
     },
   );
 
-  it("keeps routing to the displayed JPEG while its replacement is decoding", async () => {
+  it("does not lose a display-only fence when the JPEG is coalesced away", async () => {
     const { subscriptions } = controlledStreams();
     const gate = inputGate();
-    gate.release();
     render(paneView(true));
     await waitFor(() => expect(subscriptions).toHaveLength(1));
-    subscriptions[0].write(frameRecord({ spatial_revision: "displayed" }));
+    const { write } = subscriptions[0];
+    const trusted = { spatial_revision: "trusted" };
+    write(frameRecord(trusted));
     const image = await screen.findByRole("img", { name: "Browser page" });
     let decode: () => void = () => undefined;
     decoder.decode.mockImplementationOnce(
@@ -1116,19 +1250,99 @@ describe("Project browser live frame lifetime", () => {
           decode = r;
         }),
     );
-    subscriptions[0].write(frameRecord({ spatial_revision: "next" }));
+    write(frameRecord(trusted));
     await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
-    clickInFrame();
+    sendText("in flight");
     await waitFor(() => expect(gate.requests).toHaveLength(1));
+    expect(clickInFrame()).toHaveBeenCalled();
+    sendText("queued text");
+    fireEvent.pointerDown(image, { clientX: 400, clientY: 200 });
+
+    const displayOnly = frameRecord({ ...trusted, spatial_input: false });
+    const recovered = frameRecord(trusted);
+    const coalesced = new Uint8Array(displayOnly.length + recovered.length);
+    coalesced.set(displayOnly);
+    coalesced.set(recovered, displayOnly.length);
+    write(coalesced);
+    await screen.findByText(spatialHint);
+    expect(image).toBeInTheDocument();
+    expect(decoder.decode).toHaveBeenCalledTimes(2);
+
+    gate.release();
+    await waitFor(() =>
+      expect(gate.requests).toEqual([
+        { ...inputTarget, kind: "text", text: "in flight" },
+        { ...inputTarget, kind: "text", text: "queued text" },
+      ]),
+    );
+    let decodeRecovery: () => void = () => undefined;
+    decoder.decode.mockImplementationOnce(
+      () =>
+        new Promise<void>((r) => {
+          decodeRecovery = r;
+        }),
+    );
     decode();
-    await waitFor(() => expect(image).not.toBeInTheDocument());
-    clickInFrame();
-    await waitFor(() => expect(gate.requests).toHaveLength(2));
-    expect(gate.requests.map((r) => r.spatial_revision)).toEqual([
-      "displayed",
-      "next",
-    ]);
+    await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(3));
+    expect(screen.getByText(spatialHint)).toBeVisible();
+    decodeRecovery();
+    await waitFor(() => expect(screen.queryByText(spatialHint)).toBeNull());
+    const current = screen.getByRole("img", { name: "Browser page" });
+    expect(current).not.toBe(image);
+    expect(decoder.decode).toHaveBeenCalledTimes(3);
+    const bounds = vi
+      .spyOn(current, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 0, 800, 400));
+    fireEvent.pointerUp(current, { clientX: 400, clientY: 200 });
+    fireEvent.click(current, { clientX: 400, clientY: 200 });
+    expect(bounds).not.toHaveBeenCalled();
+
+    fireEvent.pointerDown(current, { clientX: 400, clientY: 200 });
+    fireEvent.click(current, { clientX: 400, clientY: 200 });
+    await waitFor(() => expect(gate.requests).toHaveLength(3));
+    expect(gate.requests[2]).toMatchObject({ kind: "click", ...trusted });
   });
+
+  it.each(["displayed", "next"])(
+    "only routes to a decoding replacement's predecessor when the receipt fence still matches (%s)",
+    async (next) => {
+      const { subscriptions } = controlledStreams();
+      const gate = inputGate();
+      gate.release();
+      render(paneView(true));
+      await waitFor(() => expect(subscriptions).toHaveLength(1));
+      subscriptions[0].write(frameRecord({ spatial_revision: "displayed" }));
+      const image = await screen.findByRole("img", { name: "Browser page" });
+      let decode: () => void = () => undefined;
+      decoder.decode.mockImplementationOnce(
+        () =>
+          new Promise<void>((r) => {
+            decode = r;
+          }),
+      );
+      subscriptions[0].write(frameRecord({ spatial_revision: next }));
+      await waitFor(() => expect(decoder.decode).toHaveBeenCalledTimes(2));
+      expect(image).toBeInTheDocument();
+      const bounds = vi
+        .spyOn(image, "getBoundingClientRect")
+        .mockReturnValue(new DOMRect(0, 0, 800, 400));
+      fireEvent.click(image, { clientX: 400, clientY: 200 });
+      if (next === "displayed") {
+        await waitFor(() => expect(gate.requests).toHaveLength(1));
+      } else {
+        fireEvent.wheel(image, { clientX: 400, clientY: 200, deltaY: 100 });
+        expect(bounds).not.toHaveBeenCalled();
+      }
+      decode();
+      await waitFor(() => expect(image).not.toBeInTheDocument());
+      clickInFrame();
+      await waitFor(() =>
+        expect(gate.requests.map((r) => r.spatial_revision)).toEqual(
+          next === "displayed" ? ["displayed", "displayed"] : ["next"],
+        ),
+      );
+    },
+  );
 
   it("waits for the old resize on reopen, then only accepts the current viewport", async () => {
     const { subscriptions } = controlledStreams();
