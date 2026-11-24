@@ -15,7 +15,7 @@ import { selectToolResultByThreadAndId } from "../../features/Chat/Thread/select
 import { useThreadId } from "../../features/Chat/Thread";
 import { selectApiKey, selectConfig } from "../../features/Config/configSlice";
 import { sendChatCommand } from "../../services/refact/chatCommands";
-import type { ToolCall } from "../../services/refact/types";
+import type { ToolCall, ToolMessage } from "../../services/refact/types";
 import {
   Badge,
   Button,
@@ -56,6 +56,7 @@ type AgentStatusContentProps = {
 
 type AgentStatusViewProps = {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
 };
 
 type DialogState =
@@ -592,14 +593,17 @@ export const AgentStatusContent: React.FC<AgentStatusContentProps> = ({
 
 export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
   toolCall,
+  suppliedResult,
 }) => {
   const chatId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
 
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, chatId, toolCall.id),
+  const maybeResult = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, chatId, toolCall.id),
   );
   const content =
     maybeResult && typeof maybeResult.content === "string"

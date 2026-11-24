@@ -1,7 +1,203 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
+use crate::call_validation::{ChatContent, ChatMessage, ChatToolCall, MultimodalElement};
 use serde_json::{json, Value};
-use crate::call_validation::{ChatContent, ChatMessage, MultimodalElement};
+use refact_chat_api::PythonChangedFile;
+
+pub const GUI_NATIVE_RESULT_TOOLS: &[&str] = &[
+    "spawn_agent",
+    "spawn_ab",
+    "spawn_agents_batch",
+    "check_agents",
+    "wait_agents",
+    "restart_agent",
+    "resume_agent",
+    "pause_agent",
+    "cancel_agent",
+    "assign_agent",
+    "merge_agent",
+    "merge_ready_in_order",
+    "pick_ab_winner",
+    "task_broadcast",
+    "agent_steer",
+    "agent_ask_planner",
+    "planner_reply",
+    "agent_update",
+    "agent_complete",
+    "agent_fail",
+    "agent_chat_summary",
+    "task_overview",
+    "task_questions_list",
+    "task_start",
+    "task_verify_card",
+    "board_get",
+    "board_create",
+    "board_create_batch",
+    "board_update",
+    "board_move",
+    "board_delete",
+    "ready_cards",
+    "board_claim",
+    "board_discover",
+    "finalize_card",
+    "task_board_authority",
+    "mark_done",
+    "mark_done_batch",
+    "mark_failed",
+    "mark_failed_batch",
+    "doc_create",
+    "doc_update",
+    "doc_append",
+    "doc_delete",
+    "doc_pin",
+    "doc_history",
+    "task_mem_save",
+    "task_mem_get",
+    "task_mem_search",
+    "task_mem_inbox",
+    "task_mem_pin",
+    "task_mem_archive",
+    "task_mem_unarchive",
+    "task_mem_triage_done",
+    "agent_pulse",
+    "agent_diff",
+    "doc_list",
+    "doc_get",
+    "knowledge",
+    "create_knowledge",
+    "search_trajectories",
+    "get_trajectory_context",
+    "search_pattern",
+    "search_symbol_definition",
+    "glob",
+    "web_search",
+    "web",
+];
+
+const GUI_NATIVE_CALL_MAX_BYTES: usize = 64 * 1024;
+const GUI_NATIVE_ENVELOPE_MAX_BYTES: usize = 512 * 1024;
+
+#[derive(serde::Serialize)]
+struct NativeResult<'a> {
+    tool_call_id: &'a str,
+    name: &'a str,
+    arguments: &'a str,
+    content: &'a ChatContent,
+    extra: Option<&'a serde_json::Map<String, Value>>,
+    tool_failed: Option<bool>,
+}
+
+#[derive(Default)]
+struct CappedNativeJson(Vec<u8>);
+
+impl Write for CappedNativeJson {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > GUI_NATIVE_CALL_MAX_BYTES - self.0.len() {
+            return Err(io::Error::other("native result exceeds its byte budget"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn can_capture_gui_native_result(call: &ChatToolCall, used_bytes: &AtomicUsize) -> bool {
+    GUI_NATIVE_RESULT_TOOLS.contains(&call.function.name.as_str())
+        && call.function.arguments.len() < GUI_NATIVE_CALL_MAX_BYTES
+        && used_bytes.load(Ordering::Relaxed) < GUI_NATIVE_ENVELOPE_MAX_BYTES
+}
+
+pub(super) fn gui_native_result(
+    call: &ChatToolCall,
+    message: &ChatMessage,
+    used_bytes: &AtomicUsize,
+) -> Option<Value> {
+    if !can_capture_gui_native_result(call, used_bytes)
+        || message.role != "tool"
+        || message.tool_call_id != call.id
+    {
+        return None;
+    }
+    if message
+        .extra
+        .get("privacy_shell")
+        .is_some_and(|privacy| privacy["withheld"] != false || privacy["ask_pending"] != false)
+        || message
+            .extra
+            .get("privacy_observation")
+            .is_some_and(|privacy| privacy["degraded"] != false || privacy["incomplete"] != false)
+    {
+        return None;
+    }
+
+    let native = NativeResult {
+        tool_call_id: &call.id,
+        name: &call.function.name,
+        arguments: &call.function.arguments,
+        content: &message.content,
+        extra: (!message.extra.is_empty()).then_some(&message.extra),
+        tool_failed: message.tool_failed,
+    };
+    let mut bytes = CappedNativeJson::default();
+    serde_json::to_writer(&mut bytes, &native).ok()?;
+    let size = bytes.0.len();
+    used_bytes
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            used.checked_add(size)
+                .filter(|&n| n <= GUI_NATIVE_ENVELOPE_MAX_BYTES)
+        })
+        .ok()?;
+    serde_json::from_slice(&bytes.0).ok()
+}
+
+const CHANGED_FILES_PER_CALL: usize = 256;
+pub(crate) const CHANGED_FILES_PER_RUN: usize = 4096;
+
+fn changed_file_headers(diffs: &[Value]) -> Vec<PythonChangedFile> {
+    let mut seen = HashSet::new();
+    let mut headers = Vec::new();
+    for diff in diffs {
+        let (Some(name), Some(action)) = (diff["file_name"].as_str(), diff["file_action"].as_str())
+        else {
+            continue;
+        };
+        let rename = diff["file_name_rename"].as_str();
+        if seen.insert((name, action, rename)) {
+            headers.push(PythonChangedFile {
+                file_name: name.into(),
+                file_action: action.into(),
+                file_name_rename: rename.map(str::to_owned),
+            });
+            if headers.len() == CHANGED_FILES_PER_CALL {
+                break;
+            }
+        }
+    }
+    headers
+}
+
+pub(super) fn retain_changed_files(
+    mut files: Vec<PythonChangedFile>,
+    used: &AtomicUsize,
+) -> Vec<PythonChangedFile> {
+    if files.is_empty() {
+        return files;
+    }
+    let previous = used
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_add(files.len()).min(CHANGED_FILES_PER_RUN))
+        })
+        .expect("changed files budget update always returns Some");
+    files.truncate(CHANGED_FILES_PER_RUN.saturating_sub(previous));
+    files
+}
 
 pub struct BuiltEnvelope {
     pub envelope: Value,
@@ -9,6 +205,7 @@ pub struct BuiltEnvelope {
     pub images: Vec<MultimodalElement>,
     pub summary: String,
     pub diffs: Vec<Value>,
+    pub changed_files: Vec<PythonChangedFile>,
 }
 
 pub fn preview(text: &str) -> String {
@@ -80,6 +277,7 @@ pub fn build_envelope(
             _ => {}
         }
     }
+    let changed_files = changed_file_headers(&diffs);
     let cut_upstream = files
         .iter()
         .any(|f| f["content"].as_str().is_some_and(has_cut_marker))
@@ -124,6 +322,7 @@ pub fn build_envelope(
         images,
         summary,
         diffs: retained_diffs,
+        changed_files,
     }
 }
 
@@ -199,6 +398,72 @@ mod tests;
 #[cfg(test)]
 mod cap_tests {
     use super::*;
+
+    #[test]
+    fn gui_native_result_allowlist_matches_dedicated_card_contract() {
+        let expected = "spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
+            restart_agent resume_agent pause_agent cancel_agent assign_agent merge_agent
+            merge_ready_in_order pick_ab_winner task_broadcast agent_steer agent_ask_planner
+            planner_reply agent_update agent_complete agent_fail agent_chat_summary task_overview
+            task_questions_list task_start task_verify_card board_get board_create board_create_batch
+            board_update board_move board_delete ready_cards board_claim board_discover finalize_card
+            task_board_authority mark_done mark_done_batch mark_failed mark_failed_batch doc_create
+            doc_update doc_append doc_delete doc_pin doc_history task_mem_save task_mem_get
+            task_mem_search task_mem_inbox task_mem_pin task_mem_archive task_mem_unarchive
+            task_mem_triage_done agent_pulse agent_diff doc_list doc_get knowledge create_knowledge
+            search_trajectories get_trajectory_context search_pattern search_symbol_definition glob
+            web_search web";
+        assert!(GUI_NATIVE_RESULT_TOOLS
+            .iter()
+            .copied()
+            .eq(expected.split_whitespace()));
+    }
+
+    #[test]
+    fn nested_changed_files_are_deduped_before_diff_truncation_and_capped() {
+        let chunk = |i| json!({"file_name":format!("a/{i}"), "file_action":"edit", "file_name_rename":null, "lines_add":"x".repeat(1000)});
+        let mut diffs = vec![
+            chunk(0),
+            chunk(0),
+            json!({"file_name":"a/0","file_action":"rename","file_name_rename":"b/0"}),
+        ];
+        diffs.extend((1..280).map(chunk));
+        let built = build_envelope(
+            &[ChatMessage {
+                role: "diff".into(),
+                content: ChatContent::SimpleText(json!(diffs).to_string()),
+                ..Default::default()
+            }],
+            4096,
+            &AtomicUsize::new(0),
+        );
+        assert!(built.diffs.is_empty());
+        assert_eq!(built.envelope["diffs"], json!([]));
+        assert!(built.envelope.get("changed_files").is_none());
+        assert_eq!(built.changed_files.len(), 256);
+        assert_eq!(built.changed_files[0].file_name, "a/0");
+        assert_eq!(built.changed_files[1].file_action, "rename");
+        assert_eq!(
+            built.changed_files[1].file_name_rename.as_deref(),
+            Some("b/0")
+        );
+        assert_eq!(built.changed_files[2].file_name, "a/1");
+        assert_eq!(built.changed_files[255].file_name, "a/254");
+        let used = AtomicUsize::new(7);
+        for _ in 0..15 {
+            assert_eq!(
+                retain_changed_files(built.changed_files.clone(), &used).len(),
+                256
+            );
+        }
+        assert_eq!(
+            retain_changed_files(built.changed_files.clone(), &used).len(),
+            249
+        );
+        assert!(retain_changed_files(built.changed_files, &used).is_empty());
+        assert_eq!(used.load(Ordering::Relaxed), 4096);
+    }
+
     fn fits(envelope: &Value, max: usize) -> bool {
         serde_json::to_vec(envelope).unwrap().len() <= max
     }

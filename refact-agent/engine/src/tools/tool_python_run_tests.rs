@@ -65,7 +65,7 @@ async fn run_waits_for_the_real_shell_and_returns_exit_tail_problems_and_log() {
         "{text}"
     );
     assert!(
-        message.extra["python"].get("read_only").is_none(),
+        message.extra["python"]["read_only"] == json!(true),
         "{:?}",
         message.extra["python"]
     );
@@ -129,10 +129,27 @@ async fn script_writes_follow_the_mode_the_allowed_tools_and_the_child_ceiling()
         ("ask", false),
         ("plan", false),
         ("agent", true),
-        ("debug", true),
-        ("buddy", true),
-        ("shell", true),
+        ("design", true),
+        ("review", true),
+        ("solo", true),
+        ("task_agent", true),
+        ("task_planner", true),
+        ("debug", false),
+        ("buddy", false),
+        ("shell", false),
+        ("configurator", false),
+        ("learn", false),
+        ("setup", false),
+        ("setup_agents_md", false),
+        ("setup_commands", false),
+        ("setup_hooks", false),
+        ("setup_knowledge", false),
+        ("setup_mcp", false),
+        ("setup_modes", false),
+        ("setup_skills", false),
+        ("setup_subagents", false),
     ] {
+        let thread = super::prompt_thread(&app, "", mode).await;
         let catalog = app
             .tool_registry
             .acquire_tool_catalog(mode, Some("model"), None)
@@ -142,26 +159,35 @@ async fn script_writes_follow_the_mode_the_allowed_tools_and_the_child_ceiling()
             "{mode}"
         );
         assert_eq!(
-            super::script_writes(&app, &ccx, &catalog, &[], mode, "model").await,
+            !super::script_read_only(
+                &super::script_writes(&app, &ccx, &catalog, &[], &thread).await
+            ),
             writable,
             "{mode}"
         );
     }
+    let thread = super::prompt_thread(&app, "python-test", "agent").await;
     let agent = app
         .tool_registry
         .acquire_tool_catalog("agent", Some("model"), None)
         .await;
     let read_tools = vec!["cat".to_string(), "tree".into(), "python".into()];
-    assert!(!super::script_writes(&app, &ccx, &agent, &read_tools, "agent", "model").await);
+    assert!(super::script_read_only(
+        &super::script_writes(&app, &ccx, &agent, &read_tools, &thread).await
+    ));
     ccx.lock().await.child_tool_ceiling =
         Some(crate::subchat::ToolsPolicy::Only(read_tools.clone()));
-    assert!(!super::script_writes(&app, &ccx, &agent, &[], "agent", "model").await);
+    assert!(super::script_read_only(
+        &super::script_writes(&app, &ccx, &agent, &[], &thread).await
+    ));
     ccx.lock().await.child_tool_ceiling = Some(crate::subchat::ToolsPolicy::Only(vec![
         "cat".into(),
         "python".into(),
         "shell".into(),
     ]));
-    assert!(super::script_writes(&app, &ccx, &agent, &[], "agent", "model").await);
+    assert!(super::script_read_only(
+        &super::script_writes(&app, &ccx, &agent, &[], &thread).await
+    ));
     ccx.lock().await.child_tool_ceiling = None;
     let mut explore = (*app
         .tool_registry
@@ -169,10 +195,12 @@ async fn script_writes_follow_the_mode_the_allowed_tools_and_the_child_ceiling()
         .await)
         .clone();
     let mut mcp_writer = explore.index.tools[0].clone();
-    mcp_writer.name = "shell".into();
+    mcp_writer.name = "update_textdoc".into();
     mcp_writer.source.source_type = refact_tool_api::ToolSourceType::Integration;
     explore.index.tools.push(mcp_writer);
-    assert!(!super::script_writes(&app, &ccx, &explore, &[], "explore", "model").await);
+    assert!(super::script_read_only(
+        &super::script_writes(&app, &ccx, &explore, &[], &thread).await
+    ));
 }
 
 #[tokio::test]
@@ -190,7 +218,11 @@ async fn a_read_only_chat_refuses_script_writes_outside_artifacts_with_the_read_
     .await;
     let text = messages[0].content.content_text_only();
     assert!(
-        text.contains("this chat is read-only: scripts may write files only under ARTIFACTS_DIR"),
+        text.contains("did not auto-approve")
+            && text.contains("this chat has no editing tools")
+            && text.contains("ask the user or switch")
+            && !text.contains("create_textdoc")
+            && text.contains("ARTIFACTS_DIR"),
         "{text}"
     );
     assert!(!dir.path().join("project/x.txt").exists());

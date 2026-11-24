@@ -828,9 +828,10 @@ async fn handle_retry_from_index(
 
 #[tokio::test]
 async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invalid_patch() {
-    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+    let root = tempfile::tempdir().unwrap();
+    let (app, mode) = crate::chat::handlers::test_app_with_pythonless_mode(root.path()).await;
     let mut session = ChatSession::new("queued-code-mode".into());
-    session.thread.mode = "brainstorming".into();
+    session.thread.mode = mode.into();
     session.thread.frozen_request_prefix =
         Some(crate::chat::trajectories::new_frozen_request_prefix(
             Some("old".into()),
@@ -863,11 +864,12 @@ async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invali
         let session = session_arc.lock().await;
         assert_eq!(session.thread.code_mode_enabled, Some(true));
         assert_eq!(session.thread.frozen_request_prefix, prefix);
-        assert!(session
-            .runtime
-            .code_mode
-            .as_ref()
-            .is_some_and(|status| !status.active));
+        let status = session.runtime.code_mode.as_ref().unwrap();
+        assert!(!status.active);
+        assert_eq!(
+            status.reason.as_deref(),
+            Some("This mode doesn't include the python tool.")
+        );
         let mut saw_thread_update = false;
         while let Ok(event) = events.try_recv() {
             let event: serde_json::Value = serde_json::from_str(&event).unwrap();

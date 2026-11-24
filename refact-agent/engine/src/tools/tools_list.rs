@@ -2415,20 +2415,6 @@ mod tests {
         );
     }
 
-    const PYTHON_MODES: [&str; 11] = [
-        "agent",
-        "task_agent",
-        "debug",
-        "solo",
-        "explore",
-        "plan",
-        "review",
-        "ask",
-        "design",
-        "shell",
-        "buddy",
-    ];
-
     #[test]
     fn every_mode_listing_python_contains_code_mode_placeholder() {
         for mode in embedded_contract_modes() {
@@ -2444,11 +2430,10 @@ mod tests {
     }
 
     #[test]
-    fn python_is_listed_in_the_eleven_chosen_modes_only() {
+    fn python_is_listed_in_every_embedded_mode() {
         for mode in embedded_contract_modes() {
-            assert_eq!(
-                mode.tools.contains(&"python".to_string()),
-                PYTHON_MODES.contains(&mode.id.as_str()),
+            assert!(
+                mode.tools.iter().any(|name| name == "python"),
                 "{}",
                 mode.id
             );
@@ -2456,14 +2441,13 @@ mod tests {
     }
 
     #[test]
-    fn python_confirmation_is_auto_in_the_eleven_chosen_modes() {
-        for id in PYTHON_MODES {
-            let mode = read_default_task_mode(id);
+    fn python_confirmation_is_auto_in_every_embedded_mode() {
+        for mode in embedded_contract_modes() {
             let action = crate::yaml_configs::customization_registry::match_tool_confirm_action(
                 &mode.tool_confirm.rules,
                 "python",
             );
-            assert_eq!(action.as_deref().unwrap_or("auto"), "auto", "{id}");
+            assert_eq!(action.as_deref().unwrap_or("auto"), "auto", "{}", mode.id);
         }
     }
 
@@ -3243,6 +3227,61 @@ mod code_mode_tests {
         let python = projected.iter().find(|tool| tool.name == "python").unwrap();
         assert!(python.description.contains("Code mode is active"));
         assert_eq!(tools[0].description, "test");
+    }
+
+    #[tokio::test]
+    async fn code_mode_keeps_wait_and_checkout_lifecycle_tools_native() {
+        use crate::python_tool::catalog_binding::{catalog_with_options, BindOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().to_path_buf()];
+        for (mode, native_tools) in [
+            ("task_planner", &["wait"][..]),
+            ("agent", &["worktree_create", "worktree_merge"][..]),
+            ("review", &["review_open"][..]),
+        ] {
+            let thread = refact_chat_api::ThreadParams {
+                mode: mode.into(),
+                code_mode_enabled: Some(true),
+                ..Default::default()
+            };
+            let catalog = app
+                .tool_registry
+                .acquire_tool_catalog(mode, None, None)
+                .await;
+            let (projected, status) =
+                project_provider_tools(&app, &thread, true, &catalog.index.tools, |_| true).await;
+            assert!(status.is_some_and(|status| status.active), "{mode}");
+            let binding = catalog_with_options(
+                &catalog.index.tools,
+                catalog.index.mcp_lazy_mode,
+                BindOptions::for_project(gcx.clone()).await,
+            );
+            for name in native_tools {
+                assert!(
+                    projected.iter().any(|tool| tool.name == *name),
+                    "{mode}: {name}"
+                );
+                assert!(binding.resolve(name).is_none(), "{mode}: {name}");
+            }
+            if mode == "task_planner" {
+                for name in [
+                    "board_create",
+                    "merge_agent",
+                    "restart_agent",
+                    "spawn_agent",
+                ] {
+                    assert!(!projected.iter().any(|tool| tool.name == name), "{name}");
+                    assert!(binding.resolve(name).is_some(), "{name}");
+                }
+            }
+        }
     }
 
     #[tokio::test]

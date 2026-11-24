@@ -5,7 +5,11 @@ import groupBy from "lodash.groupby";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../features/Chat/Thread";
-import type { DiffChunk, ToolCall } from "../../services/refact/types";
+import type {
+  DiffChunk,
+  ToolCall,
+  ToolMessage,
+} from "../../services/refact/types";
 import { ShikiCodeBlock } from "../Markdown";
 import {
   COMPACT_HEADLINE_CHARS,
@@ -25,6 +29,7 @@ type AgentDiffContentProps = {
 
 type AgentDiffViewProps = {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
 };
 
 function countLines(text: string): number {
@@ -182,12 +187,17 @@ export const AgentDiffContent: React.FC<AgentDiffContentProps> = ({
   );
 };
 
-export const AgentDiffView: React.FC<AgentDiffViewProps> = ({ toolCall }) => {
+export const AgentDiffView: React.FC<AgentDiffViewProps> = ({
+  toolCall,
+  suppliedResult,
+}) => {
   const threadId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
 
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
+  const maybeResult = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, threadId, toolCall.id),
   );
   const content =
     maybeResult && typeof maybeResult.content === "string"

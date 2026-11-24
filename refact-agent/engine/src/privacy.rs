@@ -99,6 +99,13 @@ pub async fn load_privacy_if_needed(gcx: Arc<GlobalContext>) -> Arc<PrivacySetti
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
+    let previous = gcx.privacy_settings.read().unwrap().clone();
+    if previous.loaded_ts + PRIVACY_TOO_OLD.as_secs() > current_time {
+        return previous;
+    }
+    let _policy_io = gcx.privacy_policy_io.lock().await;
+    #[cfg(test)]
+    crate::python_tool::workspace::pause_point(&gcx.config_dir, "privacy_reload_locked").await;
     let (config_dir, privacy_yaml, previous_load) = {
         let previous_settings = gcx.privacy_settings.read().unwrap().clone();
         let should_reload = previous_settings.loaded_ts + PRIVACY_TOO_OLD.as_secs() <= current_time;
@@ -133,6 +140,17 @@ fn install_policy_load(
     current_time: u64,
 ) -> Arc<PrivacySettings> {
     let mut current = gcx.privacy_policy_load.write().unwrap();
+    if current.error != loaded.error || (loaded.error.is_none() && current.policy != loaded.policy)
+    {
+        for run in gcx.python_write_revocations.lock().unwrap().drain(..) {
+            if let Some(run) = run.upgrade() {
+                if let Err(error) = run.revoke() {
+                    run.request_worker_termination();
+                    tracing::error!(%error, "Could not deliver Python write privacy revocation");
+                }
+            }
+        }
+    }
     if loaded.error.is_some() {
         loaded.policy = current.policy.clone();
         *current = loaded;
@@ -151,6 +169,41 @@ fn install_policy_load(
     new_privacy_settings
 }
 
+type WriteRevocation = refact_python_kernel::write_revocation::WriteRevocation;
+
+#[cfg(test)]
+tokio::task_local! { pub(crate) static PYTHON_REVOCATION_MARKER_FACTORY: fn(&Path) -> std::io::Result<WriteRevocation>; }
+
+pub(crate) fn python_write_privacy(
+    gcx: &GlobalContext,
+    run_dir: &Path,
+    worker_kill: Option<tokio::sync::mpsc::UnboundedSender<()>>,
+) -> (Option<PrivacyPolicy>, Option<Arc<WriteRevocation>>) {
+    let create_marker = WriteRevocation::new;
+    #[cfg(test)]
+    let create_marker = PYTHON_REVOCATION_MARKER_FACTORY
+        .try_with(|factory| *factory)
+        .unwrap_or(create_marker);
+    let marker = create_marker(run_dir);
+    let installed = gcx.privacy_policy_load.read().unwrap();
+    if installed.error.is_some() {
+        return (None, None);
+    }
+    let settings = gcx.privacy_settings.read().unwrap().clone();
+    let policy = Some(refact_privacy::legacy_path_policy(&settings));
+    let capability = match marker {
+        Ok(capability) => Arc::new(capability.with_worker_kill(worker_kill)),
+        Err(error) => {
+            tracing::warn!(%error, "Could not prepare Python direct-write privacy revocation");
+            return (policy, None);
+        }
+    };
+    let mut runs = gcx.python_write_revocations.lock().unwrap();
+    runs.retain(|run| run.strong_count() != 0);
+    runs.push(Arc::downgrade(&capability));
+    (policy, Some(capability))
+}
+
 pub async fn save_privacy_policy(
     gcx: Arc<GlobalContext>,
     policy: PrivacyPolicy,
@@ -158,6 +211,7 @@ pub async fn save_privacy_policy(
     policy
         .compile()
         .map_err(|error| format!("invalid privacy policy: {error}"))?;
+    let _policy_io = gcx.privacy_policy_io.lock().await;
     let path = global_privacy_path(&gcx);
     let mut document = match tokio::fs::read_to_string(&path).await {
         Ok(content) => match serde_yaml::from_str::<Value>(&content) {
@@ -257,39 +311,6 @@ async fn write_privacy_file(path: &Path, content: &str) -> Result<(), String> {
     result
 }
 
-fn legacy_patterns(patterns: &[String]) -> Vec<String> {
-    let mut expanded = Vec::with_capacity(patterns.len() * 2);
-    for pattern in patterns {
-        expanded.push(pattern.clone());
-        if !pattern
-            .chars()
-            .any(|character| matches!(character, '*' | '?' | '[' | ']'))
-        {
-            expanded.push(format!("*{pattern}"));
-        }
-    }
-    expanded
-}
-
-fn legacy_policy(privacy_settings: &PrivacySettings) -> PrivacyPolicy {
-    let mut policy = refact_privacy::migrate_legacy(refact_privacy::LegacyPrivacyPolicy {
-        blocked: legacy_patterns(&privacy_settings.privacy_rules.blocked),
-        only_send_to_servers_i_control: legacy_patterns(
-            &privacy_settings
-                .privacy_rules
-                .only_send_to_servers_I_control,
-        ),
-    });
-    if let Some(zone) = policy
-        .zones
-        .iter_mut()
-        .find(|zone| zone.name == "only_send_to_servers_i_control")
-    {
-        zone.send_to.push("legacy_controlled_server".to_string());
-    }
-    policy
-}
-
 #[cfg(test)]
 thread_local! {
     pub(crate) static LEGACY_PRIVACY_COMPILE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -304,7 +325,7 @@ impl LegacyPrivacyMatcher {
         #[cfg(test)]
         LEGACY_PRIVACY_COMPILE_COUNT.with(|count| count.set(count.get() + 1));
         Self {
-            policy: legacy_policy(privacy_settings)
+            policy: refact_privacy::legacy_path_policy(privacy_settings)
                 .compile()
                 .map_err(|error| error.to_string()),
         }
@@ -312,7 +333,7 @@ impl LegacyPrivacyMatcher {
 
     fn level(&self, path: &Path) -> FilePrivacyLevel {
         match &self.policy {
-            Ok(policy) => file_privacy_level_with_policy(policy, path),
+            Ok(policy) => refact_privacy::file_privacy_level_with_policy(policy, path),
             Err(_) => FilePrivacyLevel::Blocked,
         }
     }
@@ -345,22 +366,6 @@ pub fn get_file_privacy_level(
     LegacyPrivacyMatcher::new(&privacy_settings).level(path)
 }
 
-fn file_privacy_level_with_policy(
-    policy: &refact_privacy::CompiledPolicy,
-    path: &Path,
-) -> FilePrivacyLevel {
-    let zone = policy.zone_for_path(path);
-    if zone.name == "blocked" {
-        FilePrivacyLevel::Blocked
-    } else if zone.send_to.len() == 1 && zone.send_to[0] == "*" {
-        FilePrivacyLevel::AllowToSendAnywhere
-    } else if !zone.send_to.is_empty() {
-        FilePrivacyLevel::OnlySendToServersIControl
-    } else {
-        FilePrivacyLevel::Blocked
-    }
-}
-
 pub fn check_file_privacy(
     privacy_settings: Arc<PrivacySettings>,
     path: &Path,
@@ -380,6 +385,33 @@ pub(crate) fn check_file_privacy_for_read_preparation(
 mod tests {
     use super::*;
     use std::{path::PathBuf, sync::Arc};
+
+    #[tokio::test]
+    async fn policy_install_requests_worker_termination_before_returning() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (kill, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let (_, run) = PYTHON_REVOCATION_MARKER_FACTORY
+            .scope(WriteRevocation::new_read_only_for_test, async {
+                python_write_privacy(&gcx, dir.path(), Some(kill))
+            })
+            .await;
+        let run = run.unwrap();
+        assert!(run.begin_feed());
+        install_policy_load(
+            &gcx,
+            PolicyLoad {
+                policy: Arc::new(PrivacyPolicy {
+                    blocked: vec!["private.txt".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            10,
+        );
+        assert!(run.delivery_failed());
+        assert_eq!(requests.try_recv(), Ok(()));
+    }
 
     #[tokio::test]
     async fn equal_refresh_and_save_preserve_installed_policy_identity() {

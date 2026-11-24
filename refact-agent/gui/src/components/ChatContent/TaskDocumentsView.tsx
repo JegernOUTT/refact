@@ -3,7 +3,7 @@ import { FileText } from "lucide-react";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../features/Chat/Thread";
-import type { ToolCall } from "../../services/refact/types";
+import type { ToolCall, ToolMessage } from "../../services/refact/types";
 import { Markdown } from "../Markdown";
 import {
   COMPACT_HEADLINE_CHARS,
@@ -43,7 +43,11 @@ type ParsedDocument = {
   meta: Meta;
 };
 type Props = { toolType: ToolType; content: string };
-type TaskDocumentsToolProps = { toolCall: ToolCall; toolType: ToolType };
+type TaskDocumentsToolProps = {
+  toolCall: ToolCall;
+  toolType: ToolType;
+  suppliedResult?: ToolMessage;
+};
 
 const KIND_TONES: Record<Kind, BadgeTone> = {
   plan: "accent",
@@ -234,12 +238,15 @@ export const TaskDocumentsContent: React.FC<Props> = ({
 
 export const TaskDocumentsView: React.FC<TaskDocumentsToolProps> = ({
   toolCall,
+  suppliedResult,
   toolType,
 }) => {
   const threadId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
+  const maybeResult = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, threadId, toolCall.id),
   );
   const content =
     maybeResult && typeof maybeResult.content === "string"

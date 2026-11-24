@@ -24,9 +24,6 @@ import {
 import {
   ReadTool,
   ListTool,
-  SearchTool,
-  WebTool,
-  KnowledgeTool,
   ShellTool as NewShellTool,
   ExecToolCard,
   SubagentTool as NewSubagentTool,
@@ -65,13 +62,9 @@ import {
 import { parseToolJobReceipt } from "../../services/refact/toolJobs";
 import { AppTool } from "./ToolCard/AppTool";
 import { isAppToolName } from "./ToolCard/appToolModel";
-import { AgentStatusView } from "./AgentStatusView";
-import { AgentPulseView } from "./AgentPulseView";
-import { AgentDiffView } from "./AgentDiffView";
-import { TaskDocumentsView } from "./TaskDocumentsView";
 import { FinalReportTool } from "./FinalReportView";
 import { BackgroundAgentCard } from "../BackgroundAgentCard";
-import { AgenticTool, isAgenticToolName } from "../Tools/AgenticTool";
+import { renderDedicatedToolCard } from "./renderDedicatedToolCard";
 import { LaunchPreviewTool } from "../Tools/AgenticTool/LaunchPreviewTool";
 import { parseAgenticArgs } from "../Tools/AgenticTool/agenticToolModel";
 import { expandTruncatedAgentTitle } from "../../utils/displayNames";
@@ -621,72 +614,6 @@ function processToolCalls(
     );
   }
 
-  if (headName === "search_pattern") {
-    const elem = (
-      <SearchTool
-        key={`search-pattern-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="search_pattern"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "search_symbol_definition") {
-    const elem = (
-      <SearchTool
-        key={`search-symbol-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="search_symbol_definition"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "glob") {
-    const elem = (
-      <SearchTool
-        key={`glob-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="glob"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
   if (isProcessToolName(headName)) {
     const elem = (
       <ExecToolCard
@@ -792,144 +719,12 @@ function processToolCalls(
     );
   }
 
-  if (headName === "knowledge") {
-    const elem = (
-      <KnowledgeTool
-        key={`knowledge-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="knowledge"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "search_trajectories") {
-    const elem = (
-      <KnowledgeTool
-        key={`trajectories-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="search_trajectories"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "get_trajectory_context") {
-    const elem = (
-      <KnowledgeTool
-        key={`trajectory-context-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="trajectories"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "create_knowledge") {
-    const elem = (
-      <KnowledgeTool
-        key={`create-knowledge-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="create_knowledge"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
   if (headName === "activate_skill") {
     return processToolCalls(
       tail,
       toolResults,
       features,
       processed,
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "web") {
-    const elem = (
-      <WebTool
-        key={`web-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="web"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "web_search") {
-    const elem = (
-      <WebTool
-        key={`web-search-tool-${processed.length}`}
-        toolCall={normalizedHead}
-        toolType="web_search"
-        contextFiles={contextFiles}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
       contextFilesByToolId,
       diffsByToolId,
       activeToolCallId,
@@ -1047,87 +842,6 @@ function processToolCalls(
     );
   }
 
-  if (headName === "check_agents") {
-    const elem = (
-      <AgentStatusView
-        key={`agent-status-tool-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "agent_pulse") {
-    const elem = (
-      <AgentPulseView
-        key={`agent-pulse-tool-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "agent_diff") {
-    const elem = (
-      <AgentDiffView
-        key={`agent-diff-tool-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
-  if (headName === "doc_list" || headName === "doc_get") {
-    const elem = (
-      <TaskDocumentsView
-        key={`task-documents-tool-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-        toolType={headName}
-      />
-    );
-    return processToolCalls(
-      tail,
-      toolResults,
-      features,
-      [...processed, elem],
-      contextFilesByToolId,
-      diffsByToolId,
-      activeToolCallId,
-      onOpenTrajectory,
-      threadId,
-    );
-  }
-
   if (headName === "agent_finish") {
     const elem = (
       <FinalReportTool
@@ -1194,19 +908,18 @@ function processToolCalls(
     );
   }
 
-  if (isAgenticToolName(headName)) {
-    const elem = (
-      <AgenticTool
-        key={`agentic-tool-${headName}-${head.id ?? processed.length}`}
-        toolCall={normalizedHead}
-        threadId={threadId}
-      />
-    );
+  const dedicatedCard = renderDedicatedToolCard({
+    toolCall: normalizedHead,
+    index: processed.length,
+    contextFiles,
+    threadId,
+  });
+  if (dedicatedCard) {
     return processToolCalls(
       tail,
       toolResults,
       features,
-      [...processed, elem],
+      [...processed, dedicatedCard],
       contextFilesByToolId,
       diffsByToolId,
       activeToolCallId,

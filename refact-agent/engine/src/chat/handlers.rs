@@ -1744,6 +1744,33 @@ pub async fn handle_v1_chat_reprioritize_queued(
 }
 
 #[cfg(test)]
+async fn test_app_with_workspace(root: &std::path::Path) -> AppState {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let app = AppState::from_gcx(gcx).await;
+    *app.workspace
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap() = vec![root.to_path_buf()];
+    app
+}
+
+#[cfg(test)]
+pub(super) async fn test_app_with_pythonless_mode(
+    root: &std::path::Path,
+) -> (AppState, &'static str) {
+    const MODE: &str = "fixture_without_python";
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    std::fs::write(
+        modes.join(format!("{MODE}.yaml")),
+        format!("schema_version: 1\nid: {MODE}\ntools: [cat]\n"),
+    )
+    .unwrap();
+    (test_app_with_workspace(root).await, MODE)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::call_validation::{ChatContent, ChatToolCall, ChatToolFunction};
@@ -1880,21 +1907,10 @@ mod tests {
         )
     }
 
-    async fn test_app_with_workspace(root: &std::path::Path) -> AppState {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        *app.workspace
-            .documents_state
-            .workspace_folders
-            .lock()
-            .unwrap() = vec![root.to_path_buf()];
-        app
-    }
-
     #[tokio::test]
     async fn code_mode_set_params_roundtrips_and_refreshes_runtime_status() {
         let root = tempfile::tempdir().unwrap();
-        let app = test_app_with_workspace(root.path()).await;
+        let (app, mode) = test_app_with_pythonless_mode(root.path()).await;
         let chat_id = "code-mode-set-params";
         let session =
             get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
@@ -1904,7 +1920,7 @@ mod tests {
             let mut session = session.lock().await;
             assert_eq!(session.thread.code_mode_enabled, Some(true));
             session.thread.code_mode_enabled = None;
-            session.thread.mode = "brainstorming".into();
+            session.thread.mode = mode.into();
             session.add_message(crate::call_validation::ChatMessage::new(
                 "user".into(),
                 "hello".into(),

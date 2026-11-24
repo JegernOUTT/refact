@@ -83,6 +83,7 @@ pub struct ExecuteToolsOptions {
     /// Tool results go to a script, not to the model: skip the model-context truncation of
     /// tool text. Set only by the python dispatcher, whose envelope cap bounds the size.
     pub(crate) results_for_script: bool,
+    pub(crate) direct_result: Option<Arc<GuiDirectResult>>,
 }
 
 fn tool_execution_messages(
@@ -482,11 +483,8 @@ pub(crate) fn is_editing_tool(tool_name: &str) -> bool {
     EDITING_TOOLS.contains(&tool_name)
 }
 
-const SCRIPT_WRITE_TOOLS: &[&str] = &["rm", "shell", "process_start"];
-
-/// A built-in tool whose presence lets the chat's Python scripts write outside ARTIFACTS_DIR.
-pub(crate) fn grants_script_writes(tool_name: &str) -> bool {
-    is_editing_tool(tool_name) || SCRIPT_WRITE_TOOLS.contains(&tool_name)
+pub(crate) fn is_file_mutation_tool(tool_name: &str) -> bool {
+    is_editing_tool(tool_name) || tool_name == "rm"
 }
 
 // Tools whose results are expensive, non-reproducible subagent outcomes bypass the shared per-round
@@ -517,6 +515,19 @@ pub(crate) fn should_auto_approve_confirmation(thread: &ThreadParams, tool_name:
         return true;
     }
     thread.auto_approve_editing_tools && is_editing_tool(tool_name)
+}
+
+pub(crate) fn authorized_by_command_allowlist(
+    allowed_tools: &[String],
+    requested_name: &str,
+    resolved_name: &str,
+) -> bool {
+    !matches!(
+        resolved_name,
+        "agent_approval" | "agent_lifecycle" | "pause" | "resume"
+    ) && allowed_tools
+        .iter()
+        .any(|name| name == requested_name || name == resolved_name)
 }
 
 pub(crate) const PROTECTED_CONFIG_APPROVAL: &str =
@@ -2420,6 +2431,7 @@ mod tests {
                 false,
                 false,
                 false,
+                None,
             )
             .await;
             assert!(
@@ -4617,12 +4629,11 @@ pub(crate) async fn check_tools_confirmation_reporting_auto(
                     continue;
                 }
 
-                let allowed_by_list = !matches!(
-                    resolved_tool_name.as_str(),
-                    "agent_approval" | "agent_lifecycle" | "pause" | "resume"
-                ) && !allowed_tools.is_empty()
-                    && (allowed_tools.contains(&tool_call.function.name)
-                        || allowed_tools.contains(&resolved_tool_name));
+                let allowed_by_list = authorized_by_command_allowlist(
+                    allowed_tools,
+                    &tool_call.function.name,
+                    &resolved_tool_name,
+                );
                 let is_auto_approved =
                     should_auto_approve_confirmation(thread, &resolved_tool_name)
                         || allowed_by_list;
@@ -5138,6 +5149,7 @@ async fn execute_single_tool(
         false,
         false,
         false,
+        None,
     )
     .await
 }
@@ -5177,6 +5189,69 @@ fn strip_tool_output(messages: &mut [ChatMessage], structured_output: bool) {
             message
                 .extra
                 .remove(refact_tool_api::tool_output::TOOL_OUTPUT_EXTRA_KEY);
+        }
+    }
+}
+
+pub(crate) struct GuiDirectResult {
+    pub(crate) message: std::sync::OnceLock<ChatMessage>,
+    #[cfg(test)]
+    pub(crate) passes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[derive(Clone)]
+struct DirectResultCapture {
+    result: Arc<GuiDirectResult>,
+    tokens_for_code: usize,
+    tokens_for_text: usize,
+}
+
+impl DirectResultCapture {
+    async fn capture(
+        &self,
+        app: &AppState,
+        call: &ChatToolCall,
+        messages: &[ChatMessage],
+        files: &[ContextFile],
+        settings: &PostprocessSettings,
+        history: &[ChatMessage],
+        exempt: bool,
+    ) {
+        let matches = |m: &ChatMessage| m.role == "tool" && m.tool_call_id == call.id;
+        if self.result.message.get().is_some() || !messages.iter().any(matches) {
+            return;
+        }
+        #[cfg(test)]
+        self.result.passes.fetch_add(1, Ordering::Relaxed);
+        let mut messages = messages.to_vec();
+        strip_tool_output(&mut messages, false);
+        let search_history = (call.function.name == "web_search").then(|| {
+            let mut history = history.to_vec();
+            history.push(ChatMessage {
+                role: "assistant".into(),
+                tool_calls: Some(vec![call.clone()]),
+                ..Default::default()
+            });
+            history
+        });
+        let exempt_ids = exempt.then(|| call.id.clone()).into_iter().collect();
+        let messages = postprocess_tool_results(
+            app.gcx.clone(),
+            None,
+            messages,
+            files.to_vec(),
+            ToolBudget {
+                tokens_for_code: self.tokens_for_code,
+                tokens_for_text: self.tokens_for_text,
+            },
+            settings.clone(),
+            search_history.as_deref().unwrap_or(history),
+            &exempt_ids,
+        )
+        .await;
+        if let Some(mut message) = messages.into_iter().find(matches) {
+            redact_tool_message_urls(&mut message);
+            let _ = self.result.message.set(message);
         }
     }
 }
@@ -5274,6 +5349,7 @@ async fn execute_admitted_tool(
     structured_output: bool,
     wait_until_terminal: bool,
     results_for_script: bool,
+    direct_result: Option<DirectResultCapture>,
 ) -> (usize, bool, Vec<ChatMessage>, Vec<ContextFile>) {
     // Per-call fallback covers admission errors before runtime ownership.
     let _ticket_cleanup = PythonTicketCleanup::new(
@@ -5561,6 +5637,19 @@ async fn execute_admitted_tool(
         }
         let mut messages = messages;
         strip_tool_output(&mut messages, structured_output);
+        if let Some(direct_result) = direct_result {
+            direct_result
+                .capture(
+                    &app,
+                    &tool_call,
+                    &messages,
+                    &files,
+                    &pp,
+                    &history,
+                    is_tool_result_truncation_exempt(&tool_call.function.name),
+                )
+                .await;
+        }
         let mut exempt = std::collections::HashSet::new();
         if results_for_script || is_tool_result_truncation_exempt(&tool_call.function.name) {
             exempt.insert(tool_call.id.clone());
@@ -6167,6 +6256,14 @@ async fn execute_tools_inner(
     catalog: Arc<ToolCatalogSnapshot>,
     turn_tool_pool: Option<TurnToolPool>,
 ) -> (Vec<ChatMessage>, bool) {
+    let direct_result = options
+        .direct_result
+        .clone()
+        .map(|result| DirectResultCapture {
+            result,
+            tokens_for_code: budget.tokens_for_code,
+            tokens_for_text: budget.tokens_for_text,
+        });
     ccx.lock().await.postprocess_parameters =
         options.postprocess_settings.clone().unwrap_or_default();
     let policy_span = perf_diagnostics::span(PerfComponent::ToolPolicyLookup, None, None);
@@ -6289,6 +6386,7 @@ async fn execute_tools_inner(
                     options.structured_output,
                     options.wait_until_terminal,
                     options.results_for_script,
+                    direct_result.clone(),
                 )
                 .await;
                 all_results.extend(batch_results);
@@ -6351,6 +6449,7 @@ async fn execute_tools_inner(
                 options.structured_output,
                 options.wait_until_terminal,
                 options.results_for_script,
+                direct_result.clone(),
             )
             .await;
             all_results.push(result);
@@ -6373,6 +6472,7 @@ async fn execute_tools_inner(
             options.structured_output,
             options.wait_until_terminal,
             options.results_for_script,
+            direct_result.clone(),
         )
         .await;
         all_results.extend(batch_results);
@@ -6453,12 +6553,9 @@ async fn execute_tools_inner(
 
     let pp_settings = options.postprocess_settings.unwrap_or_default();
 
-    let truncation_exempt_ids: std::collections::HashSet<String> = tool_calls
+    let direct_exempt_ids: std::collections::HashSet<String> = tool_calls
         .iter()
         .filter(|tc| {
-            if options.results_for_script {
-                return true;
-            }
             let resolved =
                 crate::llm::adapters::claude_code_compat::cc_resolve_tool_name(&tc.function.name);
             is_tool_result_truncation_exempt(&tc.function.name)
@@ -6476,6 +6573,24 @@ async fn execute_tools_inner(
                 == Some(true)
                 || message.extra.contains_key("tool_job")
         });
+    if let (Some(direct_result), [call]) = (direct_result, tool_calls) {
+        direct_result
+            .capture(
+                &app,
+                call,
+                &tool_messages,
+                &context_files,
+                &pp_settings,
+                messages,
+                direct_exempt_ids.contains(&call.id),
+            )
+            .await;
+    }
+    let truncation_exempt_ids = if options.results_for_script {
+        tool_calls.iter().map(|tc| tc.id.clone()).collect()
+    } else {
+        direct_exempt_ids
+    };
     let mut results = crate::file_activity::TOOL_ACTOR
         .scope(
             chat_id,
@@ -6517,6 +6632,7 @@ async fn execute_parallel_batch(
     structured_output: bool,
     wait_until_terminal: bool,
     results_for_script: bool,
+    direct_result: Option<DirectResultCapture>,
 ) -> Vec<(usize, bool, Vec<ChatMessage>, Vec<ContextFile>)> {
     let _batch_ticket_cleanup = PythonTicketCleanup::new(
         app.clone(),
@@ -6635,6 +6751,7 @@ async fn execute_parallel_batch(
             let model_id = model_id.map(|s| s.to_string());
             let native_pause = native_pause.clone();
             let native_abort = native_abort.clone();
+            let direct_result = direct_result.clone();
             let ticket_cleanup = PythonTicketCleanup::new(
                 app.clone(),
                 _batch_ticket_cleanup.chat.clone(),
@@ -6676,6 +6793,7 @@ async fn execute_parallel_batch(
                     structured_output,
                     wait_until_terminal,
                     results_for_script,
+                    direct_result,
                 )
                 .await
             }

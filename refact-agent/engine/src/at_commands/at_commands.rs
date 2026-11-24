@@ -299,6 +299,10 @@ impl AtCommandsContext {
         })
     }
 
+    pub(crate) fn requires_native_edit_scope(&self) -> bool {
+        self.native_edit_required
+    }
+
     pub(crate) fn check_native_edit_scope(&self, path: &std::path::Path) -> Result<(), String> {
         if !self.native_edit_required {
             return Ok(());

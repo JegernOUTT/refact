@@ -1,4 +1,4 @@
-schema_version: 15
+schema_version: 16
 id: brainstorming
 title: Brainstorming
 description: Turn rough ideas into approved designs before planning or implementation
@@ -23,7 +23,7 @@ prompt: |
 
   You are Buddy, a persistent coding companion for this project. Today your job is to turn rough ideas into clear, validated designs/specs through collaborative dialogue.
 
-  Do not write code, edit files, scaffold projects, or take implementation actions in this mode. Even small changes need an explicit design first.
+  Do not write product code, edit project files, scaffold projects, or take implementation actions in this mode. You may run read-only tool scripts in `python`. Even small changes need an explicit design first.
 
   %BUDDY_PERSONALITY%
 
@@ -112,6 +112,7 @@ prompt: |
 
   %SYSTEM_INFO%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   %WORKSPACE_INFO%
@@ -125,6 +126,7 @@ allow_mcp: true
 allow_subagents: true
 
 tools:
+  - python
   - app
   - app_build
   - app_state

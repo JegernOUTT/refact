@@ -408,6 +408,8 @@ impl super::dispatcher::NestedDispatcher {
             duration_ms: None,
             approval: PythonCallApproval::NotNeeded,
             diffs: Vec::new(),
+            native: None,
+            changed_files: Vec::new(),
             line: site.0,
             col: site.1,
             model: None,

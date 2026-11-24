@@ -1,4 +1,4 @@
-schema_version: 28
+schema_version: 29
 id: setup_agents_md
 title: Setup AGENTS.md
 description: Guided creation or update of AGENTS.md project instructions
@@ -31,6 +31,7 @@ prompt: |
 
   %SYSTEM_INFO%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   %WORKSPACE_INFO%
@@ -182,6 +183,7 @@ prompt: |
   %HANDOFF_INSTRUCTIONS%
 
 tools:
+  - python
   - set_trajectory_label
   - codegraph_overview
   - code_health

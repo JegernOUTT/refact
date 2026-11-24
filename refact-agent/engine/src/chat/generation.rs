@@ -4803,7 +4803,6 @@ mod tests {
                     &Default::default(),
                     false,
                     false,
-                    false,
                 ),
             ));
             session.add_message(ChatMessage::new("user".into(), "hello".into()));
@@ -4959,6 +4958,181 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(error) if error.message.contains("Chat parameters changed")));
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn code_mode_approval_toggle_preserves_responses_continuation() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use crate::caps::{ChatModelRecord, WireFormat};
+        use serde_json::{json, Value};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().to_path_buf()];
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new()
+            .route(
+                "/v1/responses",
+                post(
+                    |State(tx): State<tokio::sync::mpsc::UnboundedSender<Value>>,
+                     Json(body): Json<Value>| async move {
+                        let id = if body.get("previous_response_id").is_some() {
+                            "resp_followup"
+                        } else {
+                            "resp_initial"
+                        };
+                        tx.send(body).unwrap();
+                        let stream = format!(
+                            "data: {}\n\ndata: {}\n\n",
+                            json!({"type":"response.output_text.delta","delta":"done"}),
+                            json!({"type":"response.completed","response":{"id":id,"status":"completed"}}),
+                        );
+                        ([("content-type", "text/event-stream")], stream)
+                    },
+                ),
+            )
+            .with_state(tx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        );
+        let model = "test/code-mode-responses";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    name: model.into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_000,
+                    endpoint: format!("http://{address}/v1/responses"),
+                    wire_format: WireFormat::OpenaiResponses,
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        {
+            let mut state = app.model.caps.write().await;
+            state.caps = Some(Arc::new(caps));
+            state.loaded_project_root = Some(Some(root.path().to_path_buf()));
+            state.last_attempted_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        }
+
+        let chat_id = "code-mode-approval-continuation";
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            chat_id,
+        )
+        .await
+        .unwrap();
+        {
+            let mut live = session.lock().await;
+            live.thread.model = model.into();
+            live.thread.mode = "agent".into();
+            live.thread.code_mode_enabled = Some(true);
+            live.thread.include_project_info = false;
+            live.thread.auto_approve_editing_tools = false;
+            live.thread.auto_approve_dangerous_commands = false;
+            live.thread.autonomous_no_confirm = false;
+            live.add_message(ChatMessage::new("system".into(), "%CODE_MODE%".into()));
+            live.add_message(ChatMessage::new("user".into(), "first user input".into()));
+        }
+
+        let mut initial: Option<(Value, refact_chat_api::FrozenRequestPrefix)> = None;
+        for turn in 0..2 {
+            if turn == 1 {
+                let command = json!({
+                    "type": "set_params",
+                    "client_request_id": "wire-approval-toggle",
+                    "patch": {"auto_approve_editing_tools": true},
+                });
+                let response = crate::chat::handlers::handle_v1_chat_command(
+                    State(app.clone()),
+                    axum::extract::Path(chat_id.into()),
+                    serde_json::to_vec(&command).unwrap().into(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                let mut live = session.lock().await;
+                assert!(live.thread.auto_approve_editing_tools);
+                assert_eq!(
+                    live.thread.previous_response_id.as_deref(),
+                    Some("resp_initial")
+                );
+                live.add_message(ChatMessage::new("user".into(), "second user input".into()));
+            }
+
+            match start_generation_iteration(&app, &session, &gcx).await {
+                GenerationAttemptStart::Generated {
+                    result: Ok(GenerationResult::Completed),
+                    ..
+                } => {}
+                GenerationAttemptStart::Generated {
+                    result: Err(error),
+                    ..
+                } => panic!("generation failed: {}", error.message),
+                _ => panic!("generation did not complete"),
+            }
+            let body = rx.try_recv().unwrap();
+            let live = session.lock().await;
+            let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
+            assert!(prefix.code_mode);
+            if let Some((first, first_prefix)) = initial.as_ref() {
+                assert_eq!(body["previous_response_id"], "resp_initial");
+                assert_eq!(body["instructions"], first["instructions"]);
+                assert_eq!(body["tools"], first["tools"]);
+                assert_eq!(prefix, first_prefix);
+                assert_eq!(
+                    live.thread.previous_response_id.as_deref(),
+                    Some("resp_followup")
+                );
+                let input = body["input"].to_string();
+                assert!(input.contains("second user input"), "{input}");
+                assert!(!input.contains("first user input"), "{input}");
+            } else {
+                assert_eq!(
+                    live.thread.previous_response_id.as_deref(),
+                    Some("resp_initial")
+                );
+                assert!(body.get("previous_response_id").is_none());
+                let instructions = body["instructions"].as_str().unwrap();
+                assert!(instructions.contains("The only direct tools are `python`"));
+                assert!(instructions
+                    .contains("Tools called from a script follow their own approval rules."));
+                let python = body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["name"] == "python")
+                    .unwrap();
+                assert!(python["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("update_textdoc"));
+                initial = Some((body, prefix.clone()));
+            }
+        }
         assert!(rx.try_recv().is_err());
         server.abort();
     }

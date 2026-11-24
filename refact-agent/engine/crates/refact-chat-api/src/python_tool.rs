@@ -14,6 +14,10 @@ pub struct PythonCallRecord {
     pub approval: PythonCallApproval,
     pub diffs: Vec<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<PythonChangedFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub col: Option<u32>,
@@ -23,6 +27,23 @@ pub struct PythonCallRecord {
     pub tokens_in: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_out: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct PythonChangedFile {
+    pub file_name: String,
+    pub file_action: String,
+    #[serde(default)]
+    pub file_name_rename: Option<String>,
+}
+
+impl PythonCallRecord {
+    pub fn strip_gui_only_fields(record: &mut serde_json::Value) {
+        if let Some(record) = record.as_object_mut() {
+            record.remove("native");
+            record.remove("changed_files");
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

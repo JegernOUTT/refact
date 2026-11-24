@@ -8,6 +8,7 @@ pub mod snapshot;
 pub mod worker;
 
 pub mod hostfs;
+pub mod write_revocation;
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {

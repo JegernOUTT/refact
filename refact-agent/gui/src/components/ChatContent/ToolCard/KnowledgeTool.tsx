@@ -4,7 +4,11 @@ import { ContextFileList } from "./ContextFileList";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../../features/Chat/Thread";
-import { ChatContextFile, ToolCall } from "../../../services/refact/types";
+import {
+  ChatContextFile,
+  ToolCall,
+  ToolMessage,
+} from "../../../services/refact/types";
 import { ShikiCodeBlock } from "../../Markdown";
 import { useUnrecordedResultState } from "../TranscriptItem/useUnrecordedResultState";
 import {
@@ -28,6 +32,7 @@ interface KnowledgeArgs {
 
 interface KnowledgeToolProps {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
   toolType: KnowledgeToolType;
   contextFiles?: ChatContextFile[];
 }
@@ -42,12 +47,15 @@ function titlePreview(text: string): string {
 
 export const KnowledgeTool: React.FC<KnowledgeToolProps> = ({
   toolCall,
+  suppliedResult,
   toolType,
   contextFiles = [],
 }) => {
   const threadId = useThreadId();
-  const result = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
+  const result = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, threadId, toolCall.id),
   );
   const args = useMemo((): KnowledgeArgs => {
     try {

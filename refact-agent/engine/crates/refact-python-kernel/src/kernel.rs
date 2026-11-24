@@ -21,6 +21,7 @@ pub trait OsBackend: Send {
         _deny_read: PathDenyRules,
     ) {
     }
+    fn run_finished(&mut self) {}
     fn cwd(&self) -> Option<String> {
         None
     }
@@ -210,7 +211,11 @@ impl Kernel {
                 globals,
                 limits,
                 run_id,
-            } => self.feed(&run_id, &code, globals, limits, io)?,
+            } => {
+                let result = self.feed(&run_id, &code, globals, limits, io);
+                self.os.run_finished();
+                result?;
+            }
             KernelCommand::Reset => {
                 self.repl = None;
                 self.globals.clear();
@@ -329,6 +334,7 @@ impl Kernel {
         self.helpers = host_helpers(&globals);
         if let Err(error) = repl.feed_run(PRELUDE, NamedValues::new(), PrintWriter::Disabled) {
             self.repl = Some(repl);
+            self.os.run_finished();
             return io.emit(KernelEvent::Raised {
                 run_id: run_id.into(),
                 exc_type: error.exc_type().to_string(),
@@ -348,6 +354,7 @@ impl Kernel {
                 .unwrap_or_default()
                 .trim();
             self.repl = Some(repl);
+            self.os.run_finished();
             return io.emit(KernelEvent::Raised {
                 run_id: run_id.into(),
                 exc_type: "SyntaxError".into(),
@@ -373,6 +380,7 @@ impl Kernel {
                                 limits.max_result_nodes,
                                 limits.max_result_bytes,
                             );
+                            self.os.run_finished();
                             return io.emit(KernelEvent::Raised {
                                 run_id: run_id.into(),
                                 exc_type: "RuntimeError".into(),
@@ -441,6 +449,7 @@ impl Kernel {
                             line,
                         }
                     };
+                    self.os.run_finished();
                     io.emit(ev)?;
                     return Ok(());
                 }
@@ -455,6 +464,7 @@ impl Kernel {
                     let mut budget = Budget::new(limits.max_value_nodes, limits.max_value_bytes);
                     let value_json = budget.convert(value.as_ref());
                     let (repr, _) = bounded_repr(value.as_ref(), MAX_REPR_BYTES);
+                    self.os.run_finished();
                     io.emit(KernelEvent::Completed {
                         run_id: run_id.into(),
                         value: value_json,
@@ -479,6 +489,7 @@ impl Kernel {
                             }
                             Err(HelperError::Cancelled) => {
                                 self.repl = Some(call.into_repl());
+                                self.os.run_finished();
                                 return io.emit(KernelEvent::Cancelled {
                                     run_id: run_id.into(),
                                 });
@@ -663,6 +674,7 @@ impl Kernel {
                                 }
                                 _ => {
                                     self.repl = Some(call.into_repl());
+                                    self.os.run_finished();
                                     io.emit(KernelEvent::Cancelled {
                                         run_id: run_id.into(),
                                     })?;
@@ -698,6 +710,7 @@ impl Kernel {
                         ),
                         _ => {
                             self.repl = Some(pending.into_repl());
+                            self.os.run_finished();
                             io.emit(KernelEvent::Cancelled {
                                 run_id: run_id.into(),
                             })?;

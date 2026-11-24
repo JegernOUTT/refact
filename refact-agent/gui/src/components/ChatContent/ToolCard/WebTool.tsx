@@ -7,7 +7,11 @@ import { ContextFileList } from "./ContextFileList";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../../features/Chat/Thread";
-import { ChatContextFile, ToolCall } from "../../../services/refact/types";
+import {
+  ChatContextFile,
+  ToolCall,
+  ToolMessage,
+} from "../../../services/refact/types";
 import { Link } from "../../Link";
 import { Markdown, ShikiCodeBlock } from "../../Markdown";
 import { useUnrecordedResultState } from "../TranscriptItem/useUnrecordedResultState";
@@ -33,6 +37,7 @@ type SearchResult = WebSearchResult;
 
 interface WebToolProps {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
   toolType: WebToolType;
   contextFiles?: ChatContextFile[];
 }
@@ -164,12 +169,15 @@ function extractStructuredSearchResults(
 
 export const WebTool: React.FC<WebToolProps> = ({
   toolCall,
+  suppliedResult,
   toolType,
   contextFiles = [],
 }) => {
   const threadId = useThreadId();
-  const result = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
+  const result = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, threadId, toolCall.id),
   );
 
   const args = useMemo((): WebArgs => {

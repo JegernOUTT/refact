@@ -2544,6 +2544,19 @@ export function isBuddyPulsePayload(
   );
 }
 
+type PythonNativeToolResult = {
+  tool_call_id: string;
+  name: string;
+  arguments: string;
+  content: ToolMessage["content"];
+  extra: ToolMessage["extra"] | null;
+  tool_failed: boolean | null;
+};
+
+type PythonChangedFile = Pick<DiffChunk, "file_name" | "file_action"> & {
+  file_name_rename: string | null;
+};
+
 export type PythonCallRecord = {
   seq: number;
   call_id: string;
@@ -2563,6 +2576,8 @@ export type PythonCallRecord = {
     | "denied"
     | "cancelled";
   diffs: unknown[];
+  changed_files?: PythonChangedFile[];
+  native?: PythonNativeToolResult;
   /** Optional 1-based line of the call expression in this run's code. */
   line?: number;
   /** Optional count of Unicode characters before the callee name on that line. */
@@ -2715,6 +2730,7 @@ export type PythonRunExtra = {
   code_preview?: string;
   files_read: string[];
   files_written: { path: string; bytes: number; diffs: unknown[] }[];
+  changed_files?: PythonChangedFile[];
   artifacts: { path: string; bytes: number }[];
   state: {
     restored: boolean;
@@ -2834,9 +2850,11 @@ function normalizeLlmTotals(value: unknown): PythonLlmTotals | undefined {
   };
 }
 
-/** Optional display and model-call fields of `extra.python`, invalid ones left out. */
+/** Optional fields of `extra.python`, invalid ones left out. */
 function pythonExtraAdditions(value: Record<string, unknown>) {
   const additions: Partial<PythonRunExtra> = {};
+  if (Array.isArray(value.changed_files))
+    additions.changed_files = value.changed_files.filter(isPythonChangedFile);
   if (value.displays !== undefined) {
     const displays = normalizePythonDisplays(value.displays);
     if (displays.length > 0) additions.displays = displays;
@@ -2859,6 +2877,7 @@ function pythonExtraAdditions(value: Record<string, unknown>) {
 }
 
 const PYTHON_EXTRA_ADDITIONS = [
+  "changed_files",
   "displays",
   "displays_total",
   "displays_truncated",
@@ -2895,6 +2914,32 @@ function withoutInvalidOptionals(
   );
 }
 
+function isPythonNativeToolResult(
+  value: unknown,
+): value is PythonNativeToolResult {
+  return (
+    isRecord(value) &&
+    typeof value.tool_call_id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.arguments === "string" &&
+    (typeof value.content === "string" || isToolContent(value.content)) &&
+    (value.extra === null || isRecord(value.extra)) &&
+    (value.tool_failed === null || typeof value.tool_failed === "boolean")
+  );
+}
+
+function isPythonChangedFile(value: unknown): value is PythonChangedFile {
+  return (
+    isRecord(value) &&
+    typeof value.file_name === "string" &&
+    value.file_name.length > 0 &&
+    typeof value.file_action === "string" &&
+    value.file_action.length > 0 &&
+    (value.file_name_rename === null ||
+      typeof value.file_name_rename === "string")
+  );
+}
+
 export function isPythonCallRecord(value: unknown): value is PythonCallRecord {
   if (!isRecord(value)) return false;
   return (
@@ -2918,6 +2963,13 @@ export function isPythonCallRecord(value: unknown): value is PythonCallRecord {
       "cancelled",
     ].includes(String(value.approval)) &&
     Array.isArray(value.diffs) &&
+    (value.changed_files === undefined ||
+      (Array.isArray(value.changed_files) &&
+        value.changed_files.every(isPythonChangedFile))) &&
+    (value.native === undefined ||
+      (isPythonNativeToolResult(value.native) &&
+        value.native.tool_call_id === value.call_id &&
+        value.native.name === value.tool)) &&
     optionalPythonNumber(value.line) &&
     optionalPythonNumber(value.col) &&
     (value.model === undefined || typeof value.model === "string") &&
@@ -3260,14 +3312,23 @@ export function normalizePythonCallRecord(
     typeof value.approval !== "string"
   )
     return undefined;
+  const { changed_files, native, ...fields } = value;
   const record = {
-    ...withoutInvalidOptionals(value, [
+    ...withoutInvalidOptionals(fields, [
       "line",
       "col",
       "model",
       "tokens_in",
       "tokens_out",
     ]),
+    ...(Array.isArray(changed_files)
+      ? { changed_files: changed_files.filter(isPythonChangedFile) }
+      : {}),
+    ...(isPythonNativeToolResult(native) &&
+    native.tool_call_id === fields.call_id &&
+    native.name === fields.tool
+      ? { native }
+      : {}),
     status: ["running", "ok", "failed", "denied", "cancelled"].includes(
       value.status,
     )

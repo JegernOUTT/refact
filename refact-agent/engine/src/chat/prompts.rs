@@ -546,16 +546,9 @@ pub async fn system_prompt_add_extra_instructions(
         }
     }
 
-    let python_instructions = python_instructions_for_tools(
-        &app,
-        &chat_meta.chat_id,
-        &tool_names,
-        mode_id,
-        None,
-        false,
-        false,
-    )
-    .await;
+    let thread = crate::tools::tool_python::prompt_thread(&app, &chat_meta.chat_id, mode_id).await;
+    let python_instructions =
+        python_instructions_for_tools(&app, &thread, &tool_names, None, false, false).await;
     system_prompt = system_prompt.replace("%CODE_MODE%", &python_instructions);
 
     if system_prompt.contains("%MODELS_INFO%") {
@@ -1497,7 +1490,7 @@ mod tests {
             assert_eq!(
                 rendered,
                 if present {
-                    crate::chat::prompt_snippets::python_tool_instructions(&tools, true, true, true)
+                    crate::chat::prompt_snippets::python_tool_instructions(&tools, true, true)
                 } else {
                     String::new()
                 }
@@ -1506,7 +1499,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn code_mode_describes_run_and_writes_from_the_authority_runs_have() {
+    async fn code_mode_only_describes_run_where_shell_is_allowed_and_always_explains_writes() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
         let tools = HashSet::from(["python".to_string(), "shell".to_string()]);
@@ -1522,10 +1515,8 @@ mod tests {
                 mode,
             )
         };
-        assert_eq!(
-            render("agent").await,
-            crate::chat::prompt_snippets::python_tool_instructions(&tools, true, true, false)
-        );
+        let allowed = render("agent").await;
+        assert!(allowed.contains("await run("), "{allowed}");
         let mut registry =
             crate::yaml_configs::customization_registry::get_project_registry(app.gcx.clone())
                 .await
@@ -1550,10 +1541,17 @@ mod tests {
         app.gcx.tool_catalog_generations.advance_customization();
         let denied = render("no_shell_fixture").await;
         assert!(!denied.contains("await run("), "{denied}");
-        assert!(
-            denied.contains("scripts cannot change files outside ARTIFACTS_DIR"),
-            "{denied}"
-        );
+        for rendered in [allowed, denied] {
+            assert!(rendered.contains("Direct file writes outside ARTIFACTS_DIR require auto-approval under this chat's write policy."), "{rendered}");
+            assert!(
+                rendered.contains("Tools called from a script follow their own approval rules."),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains("cannot change files outside ARTIFACTS_DIR"),
+                "{rendered}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1595,9 +1593,8 @@ mod tests {
 
 async fn python_instructions_for_tools(
     app: &AppState,
-    chat_id: &str,
+    thread: &refact_chat_api::ThreadParams,
     tool_names: &HashSet<String>,
-    mode_id: &str,
     controls: Option<&[String]>,
     mcp_lazy: bool,
     restricted: bool,
@@ -1609,21 +1606,26 @@ async fn python_instructions_for_tools(
         crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
     let engine = options.engine
         && !restricted
-        && !crate::tools::tools_list::python_engine_hidden(app, chat_id).await;
-    let (names, read_only) =
-        crate::tools::tool_python::code_mode_prompt(app, tool_names, mode_id, None).await;
+        && !crate::tools::tools_list::python_engine_hidden(app, &thread.id).await;
+    let authority = crate::tools::tools_list::provider_tool_ceiling(app, &thread.id).await;
+    let names = tool_names
+        .iter()
+        .filter(|name| crate::tools::tools_list::provider_tool_allowed(&authority, name))
+        .cloned()
+        .collect();
+    let names = crate::tools::tool_python::prompt_tool_names(app, &names, thread).await;
+    if !names.contains("python") {
+        return String::new();
+    }
     match controls {
         Some(controls) => super::prompt_snippets::code_mode_tool_instructions(
             &names,
             options.llm,
             engine,
-            read_only,
             controls,
             mcp_lazy,
         ),
-        None => {
-            super::prompt_snippets::python_tool_instructions(&names, options.llm, engine, read_only)
-        }
+        None => super::prompt_snippets::python_tool_instructions(&names, options.llm, engine),
     }
 }
 
@@ -1650,12 +1652,6 @@ pub(crate) async fn refresh_code_mode_prompt(
     if range.is_none() && !text.contains("%CODE_MODE%") {
         return;
     }
-    if !active
-        && !text.contains(super::prompt_snippets::CODE_MODE_CALLS)
-        && !text.contains("%CODE_MODE%")
-    {
-        return;
-    }
     let controls = provider_tools
         .iter()
         .filter(|tool| tool.name != "python")
@@ -1667,9 +1663,8 @@ pub(crate) async fn refresh_code_mode_prompt(
         .collect();
     let rendered = python_instructions_for_tools(
         app,
-        &thread.id,
+        thread,
         &names,
-        &thread.mode,
         active.then_some(controls.as_slice()),
         mcp_lazy,
         restricted,
@@ -2795,6 +2790,6 @@ mod python_foreground_prompt_tests {
     #[test]
     fn python_instructions_explain_task_agent_foreground_wait() {
         assert!(crate::chat::prompt_snippets::PYTHON_TOOL_INSTRUCTIONS
-            .contains("in chats whose tools always run in the foreground (task agents, supervised subagents) the call waits for the run to finish instead"));
+            .contains("in chats whose tools always run in the foreground (bound task planners, task agents, supervised subagents) the call waits for the run to finish instead"));
     }
 }

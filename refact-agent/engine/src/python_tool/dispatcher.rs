@@ -5,7 +5,9 @@ use std::sync::{
 };
 use std::time::Instant;
 
-use refact_chat_api::{PythonCallApproval, PythonCallRecord, PythonCallStatus, ThreadParams};
+use refact_chat_api::{
+    PythonCallApproval, PythonCallRecord, PythonCallStatus, PythonChangedFile, ThreadParams,
+};
 use refact_python_catalog::PythonCatalog;
 use refact_python_kernel::protocol::HostResult;
 use refact_runtime_api::{ToolCatalogSnapshot, TurnToolPool};
@@ -18,6 +20,7 @@ use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatMessage, ChatToolCall, MultimodalElement};
 use crate::chat::tools::{
     check_tools_confirmation_reporting_auto, execute_tools, is_editing_tool, ExecuteToolsOptions,
+    GuiDirectResult,
 };
 use crate::ext::hooks::HookEvent;
 use crate::ext::hooks_runner::{
@@ -25,11 +28,14 @@ use crate::ext::hooks_runner::{
     HookPayload,
 };
 use super::approvals::{ApprovalAsk, ApprovalOutcome};
-use super::envelope::{build_envelope, preview};
+use super::envelope::{
+    build_envelope, can_capture_gui_native_result, gui_native_result, preview, retain_changed_files,
+};
 
 pub trait CallSink: Send + Sync {
     fn call_started(&self, record: &PythonCallRecord);
     fn call_finished(&self, record: &PythonCallRecord);
+    fn note_changed_files(&self, _files: &[PythonChangedFile]) {}
 }
 
 /// Supply the outer tool's trusted context and the session's thread/catalog snapshot.
@@ -74,6 +80,10 @@ pub struct NestedDispatcher {
     charged: AtomicUsize,
     images: AtomicUsize,
     diff_bytes: AtomicUsize,
+    native_bytes: AtomicUsize,
+    #[cfg(test)]
+    native_capture_passes: Arc<AtomicUsize>,
+    changed_files: AtomicUsize,
     pub(crate) parallel: Arc<Semaphore>,
     /// Every nested call of the run holds a read guard while it runs; an engine change holds
     /// the write guard from before its preview until its handler ended (C15, "nothing in flight").
@@ -96,6 +106,10 @@ impl NestedDispatcher {
             charged: AtomicUsize::new(0),
             images: AtomicUsize::new(0),
             diff_bytes: AtomicUsize::new(0),
+            native_bytes: AtomicUsize::new(0),
+            #[cfg(test)]
+            native_capture_passes: Arc::default(),
+            changed_files: AtomicUsize::new(0),
             gate: Arc::new(tokio::sync::RwLock::new(())),
         }
     }
@@ -236,6 +250,8 @@ impl NestedDispatcher {
             duration_ms: None,
             approval: PythonCallApproval::NotNeeded,
             diffs: Vec::new(),
+            native: None,
+            changed_files: Vec::new(),
             line: site.0,
             col: site.1,
             model: None,
@@ -291,7 +307,26 @@ impl NestedDispatcher {
             record.approval = PythonCallApproval::Cancelled;
         }
         let outcome = match preflight {
-            Ok((call, messages, thread)) => self.execute(call, messages, thread).await,
+            Ok((call, messages, thread)) => {
+                let direct_result =
+                    can_capture_gui_native_result(&call, &self.native_bytes).then(|| {
+                        Arc::new(GuiDirectResult {
+                            message: Default::default(),
+                            #[cfg(test)]
+                            passes: self.native_capture_passes.clone(),
+                        })
+                    });
+                let outcome = self
+                    .execute(&call, messages, thread, direct_result.clone())
+                    .await;
+                if matches!(&outcome, Ok((_, false))) {
+                    record.native = direct_result
+                        .as_ref()
+                        .and_then(|result| result.message.get())
+                        .and_then(|message| gui_native_result(&call, message, &self.native_bytes));
+                }
+                outcome
+            }
             Err(error) => Err(error),
         };
         let outcome = match (outcome, projection) {
@@ -327,6 +362,9 @@ impl NestedDispatcher {
                     PythonCallStatus::Failed
                 };
                 record.summary = built.summary;
+                self.config.sink.note_changed_files(&built.changed_files);
+                record.changed_files =
+                    retain_changed_files(built.changed_files, &self.changed_files);
                 let bytes = serde_json::to_vec(&built.diffs).map_or(usize::MAX, |b| b.len());
                 if self
                     .diff_bytes
@@ -445,6 +483,7 @@ impl NestedDispatcher {
             } => json!({"exception":exc_type,"message":message}),
         };
         let mut artifact = json!({"seq":seq,"call_id":record.call_id,"tool":record.tool,"kwargs":kwargs,"envelope":envelope,"record":record});
+        PythonCallRecord::strip_gui_only_fields(&mut artifact["record"]);
         if let Some(run_kwargs) = run_kwargs {
             artifact["run_kwargs"] = run_kwargs.clone();
         }
@@ -930,9 +969,10 @@ impl NestedDispatcher {
 
     async fn execute(
         &self,
-        call: ChatToolCall,
+        call: &ChatToolCall,
         messages: Vec<ChatMessage>,
         thread: ThreadParams,
+        direct_result: Option<Arc<GuiDirectResult>>,
     ) -> Result<(Vec<ChatMessage>, bool), (&'static str, String, bool)> {
         let c = &self.config;
         let _permit = tokio::select! {
@@ -957,7 +997,7 @@ impl NestedDispatcher {
             nested.execution_abort = native_abort.clone();
             (Arc::new(AMutex::new(nested)), outer_abort)
         };
-        let calls = [call];
+        let calls = [call.clone()];
         let app = c.app.clone();
         let mode_id = c.mode_id.clone();
         let model_id = c.model_id.clone();
@@ -972,6 +1012,7 @@ impl NestedDispatcher {
             subchat_tool_parameters: Some(subchat_tool_parameters),
             postprocess_settings: Some(postprocess_settings),
             results_for_script: true,
+            direct_result,
             ..Default::default()
         };
         // The drainer owns the foreground claim until nested execution is terminal.

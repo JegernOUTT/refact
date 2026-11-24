@@ -3,12 +3,15 @@ import { useAppSelector } from "./useAppSelector";
 import { useEventsBusForIDE } from "./useEventBusForIDE";
 import { selectMessages } from "../features/Chat/Thread/selectors";
 import { selectConfig } from "../features/Config/configSlice";
-import { isDiffMessage } from "../services/refact";
+import {
+  isDiffChunk,
+  isDiffMessage,
+  isToolMessage,
+  normalizePythonRunExtra,
+  type DiffChunk,
+} from "../services/refact";
+import { nativeToolJobResult } from "../components/ChatContent/ChatContentDisplayItems";
 
-/**
- * Hook to handle file reloading for diff messages in JetBrains IDE
- * Ensures each file is only reloaded once per message
- */
 // Note this won't work if the chat is in the cache.
 export function useDiffFileReload() {
   const messages = useAppSelector(selectMessages);
@@ -31,25 +34,54 @@ export function useDiffFileReload() {
 
     const uniqueFilePaths = new Set<string>();
 
+    function addPaths(path: string, rename: unknown) {
+      uniqueFilePaths.add(path);
+      if (typeof rename === "string" && rename) uniqueFilePaths.add(rename);
+    }
+
+    function addDiffPaths(diffs: unknown[]) {
+      diffs
+        .filter((diff): diff is DiffChunk => isDiffChunk(diff))
+        .forEach((diff) => addPaths(diff.file_name, diff.file_name_rename));
+    }
+
     messages.forEach((message, index) => {
-      if (!isDiffMessage(message)) {
+      if (isDiffMessage(message)) {
+        const messageId = `${message.role}-${index + 1}`;
+        if (processedMessageIds.current.has(messageId)) return;
+        processedMessageIds.current.add(messageId);
+        message.content.forEach((diff) =>
+          addPaths(diff.file_name, diff.file_name_rename),
+        );
         return;
       }
 
-      const messageId = `${message.role}-${index + 1}`;
+      const tool = isToolMessage(message)
+        ? message
+        : message.role === "event"
+          ? nativeToolJobResult(message)?.message
+          : undefined;
+      if (tool?.role !== "tool") return;
 
-      if (processedMessageIds.current.has(messageId)) {
-        return;
-      }
+      const run = normalizePythonRunExtra(tool.extra?.python);
+      if (!run) return;
+      const runKey = `python-${run.run_id}`;
+      if (processedMessageIds.current.has(runKey)) return;
+      processedMessageIds.current.add(runKey);
 
-      processedMessageIds.current.add(messageId);
-
-      message.content.forEach((diff) => {
-        uniqueFilePaths.add(diff.file_name);
-        if (diff.file_name_rename) {
-          uniqueFilePaths.add(diff.file_name_rename);
-        }
+      run.calls.forEach(({ diffs, changed_files }) => {
+        addDiffPaths(diffs);
+        changed_files?.forEach(({ file_name, file_name_rename }) =>
+          addPaths(file_name, file_name_rename),
+        );
       });
+      run.files_written.forEach(({ path, diffs }) => {
+        uniqueFilePaths.add(path);
+        addDiffPaths(diffs);
+      });
+      run.changed_files?.forEach(({ file_name, file_name_rename }) =>
+        addPaths(file_name, file_name_rename),
+      );
     });
 
     uniqueFilePaths.forEach((filePath) => {

@@ -5810,7 +5810,6 @@ mod subchat_tests {
                         &["cat".into(), "shell".into()].into_iter().collect(),
                         false,
                         false,
-                        false,
                     ),
                 ),
                 ChatMessage::new("user".into(), "Finish the task".into()),
@@ -5905,7 +5904,9 @@ mod subchat_tests {
                 }
                 assert!(!description.contains("shell(") && !description.contains("run("));
                 let system = body["messages"][0]["content"].as_str().unwrap();
-                assert!(system.contains("scripts cannot change files outside ARTIFACTS_DIR"));
+                assert!(
+                    system.contains("Tools called from a script follow their own approval rules.")
+                );
                 assert!(!system.contains("Builds and tests:"));
                 assert_eq!(description.contains("mcp_search("), all || implicit_mcp);
                 assert_eq!(

@@ -1,4 +1,4 @@
-schema_version: 19
+schema_version: 20
 id: past_work
 title: Past Work
 description: Search conversation history and project knowledge
@@ -76,6 +76,7 @@ prompt: |
 
   %SYSTEM_INFO%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   ## Apps overview
@@ -88,6 +89,7 @@ allow_mcp: false
 allow_subagents: true
 
 tools:
+  - python
   - app
   - app_build
   - app_state

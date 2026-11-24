@@ -1059,16 +1059,22 @@ struct Chat {
     artifacts: PathBuf,
     run: PathBuf,
     outside: PathBuf,
+    write_revocation: refact_python_kernel::write_revocation::WriteRevocation,
 }
 impl Chat {
     fn new() -> Self {
         let t = Temp::new();
         let root = std::fs::canonicalize(&t.0).unwrap();
         let workspace = root.join("workspace");
+        let run = workspace.join("runs/r1");
+        std::fs::create_dir_all(&run).unwrap();
+        let write_revocation =
+            refact_python_kernel::write_revocation::WriteRevocation::new(&run).unwrap();
         let chat = Self {
             project: root.join("project"),
             artifacts: workspace.join("artifacts"),
-            run: workspace.join("runs/r1"),
+            run,
+            write_revocation,
             outside: root.join("outside"),
             workspace,
             t,
@@ -1087,12 +1093,52 @@ impl Chat {
                 files: vec![self.project.join("settings.yaml")],
                 allow_prefixes: vec![self.artifacts.clone()],
                 read_only: read_only.then(|| READ_ONLY.to_string()),
+                write_policy: None,
+                write_scope: None,
             },
             ..Default::default()
         }
     }
     fn fs(&self, read_only: bool) -> HostFs {
         HostFs::new(self.config(read_only))
+    }
+    fn policy_config(&self, mut policy: ScriptWritePolicy) -> HostFsConfig {
+        let mut config = self.config(false);
+        policy.editing_tools = ["create_textdoc", "update_textdoc", "rm", "mv"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        config.deny_write.write_policy = Some(policy);
+        config.deny_write.write_scope = Some(ScriptWriteScope {
+            workspace_folders: vec![self.project.clone()],
+            worktree: None,
+            privacy: Some(Default::default()),
+            privacy_revocation: Some(self.write_revocation.path().to_path_buf()),
+        });
+        config
+    }
+    fn worktree_config(&self, source: &std::path::Path, enforce: bool) -> HostFsConfig {
+        let mut config = self.policy_config(ScriptWritePolicy {
+            create: true,
+            update: true,
+            ..Default::default()
+        });
+        config.deny_write.write_scope.as_mut().unwrap().worktree =
+            Some(refact_worktrees::types::WorktreeMeta {
+                id: "test".into(),
+                kind: "test".into(),
+                root: self.project.clone(),
+                source_workspace_root: source.to_path_buf(),
+                repo_root: source.to_path_buf(),
+                branch: None,
+                base_branch: None,
+                base_commit: None,
+                task_id: None,
+                card_id: None,
+                agent_id: None,
+                enforce,
+            });
+        config
     }
 }
 fn text_of(p: &std::path::Path) -> String {
@@ -1765,11 +1811,514 @@ fn deny_rules_without_read_only_still_parse() {
         KernelCommand::Configure {
             deny_write: PathDenyRules {
                 read_only: None,
+                write_policy: None,
                 ..
             },
             ..
         }
     ));
+}
+
+fn policy_refusal(err: (String, String), remedy: &str) {
+    assert_eq!(err.0, "PermissionError");
+    assert!(err.1.contains("did not auto-approve"), "{err:?}");
+    assert!(err.1.contains("ARTIFACTS_DIR"), "{err:?}");
+    assert!(err.1.contains(remedy), "{err:?}");
+}
+
+#[test]
+fn live_privacy_revocation_disables_only_project_mutations() {
+    let c = Chat::new();
+    let config = || {
+        c.policy_config(ScriptWritePolicy {
+            create: true,
+            update: true,
+            delete: true,
+            rename: true,
+            ..Default::default()
+        })
+    };
+    let project = c.project.join("project.txt");
+    let artifact = c.artifacts.join("artifact.txt");
+    let renamed = c.project.join("renamed.txt");
+    let mut first = HostFs::new(config());
+    let mut second = HostFs::new(config());
+    first.handle(write_call(&project, "before")).unwrap();
+    c.write_revocation.revoke().unwrap();
+    for (host, op) in [
+        (&mut first, write_call(&project, "after")),
+        (&mut second, rename_call(&project, &renamed)),
+    ] {
+        let error = host.handle(op).unwrap_err();
+        assert_eq!(error.0, "PermissionError");
+        assert!(error
+            .1
+            .contains("privacy policy changed during this run; run the script again"));
+    }
+    assert_eq!(std::fs::read_to_string(&project).unwrap(), "before");
+    assert!(!renamed.exists());
+    first
+        .handle(OsFunctionCall::ReadText(text_of(&project).as_str().into()))
+        .unwrap();
+    second
+        .handle(write_call(&artifact, "still allowed"))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&artifact).unwrap(), "still allowed");
+
+    let next = refact_python_kernel::write_revocation::WriteRevocation::new(&c.run).unwrap();
+    let mut next_config = config();
+    next_config
+        .deny_write
+        .write_scope
+        .as_mut()
+        .unwrap()
+        .privacy_revocation = Some(next.path().to_owned());
+    let mut next_host = HostFs::new(next_config);
+    next_host.handle(write_call(&project, "next run")).unwrap();
+    assert_eq!(std::fs::read_to_string(project).unwrap(), "next run");
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_mutations_refuse_escapes_but_can_move_and_remove_outside_links() {
+    let c = Chat::new();
+    let mut host = HostFs::new(c.policy_config(ScriptWritePolicy {
+        create: true,
+        update: true,
+        delete: true,
+        rename: true,
+        ..Default::default()
+    }));
+    let outside_file = c.outside.join("keep.txt");
+    std::fs::write(&outside_file, "outside").unwrap();
+    let link = c.project.join("outside-link");
+    let renamed = c.project.join("renamed-link");
+    std::os::unix::fs::symlink(&c.outside, &link).unwrap();
+    for path in [link.join("keep.txt"), c.project.join("../outside/keep.txt")] {
+        let error = host.handle(write_call(&path, "escape")).unwrap_err();
+        assert_eq!(error.0, "PermissionError", "{error:?}");
+        assert!(
+            error.1.contains("outside the chat's workspace"),
+            "{error:?}"
+        );
+    }
+    host.handle(rename_call(&link, &renamed)).unwrap();
+    assert_eq!(std::fs::read_link(&renamed).unwrap(), c.outside);
+    host.handle(OsFunctionCall::Unlink(text_of(&renamed).as_str().into()))
+        .unwrap();
+    assert!(!link.exists() && !renamed.exists());
+    assert_eq!(std::fs::read_to_string(outside_file).unwrap(), "outside");
+}
+
+#[test]
+fn enforced_worktree_remaps_source_writes_and_reads_without_allowing_escape() {
+    let c = Chat::new();
+    let source = c.outside.join("source");
+    std::fs::create_dir(&source).unwrap();
+    let file = source.join("notes.txt");
+    let escape = source.join("../escape.txt");
+    std::fs::write(&file, "source").unwrap();
+    let mut host = HostFs::new(c.worktree_config(&source, true));
+    host.handle(write_call(&file, "worktree")).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "source");
+    assert_eq!(
+        std::fs::read_to_string(c.project.join("notes.txt")).unwrap(),
+        "worktree"
+    );
+    let read_alias = || OsFunctionCall::ReadText(text_of(&file).as_str().into());
+    assert_eq!(
+        host.handle(read_alias()).unwrap().as_ref().as_str(),
+        Some("worktree")
+    );
+    assert_eq!(
+        host.handle(write_call(&escape, "escape")).unwrap_err().0,
+        "PermissionError"
+    );
+    assert!(!escape.exists());
+    let mut unenforced = HostFs::new(c.worktree_config(&source, false));
+    assert_eq!(
+        unenforced.handle(read_alias()).unwrap().as_ref().as_str(),
+        Some("source")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_source_symlink_reads_and_writes_use_the_checkout_entry() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    for checkout_symlink in [false, true] {
+        let c = Chat::new();
+        let source = c.outside.join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("a"), "source").unwrap();
+        let alias = source.join("alias");
+        symlink("a", &alias).unwrap();
+        fs::write(c.project.join("a"), "wrong checkout entry").unwrap();
+        let checkout_entry = c.project.join("alias");
+        let checkout_target = if checkout_symlink {
+            symlink("b", &checkout_entry).unwrap();
+            c.project.join("b")
+        } else {
+            checkout_entry.clone()
+        };
+        fs::write(&checkout_target, "before").unwrap();
+
+        let alias_text = text_of(&alias);
+        let read = || OsFunctionCall::ReadText(alias_text.as_str().into());
+        let exists = || OsFunctionCall::Exists(alias_text.as_str().into());
+        let stat_size = |host: &mut HostFs| {
+            let stat = host
+                .handle(OsFunctionCall::Stat(alias_text.as_str().into()))
+                .unwrap();
+            stat.as_ref().items().unwrap()[6].as_int().unwrap()
+        };
+        let mut host = HostFs::new(c.worktree_config(&source, true));
+        assert_eq!(
+            host.handle(read()).unwrap().as_ref().as_str(),
+            Some("before")
+        );
+        host.handle(write_call(&alias, "updated checkout")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&checkout_target).unwrap(),
+            "updated checkout"
+        );
+        assert_eq!(
+            fs::read_to_string(c.project.join("a")).unwrap(),
+            "wrong checkout entry"
+        );
+        assert_eq!(fs::read_to_string(source.join("a")).unwrap(), "source");
+        assert_eq!(fs::read_link(&alias).unwrap(), PathBuf::from("a"));
+        if checkout_symlink {
+            assert_eq!(fs::read_link(&checkout_entry).unwrap(), PathBuf::from("b"));
+        }
+        assert_eq!(
+            host.handle(read()).unwrap().as_ref().as_str(),
+            Some("updated checkout")
+        );
+        assert_eq!(stat_size(&mut host), "updated checkout".len() as i64);
+        assert_eq!(host.handle(exists()).unwrap().py_repr(), "True");
+
+        fs::remove_file(&checkout_target).unwrap();
+        assert_eq!(host.handle(exists()).unwrap().py_repr(), "False");
+        assert_eq!(host.handle(read()).unwrap_err().0, "FileNotFoundError");
+        let mut unenforced = HostFs::new(c.worktree_config(&source, false));
+        assert_eq!(
+            unenforced.handle(read()).unwrap().as_ref().as_str(),
+            Some("source")
+        );
+        assert_eq!(stat_size(&mut unenforced), "source".len() as i64);
+        assert_eq!(unenforced.handle(exists()).unwrap().py_repr(), "True");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn worktree_source_symlink_reads_keep_deny_read_identity_and_containment() {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    let c = Chat::new();
+    let source = c.outside.join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(source.join("a"), "source").unwrap();
+    fs::write(c.project.join("a"), "wrong checkout entry").unwrap();
+    let alias = source.join("alias");
+    symlink("a", &alias).unwrap();
+    let checkout_entry = c.project.join("alias");
+    let marker = c.write_revocation.path();
+    let checkout_alias = c.project.join("marker-alias");
+    fs::hard_link(marker, &checkout_alias).unwrap();
+    symlink(&checkout_alias, &checkout_entry).unwrap();
+    let mut config = c.worktree_config(&source, true);
+    config.deny_read.files.push(marker.to_path_buf());
+    let mut host = HostFs::new(config);
+    let alias_text = text_of(&alias);
+    let read = || OsFunctionCall::ReadText(alias_text.as_str().into());
+    let stat = || OsFunctionCall::Stat(alias_text.as_str().into());
+    for call in [read(), stat()] {
+        let err = host.handle(call).unwrap_err();
+        assert_eq!(err.0, "PermissionError");
+        assert!(err.1.contains("engine configuration"), "{err:?}");
+    }
+    assert!(host.take_events().is_empty());
+
+    fs::remove_file(&checkout_entry).unwrap();
+    let outside = c.outside.join("outside.txt");
+    fs::write(&outside, "outside").unwrap();
+    symlink(&outside, &checkout_entry).unwrap();
+    for call in [read(), stat()] {
+        let err = host.handle(call).unwrap_err();
+        assert_eq!(err.0, "PermissionError");
+        assert!(err.1.contains("escapes active worktree"), "{err:?}");
+    }
+    assert!(host.take_events().is_empty());
+}
+
+#[test]
+fn partial_script_write_configuration_cannot_authorize_project_writes() {
+    let c = Chat::new();
+    let project_file = c.project.join("private.txt");
+    let artifact = c.artifacts.join("output.txt");
+    for missing in [
+        "approval",
+        "scope",
+        "privacy",
+        "marker",
+        "missing-marker-file",
+    ] {
+        let mut config = c.policy_config(ScriptWritePolicy {
+            create: true,
+            ..Default::default()
+        });
+        match missing {
+            "approval" => config.deny_write.write_policy = None,
+            "scope" => config.deny_write.write_scope = None,
+            "privacy" => config.deny_write.write_scope.as_mut().unwrap().privacy = None,
+            "marker" => {
+                config
+                    .deny_write
+                    .write_scope
+                    .as_mut()
+                    .unwrap()
+                    .privacy_revocation = None
+            }
+            _ => {
+                config
+                    .deny_write
+                    .write_scope
+                    .as_mut()
+                    .unwrap()
+                    .privacy_revocation = Some(c.run.join("not-present"))
+            }
+        }
+        let mut host = HostFs::new(config);
+        let err = host
+            .handle(write_call(&project_file, "denied"))
+            .unwrap_err();
+        assert_eq!(err.0, "PermissionError", "{missing}: {err:?}");
+        assert!(!project_file.exists(), "{missing}");
+        host.handle(write_call(&artifact, missing)).unwrap();
+        assert_eq!(std::fs::read_to_string(&artifact).unwrap(), missing);
+    }
+}
+
+#[test]
+fn script_write_policy_distinguishes_create_and_update() {
+    let c = Chat::new();
+    let existing = c.project.join("existing");
+    let protected = c.project.join("settings.yaml");
+    std::fs::write(&existing, "old").unwrap();
+    std::fs::write(&protected, "trusted").unwrap();
+    let operations: &[fn(&std::path::Path) -> OsFunctionCall] = &[
+        |p| write_call(p, "new"),
+        |p| append_call(p, "new"),
+        |p| {
+            OsFunctionCall::WriteBytes(PathBytesDataArgs {
+                path: text_of(p).as_str().into(),
+                data: b"new".to_vec(),
+            })
+        },
+        |p| {
+            OsFunctionCall::AppendBytes(PathBytesDataArgs {
+                path: text_of(p).as_str().into(),
+                data: b"new".to_vec(),
+            })
+        },
+        |p| open_call(p, "wb"),
+        |p| open_call(p, "a"),
+    ];
+    let mut create_only = HostFs::new(c.policy_config(ScriptWritePolicy {
+        create: true,
+        ..Default::default()
+    }));
+    let mut update_only = HostFs::new(c.policy_config(ScriptWritePolicy {
+        update: true,
+        ..Default::default()
+    }));
+    for (i, call) in operations.iter().enumerate() {
+        let missing = c.project.join(format!("new-{i}"));
+        policy_refusal(
+            create_only.handle(call(&existing)).unwrap_err(),
+            "update_textdoc",
+        );
+        policy_refusal(
+            update_only.handle(call(&missing)).unwrap_err(),
+            "create_textdoc",
+        );
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "old");
+        assert!(create_only.take_events().is_empty());
+        assert!(update_only.take_events().is_empty());
+        create_only.handle(call(&missing)).unwrap();
+        assert!(missing.is_file());
+        update_only.handle(call(&existing)).unwrap();
+        let expected = ["new", "oldnew", "new", "oldnew", "", "old"][i];
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), expected);
+        std::fs::write(&existing, "old").unwrap();
+        create_only.take_events();
+        update_only.take_events();
+    }
+    let exclusive = || {
+        OsFunctionCall::CreateExclusive(CreateExclusiveCallArgs {
+            path: "exclusive".into(),
+            mode: "wb".parse().unwrap(),
+            permissions: 0o600,
+        })
+    };
+    policy_refusal(
+        update_only.handle(exclusive()).unwrap_err(),
+        "create_textdoc",
+    );
+    create_only.handle(exclusive()).unwrap();
+    assert_eq!(
+        create_only.handle(exclusive()).unwrap_err().0,
+        "FileExistsError"
+    );
+    let replace =
+        |fs: &mut HostFs| helper(fs, "replace", json!(["existing", "old", "new"]), json!({}));
+    policy_refusal(replace(&mut create_only).unwrap_err(), "update_textdoc");
+    replace(&mut update_only).unwrap();
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new");
+    let error = update_only
+        .handle(write_call(&protected, "bad"))
+        .unwrap_err();
+    assert!(
+        error.1.contains("engine configuration or state"),
+        "{error:?}"
+    );
+    assert_eq!(std::fs::read_to_string(protected).unwrap(), "trusted");
+}
+
+#[test]
+fn script_write_policy_is_enforced_on_both_rename_endpoints_and_keeps_artifacts() {
+    let c = Chat::new();
+    let mut f = HostFs::new(c.policy_config(ScriptWritePolicy {
+        delete: true,
+        ..Default::default()
+    }));
+    let src = c.project.join("src");
+    let dir = c.project.join("dir");
+    let dest = c.project.join("dest");
+    let artifact = c.artifacts.join("out");
+    let renamed = c.artifacts.join("sub/renamed");
+    std::fs::write(&src, "project").unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    f.handle(write_call(&artifact, "artifact")).unwrap();
+    f.handle(mkdir_call(&c.artifacts.join("sub"), false, false))
+        .unwrap();
+    for (from, to, denied) in [
+        (&src, &artifact, &src),
+        (&artifact, &dest, &dest),
+        (&src, &dest, &src),
+    ] {
+        let err = f.handle(rename_call(from, to)).unwrap_err();
+        assert!(err.1.contains(&text_of(denied)), "{err:?}");
+        policy_refusal(err, "use mv");
+    }
+    policy_refusal(
+        f.handle(mkdir_call(&dest, true, false)).unwrap_err(),
+        "directory creation",
+    );
+    f.handle(mkdir_call(&dir, true, true)).unwrap();
+    f.handle(rename_call(&artifact, &renamed)).unwrap();
+    f.handle(OsFunctionCall::Rmdir("dir".into())).unwrap();
+    assert_eq!(std::fs::read_to_string(renamed).unwrap(), "artifact");
+    assert_eq!(std::fs::read_to_string(&src).unwrap(), "project");
+    assert!(!dest.exists());
+
+    let mut f = HostFs::new(c.policy_config(ScriptWritePolicy {
+        rename: true,
+        create: true,
+        ..Default::default()
+    }));
+    f.handle(rename_call(&src, &dest)).unwrap();
+    policy_refusal(
+        f.handle(OsFunctionCall::Unlink("dest".into())).unwrap_err(),
+        "use rm",
+    );
+    f.handle(mkdir_call(&dir, true, false)).unwrap();
+    policy_refusal(
+        f.handle(OsFunctionCall::Rmdir("dir".into())).unwrap_err(),
+        "use rm",
+    );
+    let protected = c.project.join("settings.yaml");
+    let error = f
+        .handle(mkdir_call(&protected.join("nested/dir"), true, false))
+        .unwrap_err();
+    assert!(
+        error.1.contains("engine configuration or state"),
+        "{error:?}"
+    );
+    assert!(!protected.exists());
+    assert_eq!(std::fs::read_to_string(dest).unwrap(), "project");
+    assert!(dir.is_dir());
+    assert_eq!(
+        f.handle(rename_call(&c.artifacts, &src)).unwrap_err().0,
+        "PermissionError"
+    );
+}
+
+#[test]
+fn script_write_policy_locks_open_flags_against_entry_races() {
+    let c = Chat::new();
+    let target = c.project.join("raced");
+    let mut create_only = c.policy_config(ScriptWritePolicy {
+        create: true,
+        ..Default::default()
+    });
+    create_only.write_hook = Some(|p| std::fs::write(p, "intervening").unwrap());
+    let mut update_only = c.policy_config(ScriptWritePolicy {
+        update: true,
+        ..Default::default()
+    });
+    update_only.write_hook = Some(|p| std::fs::remove_file(p).unwrap());
+    let mut create_only = HostFs::new(create_only);
+    let mut update_only = HostFs::new(update_only);
+    for call in [
+        write_call as fn(&std::path::Path, &str) -> OsFunctionCall,
+        append_call,
+        |p, _| open_call(p, "wb"),
+        |p, _| open_call(p, "ab"),
+    ] {
+        assert_eq!(
+            create_only.handle(call(&target, "bad")).unwrap_err().0,
+            "FileExistsError"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "intervening");
+        assert_eq!(
+            update_only.handle(call(&target, "bad")).unwrap_err().0,
+            "FileNotFoundError"
+        );
+        assert!(!target.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn script_write_policy_artifact_exception_is_strict_for_file_contents() {
+    let c = Chat::new();
+    let path = c.artifacts.join("out");
+    let alias = c.project.join("alias");
+    let shared = c.project.join("shared");
+    let linked = c.artifacts.join("linked");
+    std::fs::write(&path, "artifact").unwrap();
+    std::fs::write(&shared, "project").unwrap();
+    std::fs::hard_link(&shared, &linked).unwrap();
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    std::os::unix::fs::symlink(&shared, c.artifacts.join("escaped")).unwrap();
+    let mut f = HostFs::new(c.policy_config(ScriptWritePolicy::default()));
+    for name in [&alias, &linked, &c.artifacts.join("escaped")] {
+        assert_eq!(
+            f.handle(open_call(name, "w")).unwrap_err().0,
+            "PermissionError"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "artifact");
+    assert_eq!(std::fs::read_to_string(shared).unwrap(), "project");
+    assert!(f.take_events().is_empty());
+    f.handle(open_call(&path, "w")).unwrap();
 }
 
 #[tokio::test]
@@ -3568,6 +4117,78 @@ async fn feed_helpers(
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn script_write_policy_rechecks_open_handles_in_later_runs() {
+    use refact_python_kernel::client::ClientEvent;
+    let c = Chat::new();
+    let mut client = helper_client(Box::new(HostFs::new(c.policy_config(ScriptWritePolicy {
+        create: true,
+        update: true,
+        ..Default::default()
+    }))))
+    .await;
+    feed_helpers(
+        &client,
+        "open",
+        "f = open('held.txt', 'w')\nf.write('original')\ng = open('raw.bin', 'wb')",
+    )
+    .await;
+    loop {
+        match next_event(&mut client).await {
+            ClientEvent::Kernel(KernelEvent::Completed {
+                ..
+            }) => break,
+            ClientEvent::Kernel(
+                KernelEvent::Fs {
+                    ..
+                }
+                | KernelEvent::WriteCapture {
+                    ..
+                },
+            ) => {}
+            other => panic!("unexpected event opening files: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(c.project.join("held.txt")).unwrap(),
+        "original"
+    );
+    std::fs::remove_file(c.project.join("raw.bin")).unwrap();
+    for (code, remedy) in [
+        ("f.write('bad')", "update_textdoc"),
+        ("g.write(b'bad')", "create_textdoc"),
+    ] {
+        let config = c.policy_config(ScriptWritePolicy::default());
+        client
+            .send(KernelCommand::Configure {
+                project_root: config.project_root,
+                env: config.env,
+                capture_dir: config.capture_dir,
+                deny_write: config.deny_write,
+                deny_read: config.deny_read,
+            })
+            .await
+            .unwrap();
+        feed_helpers(&client, remedy, code).await;
+        match next_event(&mut client).await {
+            ClientEvent::Kernel(KernelEvent::Raised {
+                exc_type,
+                message,
+                ..
+            }) => {
+                policy_refusal((exc_type, message), remedy);
+            }
+            other => panic!("expected policy refusal for {code}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(c.project.join("held.txt")).unwrap(),
+        "original"
+    );
+    assert!(!c.project.join("raw.bin").exists());
+    client.send(KernelCommand::Shutdown).await.unwrap();
 }
 
 #[tokio::test]

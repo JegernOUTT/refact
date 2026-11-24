@@ -55,6 +55,22 @@ fn ordinary_mode_defaults_include_all_app_tools() {
     }
 }
 
+#[test]
+fn every_shipped_mode_offers_python_with_code_mode_instructions() {
+    for (filename, content) in embedded_defaults("modes") {
+        let mode: serde_yaml::Value = serde_yaml::from_str(&content).unwrap();
+        let tools = mode["tools"].as_sequence().unwrap();
+        assert!(
+            tools.iter().any(|entry| entry.as_str() == Some("python")),
+            "{filename} lacks python"
+        );
+        assert!(
+            mode["prompt"].as_str().unwrap().contains("%CODE_MODE%"),
+            "{filename} lacks %CODE_MODE%"
+        );
+    }
+}
+
 #[derive(Deserialize)]
 struct SchemaVersion {
     schema_version: u32,

@@ -70,6 +70,13 @@ async fn fixture_with_secrets_file(
     ));
     (dir, app, ccx)
 }
+async fn writable_fixture() -> (tempfile::TempDir, AppState, Arc<AMutex<AtCommandsContext>>) {
+    let fixture = fixture().await;
+    let session = fixture.1.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.auto_approve_editing_tools = true;
+    fixture
+}
+
 async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> ChatMessage {
     let (_, messages) = ToolPython::default()
         .tool_execute(
@@ -417,6 +424,156 @@ async fn nested_call_result_is_usable_in_script() {
     );
     assert_eq!(m[0].extra["python"]["calls_total"], 1);
 }
+
+#[tokio::test]
+async fn native_nested_results_live_only_in_the_chat_message_not_script_artifacts() {
+    let (dir, app, ccx) = fixture().await;
+    let indexed_file = dir.path().join("project/native_receipt.rs");
+    std::fs::write(&indexed_file, "fn fixture() {}\n").unwrap();
+    *app.gcx.documents_state.workspace_files.lock().unwrap() = vec![indexed_file];
+    let message = run(ccx, "r = await glob(pattern='*.rs')\nr['ok']", false).await;
+    let python = &message.extra["python"];
+    assert_eq!(message.tool_failed, Some(false), "{:?}", message.content);
+    let call = &python["calls"][0];
+    assert_eq!(call["status"], "ok", "{call}");
+    assert_eq!(call["native"]["name"], "glob");
+    assert!(call["native"]["content"]
+        .as_str()
+        .unwrap()
+        .contains("native_receipt.rs"));
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    let read_json =
+        |path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    let run_meta = read_json(run_dir.join("run.json"));
+    assert_eq!(run_meta["calls"][0]["call_id"], call["call_id"]);
+    assert!(run_meta["calls"][0].get("native").is_none());
+    let artifact = read_json(
+        run_dir
+            .join("calls")
+            .join(format!("{}_glob.json", call["seq"])),
+    );
+    assert_eq!(artifact["record"]["call_id"], call["call_id"]);
+    assert!(artifact["record"].get("native").is_none());
+}
+
+#[tokio::test]
+async fn native_changed_files_survive_a_real_edit_over_budget_without_entering_artifacts() {
+    let (dir, app, _) = fixture().await;
+    std::fs::write(
+        dir.path().join("project/.refact/coordination.yaml"),
+        "python_max_nested_result_bytes: 65536\n",
+    )
+    .unwrap();
+    let path = dir.path().join("project/receipt-edit.txt");
+    std::fs::write(&path, "previous fixture content\n".repeat(5000)).unwrap();
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.auto_approve_editing_tools = true;
+    let messages = execute(
+        app,
+        &[call(
+            "receipt-edit",
+            "await create_textdoc(path=PROJECT_ROOT + '/receipt-edit.txt', content='new fixture content')",
+            false,
+        )],
+    )
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "new fixture content\n",
+        "{messages:?}"
+    );
+    let python = &messages[0].extra["python"];
+    let call = &python["calls"][0];
+    assert_eq!(call["status"], "ok", "{call}");
+    assert_eq!(call["diffs"], json!([]));
+    let changed = &call["changed_files"];
+    assert_eq!(changed.as_array().unwrap().len(), 1);
+    assert!(changed[0]["file_name"]
+        .as_str()
+        .unwrap()
+        .ends_with("receipt-edit.txt"));
+    assert_eq!(changed[0]["file_action"], "edit");
+    assert!(changed[0]["file_name_rename"].is_null());
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    let read_json =
+        |path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    let run_meta = read_json(run_dir.join("run.json"));
+    assert_eq!(run_meta["calls"][0]["call_id"], call["call_id"]);
+    assert!(run_meta["calls"][0].get("changed_files").is_none());
+    let artifact = read_json(
+        run_dir
+            .join("calls")
+            .join(format!("{}_create_textdoc.json", call["seq"])),
+    );
+    assert_eq!(artifact["record"]["call_id"], call["call_id"]);
+    assert_eq!(artifact["envelope"]["diffs"], json!([]));
+    assert!(artifact["record"].get("changed_files").is_none());
+    assert!(artifact["envelope"].get("changed_files").is_none());
+}
+
+#[tokio::test]
+async fn native_run_changed_files_survive_the_final_call_tail() {
+    let (_dir, mut app, _) = fixture().await;
+    app.tool_registry = Arc::new(
+        crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+            app.gcx.clone(),
+            Arc::new(|| {
+                vec![
+                    Box::new(ToolPython::default()),
+                    Box::new(
+                        crate::tools::file_edit::tool_create_textdoc::ToolCreateTextDoc {
+                            config_path: String::new(),
+                        },
+                    ),
+                    Box::new(FixtureTool {
+                        serial: false,
+                    }),
+                ]
+            }),
+        ),
+    );
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.auto_approve_editing_tools = true;
+    let messages = execute(
+        app,
+        &[call(
+            "evicted-edit",
+            "await create_textdoc(path=PROJECT_ROOT + '/evicted-edit.txt', content='edited')\nfor i in range(201):\n    await fixture(ms=0)",
+            false,
+        )],
+    )
+    .await;
+    assert_eq!(messages[0].tool_failed, Some(false), "{:?}", messages[0]);
+    let python = &messages[0].extra["python"];
+    assert_eq!(python["calls_total"], 202);
+    assert_eq!(python["calls_truncated"], true);
+    let calls = python["calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 200);
+    assert!(calls
+        .iter()
+        .all(|call| call["tool"] == "fixture" && call["status"] == "ok"));
+    let changed = python["changed_files"].as_array().unwrap();
+    assert_eq!(changed.len(), 1);
+    assert!(changed[0]["file_name"]
+        .as_str()
+        .unwrap()
+        .ends_with("evicted-edit.txt"));
+    assert_eq!(changed[0]["file_action"], "edit");
+    assert!(changed[0]["file_name_rename"].is_null());
+
+    let run_dir = std::path::Path::new(python["run_dir"].as_str().unwrap());
+    let read_json =
+        |path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    assert!(read_json(run_dir.join("run.json"))
+        .get("changed_files")
+        .is_none());
+    let artifact = read_json(run_dir.join("calls/1_create_textdoc.json"));
+    assert_eq!(artifact["record"]["status"], "ok");
+    for value in [&artifact, &artifact["record"], &artifact["envelope"]] {
+        assert!(value.get("changed_files").is_none());
+    }
+}
+
 #[tokio::test]
 async fn gather_runs_nested_calls_in_parallel() {
     let (_dir, app, _) = fixture().await;
@@ -961,7 +1118,7 @@ async fn session_taint_survives_restart_via_state_json() {
 
 #[tokio::test]
 async fn direct_writes_register_derived_privacy_zones() {
-    let (dir, app, ccx) = fixture().await;
+    let (dir, app, ccx) = writable_fixture().await;
     let file = dir.path().join("project/secret.txt");
     std::fs::write(&file, "secret").unwrap();
     let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
@@ -1027,7 +1184,7 @@ async fn direct_writes_register_derived_privacy_zones() {
 
 #[tokio::test]
 async fn files_written_carry_diffs_within_budget() {
-    let (_dir, _app, ccx) = fixture().await;
+    let (_dir, _app, ccx) = writable_fixture().await;
     let message = run(
         ccx,
         "from pathlib import Path\nPath('new.txt').write_text('new text\\n')",
@@ -1202,7 +1359,7 @@ async fn saved_stdout_matches_byte_count_and_output_limit() {
 
 #[tokio::test]
 async fn engine_state_protected_but_artifacts_and_project_writes_open() {
-    let (dir, app, ccx) = fixture().await;
+    let (dir, app, ccx) = writable_fixture().await;
     let ws = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();
@@ -3199,7 +3356,8 @@ async fn a_stop_during_the_grep_listing_keeps_the_session() {
 
 #[tokio::test]
 async fn script_writes_follow_saved_child_tools_a_tool_wide_deny_rule_and_mv() {
-    let (_dir, app, ccx) = fixture().await;
+    let (_dir, app, ccx) = writable_fixture().await;
+    let thread = super::prompt_thread(&app, "python-test", "agent").await;
     let agent = app
         .tool_registry
         .acquire_tool_catalog("agent", Some("model"), None)
@@ -3207,7 +3365,7 @@ async fn script_writes_follow_saved_child_tools_a_tool_wide_deny_rule_and_mv() {
     for (tools, writable) in [
         (vec!["cat", "python"], false),
         (vec!["cat", "python", "mv"], true),
-        (vec!["cat", "python", "rm"], true),
+        (vec!["cat", "python", "rm"], false),
     ] {
         let mut config = crate::subchat::test_support::minimal_config("python-test", "parent");
         config.tools =
@@ -3215,16 +3373,24 @@ async fn script_writes_follow_saved_child_tools_a_tool_wide_deny_rule_and_mv() {
         app.agent_executions.remember_config("saved-agent", config);
         ccx.lock().await.background_agent_id = Some("saved-agent".into());
         assert_eq!(
-            super::script_writes(&app, &ccx, &agent, &[], "agent", "model").await,
+            super::script_writes(&app, &ccx, &agent, &[], &thread)
+                .await
+                .rename,
             writable,
             "{tools:?}"
         );
     }
     ccx.lock().await.background_agent_id = Some("agent-without-saved-tools".into());
-    assert!(!super::script_writes(&app, &ccx, &agent, &[], "agent", "model").await);
+    assert!(super::script_read_only(
+        &super::script_writes(&app, &ccx, &agent, &[], &thread).await
+    ));
     ccx.lock().await.background_agent_id = None;
     let only_mv = vec!["cat".to_string(), "python".into(), "mv".into()];
-    assert!(super::script_writes(&app, &ccx, &agent, &only_mv, "agent", "model").await);
+    assert!(
+        super::script_writes(&app, &ccx, &agent, &only_mv, &thread)
+            .await
+            .rename
+    );
     let rule =
         |pattern: &str, action: &str| crate::yaml_configs::customization_types::ToolConfirmRule {
             match_pattern: pattern.into(),
@@ -3249,15 +3415,436 @@ async fn script_writes_follow_saved_child_tools_a_tool_wide_deny_rule_and_mv() {
             .insert(root.clone(), registry);
         app.gcx.tool_catalog_generations.advance_customization();
         assert_eq!(
-            super::script_writes(&app, &ccx, &agent, &[], "agent", "model").await,
+            super::script_writes(&app, &ccx, &agent, &[], &thread)
+                .await
+                .rename,
             writable
         );
     }
 }
 
 #[tokio::test]
+async fn direct_script_update_matches_native_confirmation() {
+    let (dir, app, ccx) = fixture().await;
+    let root = dir.path().join("project");
+    let path = root.join("AGENTS.md");
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    for (mode, rule) in [
+        ("fixture_edit_ask", "ask"),
+        ("fixture_edit_deny", "deny"),
+        ("fixture_edit_auto", "auto"),
+    ] {
+        std::fs::write(modes.join(format!("{mode}.yaml")), format!(
+            "schema_version: 1\nid: {mode}\ntools: [python, update_textdoc]\ntool_confirm:\n  rules:\n    - match: update_textdoc\n      action: {rule}\n"
+        )).unwrap();
+    }
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    for (mode, edit_switch, expected) in [
+        ("agent", Some(true), true),
+        ("agent", Some(false), false),
+        ("agent", Some(true), true),
+        ("fixture_edit_ask", Some(true), true),
+        ("fixture_edit_deny", Some(true), false),
+        ("fixture_edit_auto", Some(false), true),
+        ("setup_agents_md", None, false),
+    ] {
+        std::fs::write(&path, "before").unwrap();
+        let mut thread = refact_chat_api::ThreadParams {
+            id: "python-test".into(),
+            model: "model".into(),
+            mode: mode.into(),
+            ..Default::default()
+        };
+        if let Some(value) = edit_switch {
+            thread.auto_approve_editing_tools = value;
+        }
+        crate::chat::trajectories::apply_mode_defaults_to_thread(
+            app.gcx.clone(),
+            &mut thread,
+            edit_switch.is_some(),
+            false,
+        )
+        .await;
+        session.lock().await.thread = thread.clone();
+        let call = crate::call_validation::ChatToolCall {
+            id: "approval-comparison".into(),
+            index: None,
+            function: crate::call_validation::ChatToolFunction {
+                name: "update_textdoc".into(),
+                arguments: json!({"path": &path, "old_str": "before", "replacement": "after"})
+                    .to_string(),
+            },
+            tool_type: "function".into(),
+            extra_content: None,
+            started_at_ms: None,
+            completed_at_ms: None,
+        };
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog(mode, Some("model"), None)
+            .await;
+        let (asks, denials) = crate::chat::tools::check_tools_confirmation(
+            app.clone(),
+            &[call],
+            &[],
+            &thread,
+            Some(&catalog),
+            mode,
+            Some("model"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(
+            asks.is_empty() && denials.is_empty(),
+            expected,
+            "{mode}: {asks:?}; {denials:?}"
+        );
+        let read = run(ccx.clone(), "Path('AGENTS.md').read_text()", false).await;
+        assert!(
+            read.content.content_text_only().contains("before"),
+            "{mode}"
+        );
+        let update = run(ccx.clone(), "Path('AGENTS.md').write_text('after')", false).await;
+        assert_eq!(
+            update.tool_failed,
+            Some(!expected),
+            "{mode}: {:?}",
+            update.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            if expected { "after" } else { "before" }
+        );
+        if !expected {
+            assert_eq!(update.extra["python"]["error"]["type"], "PermissionError");
+            let text = update.content.content_text_only();
+            if mode == "fixture_edit_deny" {
+                assert!(text.contains("this chat has no editing tools"), "{text}");
+                assert!(!text.contains("update_textdoc"), "{text}");
+            } else {
+                assert!(text.contains("update_textdoc"), "{text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_script_create_delete_and_rename_match_native_confirmation() {
+    let (dir, app, ccx) = fixture().await;
+    let project = dir.path().join("project");
+    let src = project.join("source.txt");
+    let dst = project.join("destination.txt");
+    let modes = project.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    for (mode, action) in [("fixture_fs_ask", "ask"), ("fixture_fs_auto", "auto")] {
+        std::fs::write(modes.join(format!("{mode}.yaml")), format!(
+            "schema_version: 1\nid: {mode}\ntools: [python, create_textdoc, rm, mv]\ntool_confirm:\n  rules:\n    - match: '*'\n      action: {action}\n"
+        )).unwrap();
+    }
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    for (mode, auto) in [("fixture_fs_ask", false), ("fixture_fs_auto", true)] {
+        let thread = refact_chat_api::ThreadParams {
+            id: "python-test".into(),
+            mode: mode.into(),
+            model: "model".into(),
+            ..Default::default()
+        };
+        session.lock().await.thread = thread.clone();
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog(mode, Some("model"), None)
+            .await;
+        for (name, args, code) in [
+            (
+                "create_textdoc",
+                json!({"path": &src, "content": "new"}),
+                "Path('source.txt').write_text('new')",
+            ),
+            (
+                "mv",
+                json!({"source": &src, "destination": &dst}),
+                "Path('source.txt').rename('destination.txt')",
+            ),
+            ("rm", json!({"path": &src}), "Path('source.txt').unlink()"),
+        ] {
+            if name != "create_textdoc" {
+                std::fs::write(&src, "original").unwrap();
+            }
+            let call = crate::call_validation::ChatToolCall {
+                id: name.into(),
+                index: None,
+                tool_type: "function".into(),
+                extra_content: None,
+                started_at_ms: None,
+                completed_at_ms: None,
+                function: crate::call_validation::ChatToolFunction {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            };
+            let (asks, denials) = crate::chat::tools::check_tools_confirmation(
+                app.clone(),
+                &[call],
+                &[],
+                &thread,
+                Some(&catalog),
+                mode,
+                Some("model"),
+                &[],
+                "",
+            )
+            .await;
+            assert!(denials.is_empty(), "{name}: {denials:?}");
+            assert_eq!(asks.is_empty(), auto, "{mode}/{name}: {asks:?}");
+            let result = run(ccx.clone(), code, false).await;
+            assert_eq!(
+                result.tool_failed,
+                Some(!auto),
+                "{mode}/{name}: {:?}",
+                result.content
+            );
+            assert_eq!(
+                src.exists(),
+                (name == "create_textdoc") == auto,
+                "{mode}/{name}"
+            );
+            assert_eq!(dst.exists(), name == "mv" && auto, "{mode}/{name}");
+            if dst.exists() {
+                std::fs::remove_file(&dst).unwrap();
+            }
+            if src.exists() {
+                std::fs::remove_file(&src).unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn direct_script_writes_are_workspace_and_privacy_bounded() {
+    let (dir, app, ccx) = writable_fixture().await;
+    let outside = dir.path().join("outside.txt");
+    let escaped = dir.path().join("outside-directory");
+    let root = dir.path().join("project");
+    let blocked = root.join("blocked.txt");
+    std::fs::write(&outside, "original").unwrap();
+    std::fs::create_dir(root.join("inside")).unwrap();
+    std::fs::write(&blocked, "private").unwrap();
+    let mut policy = (*app.gcx.privacy_policy_load.read().unwrap().policy).clone();
+    policy.blocked = vec![blocked.to_string_lossy().into_owned()];
+    crate::privacy::save_privacy_policy(app.gcx.clone(), policy)
+        .await
+        .unwrap();
+    let py_path = |path: &std::path::Path| json!(python_path(path, native_platform()));
+    for (code, reason) in [
+        (
+            format!("open({}, 'a').write('not permitted')", py_path(&outside)),
+            "outside the chat's workspace",
+        ),
+        (
+            format!("Path('inside').rename({})", py_path(&escaped)),
+            "outside the chat's workspace",
+        ),
+        (
+            "Path('blocked.txt').write_text('not permitted')".into(),
+            "blocked by the native file-edit privacy policy",
+        ),
+    ] {
+        let result = run(ccx.clone(), &code, false).await;
+        assert_eq!(
+            result.extra["python"]["error"]["type"], "PermissionError",
+            "{code}: {:?}",
+            result.content
+        );
+        assert!(
+            result.content.content_text_only().contains(reason),
+            "{code}: {:?}",
+            result.content
+        );
+    }
+    assert!(root.join("inside").is_dir());
+    assert!(!escaped.exists());
+    assert_eq!(std::fs::read_to_string(outside).unwrap(), "original");
+    assert_eq!(std::fs::read_to_string(blocked).unwrap(), "private");
+
+    let made = run(
+        ccx.clone(),
+        "Path('new-parent/subfolder').mkdir(parents=True)",
+        false,
+    )
+    .await;
+    assert_eq!(made.tool_failed, Some(false), "{:?}", made.content);
+    assert!(root.join("new-parent/subfolder").is_dir());
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    let mut locked = session.lock().await;
+    locked.thread.mode = "setup_agents_md".into();
+    locked.thread.auto_approve_editing_tools = false;
+    drop(locked);
+    let refused = run(ccx, "Path('setup-folder').mkdir()", false).await;
+    assert_eq!(refused.extra["python"]["error"]["type"], "PermissionError");
+    assert!(refused
+        .content
+        .content_text_only()
+        .contains("create_textdoc"));
+    assert!(!root.join("setup-folder").exists());
+}
+
+#[test]
+fn script_worker_configuration_never_defaults_to_unrestricted_writes() {
+    let mut rules = PathDenyRules::default();
+    let scope = || ScriptWriteScope {
+        workspace_folders: vec![],
+        worktree: None,
+        privacy: Some(Default::default()),
+        privacy_revocation: None,
+    };
+    configure_script_writes(&mut rules, ScriptWritePolicy::default(), scope());
+    assert!(rules.write_policy.as_ref().is_some_and(script_read_only));
+    assert!(rules.write_scope.is_some());
+    assert!(rules.read_only.is_some());
+    configure_script_writes(
+        &mut rules,
+        ScriptWritePolicy {
+            create: true,
+            ..Default::default()
+        },
+        scope(),
+    );
+    assert!(rules
+        .write_policy
+        .as_ref()
+        .is_some_and(|policy| policy.create));
+    assert!(rules.read_only.is_none());
+}
+
+#[tokio::test]
+async fn direct_script_rm_needs_native_rm_approval_and_shell_alone_cannot_write() {
+    let (dir, app, ccx) = writable_fixture().await;
+    let root = dir.path().join("project");
+    let path = root.join("ordinary.txt");
+    std::fs::write(&path, "keep").unwrap();
+    let remove = run(ccx.clone(), "Path('ordinary.txt').unlink()", false).await;
+    assert_eq!(remove.extra["python"]["error"]["type"], "PermissionError");
+    assert!(remove.content.content_text_only().contains("rm"));
+    assert!(path.exists());
+    let update = run(
+        ccx.clone(),
+        "Path('ordinary.txt').write_text('updated')",
+        false,
+    )
+    .await;
+    assert_eq!(update.tool_failed, Some(false), "{:?}", update.content);
+
+    let modes = root.join(".refact/modes");
+    std::fs::create_dir_all(&modes).unwrap();
+    std::fs::write(modes.join("fixture_shell_auto.yaml"), "schema_version: 1\nid: fixture_shell_auto\ntools: [python, shell]\ntool_confirm:\n  rules:\n    - match: shell\n      action: auto\n").unwrap();
+    crate::yaml_configs::customization_registry::invalidate_all_registry_caches(app.gcx.clone())
+        .await;
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.mode = "fixture_shell_auto".into();
+    let denied = run(
+        ccx.clone(),
+        "Path('ordinary.txt').write_text('blocked')",
+        false,
+    )
+    .await;
+    assert_eq!(denied.extra["python"]["error"]["type"], "PermissionError");
+    assert_eq!(denied.extra["python"]["read_only"], true);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "updated");
+    let artifact = run(
+        ccx,
+        "Path(ARTIFACTS_DIR + '/output.txt').write_text('allowed')",
+        false,
+    )
+    .await;
+    assert_eq!(artifact.tool_failed, Some(false), "{:?}", artifact.content);
+    let workspace = PythonWorkspace::for_chat(&app, "python-test")
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.artifacts_dir().join("output.txt")).unwrap(),
+        "allowed"
+    );
+}
+
+#[tokio::test]
+async fn script_writes_require_native_editors_for_scoped_task_agents() {
+    let (dir, app, ccx) = writable_fixture().await;
+    let root = dir.path().join("project");
+    let task_dir = root.join(".refact/tasks/fixture-task");
+    std::fs::create_dir_all(&task_dir).unwrap();
+    let session = app.chat.sessions.read().await["python-test"].clone();
+    session.lock().await.thread.mode = "task_agent".into();
+    ccx.lock().await.task_meta = Some(refact_chat_api::TaskMeta {
+        task_id: "fixture-task".into(),
+        role: "agents".into(),
+        card_id: Some("T-1".into()),
+        ..Default::default()
+    });
+    for (scope, expected) in [("off", true), ("strict", false), ("reject", false)] {
+        std::fs::write(task_dir.join("board.yaml"), format!(
+            "cards:\n  - id: T-1\n    title: Test\n    column: doing\n    created_at: '2026-05-22T00:00:00Z'\n    target_files: [allowed.txt]\n    scope_guard_mode: {scope}\n"
+        )).unwrap();
+        let file = root.join("ordinary.txt");
+        std::fs::write(&file, "before").unwrap();
+        let result = run(
+            ccx.clone(),
+            "Path('ordinary.txt').write_text('after')",
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.tool_failed,
+            Some(!expected),
+            "{scope}: {:?}",
+            result.content
+        );
+        assert_eq!(
+            std::fs::read_to_string(file).unwrap(),
+            if expected { "after" } else { "before" }
+        );
+        if !expected {
+            assert!(result
+                .content
+                .content_text_only()
+                .contains("update_textdoc"));
+        }
+    }
+}
+
+#[test]
+fn script_write_fallback_requires_every_authorized_editor_to_auto_approve() {
+    use crate::yaml_configs::customization_types::ToolConfirmRule;
+    let names = ["update_textdoc", "create_textdoc"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let thread = refact_chat_api::ThreadParams::default();
+    let mut rules = vec![ToolConfirmRule {
+        match_pattern: "*_textdoc".into(),
+        action: "auto".into(),
+    }];
+    assert!(super::script_write_policy(&names, &rules, &thread, &[]).rename);
+    rules.insert(
+        0,
+        ToolConfirmRule {
+            match_pattern: "create_textdoc".into(),
+            action: "ask".into(),
+        },
+    );
+    let policy = super::script_write_policy(&names, &rules, &thread, &[]);
+    assert!(!policy.rename);
+    assert!(policy.update);
+}
+
+#[tokio::test]
 async fn file_helpers_report_reads_and_writes_with_a_diff_and_make_no_call_records() {
-    let (dir, _app, ccx) = fixture().await;
+    let (dir, _app, ccx) = writable_fixture().await;
     let notes = dir.path().join("project/notes.txt");
     std::fs::write(&notes, "alpha\nbeta\n").unwrap();
     let m = run(
@@ -3287,7 +3874,7 @@ async fn file_helpers_report_reads_and_writes_with_a_diff_and_make_no_call_recor
 
 #[tokio::test]
 async fn audited_scenario_file_helper_ranges_context_and_replace_mismatch() {
-    let (dir, _app, ccx) = fixture().await;
+    let (dir, _app, ccx) = writable_fixture().await;
     let root = dir.path().join("project");
     let notes = root.join("notes.txt");
     let original = "header\nbefore\nneedle\ncafé after\ntail needle";

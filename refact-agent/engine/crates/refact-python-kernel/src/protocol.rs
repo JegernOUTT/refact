@@ -11,6 +11,30 @@ pub struct PathDenyRules {
     /// this text, ahead of every other rule.
     #[serde(default)]
     pub read_only: Option<String>,
+    /// Auto-approved script writes outside the write allow prefixes. Production sets both fields.
+    #[serde(default)]
+    pub write_policy: Option<ScriptWritePolicy>,
+    #[serde(default)]
+    pub write_scope: Option<ScriptWriteScope>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScriptWritePolicy {
+    pub create: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub rename: bool,
+    pub editing_tools: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptWriteScope {
+    pub workspace_folders: Vec<std::path::PathBuf>,
+    pub worktree: Option<refact_worktrees::types::WorktreeMeta>,
+    pub privacy: Option<refact_privacy::PrivacyPolicy>,
+    #[serde(default)]
+    pub privacy_revocation: Option<std::path::PathBuf>,
 }
 
 pub const MAX_STDOUT_BYTES: usize = 1024 * 1024;

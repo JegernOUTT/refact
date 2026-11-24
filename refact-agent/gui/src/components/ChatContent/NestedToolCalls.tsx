@@ -4,6 +4,8 @@ import { ChevronRight } from "lucide-react";
 import type {
   DiffMessage,
   PythonCallRecord,
+  ToolCall,
+  ToolMessage,
 } from "../../services/refact/types";
 import { GroupedDiffs } from "./DiffContent";
 import { Icon } from "../ui";
@@ -37,10 +39,36 @@ import {
   engineFunction,
   isEngineTool,
 } from "./ToolCard/engineChanges";
+import {
+  PYTHON_NATIVE_RESULT_TOOLS,
+  renderDedicatedToolCard,
+} from "./renderDedicatedToolCard";
 import styles from "./ToolCard/PythonTool.module.css";
 
 /** Long lists keep the newest calls visible; earlier ones expand on demand. */
 const VISIBLE_CALLS = 20;
+
+function renderNativeCard({ native, seq }: PythonCallRecord) {
+  if (!native || !PYTHON_NATIVE_RESULT_TOOLS.has(native.name)) return null;
+  const call: ToolCall = {
+    id: native.tool_call_id,
+    index: seq,
+    type: "function",
+    function: { name: native.name, arguments: native.arguments },
+  };
+  const result: ToolMessage = {
+    role: "tool",
+    tool_call_id: native.tool_call_id,
+    content: native.content,
+    extra: native.extra ?? undefined,
+    tool_failed: native.tool_failed ?? undefined,
+  };
+  return renderDedicatedToolCard({
+    toolCall: call,
+    index: seq,
+    suppliedResult: result,
+  });
+}
 
 export function NestedToolCalls({
   calls,
@@ -76,15 +104,22 @@ export function NestedToolCalls({
           </button>
         </li>
       )}
-      {rows.slice(hidden).map(({ record, diffs }) => (
-        <NestedCallRow
-          key={record.seq}
-          record={record}
-          diffs={diffs}
-          waiting={waitingCallIds?.has(record.call_id) ?? false}
-          root={root}
-        />
-      ))}
+      {rows.slice(hidden).map(({ record, diffs }) => {
+        const card = renderNativeCard(record);
+        return card ? (
+          <li key={record.seq} className={styles.call}>
+            {card}
+          </li>
+        ) : (
+          <NestedCallRow
+            key={record.seq}
+            record={record}
+            diffs={diffs}
+            waiting={waitingCallIds?.has(record.call_id) ?? false}
+            root={root}
+          />
+        );
+      })}
     </ol>
   );
 }
@@ -313,6 +348,8 @@ export function CallDetails({
   args: ReturnType<typeof readPythonArgs>;
   root?: WorkspaceRoots;
 }) {
+  const card = renderNativeCard(record);
+  if (card) return card;
   if (isModelCall(record)) return <ModelCallDetails record={record} />;
   if (isEngineTool(record.tool))
     return <EngineCallDetails record={record} args={args} />;

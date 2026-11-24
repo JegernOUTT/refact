@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { waitFor, within } from "@testing-library/react";
 import { act } from "react-dom/test-utils";
 import { applyChatEvent } from "../../features/Chat/Thread/actions";
 import { selectCurrentThreadId } from "../../features/Chat/Thread/selectors";
@@ -17,6 +17,8 @@ import {
 import type {
   BackgroundAgentSummary,
   PendingQuestionSet,
+  PythonCallRecord,
+  PythonRunExtra,
   ChatMessages,
   ExecToolMetadata,
   ToolCall,
@@ -24,6 +26,11 @@ import type {
   ToolMessage,
 } from "../../services/refact/types";
 import { ToolContent } from "./ToolsContent";
+import { pythonCall } from "../../__tests__/pythonFixtures";
+import * as chatCommands from "../../services/refact/chatCommands";
+import { formatAgentActionCommand } from "./AgentStatusModel";
+import { normalizePythonCallRecord } from "../../services/refact/types";
+import { PYTHON_NATIVE_RESULT_TOOLS } from "./renderDedicatedToolCard";
 
 const CHECK_AGENTS_OUTPUT = `⚠️  Alerts: 1 stuck (>15min), 0 failed, 0 needing approval
 
@@ -192,6 +199,176 @@ function renderToolContent(
     preloadedState: { chat },
   });
 }
+
+function nestedCall(
+  name: string,
+  content: string,
+  args: Record<string, unknown> = {},
+): PythonCallRecord {
+  const callId = `nested-${name}`;
+  return {
+    ...pythonCall,
+    tool: name,
+    call_id: callId,
+    status: "ok",
+    args_preview: "{}",
+    summary: "Preview only",
+    native: {
+      tool_call_id: callId,
+      name,
+      arguments: JSON.stringify(args),
+      content,
+      extra: null,
+      tool_failed: null,
+    },
+  };
+}
+
+function renderPythonResult(calls: PythonCallRecord[], code = "pass") {
+  const python: PythonRunExtra = {
+    schema: 1,
+    run_id: "nested-tools",
+    status: "completed",
+    background: false,
+    started_at_ms: 1,
+    finished_at_ms: 2,
+    workspace_dir: "",
+    run_dir: "",
+    calls,
+    calls_total: calls.length,
+    calls_truncated: false,
+    stdout_preview: "",
+    stdout_bytes: 0,
+    result_preview: "",
+    result_bytes: 0,
+    error: null,
+    files_read: [],
+    files_written: [],
+    artifacts: [],
+    state: { restored: false, reset_reason: null, persisted: false, bytes: 0 },
+  };
+  const view = renderToolContent("python", "Python result", {
+    args: { code },
+    resultExtra: { python },
+  });
+  fireEvent.click(
+    within(screen.getByTestId("script-card")).getByTestId("transcript-toggle"),
+  );
+  return view;
+}
+
+describe("ToolsContent Python calls", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("matches exactly the engine's 67 native nested tool result names", () => {
+    const expected = `
+      spawn_agent spawn_ab spawn_agents_batch check_agents wait_agents
+      restart_agent resume_agent pause_agent cancel_agent assign_agent merge_agent
+      merge_ready_in_order pick_ab_winner task_broadcast agent_steer agent_ask_planner
+      planner_reply agent_update agent_complete agent_fail agent_chat_summary task_overview
+      task_questions_list task_start task_verify_card board_get board_create board_create_batch
+      board_update board_move board_delete ready_cards board_claim board_discover finalize_card
+      task_board_authority mark_done mark_done_batch mark_failed mark_failed_batch doc_create
+      doc_update doc_append doc_delete doc_pin doc_history task_mem_save task_mem_get
+      task_mem_search task_mem_inbox task_mem_pin task_mem_archive task_mem_unarchive
+      task_mem_triage_done agent_pulse agent_diff doc_list doc_get knowledge create_knowledge
+      search_trajectories get_trajectory_context search_pattern search_symbol_definition glob
+      web_search web
+    `;
+    expect(PYTHON_NATIVE_RESULT_TOOLS.size).toBe(67);
+    expect(PYTHON_NATIVE_RESULT_TOOLS).toEqual(
+      new Set(expected.trim().split(/\s+/u)),
+    );
+  });
+
+  it("uses dedicated check_agents actions for the nested result’s card IDs", async () => {
+    const send = vi
+      .spyOn(chatCommands, "sendChatCommand")
+      .mockResolvedValue(undefined);
+    const record = {
+      ...nestedCall("check_agents", CHECK_AGENTS_OUTPUT),
+      line: 1,
+    };
+    const { store } = renderPythonResult([record], "await check_agents()");
+    fireEvent.click(
+      screen.getByRole("button", { name: /check_agents/u, expanded: false }),
+    );
+    const card = within(screen.getByTestId("agent-status-view"));
+    const pulse = card.getByRole("button", { name: "View pulse T-1" });
+    const diff = card.getByRole("button", { name: "View diff T-1" });
+    const steer = card.getByRole("button", { name: "Steer T-1" });
+    const cancel = card.getByRole("button", { name: "Cancel agent T-1" });
+    expect(diff).toBeEnabled();
+    expect(steer).toBeEnabled();
+    expect(cancel).toBeEnabled();
+    fireEvent.click(pulse);
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        selectCurrentThreadId(store.getState()),
+        expect.anything(),
+        undefined,
+        {
+          type: "user_message",
+          content: formatAgentActionCommand("pulse", "T-1"),
+        },
+        true,
+      ),
+    );
+  });
+
+  it("shows the compact nested board receipt with the reported revision", () => {
+    renderPythonResult([
+      nestedCall("board_get", "rev: 42\ncards: []", {
+        filter: { column: "planned" },
+      }),
+    ]);
+    const board = screen.getByTestId("agentic-tool");
+    expect(board).toHaveAttribute("data-tool", "board_get");
+    const card = within(board);
+    fireEvent.click(card.getByTestId("transcript-toggle"));
+    expect(card.getByText("Board revision")).toBeVisible();
+    expect(card.getByText("42")).toBeVisible();
+  });
+
+  it("keeps the generic row for unknown tools even when they have a native payload", () => {
+    renderPythonResult([nestedCall("unknown_tool", "Structured result")]);
+    fireEvent.click(screen.getByRole("button", { name: /unknown_tool/u }));
+    expect(screen.getByText("Preview only")).toBeVisible();
+    expect(screen.queryByText("Structured result")).not.toBeInTheDocument();
+  });
+
+  it.each(["agent_message", "t_check_agents"])(
+    "keeps the generic row for %s despite a matching native payload",
+    (name) => {
+      renderPythonResult([nestedCall(name, "Structured result")]);
+      expect(screen.queryByTestId("agentic-tool")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("agent-status-view")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(name) }));
+      expect(screen.getByText("Preview only")).toBeVisible();
+      expect(screen.queryByText("Structured result")).not.toBeInTheDocument();
+    },
+  );
+
+  it("drops a mismatched native payload and keeps the generic row", () => {
+    const record = nestedCall("check_agents", CHECK_AGENTS_OUTPUT);
+    const decoded = normalizePythonCallRecord({
+      ...record,
+      native: { ...record.native, tool_call_id: "different-id" },
+    });
+    expect(decoded).toEqual({ ...record, native: undefined });
+    if (!decoded) throw new Error("expected the generic record");
+    renderPythonResult([decoded]);
+    expect(screen.queryByTestId("agent-status-view")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /check_agents/u })).toBeVisible();
+  });
+
+  it("keeps rendering the native agent card’s result from Redux", () => {
+    renderToolContent("check_agents", CHECK_AGENTS_OUTPUT);
+    const card = within(screen.getByTestId("agent-status-view"));
+    expect(card.getByText("implement-render")).toBeVisible();
+    expect(card.getByRole("button", { name: "Steer T-1" })).toBeEnabled();
+  });
+});
 
 function openToolCard() {
   fireEvent.click(screen.getByRole("button", { expanded: false }));

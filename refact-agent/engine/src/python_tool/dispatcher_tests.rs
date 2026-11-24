@@ -6,7 +6,12 @@ use crate::tools::tools_description::Tool;
 use refact_tool_api::{MatchConfirmDeny, MatchConfirmDenyResult, ToolDesc};
 use std::collections::HashMap;
 
+fn fixture_document() -> String {
+    "large doc paragraph ".repeat(2300)
+}
+
 struct FixtureTool {
+    name: &'static str,
     fail: bool,
     active: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
@@ -52,11 +57,33 @@ impl Tool for FixtureTool {
         message
             .extra
             .insert("tool_output".into(), json!({"answer":42}));
+        if self.name == "check_agents" {
+            message.extra.insert(
+                "agent_status".into(),
+                json!({"agent_id":"agent-1","card_id":"CARD-2"}),
+            );
+        } else if self.name == "web_search" {
+            message.content = ChatContent::SimpleText("raw twin results".into());
+            message.extra.insert("search_results".into(), json!([
+                {"url":"https://first.example/article", "title":"Twin article", "snippet":"Same text"},
+                {"url":"https://second.example/article", "title":"Twin article", "snippet":"Same text"}
+            ]));
+        } else if self.name == "doc_get" {
+            message.content = ChatContent::SimpleText(fixture_document());
+            message.output_filter = Some(crate::call_validation::OutputFilter::no_limits());
+        } else if self.name == "web" {
+            message.content = ChatContent::SimpleText("show this\nhide this".into());
+            message.output_filter = Some(crate::call_validation::OutputFilter {
+                remove_from_output: "hide this".into(),
+                skip: false,
+                ..crate::call_validation::OutputFilter::no_limits()
+            });
+        }
         Ok((false, vec![ContextEnum::ChatMessage(message)]))
     }
     fn tool_description(&self) -> ToolDesc {
         ToolDesc {
-            name: "fixture".into(),
+            name: self.name.into(),
             experimental: false,
             allow_parallel: true,
             description: "fixture".into(),
@@ -91,6 +118,14 @@ fn register_counting_fixture(
     d: &mut NestedDispatcher,
     fail: bool,
 ) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
+    register_named_fixture(d, "fixture", fail)
+}
+
+fn register_named_fixture(
+    d: &mut NestedDispatcher,
+    name: &'static str,
+    fail: bool,
+) -> (Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
     let confirms = Arc::new(AtomicUsize::new(0));
@@ -102,6 +137,7 @@ fn register_counting_fixture(
                 d.config.app.gcx.clone(),
                 Arc::new(move || {
                     vec![Box::new(FixtureTool {
+                        name,
                         fail,
                         active: active.clone(),
                         peak: peak.clone(),
@@ -114,6 +150,303 @@ fn register_counting_fixture(
     };
     d.config.allowed_tools.clear();
     (return_peak, return_confirms)
+}
+
+#[tokio::test]
+async fn nested_native_result_is_gui_only_and_keeps_dispatched_args_and_ids() {
+    use crate::llm::adapter::{AdapterSettings, LlmWireAdapter};
+    use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
+
+    let (mut d, _dir) = fixture().await;
+    let catalog = Arc::get_mut(&mut d.config.catalog).unwrap();
+    catalog.functions[0].tool_name = "check_agents".into();
+    catalog.functions[0].input_schema["properties"]["title"] = json!({"type":"string"});
+    register_named_fixture(&mut d, "check_agents", false);
+    set_mode_rule_for(&mut d, "check_agents", "allow").await;
+
+    let args = json!({"n":3,"title":"α".repeat(1200)});
+    let outcome = d.dispatch(7, "fixture", args.clone(), None).await;
+    let HostResult::Ok(script_value) = outcome.result else {
+        panic!("nested call did not execute: {}", outcome.record.summary);
+    };
+    assert_eq!(script_value["text"], "fixture output");
+    assert_eq!(script_value["data"], json!({"answer":42}));
+    assert!(!outcome
+        .record
+        .args_preview
+        .contains(args["title"].as_str().unwrap()));
+
+    let envelope = json!({"calls":[outcome.record],"status":"completed"});
+    let native = &envelope["calls"][0]["native"];
+    assert_eq!(native["tool_call_id"], "py_run_7");
+    assert_eq!(native["name"], "check_agents");
+    assert_eq!(native["arguments"], args.to_string());
+    assert_eq!(native["content"], "fixture output");
+    assert_eq!(
+        native["extra"]["agent_status"],
+        json!({"agent_id":"agent-1","card_id":"CARD-2"})
+    );
+    assert!(native["extra"].get("tool_output").is_none());
+    assert_eq!(native["tool_failed"], false);
+
+    let mut envelope = envelope;
+    envelope["calls"][0]["changed_files"] = json!([{
+        "file_name":"private-to-gui.rs", "file_action":"edit", "file_name_rename":null
+    }]);
+    envelope["changed_files"] = envelope["calls"][0]["changed_files"].clone();
+    let mut without_native = envelope.clone();
+    without_native
+        .as_object_mut()
+        .unwrap()
+        .remove("changed_files");
+    without_native["calls"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("native");
+    without_native["calls"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("changed_files");
+    let make_message = |extra| {
+        let text = crate::python_tool::render::render("script value", "", &extra, "", "", 4096);
+        let mut message = ChatMessage {
+            role: "tool".into(),
+            tool_call_id: "outer".into(),
+            content: ChatContent::SimpleText(text),
+            ..Default::default()
+        };
+        message.extra.insert("python".into(), extra);
+        message
+    };
+    let baseline = make_message(without_native);
+    let with_native = make_message(envelope);
+    assert_eq!(baseline.content, with_native.content);
+    let wire = |message| {
+        let request = crate::llm::LlmRequest::new("test".into(), vec![message]);
+        OpenAiChatAdapter
+            .build_http(
+                &refact_privacy::testing::cleared(request),
+                &AdapterSettings {
+                    api_key: "test".into(),
+                    auth_token: String::new(),
+                    endpoint: "https://api.openai.com/v1/chat/completions".into(),
+                    extra_headers: Default::default(),
+                    model_name: "test".into(),
+                    supports_tools: true,
+                    supports_reasoning: false,
+                    reasoning_type: None,
+                    supports_temperature: false,
+                    supports_max_completion_tokens: false,
+                    eof_is_done: false,
+                    native_web_search_enabled: false,
+                    supports_cache_control: false,
+                },
+            )
+            .unwrap()
+            .body
+            .to_string()
+    };
+    let expected = wire(baseline);
+    assert!(expected.contains("script value"));
+    assert_eq!(wire(with_native), expected);
+}
+
+#[tokio::test]
+async fn nested_non_allowlisted_tool_omits_native_result() {
+    let (mut d, _dir) = fixture().await;
+    register_fixture(&mut d, false);
+    let outcome = d.dispatch(1, "fixture", json!({"n":1}), None).await;
+    assert!(matches!(outcome.result, HostResult::Ok(_)));
+    assert!(serde_json::to_value(outcome.record)
+        .unwrap()
+        .get("native")
+        .is_none());
+}
+
+fn native_fixture_result(content: ChatContent) -> (ChatToolCall, ChatMessage) {
+    let call = serde_json::from_value(json!({
+        "id":"id", "type":"function", "function":{"name":"web", "arguments":"{}"}
+    }))
+    .unwrap();
+    let message = ChatMessage {
+        role: "tool".into(),
+        tool_call_id: "id".into(),
+        content,
+        ..Default::default()
+    };
+    (call, message)
+}
+
+#[test]
+fn nested_native_result_honors_both_serialized_byte_caps() {
+    let budget = AtomicUsize::new(0);
+    let (call, mut message) = native_fixture_result(ChatContent::default());
+    let base = gui_native_result(&call, &message, &budget).unwrap();
+    assert_eq!(base["extra"], Value::Null);
+    assert_eq!(base["tool_failed"], Value::Null);
+    let base_size = serde_json::to_vec(&base).unwrap().len();
+    budget.store(0, Ordering::Relaxed);
+    let cap = 64 * 1024;
+    let pad = (cap - base_size) / 2;
+    let boundary = "α".repeat(pad) + &"x".repeat((cap - base_size) % 2);
+    message.content = ChatContent::SimpleText(format!("{boundary}\""));
+    assert!(gui_native_result(&call, &message, &budget).is_none());
+    assert_eq!(budget.load(Ordering::Relaxed), 0);
+    message.content = ChatContent::SimpleText(boundary);
+    let kept: Vec<_> = (0..10)
+        .filter_map(|_| gui_native_result(&call, &message, &budget))
+        .collect();
+    assert_eq!(kept.len(), 8);
+    assert!(kept
+        .iter()
+        .all(|native| serde_json::to_vec(native).unwrap().len() == cap));
+    assert_eq!(budget.load(Ordering::Relaxed), 512 * 1024);
+    assert!(gui_native_result(&call, &message, &budget).is_none());
+}
+
+#[tokio::test]
+async fn nested_native_result_respects_withheld_text_and_does_not_touch_script_copy() {
+    let (mut d, _dir) = fixture().await;
+    Arc::get_mut(&mut d.config.catalog).unwrap().functions[0].tool_name = "web".into();
+    register_named_fixture(&mut d, "web", false);
+    set_mode_rule_for(&mut d, "web", "allow").await;
+    let outcome = d.dispatch(1, "fixture", json!({"n":1}), None).await;
+    let native = outcome.record.native.unwrap();
+    assert!(!native["content"].as_str().unwrap().contains("hide this"));
+    assert!(native["content"].as_str().unwrap().contains("show this"));
+    let HostResult::Ok(script) = outcome.result else {
+        panic!("nested call failed")
+    };
+    assert_eq!(script["text"], "show this\nhide this");
+    let (call, mut message) = native_fixture_result(ChatContent::default());
+    message.extra.insert(
+        "privacy_observation".into(),
+        json!({"degraded":true,"incomplete":false}),
+    );
+    assert!(gui_native_result(&call, &message, &AtomicUsize::new(0)).is_none());
+}
+
+#[tokio::test]
+async fn nested_native_doc_receipt_uses_the_same_budget_as_direct_calls_without_filters() {
+    let (mut d, _dir) = fixture().await;
+    d.config.thread.context_tokens_cap = Some(8192);
+    d.config.max_nested_result_bytes = 64 * 1024;
+    Arc::get_mut(&mut d.config.catalog).unwrap().functions[0].tool_name = "doc_get".into();
+    register_named_fixture(&mut d, "doc_get", false);
+    set_mode_rule_for(&mut d, "doc_get", "allow").await;
+
+    let direct_call = serde_json::from_value(json!({
+        "id":"direct-doc", "type":"function", "function":{"name":"doc_get", "arguments":"{\"n\":1}"}
+    }))
+    .unwrap();
+    let direct = execute_tools(
+        d.config.app.clone(),
+        &[direct_call],
+        &[],
+        &d.config.thread,
+        &d.config.mode_id,
+        d.config.model_id.as_deref(),
+        ExecuteToolsOptions {
+            wait_until_terminal: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .0;
+    let text = direct
+        .iter()
+        .find(|m| m.role == "tool")
+        .unwrap()
+        .content
+        .content_text_only();
+    assert!(
+        text.contains("Truncated: too many tokens"),
+        "{} bytes",
+        text.len()
+    );
+    let outcome = d.dispatch(1, "fixture", json!({"n":1}), None).await;
+    let native = outcome.record.native.unwrap();
+    assert_eq!(native["content"], text);
+    let HostResult::Ok(script) = outcome.result else {
+        panic!("nested call failed")
+    };
+    assert_eq!(script["text"], fixture_document());
+}
+
+#[tokio::test]
+async fn nested_native_web_search_receipt_deduplicates_like_the_direct_result() {
+    let (mut d, _dir) = fixture().await;
+    let catalog = Arc::get_mut(&mut d.config.catalog).unwrap();
+    catalog.functions[0].tool_name = "web_search".into();
+    catalog.functions[0].input_schema["properties"]["query"] = json!({"type":"string"});
+    register_named_fixture(&mut d, "web_search", false);
+    set_mode_rule_for(&mut d, "web_search", "allow").await;
+
+    let args = json!({"n":1,"query":"twin article"});
+    let direct_call: ChatToolCall = serde_json::from_value(json!({
+        "id":"direct-search", "type":"function", "function":{"name":"web_search", "arguments":args.to_string()}
+    })).unwrap();
+    let history = [ChatMessage {
+        role: "assistant".into(),
+        tool_calls: Some(vec![direct_call.clone()]),
+        ..Default::default()
+    }];
+    let direct = execute_tools(
+        d.config.app.clone(),
+        &[direct_call],
+        &history,
+        &d.config.thread,
+        &d.config.mode_id,
+        d.config.model_id.as_deref(),
+        ExecuteToolsOptions {
+            wait_until_terminal: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .0;
+    let direct = direct.iter().find(|m| m.role == "tool").unwrap();
+    let expected = &direct.extra["search_results"];
+    assert_eq!(expected.as_array().unwrap().len(), 1);
+    let outcome = d.dispatch(1, "fixture", args, None).await;
+    let native = outcome.record.native.unwrap();
+    assert_eq!(&native["extra"]["search_results"], expected);
+    assert_eq!(native["content"], direct.content.content_text_only());
+    let HostResult::Ok(script) = outcome.result else {
+        panic!("nested call failed")
+    };
+    assert_eq!(script["text"], "raw twin results");
+}
+
+#[tokio::test]
+async fn nested_native_capture_is_skipped_for_large_args_and_an_exhausted_run_budget() {
+    let (mut d, _dir) = fixture().await;
+    d.config.max_nested_calls = 3;
+    let catalog = Arc::get_mut(&mut d.config.catalog).unwrap();
+    catalog.functions[0].tool_name = "check_agents".into();
+    catalog.functions[0].input_schema["properties"]["title"] = json!({"type":"string"});
+    register_named_fixture(&mut d, "check_agents", false);
+    set_mode_rule_for(&mut d, "check_agents", "allow").await;
+
+    let first = d.dispatch(1, "fixture", json!({"n":1}), None).await;
+    assert!(first.record.native.is_some());
+    assert_eq!(d.native_capture_passes.load(Ordering::Relaxed), 1);
+    let large_args = d
+        .dispatch(
+            2,
+            "fixture",
+            json!({"n":2,"title":"a".repeat(64 * 1024)}),
+            None,
+        )
+        .await;
+    assert!(matches!(large_args.result, HostResult::Ok(_)));
+    assert!(large_args.record.native.is_none());
+    assert_eq!(d.native_capture_passes.load(Ordering::Relaxed), 1);
+    d.native_bytes.store(512 * 1024, Ordering::Relaxed);
+    let exhausted = d.dispatch(3, "fixture", json!({"n":3}), None).await;
+    assert!(matches!(exhausted.result, HostResult::Ok(_)));
+    assert!(exhausted.record.native.is_none());
+    assert_eq!(d.native_capture_passes.load(Ordering::Relaxed), 1);
 }
 
 #[cfg(unix)]

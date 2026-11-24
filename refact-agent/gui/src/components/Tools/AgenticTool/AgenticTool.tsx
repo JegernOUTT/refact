@@ -11,7 +11,7 @@ import {
   useThreadId,
 } from "../../../features/Chat/Thread";
 import { push } from "../../../features/Pages/pagesSlice";
-import type { ToolCall } from "../../../services/refact/types";
+import type { ToolCall, ToolMessage } from "../../../services/refact/types";
 import { normalizeToolName } from "../../../utils/toolNameAliases";
 import { Button } from "../../ui";
 import { Markdown } from "../../Markdown";
@@ -35,6 +35,7 @@ import styles from "./AgenticTool.module.css";
 
 export type AgenticToolProps = {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
   threadId?: string;
 };
 
@@ -79,6 +80,7 @@ function AgentList({
 
 export const AgenticTool: React.FC<AgenticToolProps> = ({
   toolCall,
+  suppliedResult,
   threadId,
 }) => {
   const contextThreadId = useThreadId();
@@ -86,8 +88,10 @@ export const AgenticTool: React.FC<AgenticToolProps> = ({
   const dispatch = useAppDispatch();
   const unrecorded = useUnrecordedResultState(toolCall.id, resolvedThreadId);
   const isBusy = unrecorded.status === "running";
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, resolvedThreadId, toolCall.id),
+  const maybeResult = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, resolvedThreadId, toolCall.id),
   );
   const agentPool = useAppSelector(selectBackgroundAgentPool);
 

@@ -1,11 +1,12 @@
 use crate::{
     kernel::{exception, HelperCall, HelperError, Mark, OsBackend},
-    protocol::{FileListRequest, KernelEvent, WriteOriginal, PathDenyRules},
+    protocol::{FileListRequest, KernelEvent, PathDenyRules, ScriptWritePolicy, WriteOriginal},
 };
 use monty_types::{
     *,
     scan::{collect_scan, EntryInfo, Listing, ScanSource},
 };
+use refact_worktrees::scope::{ExecutionScope, ScopedPath};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
@@ -75,7 +76,7 @@ pub struct HostFsConfig {
     pub max_scan_bytes: u64,
     /// Runs inside `replace()` between staging the new text and checking the file again.
     pub replace_hook: Option<fn(&Path)>,
-    /// Runs between the check of a write inside an allow prefix and opening the file.
+    /// Runs between checking a content write and opening the file.
     pub write_hook: Option<fn(&Path)>,
     /// Path rules ignore letter case, as the usual volumes of macOS and Windows do.
     pub fold_case: bool,
@@ -99,10 +100,13 @@ impl Default for HostFsConfig {
 }
 pub struct HostFs {
     config: HostFsConfig,
+    worktree_scope: Option<ExecutionScope>,
     events: Vec<KernelEvent>,
     captured: HashSet<PathBuf>,
     capture_bytes: u64,
     clock: Instant,
+    write_privacy: Option<Result<refact_privacy::CompiledPolicy, refact_privacy::PolicyError>>,
+    privacy_revocation: Option<crate::write_revocation::WorkerWriteRevocation>,
 }
 impl Default for HostFs {
     fn default() -> Self {
@@ -116,6 +120,56 @@ enum Access {
     Content,
     Create,
     Remove,
+}
+#[derive(Clone, Copy)]
+enum WriteOperation {
+    Create,
+    Update,
+    Delete,
+    Rename,
+    Mkdir,
+}
+impl WriteOperation {
+    fn approved(self, policy: &ScriptWritePolicy) -> bool {
+        match self {
+            Self::Create => policy.create,
+            Self::Update => policy.update,
+            Self::Delete => policy.delete,
+            Self::Rename => policy.rename,
+            Self::Mkdir => policy.create,
+        }
+    }
+
+    fn refusal(self, p: &Path, policy: &ScriptWritePolicy) -> io::Error {
+        let (action, tool) = match self {
+            Self::Create => ("file creation", "create_textdoc"),
+            Self::Update => ("file update", "update_textdoc"),
+            Self::Delete => ("deletion", "rm"),
+            Self::Rename => ("rename", "mv"),
+            Self::Mkdir => ("directory creation", "create_textdoc"),
+        };
+        let alternative = if policy.editing_tools.iter().any(|name| name == tool) {
+            format!("use {tool} for approval")
+        } else if policy.editing_tools.is_empty() {
+            "this chat has no editing tools; ask the user or switch to a mode with editing tools"
+                .into()
+        } else {
+            format!(
+                "use an authorized editing tool ({}) where applicable, or ask the user",
+                policy.editing_tools.join(", ")
+            )
+        };
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("direct Python {action} did not auto-approve for {}; {alternative}; ARTIFACTS_DIR remains writable", p.display()),
+        )
+    }
+}
+#[derive(Clone, Copy)]
+enum CreateMode {
+    Existing,
+    OrCreate,
+    Exclusive,
 }
 fn reject_dir(p: &Path) -> io::Result<()> {
     if p.is_dir() {
@@ -162,8 +216,29 @@ impl HostFs {
                 config.capture_dir = Some(config.project_root.join(p));
             }
         }
+        let worktree_scope = config
+            .deny_write
+            .write_scope
+            .as_ref()
+            .and_then(|scope| scope.worktree.as_ref())
+            .map(ExecutionScope::from_worktree);
+        let write_privacy = config
+            .deny_write
+            .write_scope
+            .as_ref()
+            .and_then(|scope| scope.privacy.as_ref())
+            .map(refact_privacy::PrivacyPolicy::compile);
+        let privacy_revocation = config
+            .deny_write
+            .write_scope
+            .as_ref()
+            .and_then(|scope| scope.privacy_revocation.as_deref())
+            .and_then(|path| crate::write_revocation::WorkerWriteRevocation::open(path).ok());
         Self {
             config,
+            worktree_scope,
+            write_privacy,
+            privacy_revocation,
             events: vec![],
             captured: HashSet::new(),
             capture_bytes: 0,
@@ -178,9 +253,8 @@ impl HostFs {
             self.config.project_root.join(p)
         }
     }
-    fn guard(&self, p: &Path, write: bool) -> io::Result<()> {
-        self.check(p, if write { Access::Content } else { Access::Read })
-            .map(drop)
+    fn guard_read(&self, p: &Path) -> io::Result<()> {
+        self.check(p, Access::Read).map(drop)
     }
     /// Whether a script may read `p`: the check `open()` makes before reading.
     pub fn may_read(&self, p: &Path) -> bool {
@@ -191,9 +265,208 @@ impl HostFs {
         let write = access != Access::Read;
         if write {
             self.check_read_only(p, access)?;
-            reject_dangling_symlinks(p)?;
+            if access != Access::Remove {
+                reject_dangling_symlinks(p)?;
+            }
         }
-        self.judge(&self.rules(write), p, access)
+        let checked = self.judge(&self.rules(write), p, access)?;
+        if access == Access::Content
+            && self.config.deny_write.write_policy.is_some()
+            && fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())
+            && (checked.is_some() || entry_path(p).is_ok_and(|entry| self.inside_allowed(&entry)))
+        {
+            return Err(self.refusal(p, Some("is a symlink")));
+        }
+        Ok(checked)
+    }
+    fn worktree_path(scope: &ExecutionScope, path: &Path) -> io::Result<ScopedPath> {
+        scope
+            .resolve_creatable_path(path)
+            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))
+    }
+    fn worktree_entry(
+        scope: &ExecutionScope,
+        path: &Path,
+    ) -> io::Result<(PathBuf, Option<PathBuf>)> {
+        let (parent, leaf) = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(leaf)) => (parent, leaf),
+            _ => {
+                let scoped = Self::worktree_path(scope, path)?;
+                return Ok((scoped.path, scoped.remapped_from));
+            }
+        };
+        let scoped = Self::worktree_path(scope, parent)?;
+        Ok((
+            scoped.path.join(leaf),
+            scoped.remapped_from.map(|source| source.join(leaf)),
+        ))
+    }
+    fn read_path(&self, path: PathBuf) -> io::Result<PathBuf> {
+        let Some(scope) = self
+            .worktree_scope
+            .as_ref()
+            .filter(|scope| scope.is_enforced())
+        else {
+            return Ok(path);
+        };
+        if !path.starts_with(scope.source_workspace_root())
+            && !refact_files::path_utils::canonicalize_normalized_path(path.clone())
+                .starts_with(scope.source_workspace_root())
+        {
+            return Ok(path);
+        }
+        if path == scope.effective_root() {
+            return Self::worktree_path(scope, &path).map(|scoped| scoped.path);
+        }
+        let (entry, source_entry) = Self::worktree_entry(scope, &path)?;
+        let relative = source_entry
+            .filter(|source| !scope.is_engine_state_path(source))
+            .and_then(|_| entry.strip_prefix(scope.effective_root()).ok());
+        Self::worktree_path(scope, relative.unwrap_or(&path)).map(|scoped| scoped.path)
+    }
+
+    fn mutation_path(&self, raw: &Path, access: Access) -> io::Result<PathBuf> {
+        let rules = &self.config.deny_write;
+        if rules.write_scope.is_none() && rules.write_policy.is_none() {
+            return Ok(raw.to_path_buf());
+        }
+        let deny = |reason: &str| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "direct Python write refused for {}: {reason}",
+                    raw.display()
+                ),
+            )
+        };
+        let target_for = |path: &Path| {
+            if access == Access::Remove {
+                return Ok(path.to_path_buf());
+            }
+            reject_dangling_symlinks(path)?;
+            resolved_path(path)
+        };
+        let entry = entry_path(raw)?;
+        let target = target_for(if access == Access::Remove {
+            &entry
+        } else {
+            raw
+        })?;
+        if self.inside_allowed(&entry) && self.inside_allowed(&target) {
+            return Ok(raw.to_path_buf());
+        }
+        let Some(scope) = rules
+            .write_scope
+            .as_ref()
+            .filter(|_| rules.write_policy.is_some())
+        else {
+            return Err(deny("the native file-edit authorization is unavailable"));
+        };
+        let (entry, target) = if let Some(worktree) = self.worktree_scope.as_ref() {
+            let (entry, _) = Self::worktree_entry(worktree, raw)?;
+            let target = target_for(&entry)?;
+            (entry, target)
+        } else {
+            (entry, target)
+        };
+        let normalize = |p: &Path| match platform() {
+            Platform::Unix => p.to_path_buf(),
+            Platform::Windows => host_path(&virtual_path(p, Platform::Windows), Platform::Windows),
+        };
+        let in_workspace = |p: &Path| {
+            let p = normalize(p);
+            scope.workspace_folders.iter().any(|root| {
+                root.is_dir()
+                    && p.starts_with(refact_files::path_utils::canonicalize_normalized_path(
+                        root.clone(),
+                    ))
+            })
+        };
+        if !entry.parent().is_some_and(in_workspace) || !in_workspace(&target) {
+            return Err(deny(
+                "path is outside the chat's workspace or active worktree",
+            ));
+        }
+        self.check_read_only(&entry, access)?;
+        let policy = self
+            .write_privacy
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .ok_or_else(|| deny("the native file-edit privacy policy is unavailable"))?;
+        let revocation = self
+            .privacy_revocation
+            .as_ref()
+            .ok_or_else(|| deny("could not prepare the direct-write privacy authorization"))?;
+        if !revocation.allows_writes() {
+            return Err(deny(
+                "the privacy policy changed during this run; run the script again",
+            ));
+        }
+        if ![normalize(&entry), normalize(&target)]
+            .into_iter()
+            .all(|path| refact_privacy::allows_native_file_write(policy, &path))
+        {
+            return Err(deny(
+                "path is blocked by the native file-edit privacy policy",
+            ));
+        }
+        // Use the checked paths for side effects. Retain the leaf only for entry operations.
+        if access == Access::Content && entry != target {
+            self.check(&entry, access)?;
+        }
+        Ok(if access == Access::Content {
+            target
+        } else {
+            entry
+        })
+    }
+
+    fn check_write(
+        &self,
+        p: &Path,
+        access: Access,
+        op: WriteOperation,
+    ) -> io::Result<Option<PathBuf>> {
+        let checked = self.check(p, access)?;
+        if checked.is_none() {
+            if let Some(policy) = &self.config.deny_write.write_policy {
+                if !op.approved(policy) {
+                    return Err(op.refusal(p, policy));
+                }
+            }
+        }
+        Ok(checked)
+    }
+    fn create_mode(&self, p: &Path, may_create: bool, contained: bool) -> io::Result<CreateMode> {
+        let default = if may_create {
+            CreateMode::OrCreate
+        } else {
+            CreateMode::Existing
+        };
+        let Some(policy) = self
+            .config
+            .deny_write
+            .write_policy
+            .as_ref()
+            .filter(|_| !contained)
+        else {
+            return Ok(default);
+        };
+        if !may_create || (policy.create && policy.update) {
+            return if policy.update {
+                Ok(default)
+            } else {
+                Err(WriteOperation::Update.refusal(p, policy))
+            };
+        }
+        // Determine which approval applies, then enforce it at open time as well. In particular,
+        // an intervening creation must not turn a create-only write into a truncation or append.
+        match (p.try_exists()?, policy.create, policy.update) {
+            (true, _, true) => Ok(CreateMode::Existing),
+            (false, true, _) => Ok(CreateMode::Exclusive),
+            (true, _, false) => Err(WriteOperation::Update.refusal(p, policy)),
+            (false, false, _) => Err(WriteOperation::Create.refusal(p, policy)),
+        }
     }
     /// The rules of reads or of writes with their paths resolved, for one call.
     fn rules(&self, write: bool) -> Rules {
@@ -353,7 +626,7 @@ impl HostFs {
             match &self.config.deny_write.read_only {
                 Some(reason) => format!("{reason}; refused: {}{detail}", p.display()),
                 None => format!(
-                    "refused: {}{detail}; inside an allowed directory a script writes only regular files with one link",
+                    "refused: {}{detail}; a script can write only regular files with one link",
                     p.display()
                 ),
             },
@@ -381,9 +654,6 @@ impl HostFs {
         options: &mut fs::OpenOptions,
         truncate: bool,
     ) -> io::Result<fs::File> {
-        if let Some(hook) = self.config.write_hook {
-            hook(checked);
-        }
         no_follow(options);
         let file = options.open(checked).map_err(|e| {
             #[cfg(unix)]
@@ -406,6 +676,28 @@ impl HostFs {
             file.set_len(0)?;
         }
         Ok(file)
+    }
+    fn open_for_write(
+        &self,
+        p: &Path,
+        checked: Option<&Path>,
+        options: &mut fs::OpenOptions,
+        create: CreateMode,
+        truncate: bool,
+    ) -> io::Result<fs::File> {
+        options
+            .create(matches!(create, CreateMode::OrCreate))
+            .create_new(matches!(create, CreateMode::Exclusive));
+        if let Some(hook) = self.config.write_hook {
+            hook(checked.unwrap_or(p));
+        }
+        if let Some(checked) = checked {
+            self.open_contained(p, checked, options, truncate)
+        } else if self.config.deny_write.write_scope.is_some() {
+            self.open_contained(p, p, options, truncate)
+        } else {
+            options.truncate(truncate).open(p)
+        }
     }
     fn matches_denied_file(&self, p: &Path, rules: &Rules, follow: bool) -> io::Result<bool> {
         if rules.files.is_empty() {
@@ -455,7 +747,7 @@ impl HostFs {
             Err(e) => return Err(e),
             Ok(m) if !m.is_file() => return Ok(()),
             Ok(m) => {
-                self.guard(p, false)?;
+                self.guard_read(p)?;
                 if let Some(dir) = &self.config.capture_dir {
                     if m.len() > self.config.max_capture_file_bytes
                         || m.len()
@@ -563,19 +855,63 @@ impl HostFs {
     }
     fn write(&mut self, p: &Path, data: &[u8], append: bool) -> io::Result<()> {
         let contained = self.check(p, Access::Content)?;
+        let create = self.create_mode(p, true, contained.is_some())?;
         self.capture(p)?;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).append(append);
-        let mut f = match contained {
-            Some(checked) => self.open_contained(p, &checked, &mut options, !append)?,
-            None => options.truncate(!append).open(p)?,
-        };
+        let mut f = self.open_for_write(
+            p,
+            contained.as_deref(),
+            fs::OpenOptions::new().write(true).append(append),
+            create,
+            !append,
+        )?;
         f.write_all(data)
     }
     fn dispatch(&mut self, call: OsFunctionCall) -> io::Result<MontyObject> {
         let op = call.name();
         let p = call.fs_primary_path().map(|p| self.resolve(p));
         let p = p.as_deref().unwrap_or(Path::new(""));
+        let mutation = match &call {
+            OsFunctionCall::WriteText(_)
+            | OsFunctionCall::AppendText(_)
+            | OsFunctionCall::WriteBytes(_)
+            | OsFunctionCall::AppendBytes(_)
+            | OsFunctionCall::CreateExclusive(_) => Some(Access::Content),
+            OsFunctionCall::Open(a) if a.mode.writable() || a.mode.create() => {
+                Some(Access::Content)
+            }
+            OsFunctionCall::Mkdir(_)
+                if !p.is_dir()
+                    || self
+                        .config
+                        .deny_write
+                        .write_scope
+                        .as_ref()
+                        .is_some_and(|scope| {
+                            scope.worktree.as_ref().is_some_and(|worktree| {
+                                p.starts_with(&worktree.source_workspace_root)
+                                    && !p.starts_with(&worktree.root)
+                            })
+                        }) =>
+            {
+                Some(Access::Create)
+            }
+            OsFunctionCall::Unlink(_) | OsFunctionCall::Rmdir(_) | OsFunctionCall::Rename(_) => {
+                Some(Access::Remove)
+            }
+            _ => None,
+        };
+        let checked_path = mutation
+            .map(|access| self.mutation_path(p, access))
+            .transpose()?;
+        let read = if mutation.is_none()
+            && !p.as_os_str().is_empty()
+            && !matches!(call, OsFunctionCall::Mkdir(_))
+        {
+            Some(self.read_path(p.to_path_buf())?)
+        } else {
+            None
+        };
+        let p = checked_path.as_deref().or(read.as_deref()).unwrap_or(p);
         let mut bytes = 0;
         let result = match call {
             OsFunctionCall::Exists(_) => MontyObject::bool(p.try_exists()?),
@@ -583,14 +919,14 @@ impl HostFs {
             OsFunctionCall::IsDir(_) => MontyObject::bool(p.is_dir()),
             OsFunctionCall::IsSymlink(_) => MontyObject::bool(p.is_symlink()),
             OsFunctionCall::ReadText(_) => {
-                self.guard(p, false)?;
+                self.guard_read(p)?;
                 reject_dir(p)?;
                 let s = fs::read_to_string(p)?;
                 bytes = s.len() as u64;
                 MontyObject::string(s)
             }
             OsFunctionCall::ReadBytes(_) => {
-                self.guard(p, false)?;
+                self.guard_read(p)?;
                 reject_dir(p)?;
                 let b = fs::read(p)?;
                 bytes = b.len() as u64;
@@ -607,11 +943,11 @@ impl HostFs {
                 MontyObject::int(bytes as i64)
             }
             OsFunctionCall::Stat(_) => {
-                self.guard(p, false)?;
+                self.guard_read(p)?;
                 stat(&fs::metadata(p)?)
             }
             OsFunctionCall::Iterdir(_) => {
-                self.guard(p, false)?;
+                self.guard_read(p)?;
                 if p.exists() && !p.is_dir() {
                     return Err(io::Error::from(io::ErrorKind::NotADirectory));
                 }
@@ -637,28 +973,26 @@ impl HostFs {
             OsFunctionCall::Absolute(_) => MontyObject::path(virtual_path(p, platform())),
             OsFunctionCall::Open(a) => {
                 if a.mode.readable() {
-                    self.guard(p, false)?;
+                    self.guard_read(p)?;
                 }
-                let contained = if a.mode.writable() || a.mode.create() {
-                    self.check(p, Access::Content)?
-                } else {
-                    None
-                };
-                reject_dir(p)?;
-                if a.mode.create() {
+                let f = if a.mode.writable() || a.mode.create() {
+                    let contained = self.check(p, Access::Content)?;
+                    let create = self.create_mode(p, a.mode.create(), contained.is_some())?;
+                    reject_dir(p)?;
                     self.capture(p)?;
-                }
-                let mut options = fs::OpenOptions::new();
-                options
-                    .read(a.mode.readable())
-                    .write(a.mode.writable())
-                    .create(a.mode.create())
-                    .append(a.mode.is_append());
-                let f = match contained {
-                    Some(checked) => {
-                        self.open_contained(p, &checked, &mut options, a.mode.truncate())?
-                    }
-                    None => options.truncate(a.mode.truncate()).open(p)?,
+                    self.open_for_write(
+                        p,
+                        contained.as_deref(),
+                        fs::OpenOptions::new()
+                            .read(a.mode.readable())
+                            .write(a.mode.writable())
+                            .append(a.mode.is_append()),
+                        create,
+                        a.mode.truncate(),
+                    )?
+                } else {
+                    reject_dir(p)?;
+                    fs::File::open(p)?
                 };
                 if f.metadata()?.is_dir() {
                     return Err(io::Error::from(io::ErrorKind::IsADirectory));
@@ -670,18 +1004,24 @@ impl HostFs {
                 })
             }
             OsFunctionCall::CreateExclusive(a) => {
-                self.guard(p, true)?;
+                let contained = self.check_write(p, Access::Content, WriteOperation::Create)?;
                 a.validate()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
                 self.capture(p)?;
                 let mut options = fs::OpenOptions::new();
-                options.write(true).create_new(true);
+                options.write(true);
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::OpenOptionsExt;
                     options.mode(a.permissions);
                 }
-                options.open(p)?;
+                self.open_for_write(
+                    p,
+                    contained.as_deref(),
+                    &mut options,
+                    CreateMode::Exclusive,
+                    false,
+                )?;
                 MontyObject::file_handle(MontyFileHandle {
                     path: virtual_path(p, platform()),
                     mode: a.mode,
@@ -696,10 +1036,19 @@ impl HostFs {
                     // A no-op mkdir writes nothing and is not reported as a write.
                     return Ok(MontyObject::none());
                 } else {
-                    self.check(p, Access::Create)?;
+                    self.check_write(p, Access::Create, WriteOperation::Mkdir)?;
                     if a.parents {
                         if p.exists() {
                             return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+                        }
+                        if self.config.deny_write.write_policy.is_some() {
+                            for parent in p.ancestors().skip(1) {
+                                if parent.try_exists()? {
+                                    break;
+                                }
+                                self.mutation_path(parent, Access::Create)?;
+                                self.check_write(parent, Access::Create, WriteOperation::Mkdir)?;
+                            }
                         }
                         fs::create_dir_all(p)?;
                     } else {
@@ -714,20 +1063,20 @@ impl HostFs {
                 MontyObject::none()
             }
             OsFunctionCall::Unlink(_) => {
-                self.check(p, Access::Remove)?;
+                self.check_write(p, Access::Remove, WriteOperation::Delete)?;
                 self.capture_entry(p)?;
                 fs::remove_file(p)?;
                 MontyObject::none()
             }
             OsFunctionCall::Rmdir(_) => {
-                self.check(p, Access::Remove)?;
+                self.check_write(p, Access::Remove, WriteOperation::Delete)?;
                 fs::remove_dir(p)?;
                 MontyObject::none()
             }
             OsFunctionCall::Rename(a) => {
-                self.check(p, Access::Remove)?;
-                let dst = self.resolve(&a.dst);
-                self.check(&dst, Access::Remove)?;
+                self.check_write(p, Access::Remove, WriteOperation::Rename)?;
+                let dst = self.mutation_path(&self.resolve(&a.dst), Access::Remove)?;
+                self.check_write(&dst, Access::Remove, WriteOperation::Rename)?;
                 self.capture_entry(p)?;
                 self.capture_entry(&dst)?;
                 fs::rename(p, &dst)?;
@@ -844,6 +1193,9 @@ impl OsBackend for HostFs {
         };
         *self = Self::new(config);
     }
+    fn run_finished(&mut self) {
+        self.privacy_revocation = None;
+    }
     fn cwd(&self) -> Option<String> {
         Some(virtual_path(&self.config.project_root, platform()))
     }
@@ -937,10 +1289,12 @@ impl HostFs {
         let start = a.int("start", 1)?;
         let end = a.optional_int("end")?;
         let numbered = a.flag("numbered", true)?;
-        let p = self.resolve(&path);
+        let p = self
+            .read_path(self.resolve(&path))
+            .map_err(|e| HelperError::from(error(e)))?;
         let shown = self.shown(&p);
         let failed = |e: io::Error| HelperError::from(helper_error("read", &shown, e));
-        self.guard(&p, false).map_err(failed)?;
+        self.guard_read(&p).map_err(failed)?;
         reject_dir(&p).map_err(failed)?;
         let file = fs::File::open(&p).map_err(failed)?;
         let refusal = match (start, end) {
@@ -1117,7 +1471,11 @@ impl HostFs {
                     .map_err(|e| raise("ValueError", format!("grep(): invalid glob: {e}")))
             })
             .transpose()?;
-        let p: PathBuf = self.resolve(&path).components().collect();
+        let p: PathBuf = self
+            .read_path(self.resolve(&path))
+            .map_err(|e| HelperError::from(error(e)))?
+            .components()
+            .collect();
         let shown = self.shown(&p);
         let failed = |e: io::Error| HelperError::from(helper_error("grep", &shown, e));
         let rules = self.rules(false);
@@ -1289,7 +1647,10 @@ impl HostFs {
         let p = self.resolve(&path);
         let shown = self.shown(&p);
         let failed = |e: io::Error| HelperError::from(helper_error("replace", &shown, e));
-        self.check(&p, Access::Content).map_err(failed)?;
+        let p = self.mutation_path(&p, Access::Content).map_err(failed)?;
+        let checked = self
+            .check_write(&p, Access::Content, WriteOperation::Update)
+            .map_err(failed)?;
         if old.is_empty() {
             return Err(raise(
                 "ValueError",
@@ -1308,12 +1669,14 @@ impl HostFs {
                 "replace(): count must be 0 or more (0 replaces every occurrence)".into(),
             ));
         }
-        let target = if fs::symlink_metadata(&p).is_ok_and(|m| m.is_symlink()) {
+        let target = if let Some(checked) = checked {
+            checked
+        } else if fs::symlink_metadata(&p).is_ok_and(|m| m.is_symlink()) {
             fs::canonicalize(&p).map_err(failed)?
         } else {
             p.clone()
         };
-        self.guard(&target, false).map_err(failed)?;
+        self.guard_read(&target).map_err(failed)?;
         reject_dir(&target).map_err(failed)?;
         let unchanged = "the file is unchanged.";
         let not_regular = || {
@@ -1609,7 +1972,7 @@ impl ScanSource for Source<'_> {
     type Error = io::Error;
     fn list(&mut self, dir: &str) -> io::Result<Option<Listing>> {
         let p = self.root.join(dir);
-        if let Err(e) = self.fs.guard(&p, false) {
+        if let Err(e) = self.fs.guard_read(&p) {
             return if e.kind() == io::ErrorKind::PermissionDenied {
                 Ok(None)
             } else {
@@ -1625,7 +1988,7 @@ impl ScanSource for Source<'_> {
         for e in entries {
             self.visit()?;
             let e = e?;
-            match self.fs.guard(&e.path(), false) {
+            match self.fs.guard_read(&e.path()) {
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => continue,
                 Err(e) => return Err(e),
                 Ok(()) => {}
@@ -1639,7 +2002,7 @@ impl ScanSource for Source<'_> {
     }
     fn lookup(&mut self, path: &str) -> io::Result<Option<EntryInfo>> {
         let p = self.root.join(path);
-        if let Err(e) = self.fs.guard(&p, false) {
+        if let Err(e) = self.fs.guard_read(&p) {
             return if e.kind() == io::ErrorKind::PermissionDenied {
                 Ok(None)
             } else {

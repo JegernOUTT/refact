@@ -104,8 +104,11 @@ async def open_bound_chat(engine, http, chat_id, task_id, mode, role):
     assert thread["mode"] == mode, thread
     task_meta = thread["task_meta"]
     assert (task_meta["task_id"], task_meta["role"]) == (task_id, role), task_meta
-    if role == "planner" and thread["model"] != MODEL:
-        await chat.command("set_params", expected=200, patch={"model": MODEL})
+    if role == "planner":
+        patch = {"code_mode_enabled": False}
+        if thread["model"] != MODEL:
+            patch["model"] = MODEL
+        await chat.command("set_params", expected=200, patch=patch)
     return chat
 
 

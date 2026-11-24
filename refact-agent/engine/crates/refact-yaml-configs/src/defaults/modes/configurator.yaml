@@ -1,4 +1,4 @@
-schema_version: 18
+schema_version: 19
 id: configurator
 title: Configurator
 description: Integration configuration wizard
@@ -25,6 +25,7 @@ prompt: |
 
   %ARTIFACTS_INSTRUCTIONS%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   %WORKSPACE_INFO%
@@ -57,6 +58,7 @@ prompt: |
   So the user can open and change it without sending the contents to third parties.
 
 tools:
+  - python
   - manage_mcp
   - set_trajectory_label
   - codegraph_overview

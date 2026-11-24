@@ -37,6 +37,7 @@ struct Progress {
     call: String,
     run: String,
     calls: Mutex<Vec<PythonCallRecord>>,
+    changed_files: Mutex<indexmap::IndexSet<refact_chat_api::PythonChangedFile>>,
     updates: tokio::sync::mpsc::UnboundedSender<PythonRunUpdate>,
 }
 impl Progress {
@@ -105,6 +106,18 @@ impl CallSink for Progress {
         self.send(PythonRunUpdate::CallStarted {
             record: record.clone(),
         });
+    }
+    fn note_changed_files(&self, files: &[refact_chat_api::PythonChangedFile]) {
+        if files.is_empty() {
+            return;
+        }
+        let mut changed_files = self.changed_files.lock().unwrap();
+        for file in files {
+            if changed_files.len() == crate::python_tool::envelope::CHANGED_FILES_PER_RUN {
+                break;
+            }
+            changed_files.insert(file.clone());
+        }
     }
     fn call_finished(&self, record: &PythonCallRecord) {
         let mut calls = self.calls.lock().unwrap();
@@ -202,7 +215,7 @@ impl Tool for ToolPython {
             app = invocation.app;
             ccx.lock().await.app = app.clone();
         }
-        let (root, workspace_folders) = match scope {
+        let (root, workspace_folders) = match scope.as_ref() {
             Some(scope) => {
                 scope.ensure_active_root()?;
                 (
@@ -291,19 +304,21 @@ impl Tool for ToolPython {
             .await
             .map_err(|e| e.to_string())?;
         let invocation = INVOCATION.try_with(Clone::clone).ok();
-        let (thread, mode) =
-            if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-                let s = session.lock().await;
-                (
-                    s.thread.clone(),
-                    invocation
-                        .as_ref()
-                        .map(|i| i.mode.clone())
-                        .unwrap_or_else(|| "agent".into()),
-                )
-            } else {
-                (refact_chat_api::ThreadParams::default(), "agent".into())
-            };
+        let session = app.chat.sessions.read().await.get(&chat).cloned();
+        let (mut thread, allowed_tools) = if let Some(session) = session {
+            let session = session.lock().await;
+            (
+                session.thread.clone(),
+                session.active_command.allowed_tools.clone(),
+            )
+        } else {
+            (refact_chat_api::ThreadParams::default(), Vec::new())
+        };
+        if let Some(invocation) = &invocation {
+            thread.mode = invocation.mode.clone();
+        }
+        thread.model = model.clone();
+        let mode = thread.mode.clone();
         let tool_catalog = match &invocation {
             Some(i) => i.catalog.clone(),
             None => {
@@ -313,12 +328,6 @@ impl Tool for ToolPython {
             }
         };
         let llm_enabled = settings.python_max_llm_calls > 0;
-        let allowed_tools =
-            if let Some(session) = app.chat.sessions.read().await.get(&chat).cloned() {
-                session.lock().await.active_command.allowed_tools.clone()
-            } else {
-                vec![]
-            };
         let restricted_child = !allowed_tools.is_empty()
             || ccx
                 .lock()
@@ -346,10 +355,30 @@ impl Tool for ToolPython {
             ))
         });
         let run_privacy = Arc::new(Mutex::new(crate::python_tool::llm::RunPrivacy::default()));
-        let writable =
-            script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &mode, &model).await;
+        let write_policy = script_writes(&app, &ccx, &tool_catalog, &allowed_tools, &thread).await;
+        let read_only = script_read_only(&write_policy);
         let (mut deny_write, mut deny_read) = protected_paths(&app, &root, &workspace).await;
-        deny_write.read_only = (!writable).then(|| read_only_reason(&workspace.artifacts_dir()));
+        crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
+        let (write_privacy, write_revocation) = if read_only {
+            (None, None)
+        } else {
+            crate::privacy::python_write_privacy(&app.gcx, &run_dir, lease.client().kill_handle())
+        };
+        configure_script_writes(
+            &mut deny_write,
+            write_policy,
+            ScriptWriteScope {
+                workspace_folders: workspace_folders.clone(),
+                worktree: scope.as_ref().map(|scope| scope.worktree().clone()),
+                privacy: write_privacy,
+                privacy_revocation: write_revocation
+                    .as_ref()
+                    .map(|capability| capability.path().to_path_buf()),
+            },
+        );
+        if let Some(capability) = &write_revocation {
+            deny_read.files.push(capability.path().to_path_buf());
+        }
         deny_read.allow_prefixes = vec![workspace.dir().to_path_buf()];
         deny_read
             .allow_prefixes
@@ -384,6 +413,7 @@ impl Tool for ToolPython {
             call: id.clone(),
             run: run.clone(),
             calls: Mutex::new(vec![]),
+            changed_files: Mutex::new(indexmap::IndexSet::new()),
             updates,
         });
         progress
@@ -550,8 +580,24 @@ impl Tool for ToolPython {
             ..Default::default()
         };
         let value_limits = (limits.max_value_nodes, limits.max_value_bytes);
-        lease.set_feed_active(true);
-        let feed = if configure.is_ok() {
+        let revocation_failed = || {
+            write_revocation
+                .as_ref()
+                .is_some_and(|capability| capability.delivery_failed())
+        };
+        let finish_revocable_feed = || {
+            if let Some(capability) = &write_revocation {
+                capability.finish_feed();
+            }
+        };
+        #[cfg(test)]
+        crate::python_tool::workspace::pause_point(&root, "before_privacy_feed").await;
+        let feed_attempted = configure.is_ok()
+            && write_revocation
+                .as_ref()
+                .is_none_or(|capability| capability.begin_feed());
+        let feed = if feed_attempted {
+            lease.set_feed_active(true);
             lease
                 .client()
                 .send(KernelCommand::Feed {
@@ -594,18 +640,30 @@ impl Tool for ToolPython {
             tokio::time::Instant::now() + Duration::from_millis(settings.python_max_run_ms);
         app.python_tool.set_run_deadline(&chat, id, deadline);
         let stop = || {
-            cancel.is_cancelled()
+            revocation_failed()
+                || cancel.is_cancelled()
                 || abort.load(Ordering::Acquire)
                 || tokio::time::Instant::now() >= deadline
         };
+        let mut next_privacy_reload = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut privacy_merge_failed = false;
         let run_outcome: Result<&str, String> = async {
             let mut grep_admission: Option<(u32, Arc<Snapshot>)> = None;
+            let mut privacy_reload: Option<tokio_util::task::AbortOnDropHandle<_>> = None;
             Ok(loop {
+            if feed.is_ok() && !feed_attempted && revocation_failed() {
+                error = privacy_revocation_error("No Python script ran. Run the script again.");
+                break "cancelled";
+            }
             if let Err(message) = &feed {
                 usable = false;
                 lease
                     .discard_worker("worker connection lost; session lost")
                     .await;
+                if revocation_failed() {
+                    error = privacy_revocation_error("The Python worker did not accept the script. Run the script again.");
+                    break "cancelled";
+                }
                 error = json!({"type":"WorkerExited","message":message,"traceback":""});
                 break "failed";
             }
@@ -627,12 +685,13 @@ impl Tool for ToolPython {
                     progress.update(PythonRunUpdate::Detached {}).await;
                 }
             }
+            let undelivered = revocation_failed();
             let stopped = cancel.is_cancelled() || abort.load(Ordering::Acquire);
             let timed_out = tokio::time::Instant::now() >= deadline;
-            if stopped || timed_out {
+            if undelivered || stopped || timed_out {
                 cancel.cancel();
                 app.python_tool.approvals.cancel_run_requests(&chat, &run);
-                if suspended.is_some() {
+                if !undelivered && suspended.is_some() {
                     let _ = lease
                         .client()
                         .send(KernelCommand::Abort {
@@ -644,7 +703,10 @@ impl Tool for ToolPython {
                             match lease.client().next_event().await {
                                 ClientEvent::Kernel(KernelEvent::Cancelled {
                                     run_id,
-                                }) if run_id == run => break true,
+                                }) if run_id == run => {
+                                    finish_revocable_feed();
+                                    break true;
+                                }
                                 ClientEvent::Kernel(event)
                                     if event_run_id(&event).is_some_and(|id| id != run) =>
                                 {
@@ -659,14 +721,23 @@ impl Tool for ToolPython {
                 } else {
                     usable = false;
                 }
+                #[cfg(test)]
+                crate::python_tool::workspace::pause_point(&root, "privacy_abort_settled").await;
+                let undelivered_after_abort = revocation_failed();
                 if !usable {
                     lease
-                        .discard_worker(if timed_out {
+                        .discard_worker(if undelivered_after_abort {
+                            "privacy revocation could not be delivered; session lost"
+                        } else if timed_out {
                             "run timed out; session lost"
                         } else {
                             "run cancelled; session lost"
                         })
                         .await;
+                }
+                if undelivered_after_abort && !usable {
+                    error = privacy_revocation_error("The Python run was stopped. Direct writes after the policy change were not blocked and may be missing from the run's file list. Run the script again.");
+                    break if timed_out { "timed_out" } else { "cancelled" };
                 }
                 error = json!({"type":if timed_out {"TimeoutError"}else{"CancelledError"},"message":if timed_out {"Python run timed out"}else{"Python run cancelled"},"traceback":""});
                 break if timed_out { "timed_out" } else { "cancelled" };
@@ -689,7 +760,8 @@ impl Tool for ToolPython {
                                 crate::python_tool::run_output::merge_taint(
                                     &mut privacy,
                                     &o.privacy,
-                                )?;
+                                )
+                                .inspect_err(|_| privacy_merge_failed = true)?;
                                 if let HostResult::Ok(envelope) = &o.result {
                                     if let Some(refs) = envelope["images"].as_array() {
                                         for (reference, image) in refs.iter().zip(o.images) {
@@ -710,6 +782,10 @@ impl Tool for ToolPython {
                             )),
                         }
                     }
+                    if revocation_failed() {
+                        suspended = Some(vec![]);
+                        continue;
+                    }
                     if stop {
                         cancel.cancel();
                         suspended = Some(vec![]);
@@ -725,10 +801,43 @@ impl Tool for ToolPython {
                         .map_err(|e| e.to_string())?;
                 }
             }
-            let event = tokio::select! {e=lease.client().next_event()=>e,_=tokio::time::sleep(Duration::from_millis(25))=>continue};
+            if privacy_reload.as_ref().is_some_and(|task| task.is_finished()) {
+                privacy_reload = None;
+                next_privacy_reload = tokio::time::Instant::now() + Duration::from_secs(1);
+            }
+            if write_revocation.as_ref().is_none_or(|capability| capability.is_revoked()) {
+                privacy_reload = None;
+            } else if privacy_reload.is_none()
+                && tokio::time::Instant::now() >= next_privacy_reload
+            {
+                privacy_reload = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                    crate::privacy::load_privacy_if_needed(app.gcx.clone()),
+                )));
+            }
+            let event = tokio::select! {
+                e = lease.client().next_event() => e,
+                _ = tokio::time::sleep(Duration::from_millis(25)) => continue,
+            };
             if let ClientEvent::Kernel(ref event) = event {
                 if event_run_id(event).is_some_and(|id| id != run) {
                     continue;
+                }
+            }
+            if matches!(event, ClientEvent::Kernel(
+                KernelEvent::Completed { .. } | KernelEvent::Raised { .. }
+                | KernelEvent::LimitExceeded { .. } | KernelEvent::Cancelled { .. }
+            )) {
+                finish_revocable_feed();
+                #[cfg(test)]
+                crate::python_tool::workspace::pause_point(&root, "privacy_terminal_observed").await;
+                if revocation_failed() {
+                    error = privacy_revocation_error("The Python script finished. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
+                    if matches!(event, ClientEvent::Kernel(KernelEvent::LimitExceeded { .. })) {
+                        usable = false;
+                        limit_reason = Some(limit_rollback_reason(&workspace).await);
+                        lease.discard_worker_for_rollback(limit_reason.as_deref().unwrap()).await;
+                    }
+                    break "failed";
                 }
             }
             match event {
@@ -849,6 +958,10 @@ impl Tool for ToolPython {
                     } else {
                         sync_helper(&catalog, &function, &args, too_large.as_deref(), settings.python_max_result_chars)
                     };
+                    if stop() {
+                        suspended = Some(vec![]);
+                        continue;
+                    }
                     lease
                         .client()
                         .send(KernelCommand::SyncResult {
@@ -917,6 +1030,8 @@ impl Tool for ToolPython {
                     bytes,
                     ..
                 }) => {
+                    #[cfg(test)]
+                    crate::python_tool::workspace::pause_point(&root, "privacy_fs_event").await;
                     if is_write(&op) {
                         writes.insert(path, bytes);
                     } else {
@@ -983,7 +1098,11 @@ impl Tool for ToolPython {
                     usable = false;
                     limit_reason = Some(limit_rollback_reason(&workspace).await);
                     lease.discard_worker_for_rollback(limit_reason.as_deref().unwrap()).await;
-                    error = json!({"type":"MemoryError","message":format!("Worker memory limit exceeded ({rss_bytes} bytes)"),"traceback":""});
+                    error = if revocation_failed() {
+                        privacy_revocation_error(&format!("The Python worker exceeded its memory limit ({rss_bytes} bytes) and was stopped. Direct writes after the policy change were not blocked and may be missing from the run's file list."))
+                    } else {
+                        json!({"type":"MemoryError","message":format!("Worker memory limit exceeded ({rss_bytes} bytes)"),"traceback":""})
+                    };
                     break "limit_exceeded";
                 }
                 ClientEvent::ProtocolError {
@@ -994,6 +1113,10 @@ impl Tool for ToolPython {
                 }) => {
                     usable = false;
                     lease.discard_worker(&message).await;
+                    if revocation_failed() {
+                        error = privacy_revocation_error("The worker connection was lost. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
+                        break "cancelled";
+                    }
                     error = json!({"type":"ProtocolError","message":message,"traceback":""});
                     break "failed";
                 }
@@ -1003,6 +1126,10 @@ impl Tool for ToolPython {
                 } => {
                     usable = false;
                     lease.discard_worker("worker exited; session lost").await;
+                    if revocation_failed() {
+                        error = privacy_revocation_error("The Python worker exited. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
+                        break "cancelled";
+                    }
                     error = json!({"type":"WorkerExited","message":format!("Worker exited {code:?}: {stderr_tail}"),"traceback":""});
                     break "failed";
                 }
@@ -1010,6 +1137,7 @@ impl Tool for ToolPython {
             }
             })
         }.await;
+        finish_revocable_feed();
         cancel.cancel();
         app.python_tool.approvals.cancel_run_requests(&chat, &run);
         let drain_started = tokio::time::Instant::now();
@@ -1040,7 +1168,17 @@ impl Tool for ToolPython {
                     Some(crate::agents::approval::now_ms().saturating_sub(call.started_at_ms));
             }
         }
-        let status = run_outcome?;
+        let status = match run_outcome {
+            Err(_) if revocation_failed() && !privacy_merge_failed => {
+                usable = false;
+                lease
+                    .discard_worker("worker connection lost; session lost")
+                    .await;
+                error = privacy_revocation_error("The Python run was interrupted. Direct writes after the policy change were not blocked and may be missing from the run's file list.");
+                "cancelled"
+            }
+            outcome => outcome?,
+        };
         if let Some(reason) = limit_reason {
             start.reset_reason = Some(reason);
         }
@@ -1134,6 +1272,16 @@ impl Tool for ToolPython {
         }
         let extra = json!({"schema":1,"run_id":run,"status":status,"background":background||detached,"started_at_ms":started,"finished_at_ms":crate::agents::approval::now_ms(),"workspace_dir":workspace.dir(),"run_dir":run_dir,"calls":calls,"calls_total":seq,"calls_truncated":seq>200,"stdout_preview":crate::python_tool::render::cut(&stdout,4096),"stdout_bytes":stdout_bytes,"result_preview":crate::python_tool::render::cut(&result_text,4096),"result_bytes":result_text.len(),"error":error,"files_read":reads,"files_written":files,"artifacts":artifacts,"state":{"restored":start.restored,"reset_reason":start.reset_reason,"persisted":persisted.persisted,"bytes":persisted.bytes}});
         let mut extra = extra;
+        let changed_files: Vec<_> = progress
+            .changed_files
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        if !changed_files.is_empty() {
+            extra["changed_files"] = json!(changed_files);
+        }
         if result_truncated {
             extra["result_truncated"] = json!(true);
         }
@@ -1146,7 +1294,7 @@ impl Tool for ToolPython {
         if !start.notes.is_empty() {
             extra["state"]["notes"] = json!(start.notes);
         }
-        if !writable {
+        if read_only {
             extra["read_only"] = json!(true);
         }
         if let (Some(extra), Some(labels)) = (extra.as_object_mut(), labels.as_object()) {
@@ -1208,6 +1356,10 @@ impl Tool for ToolPython {
             meta.remove("displays");
             meta.remove("displays_truncated");
             meta.remove("engine_changes");
+            meta.remove("changed_files");
+        }
+        for call in run_meta["calls"].as_array_mut().into_iter().flatten() {
+            PythonCallRecord::strip_gui_only_fields(call);
         }
         crate::python_tool::run_output::persist_run_privacy(
             &app.gcx,
@@ -1401,6 +1553,9 @@ fn event_run_id(event: &KernelEvent) -> Option<&str> {
         _ => None,
     }
 }
+fn privacy_revocation_error(detail: &str) -> Value {
+    json!({"type":"PermissionError", "message":format!("The privacy policy changed during this run and revocation could not be delivered. {detail}"), "traceback":""})
+}
 fn unknown_call_result(id: u32) -> HostResult {
     HostResult::Err {
         exc_type: "RuntimeError".into(),
@@ -1586,6 +1741,12 @@ fn grep_listing_error(message: String) -> HostResult {
 /// The most files one `grep()` listing returns, whatever the request asks for.
 const GREP_MAX_FILES: u64 = 20_000;
 #[cfg(test)]
+#[path = "tool_python_planner_tests.rs"]
+mod planner_tests;
+#[cfg(test)]
+#[path = "tool_python_privacy_tests.rs"]
+mod privacy_tests;
+#[cfg(test)]
 #[path = "tool_python_run_tests.rs"]
 mod run_tests;
 #[cfg(test)]
@@ -1671,23 +1832,26 @@ async fn protected_paths(
     )
 }
 
-/// Scripts may write outside ARTIFACTS_DIR when a built-in editing tool, `rm`, `shell` or
-/// `process_start` passes the authorization nested calls use and no tool-wide deny rule of the
-/// mode removes it. MCP and integration tools never count.
 async fn script_writes(
     app: &AppState,
     ccx: &Arc<AMutex<AtCommandsContext>>,
     tool_catalog: &refact_runtime_api::ToolCatalogSnapshot,
     allowed_tools: &[String],
-    mode: &str,
-    model: &str,
-) -> bool {
+    thread: &refact_chat_api::ThreadParams,
+) -> ScriptWritePolicy {
     let mut authorized = std::collections::HashSet::new();
+    let (supervised, task_meta) = {
+        let context = ccx.lock().await;
+        (
+            context.requires_native_edit_scope(),
+            context.task_meta.clone(),
+        )
+    };
     for tool in tool_catalog.index.tools.iter().filter(|tool| {
         matches!(
             tool.source.source_type,
             crate::tools::tools_description::ToolSourceType::Builtin
-        ) && crate::chat::tools::grants_script_writes(&tool.name)
+        ) && crate::chat::tools::is_file_mutation_tool(&tool.name)
     }) {
         if crate::python_tool::dispatcher::authorize_tool(
             ccx,
@@ -1701,9 +1865,54 @@ async fn script_writes(
             authorized.insert(tool.name.clone());
         }
     }
-    !code_mode_prompt(app, &authorized, mode, Some(model))
-        .await
-        .1
+    let rules = script_mode_confirm_rules(app, thread).await;
+    if supervised
+        || has_task_edit_scope(app, task_meta.as_ref().or(thread.task_meta.as_ref())).await
+    {
+        return ScriptWritePolicy {
+            editing_tools: authorized_editing_alternatives(&authorized, &rules),
+            ..Default::default()
+        };
+    }
+    let mut thread = thread.clone();
+    thread.auto_approve_dangerous_commands &=
+        crate::agents::approval::dangerous_confirmation_enabled(app, &thread.id).await;
+    script_write_policy(&authorized, &rules, &thread, allowed_tools)
+}
+
+async fn has_task_edit_scope(app: &AppState, task: Option<&refact_chat_api::TaskMeta>) -> bool {
+    let Some(task) = task.filter(|task| task.role == "agents") else {
+        return false;
+    };
+    let Some(card_id) = &task.card_id else {
+        return false;
+    };
+    let Ok(board) = crate::tasks::storage::load_board(app.gcx.clone(), &task.task_id).await else {
+        return true;
+    };
+    let Some(card) = board.get_card(card_id) else {
+        return false;
+    };
+    use crate::agents::path_scope::{narrow, scope_for_mode};
+    use crate::tasks::types::ScopeGuardMode;
+    if matches!(card.scope_guard_mode, ScopeGuardMode::Off) {
+        return false;
+    }
+    let declared = scope_for_mode(
+        card.scope_guard_mode,
+        &card.target_files,
+        &crate::file_activity::settings(),
+    );
+    let is_restricted = |scope: &crate::agents::path_scope::PathScope| {
+        scope.is_enforced()
+            || (matches!(card.scope_guard_mode, ScopeGuardMode::Reject) && scope.entries.is_some())
+    };
+    app.agent_executions
+        .accepted_path_scope(&format!("{}/{card_id}", task.task_id))
+        .map_or_else(
+            || is_restricted(&declared),
+            |accepted| is_restricted(&narrow(&accepted, &declared)),
+        )
 }
 
 pub(crate) async fn mode_confirm_rules(
@@ -1718,17 +1927,141 @@ pub(crate) async fn mode_confirm_rules(
         .unwrap_or_default()
 }
 
-/// What Code Mode offers a chat whose runs may call the tools `names`, after the tool-wide deny
-/// rules of its mode: the tools its prompt section describes (`run()` only with `shell`) and
-/// whether its scripts may write only under ARTIFACTS_DIR. Runs and prompts both decide here.
-pub(crate) async fn code_mode_prompt(
+async fn script_mode_confirm_rules(
+    app: &AppState,
+    thread: &refact_chat_api::ThreadParams,
+) -> Vec<crate::yaml_configs::customization_types::ToolConfirmRule> {
+    mode_confirm_rules(
+        app,
+        &thread.mode,
+        (!thread.model.is_empty()).then_some(thread.model.as_str()),
+    )
+    .await
+}
+
+fn script_write_policy(
+    names: &std::collections::HashSet<String>,
+    rules: &[crate::yaml_configs::customization_types::ToolConfirmRule],
+    thread: &refact_chat_api::ThreadParams,
+    allowed_tools: &[String],
+) -> ScriptWritePolicy {
+    use crate::chat::tools::{
+        authorized_by_command_allowlist, compute_final_action, is_file_mutation_tool,
+        should_auto_approve_confirmation,
+    };
+    use crate::yaml_configs::customization_registry::match_tool_confirm_action;
+    use refact_tool_api::tool_desc::MatchConfirmDenyResult;
+
+    let editors = names.iter().filter(|name| is_file_mutation_tool(name));
+    let is_auto = |name: &str| {
+        let mode_action = match_tool_confirm_action(rules, name);
+        // A valid call that changes a file starts with CONFIRMATION in the native built-ins.
+        // PASS on malformed edit arguments is not authority to authorize unparsed script IO.
+        compute_final_action(
+            &MatchConfirmDenyResult::CONFIRMATION,
+            mode_action.as_deref(),
+            should_auto_approve_confirmation(thread, name)
+                || authorized_by_command_allowlist(allowed_tools, name, name),
+            name,
+        ) == "auto"
+    };
+    let fallback = editors.clone().next().is_some() && editors.clone().all(|name| is_auto(name));
+    let by_tool = |name| {
+        if names.contains(name) {
+            is_auto(name)
+        } else {
+            fallback
+        }
+    };
+    ScriptWritePolicy {
+        create: by_tool("create_textdoc"),
+        update: by_tool("update_textdoc"),
+        delete: by_tool("rm"),
+        rename: by_tool("mv"),
+        editing_tools: authorized_editing_alternatives(names, rules),
+    }
+}
+
+fn script_read_only(policy: &ScriptWritePolicy) -> bool {
+    !(policy.create || policy.update || policy.delete || policy.rename)
+}
+
+fn authorized_editing_alternatives(
+    names: &std::collections::HashSet<String>,
+    rules: &[crate::yaml_configs::customization_types::ToolConfirmRule],
+) -> Vec<String> {
+    let mut tools = names
+        .iter()
+        .filter(|name| {
+            crate::chat::tools::is_file_mutation_tool(name)
+                && crate::yaml_configs::customization_registry::match_tool_confirm_action(
+                    rules, name,
+                )
+                .as_deref()
+                    != Some("deny")
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    tools.sort_unstable();
+    tools
+}
+
+fn configure_script_writes(
+    rules: &mut PathDenyRules,
+    policy: ScriptWritePolicy,
+    scope: ScriptWriteScope,
+) {
+    rules.read_only = script_read_only(&policy).then(|| {
+        let remedy = if policy.editing_tools.is_empty() {
+            "this chat has no editing tools; ask the user or switch to a mode with editing tools"
+                .into()
+        } else {
+            format!(
+                "use an authorized editing tool ({}) for approval",
+                policy.editing_tools.join(", ")
+            )
+        };
+        format!(
+            "direct Python write did not auto-approve; {remedy}; ARTIFACTS_DIR remains writable"
+        )
+    });
+    rules.write_policy = Some(policy);
+    rules.write_scope = Some(scope);
+}
+
+pub(crate) async fn prompt_thread(
+    app: &AppState,
+    chat_id: &str,
+    mode: &str,
+) -> refact_chat_api::ThreadParams {
+    let session = app.chat.sessions.read().await.get(chat_id).cloned();
+    if let Some(session) = session {
+        let mut thread = session.lock().await.thread.clone();
+        thread.mode = mode.into();
+        return thread;
+    }
+    let mut thread = refact_chat_api::ThreadParams {
+        id: chat_id.into(),
+        mode: mode.into(),
+        ..Default::default()
+    };
+    crate::chat::trajectories::apply_mode_defaults_to_thread(
+        app.gcx.clone(),
+        &mut thread,
+        false,
+        false,
+    )
+    .await;
+    thread
+}
+
+pub(crate) async fn prompt_tool_names(
     app: &AppState,
     names: &std::collections::HashSet<String>,
-    mode: &str,
-    model: Option<&str>,
-) -> (std::collections::HashSet<String>, bool) {
-    let rules = mode_confirm_rules(app, mode, model).await;
-    let names: std::collections::HashSet<String> = names
+    thread: &refact_chat_api::ThreadParams,
+) -> std::collections::HashSet<String> {
+    let rules = script_mode_confirm_rules(app, thread).await;
+    names
         .iter()
         .filter(|name| {
             crate::yaml_configs::customization_registry::match_tool_confirm_action(&rules, name)
@@ -1736,18 +2069,7 @@ pub(crate) async fn code_mode_prompt(
                 != Some("deny")
         })
         .cloned()
-        .collect();
-    let read_only = !names
-        .iter()
-        .any(|name| crate::chat::tools::grants_script_writes(name));
-    (names, read_only)
-}
-
-fn read_only_reason(artifacts: &std::path::Path) -> String {
-    format!(
-        "this chat is read-only: scripts may write files only under ARTIFACTS_DIR ({}) because the chat has no file-editing, mv, rm, shell or process_start tool; tools called from the script follow their own rules",
-        python_path(artifacts, native_platform())
-    )
+        .collect()
 }
 
 fn native_platform() -> refact_python_kernel::hostfs::Platform {

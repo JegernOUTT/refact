@@ -4080,7 +4080,8 @@ async fn acts_unasked(ctx: &EngineCtx, thread: &crate::chat::types::ThreadParams
         if name == "handoff_to_mode" {
             return true;
         }
-        let changes = crate::chat::tools::grants_script_writes(name)
+        let changes = crate::chat::tools::is_file_mutation_tool(name)
+            || matches!(name, "shell" | "process_start")
             || matches!(
                 desc.source.source_type,
                 crate::tools::tools_description::ToolSourceType::Integration

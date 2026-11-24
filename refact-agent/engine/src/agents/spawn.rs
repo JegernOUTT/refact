@@ -2462,8 +2462,7 @@ mod accepted_launch_tests {
         };
         let names =
             std::collections::HashSet::from(["cat".into(), "python".into(), "shell".into()]);
-        let code_mode =
-            crate::chat::prompt_snippets::python_tool_instructions(&names, false, true, false);
+        let code_mode = crate::chat::prompt_snippets::python_tool_instructions(&names, false, true);
         let parent_workspace = PythonWorkspace::for_chat(&app, parent_id).await.unwrap();
         let parent_dir = parent_workspace.artifacts_dir();
         let tail = format!("\n## Other\nKeep `{}` verbatim.", parent_dir.display());
@@ -2556,7 +2555,9 @@ mod accepted_launch_tests {
             .content_text_only();
         assert!(!child_prompt.contains("await run("), "{child_prompt}");
         assert!(!child_prompt.contains("await engine("), "{child_prompt}");
-        assert!(child_prompt.contains("scripts cannot change files outside ARTIFACTS_DIR"));
+        assert!(
+            child_prompt.contains("Tools called from a script follow their own approval rules.")
+        );
         assert!(child_prompt.contains("`r = await cat(paths=\"README.md\")`"));
         assert_eq!(
             child_prompt.matches("## Python tool (Code Mode)").count(),
@@ -2608,7 +2609,6 @@ mod accepted_launch_tests {
             &std::collections::HashSet::from(["shell".into()]),
             true,
             true,
-            false,
         );
         let prefix = "## Python tool (Code Mode)\nUser-written Python notes.\n\n";
         let suffix = "\n## Artifacts for the user\nUser-written artifact notes. \n";
@@ -4709,14 +4709,13 @@ fn child_code_mode_instructions(
     names: &std::collections::HashSet<String>,
     llm: bool,
     engine: bool,
-    read_only: bool,
 ) -> Option<String> {
     if !tools.allows_tool("python") {
         return None;
     }
     let engine = engine && matches!(tools, crate::subchat::ToolsPolicy::All);
     Some(crate::chat::prompt_snippets::python_tool_instructions(
-        names, llm, engine, read_only,
+        names, llm, engine,
     ))
 }
 
@@ -4735,16 +4734,16 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
         .map(|tool| tool.name.clone())
         .collect();
     let names = python_prompt_names(&config.tools, mode_tools)?;
-    let (names, read_only) =
-        crate::tools::tool_python::code_mode_prompt(app, &names, &config.mode, Some(&config.model))
-            .await;
+    let mut thread = config.parent_inherited_launch.clone().unwrap_or_default();
+    thread.mode = config.mode.clone();
+    thread.model = config.model.clone();
+    thread.worktree = config.worktree.clone();
+    let names = crate::tools::tool_python::prompt_tool_names(app, &names, &thread).await;
     if !names.contains("python") {
         return None;
     }
     let options =
         crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
-    let mut thread = config.parent_inherited_launch.clone().unwrap_or_default();
-    thread.worktree = config.worktree.clone();
     let (tools, status) = crate::tools::tools_list::project_provider_tools(
         app,
         &thread,
@@ -4769,18 +4768,11 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
             options.engine
                 && !restricted
                 && !crate::tools::tools_list::python_engine_hidden(app, &thread.id).await,
-            read_only,
             &controls,
             mcp_lazy,
         ));
     }
-    child_code_mode_instructions(
-        &config.tools,
-        &names,
-        options.llm,
-        options.engine,
-        read_only,
-    )
+    child_code_mode_instructions(&config.tools, &names, options.llm, options.engine)
 }
 
 fn append_python_instructions(messages: &mut [ChatMessage], instructions: &str) {
@@ -6459,7 +6451,7 @@ mod python_prompt_tests {
         .unwrap();
         let prompt = effective_child_code_mode(&app, &config).await.unwrap();
         assert!(prompt.contains("The only direct tools are `python`."));
-        assert!(prompt.contains("scripts cannot change files outside ARTIFACTS_DIR"));
+        assert!(prompt.contains("Tools called from a script follow their own approval rules."));
         assert!(
             !prompt.contains("Builds and tests:")
                 && !prompt.contains(crate::chat::prompt_snippets::CODE_MODE_MCP)
@@ -6475,9 +6467,7 @@ mod python_prompt_tests {
     fn append(messages: &mut [ChatMessage], tools: &crate::subchat::ToolsPolicy, engine: bool) {
         let names = python_prompt_names(tools, HashSet::from(["cat".into(), "shell".into()]))
             .unwrap_or_default();
-        if let Some(instructions) =
-            child_code_mode_instructions(tools, &names, false, engine, false)
-        {
+        if let Some(instructions) = child_code_mode_instructions(tools, &names, false, engine) {
             append_python_instructions(messages, &instructions);
         }
     }
@@ -6570,18 +6560,18 @@ mod python_prompt_tests {
     }
 
     #[test]
-    fn a_child_hears_of_run_only_with_shell_and_of_read_only_only_when_it_is() {
+    fn a_child_hears_of_run_only_with_shell_and_always_hears_write_policy() {
         let system = || vec![ChatMessage::new("system".into(), "Subagent.".into())];
         let read_only_tools =
             crate::subchat::ToolsPolicy::Only(vec!["cat".into(), "python".into()]);
         let names = python_prompt_names(&read_only_tools, HashSet::new()).unwrap();
         let mut messages = system();
         let instructions =
-            child_code_mode_instructions(&read_only_tools, &names, false, false, true).unwrap();
+            child_code_mode_instructions(&read_only_tools, &names, false, false).unwrap();
         append_python_instructions(&mut messages, &instructions);
         let text = messages[0].content.content_text_only();
         assert!(
-            text.contains("scripts cannot change files outside ARTIFACTS_DIR"),
+            text.contains("Tools called from a script follow their own approval rules."),
             "{text}"
         );
         assert!(!text.contains("await run("), "{text}");
@@ -6591,7 +6581,7 @@ mod python_prompt_tests {
         let names =
             python_prompt_names(&all, HashSet::from(["shell".into(), "python".into()])).unwrap();
         let mut messages = system();
-        let instructions = child_code_mode_instructions(&all, &names, false, false, false).unwrap();
+        let instructions = child_code_mode_instructions(&all, &names, false, false).unwrap();
         append_python_instructions(&mut messages, &instructions);
         let text = messages[0].content.content_text_only();
         assert!(
@@ -6621,7 +6611,7 @@ mod python_prompt_tests {
     }
 
     #[tokio::test]
-    async fn a_writable_child_is_not_told_that_it_is_read_only() {
+    async fn child_guidance_does_not_depend_on_editing_approval() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let mode_tools: HashSet<String> = app
             .tool_registry
@@ -6634,38 +6624,16 @@ mod python_prompt_tests {
             .collect();
         let all = crate::subchat::ToolsPolicy::All;
         let names = python_prompt_names(&all, mode_tools).unwrap();
-        let (names, read_only) =
-            crate::tools::tool_python::code_mode_prompt(&app, &names, "agent", None).await;
-        assert!(!read_only);
+        let mut thread = crate::tools::tool_python::prompt_thread(&app, "", "agent").await;
+        let before = crate::tools::tool_python::prompt_tool_names(&app, &names, &thread).await;
+        thread.auto_approve_editing_tools = !thread.auto_approve_editing_tools;
+        let after = crate::tools::tool_python::prompt_tool_names(&app, &names, &thread).await;
+        assert_eq!(before, after);
         let mut messages = vec![ChatMessage::new("system".into(), "Subagent.".into())];
-        let instructions =
-            child_code_mode_instructions(&all, &names, false, false, read_only).unwrap();
+        let instructions = child_code_mode_instructions(&all, &before, false, false).unwrap();
         append_python_instructions(&mut messages, &instructions);
         let text = messages[0].content.content_text_only();
-        assert!(!text.contains("cannot change files"), "{text}");
+        assert!(text.contains("require auto-approval"), "{text}");
         assert!(text.contains("await run("), "{text}");
-    }
-
-    #[tokio::test]
-    async fn the_prompt_read_only_predicate_follows_tool_names() {
-        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
-        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
-        for (tools, writable) in [
-            (names(&["python", "cat", "search_pattern"]), false),
-            (names(&["python", "cat", "mcp_fs_write_file"]), false),
-            (names(&["python", "shell"]), true),
-            (names(&["python", "rm"]), true),
-            (names(&["python", "process_start"]), true),
-            (names(&["python", "apply_patch"]), true),
-            (names(&["python", "update_textdoc"]), true),
-        ] {
-            assert_eq!(
-                !crate::tools::tool_python::code_mode_prompt(&app, &tools, "agent", None)
-                    .await
-                    .1,
-                writable,
-                "{tools:?}"
-            );
-        }
     }
 }

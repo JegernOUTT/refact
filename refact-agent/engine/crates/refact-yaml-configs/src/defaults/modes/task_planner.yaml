@@ -1,4 +1,4 @@
-schema_version: 44
+schema_version: 45
 id: task_planner
 title: Task Planner
 description: Task board management mode
@@ -336,6 +336,7 @@ prompt: |
 
   %SYSTEM_INFO%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   %ENVIRONMENT_INFO%
@@ -360,6 +361,7 @@ allow_mcp: true
 allow_subagents: true
 
 tools:
+  - python
   - app
   - app_build
   - app_state

@@ -4,7 +4,11 @@ import { ContextFileList } from "./ContextFileList";
 import { useAppSelector } from "../../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../../features/Chat/Thread";
-import { ChatContextFile, ToolCall } from "../../../services/refact/types";
+import {
+  ChatContextFile,
+  ToolCall,
+  ToolMessage,
+} from "../../../services/refact/types";
 import { ShikiCodeBlock } from "../../Markdown";
 import { useUnrecordedResultState } from "../TranscriptItem/useUnrecordedResultState";
 import {
@@ -31,6 +35,7 @@ interface SearchArgs {
 
 interface SearchToolProps {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
   toolType: SearchToolType;
   contextFiles?: ChatContextFile[];
 }
@@ -104,12 +109,15 @@ function countLines(content: string): number {
 
 export const SearchTool: React.FC<SearchToolProps> = ({
   toolCall,
+  suppliedResult,
   toolType,
   contextFiles = [],
 }) => {
   const threadId = useThreadId();
-  const result = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, threadId, toolCall.id),
+  const result = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, threadId, toolCall.id),
   );
   const args = useMemo(
     () => parseArgs(toolCall.function.arguments),

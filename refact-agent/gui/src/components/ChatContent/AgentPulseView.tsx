@@ -15,7 +15,7 @@ import { selectToolResultByThreadAndId } from "../../features/Chat/Thread/select
 import { useThreadId } from "../../features/Chat/Thread";
 import { selectApiKey, selectConfig } from "../../features/Config/configSlice";
 import { sendChatCommand } from "../../services/refact/chatCommands";
-import type { ToolCall } from "../../services/refact/types";
+import type { ToolCall, ToolMessage } from "../../services/refact/types";
 import {
   COMPACT_HEADLINE_CHARS,
   compactText,
@@ -43,6 +43,7 @@ type AgentPulseContentProps = {
 
 type AgentPulseViewProps = {
   toolCall: ToolCall;
+  suppliedResult?: ToolMessage;
 };
 
 type DialogState =
@@ -350,14 +351,19 @@ export const AgentPulseContent: React.FC<AgentPulseContentProps> = ({
   );
 };
 
-export const AgentPulseView: React.FC<AgentPulseViewProps> = ({ toolCall }) => {
+export const AgentPulseView: React.FC<AgentPulseViewProps> = ({
+  toolCall,
+  suppliedResult,
+}) => {
   const chatId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
 
-  const maybeResult = useAppSelector((state) =>
-    selectToolResultByThreadAndId(state, chatId, toolCall.id),
+  const maybeResult = useAppSelector(
+    (state) =>
+      suppliedResult ??
+      selectToolResultByThreadAndId(state, chatId, toolCall.id),
   );
   const content =
     maybeResult && typeof maybeResult.content === "string"

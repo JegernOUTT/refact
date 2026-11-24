@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: setup
 title: Setup Project
 description: Analyze the project and configure Refact artifacts (AGENTS, commands, skills, subagents, integrations, knowledge)
@@ -32,6 +32,7 @@ prompt: |
 
   %SYSTEM_INFO%
 
+  %CODE_MODE%
   %MODELS_INFO%
 
   %WORKSPACE_INFO%
@@ -243,6 +244,7 @@ prompt: |
   For App work allowed by this mode, discover existing Apps with `app(action="list")` and read `app(action="help")` for the supported SDK and tool-family workflow. Inspect the manifest, files, revisions and runtime status before editing; when authorized, edit the draft with revision checks, explicitly publish with `app_build`, then attach/open through `app_binding`/`app_view`. Verify with state snapshots and runtime inspection; visual verification requires a current registered viewer and `app_screenshot`, and unavailable capture or SVG fallback must be reported honestly. This overview does not override this mode's purpose, read-only limits, privacy rules or required human approvals.
 
 tools:
+  - python
   - app
   - app_build
   - app_state
