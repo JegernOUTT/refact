@@ -636,6 +636,8 @@ pub struct TaskMeta {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 pub struct FrozenRequestPrefix {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub code_mode: bool,
     pub created_at: String,
     pub system_prompt: Option<String>,
     pub tools_canonical: Option<serde_json::Value>,
@@ -704,6 +706,8 @@ pub struct ThreadParams {
     pub active_skill: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_enrichment_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_mode_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buddy_meta: Option<BuddyThreadMeta>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -808,6 +812,7 @@ impl Default for ThreadParams {
             browser_meta: None,
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,
@@ -894,8 +899,16 @@ pub struct BoardInterruption {
     pub at: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeModeStatus {
+    pub active: bool,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeState {
+    #[serde(default)]
+    pub code_mode: Option<CodeModeStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub python_runs: Vec<PythonRunSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -941,6 +954,7 @@ pub struct RuntimeState {
 impl Default for RuntimeState {
     fn default() -> Self {
         Self {
+            code_mode: None,
             python_runs: Vec::new(),
             python_approvals: Vec::new(),
             interruption: None,
@@ -1146,6 +1160,8 @@ pub enum ChatEvent {
         attached_files: Vec<String>,
     },
     RuntimeUpdated {
+        #[serde(default)]
+        code_mode: Option<CodeModeStatus>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interruption: Option<BoardInterruption>,
         #[serde(default)]
@@ -2686,6 +2702,7 @@ mod tests {
     #[test]
     fn test_runtime_updated_serde() {
         let event = ChatEvent::RuntimeUpdated {
+            code_mode: None,
             interruption: None,
             waiting_interruptible: false,
             state: SessionState::Completed,
@@ -2706,6 +2723,7 @@ mod tests {
         assert_eq!(json["is_compressing"], false);
 
         let event_with_error = ChatEvent::RuntimeUpdated {
+            code_mode: None,
             interruption: None,
             waiting_interruptible: false,
             state: SessionState::Error,
@@ -2744,6 +2762,7 @@ mod tests {
 
         match event {
             ChatEvent::RuntimeUpdated {
+                code_mode,
                 state,
                 error,
                 goal_active,
@@ -2757,6 +2776,7 @@ mod tests {
                 waiting_interruptible,
                 interruption,
             } => {
+                assert!(code_mode.is_none());
                 assert!(interruption.is_none());
                 assert!(!waiting_interruptible);
                 assert_eq!(state, SessionState::Completed);

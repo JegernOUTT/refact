@@ -1413,6 +1413,7 @@ async fn rebuild_session_reserved(
         };
         budget_thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: String::new(),
             system_prompt: Some(preamble),
             tools_canonical: Some(serde_json::Value::Array(canonical.tools)),
@@ -1961,6 +1962,7 @@ mod tests {
         assert!(payload_request_cap(&thread, 4096, 512, None).is_err());
         thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: String::new(),
             system_prompt: Some("system".repeat(2000)),
             tools_canonical: Some(serde_json::json!([])),
@@ -1980,6 +1982,7 @@ mod tests {
         let mut thread = s.thread.clone();
         thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: String::new(),
             system_prompt: None,
             tools_canonical: Some(serde_json::json!([])),
@@ -1991,6 +1994,7 @@ mod tests {
         );
         thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: String::new(),
             system_prompt: Some("system".into()),
             tools_canonical: None,
@@ -2005,6 +2009,7 @@ mod tests {
         ));
         thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: String::new(),
             system_prompt: Some("system".into()),
             tools_canonical: Some(serde_json::json!({})),

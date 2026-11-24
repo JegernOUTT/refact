@@ -25,6 +25,91 @@ pub const PYTHON_RUN_BULLET: &str = "- Builds and tests: `r = await run(\"cargo 
 
 pub const PYTHON_READ_ONLY_BULLET: &str = "- In this chat scripts cannot change files outside ARTIFACTS_DIR; tools called from a script follow their own rules.\n";
 
+pub(crate) const CODE_MODE_CALLS: &str =
+    "Call tools from `python`. Discover tool functions with `tools()` and `help(name)`.";
+pub(crate) const CODE_MODE_MCP: &str =
+    "Use the MCP search and call helpers listed in the python tool description.";
+
+pub(crate) fn code_mode_tool_instructions(
+    names: &std::collections::HashSet<String>,
+    llm: bool,
+    engine: bool,
+    read_only: bool,
+    controls: &[String],
+    mcp_lazy: bool,
+) -> String {
+    let direct = std::iter::once("`python`".to_owned())
+        .chain(controls.iter().map(|name| format!("`{name}`")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mcp = if mcp_lazy {
+        format!(" {CODE_MODE_MCP}")
+    } else {
+        String::new()
+    };
+    python_tool_instructions(names, llm, engine, read_only)
+        .replace("with every other tool available as an async function", "with the available tools bound as async functions")
+        .replace("For such work prefer one python call over many separate tool calls or a subagent. For one quick action, call the tool directly.", &format!("{CODE_MODE_CALLS}{mcp} The only direct tools are {direct}."))
+}
+
+pub(crate) fn python_instructions_range(text: &str) -> Option<std::ops::Range<usize>> {
+    let heading = PYTHON_TOOL_INSTRUCTIONS.lines().next()?;
+    let last_line = PYTHON_TOOL_INSTRUCTIONS.lines().last()?;
+    text.match_indices(heading)
+        .filter(|(start, _)| *start == 0 || text.as_bytes()[start - 1] == b'\n')
+        .find_map(|(start, _)| {
+            let tail = &text[start..];
+            let end = tail.find(last_line)? + last_line.len();
+            let section = &tail[..end];
+            let mut names = PYTHON_EXAMPLE_CALLS
+                .iter()
+                .filter(|(_, call)| section.contains(call))
+                .map(|(name, _)| (*name).into())
+                .collect::<std::collections::HashSet<String>>();
+            if section.contains(PYTHON_RUN_BULLET) {
+                names.insert(refact_python_catalog::RUN_TOOL.into());
+            }
+            let llm = section.contains(PYTHON_LLM_BULLET);
+            let engine = section.contains(PYTHON_ENGINE_BULLET);
+            let read_only = section.contains(PYTHON_READ_ONLY_BULLET);
+            let verified = section
+                == python_tool_instructions(&names, llm, engine, read_only).trim_end()
+                || section
+                    .lines()
+                    .find_map(|line| {
+                        let (_, suffix) = line.split_once("The only direct tools are `python`")?;
+                        let suffix = suffix.strip_suffix('.')?;
+                        if suffix.is_empty() {
+                            Some(Vec::new())
+                        } else {
+                            suffix
+                                .strip_prefix(", ")?
+                                .split(", ")
+                                .map(|name| {
+                                    Some(name.strip_prefix('`')?.strip_suffix('`')?.to_owned())
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        }
+                    })
+                    .is_some_and(|controls| {
+                        section
+                            == code_mode_tool_instructions(
+                                &names,
+                                llm,
+                                engine,
+                                read_only,
+                                &controls,
+                                section.contains(CODE_MODE_MCP),
+                            )
+                            .trim_end()
+                    });
+            if !verified {
+                return None;
+            }
+            (tail[end..].is_empty() || tail[end..].starts_with('\n')).then_some(start..start + end)
+        })
+}
+
 pub const PYTHON_EXAMPLE_CALLS: &[(&str, &str)] = &[
     ("cat", "cat(paths=\"README.md\")"),
     ("glob", "glob(pattern=\"**/*.md\")"),
@@ -100,6 +185,40 @@ mod python_examples_tests {
 
     /// The section as it was before C24, with the examples, `llm()` and `engine()` bullets.
     const PREVIOUS_FULL_SECTION_CHARS: usize = 3377;
+
+    #[test]
+    fn code_mode_prompt_lists_only_projected_controls() {
+        let names = HashSet::from(["cat".into()]);
+        let off = python_tool_instructions(&names, false, false, false);
+        let on = code_mode_tool_instructions(
+            &names,
+            false,
+            false,
+            false,
+            &["ask_questions".into()],
+            true,
+        );
+        assert!(off.contains("For one quick action, call the tool directly."));
+        assert!(!on.contains("call the tool directly"));
+        assert!(on.contains("The only direct tools are `python`, `ask_questions`."));
+        assert!(on.contains("`tools()` and `help(name)`"));
+        assert!(on.contains(CODE_MODE_MCP));
+        assert!(!on.contains("mcp_"));
+        let non_lazy = code_mode_tool_instructions(&names, false, false, false, &[], false);
+        assert!(!non_lazy.contains(CODE_MODE_MCP));
+        for rendered in [&off, &on, &non_lazy] {
+            assert_eq!(
+                python_instructions_range(rendered),
+                Some(0..rendered.trim_end().len())
+            );
+        }
+        let custom = on.replace(
+            "Use it when the work is mechanical",
+            "This is my own custom text",
+        );
+        assert!(python_instructions_range(&custom).is_none());
+        assert!(on.contains("`r = await cat(paths=\"README.md\")`"));
+    }
 
     #[test]
     fn examples_are_deterministic_and_have_generic_fallbacks() {

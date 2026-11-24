@@ -177,6 +177,7 @@ export const sendIdeMessagesToCurrentChat = createAsyncThunk(
 
 export const createChatWithId = createAction<{
   id: string;
+  isNewChat?: boolean;
   title?: string;
   isTaskChat?: boolean;
   openTab?: boolean;
@@ -210,7 +211,7 @@ export const openChatInModeAndStart = createAsyncThunk<
   "chatThread/openChatInModeAndStart",
   async ({ mode, initialMessage }, api) => {
     const chatId = uuidv4();
-    api.dispatch(createChatWithId({ id: chatId, mode }));
+    api.dispatch(createChatWithId({ id: chatId, mode, isNewChat: true }));
     api.dispatch(push({ name: "chat" }));
 
     const state = api.getState();
@@ -611,6 +612,10 @@ export const markQueuedCommandCancelled = createAction<{
 
 export const setAutoEnrichmentEnabled = createAction<PayloadWithChatAndBoolean>(
   "chatThread/setAutoEnrichmentEnabled",
+);
+
+export const setCodeModeEnabled = createAction<PayloadWithChatAndBoolean>(
+  "chatThread/setCodeModeEnabled",
 );
 
 export const setAutoCompactEnabled = createAction<PayloadWithChatAndBoolean>(

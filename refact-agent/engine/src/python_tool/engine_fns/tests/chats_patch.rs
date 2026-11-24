@@ -593,6 +593,7 @@ async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_
             .insert(0, message("zone-ps-sys", "system", "zone old prompt"));
         s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: "2026-01-01T00:00:00Z".into(),
             system_prompt: Some("zone old prompt".into()),
             tools_canonical: Some(json!([{"type":"function","function":{"name":"cat"}}])),
@@ -648,6 +649,7 @@ async fn patch_of_the_system_prompt_syncs_the_frozen_prefix_and_resets_provider_
     let other_edit = other(&app, "zone-ps2", |s| {
         s.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: "2026-01-01T00:00:00Z".into(),
             system_prompt: Some("zone kept".into()),
             tools_canonical: None,
@@ -969,6 +971,7 @@ async fn a_tools_only_frozen_prefix_refuses_system_changes() {
     install(&app).await;
     let tools_only = || refact_chat_api::FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: "2026-01-01T00:00:00Z".into(),
         system_prompt: None,
         tools_canonical: Some(json!([{"type":"function","function":{"name":"cat"}}])),

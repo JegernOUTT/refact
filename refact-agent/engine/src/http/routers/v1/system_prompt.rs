@@ -7,12 +7,15 @@ use crate::app_state::AppState;
 use crate::call_validation::{ChatContent, ChatMessage, ChatMeta, validate_mode_for_request};
 use crate::chat::get_or_create_session_with_trajectory;
 use crate::chat::prepare::build_canonical_openai_tools;
-use crate::chat::trajectories::{ensure_frozen_prefix, new_frozen_request_prefix};
+use crate::chat::trajectories::{ensure_frozen_prefix_for_exposure, new_frozen_request_prefix};
 use crate::custom_error::ScratchError;
 use crate::indexing_utils::wait_for_indexing_if_needed;
 use crate::scratchpads::chat_utils_prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages;
 use crate::scratchpads::scratchpad_utils::HasRagResults;
-use crate::tools::tools_list::{apply_mcp_lazy_filter, get_tools_for_mode};
+use crate::tools::tools_list::{
+    apply_mcp_lazy_filter, chat_execution_catalog, get_tools_for_mode, project_provider_tools,
+    provider_tool_allowed, provider_tool_ceiling,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct PrependSystemPromptPost {
@@ -47,6 +50,40 @@ mod tests {
             Some(system_prompt.to_string()),
             json!([{"type":"function","function":{"name":"cat"}}]),
         )
+    }
+
+    #[tokio::test]
+    async fn code_mode_preview_freezes_projected_schemas() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, app) = make_app_with_workspace(dir.path()).await;
+        let chat_id = "code-mode-preview";
+        let session =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
+        session.lock().await.thread.mode = "agent".into();
+        let post = PrependSystemPromptPost {
+            messages: vec![ChatMessage::new("user".into(), "hello".into())],
+            chat_meta: serde_json::from_value(
+                json!({"chat_id":chat_id,"chat_mode":"agent","include_project_info":false}),
+            )
+            .unwrap(),
+        };
+        let response = handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
+            State(app),
+            serde_json::to_vec(&post).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let live = session.lock().await;
+        let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
+        assert!(prefix.code_mode);
+        let tools = prefix.tools_canonical.as_ref().unwrap().as_array().unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "python"));
+        assert!(!tools.iter().any(|tool| tool["function"]["name"] == "cat"));
     }
 
     #[tokio::test]
@@ -256,10 +293,11 @@ async fn persist_init_frozen_prefix(
         get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id).await?;
     let installed = {
         let mut session = session_arc.lock().await;
-        ensure_frozen_prefix(
+        ensure_frozen_prefix_for_exposure(
             &mut session,
             frozen_prefix.system_prompt.clone(),
             frozen_prefix.tools_canonical.clone(),
+            frozen_prefix.code_mode,
         )
         .is_some()
     };
@@ -298,32 +336,127 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
             )
         })?;
 
-    let mut mode_tools =
-        apply_mcp_lazy_filter(get_tools_for_mode(gcx.clone(), &mode_id, None).await);
-    let options = crate::python_tool::catalog_binding::BindOptions::for_project(gcx.clone()).await;
-    crate::python_tool::catalog_binding::bind(
-        &mut mode_tools.tools,
-        mode_tools.mcp_lazy_mode,
-        options,
-    );
-    let tool_descs: Vec<_> = mode_tools
-        .tools
-        .into_iter()
-        .map(|tool| tool.tool_description())
-        .collect();
-    let prompt_tool_names = tool_descs.iter().map(|t| t.name.clone()).collect();
-
-    let (messages, _) = prepend_the_right_system_prompt_and_maybe_more_initial_messages(
-        crate::app_state::AppState::from_gcx(gcx.clone()).await,
+    let session = if post.chat_meta.chat_id.is_empty() {
+        None
+    } else {
+        Some(
+            get_or_create_session_with_trajectory(
+                app.clone(),
+                &app.chat.sessions,
+                &post.chat_meta.chat_id,
+            )
+            .await
+            .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error.to_string()))?,
+        )
+    };
+    let (mut thread, model_override) = match session.as_ref() {
+        Some(session) => {
+            let session = session.lock().await;
+            (
+                session.thread.clone(),
+                session.active_command.model_override.clone(),
+            )
+        }
+        None => (refact_chat_api::ThreadParams::default(), None),
+    };
+    let live_mode = thread.mode == mode_id;
+    thread.mode = mode_id.clone();
+    let enabled = thread.code_mode_enabled == Some(true);
+    let effective_model =
+        crate::chat::effective_generation_model(&thread.model, model_override.as_deref());
+    let catalog = if enabled {
+        let model = (!effective_model.is_empty()).then_some(effective_model);
+        Some(chat_execution_catalog(&app, &thread, model).await)
+    } else {
+        None
+    };
+    let authority = if enabled {
+        provider_tool_ceiling(&app, &post.chat_meta.chat_id).await
+    } else {
+        Default::default()
+    };
+    let supports_tools = !enabled
+        || crate::tools::tools_list::provider_model_supports_tools(&app, effective_model).await;
+    let (active_projection, status) = if let Some(catalog) = &catalog {
+        let (tools, status) = project_provider_tools(
+            &app,
+            &thread,
+            supports_tools,
+            &catalog.index.tools,
+            |name| provider_tool_allowed(&authority, name),
+        )
+        .await;
+        let projection = if status.as_ref().is_some_and(|status| status.active) {
+            let mut tools = tools.into_owned();
+            let (authorized, mcp_lazy, restricted) =
+                crate::tools::tools_list::render_code_mode_authority(
+                    &app,
+                    &thread.id,
+                    &catalog.index,
+                    &authority,
+                    &mut tools,
+                )
+                .await;
+            Some((tools, authorized, mcp_lazy, restricted))
+        } else {
+            None
+        };
+        (projection, status)
+    } else {
+        (None, None)
+    };
+    let active = active_projection.is_some();
+    if let Some(session) = session.as_ref().filter(|_| live_mode) {
+        let mut session = session.lock().await;
+        if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
+            && (!enabled || session.active_command.model_override == model_override)
+        {
+            session.set_code_mode_status(status);
+        }
+    }
+    let (tools, authorized, mcp_lazy, restricted) = if let Some(projection) = active_projection {
+        projection
+    } else {
+        let mut mode_tools =
+            apply_mcp_lazy_filter(get_tools_for_mode(gcx.clone(), &mode_id, None).await);
+        let options =
+            crate::python_tool::catalog_binding::BindOptions::for_project(gcx.clone()).await;
+        crate::python_tool::catalog_binding::bind(
+            &mut mode_tools.tools,
+            mode_tools.mcp_lazy_mode,
+            options,
+        );
+        let tools: Vec<_> = mode_tools
+            .tools
+            .into_iter()
+            .map(|tool| tool.tool_description())
+            .collect();
+        (tools.clone(), std::borrow::Cow::Owned(tools), false, false)
+    };
+    let (mut messages, _) = prepend_the_right_system_prompt_and_maybe_more_initial_messages(
+        app.clone(),
         post.messages,
         &post.chat_meta,
         &None,
         &mut has_rag_results,
-        prompt_tool_names,
+        authorized.iter().map(|tool| tool.name.clone()).collect(),
         &mode_id,
         "",
     )
     .await;
+    if active {
+        crate::chat::prompts::refresh_code_mode_prompt(
+            &app,
+            &mut messages,
+            &thread,
+            &authorized,
+            &tools,
+            true,
+            mcp_lazy,
+            restricted,
+        )
+        .await;
+    }
 
     let system_prompt = messages.iter().find_map(|message| {
         if message.role == "system" {
@@ -335,13 +468,24 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
             None
         }
     });
-    let canonical_tools = build_canonical_openai_tools(gcx.clone(), &tool_descs, false, true).await;
-    let frozen_prefix = new_frozen_request_prefix(
+    let canonical_tools = build_canonical_openai_tools(gcx.clone(), &tools, false, true).await;
+    let mut frozen_prefix = new_frozen_request_prefix(
         system_prompt,
         serde_json::Value::Array(canonical_tools.tools),
     );
+    frozen_prefix.code_mode = active;
     persist_init_frozen_prefix(app.clone(), &post.chat_meta.chat_id, frozen_prefix).await?;
-    let messages_to_stream_back = has_rag_results.in_json;
+    let mut messages_to_stream_back = has_rag_results.in_json;
+    if active {
+        if let Some(system) = messages.iter().find(|message| message.role == "system") {
+            for value in messages_to_stream_back
+                .iter_mut()
+                .filter(|value| value["role"] == "system")
+            {
+                *value = serde_json::to_value(system).unwrap();
+            }
+        }
+    }
 
     Ok(Response::builder()
         .status(StatusCode::OK)

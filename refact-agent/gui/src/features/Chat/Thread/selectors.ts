@@ -1804,6 +1804,12 @@ export const selectAutoEnrichmentEnabledById = (
   chatId: string,
 ) => state.chat.threads[chatId]?.thread.auto_enrichment_enabled ?? false;
 
+export const selectCodeModeEnabledById = (state: RootState, chatId: string) =>
+  state.chat.threads[chatId]?.thread.code_mode_enabled ?? false;
+
+export const selectCodeModeStatusById = (state: RootState, chatId: string) =>
+  state.chat.threads[chatId]?.code_mode;
+
 export const selectAutoCompactEnabled = (state: RootState) =>
   selectAutoCompactEnabledById(state, state.chat.current_thread_id);
 

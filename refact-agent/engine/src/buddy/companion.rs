@@ -209,6 +209,7 @@ pub async fn get_or_create(app: AppState, source_id: &str) -> Result<CompanionRe
         tool_use: "none".into(),
         include_project_info: false,
         auto_enrichment_enabled: Some(false),
+        code_mode_enabled: Some(true),
         auto_compact_enabled: Some(false),
         checkpoints_enabled: false,
         buddy_meta: Some(BuddyThreadMeta {

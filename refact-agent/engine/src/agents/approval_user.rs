@@ -71,7 +71,15 @@ pub(crate) async fn apply_user_answer(
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn parent_can_answer(session: &ChatSession) -> bool {
+    parent_can_answer_with_catalog(session, None)
+}
+
+pub(super) fn parent_can_answer_with_catalog(
+    session: &ChatSession,
+    resolved: Option<&refact_runtime_api::ToolCatalogSnapshot>,
+) -> bool {
     let allows = |name: &str| super::super::tool_authority::canonical(name) == "agent_approval";
     if !session.active_command.allowed_tools.is_empty()
         && !session
@@ -86,6 +94,7 @@ pub(super) fn parent_can_answer(session: &ChatSession) -> bool {
         .thread
         .frozen_request_prefix
         .as_ref()
+        .filter(|prefix| !prefix.code_mode)
         .and_then(|prefix| prefix.tools_canonical.as_ref())
         .and_then(|tools| tools.as_array())
     {
@@ -98,10 +107,14 @@ pub(super) fn parent_can_answer(session: &ChatSession) -> bool {
             return false;
         }
     }
-    session
-        .tool_catalog
-        .as_ref()
-        .is_none_or(|catalog| catalog.index.tools.iter().any(|tool| allows(&tool.name)))
+    match session.tool_catalog.as_deref().or(resolved) {
+        Some(catalog) => catalog.index.tools.iter().any(|tool| allows(&tool.name)),
+        None => !session
+            .thread
+            .frozen_request_prefix
+            .as_ref()
+            .is_some_and(|prefix| prefix.code_mode),
+    }
 }
 
 pub(super) async fn show_waiting(

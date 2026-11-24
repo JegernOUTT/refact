@@ -931,6 +931,7 @@ pub async fn handle_v1_buddy_conversations_create(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: Some(true),
+        code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "conversation".to_string(),
@@ -1103,6 +1104,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: None,
+        code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "setup".to_string(),

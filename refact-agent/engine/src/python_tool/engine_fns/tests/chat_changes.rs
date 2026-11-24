@@ -199,6 +199,7 @@ async fn queued_mode_switch_clears_the_frozen_request_prefix() {
         .thread
         .frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: "zone-frozen".into(),
         system_prompt: Some("old prompt".into()),
         tools_canonical: Some(json!([{"name":"old_tool"}])),

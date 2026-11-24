@@ -32,6 +32,7 @@ async fn parent(fixture: &Fixture, approval_tool: bool) -> Arc<Mutex<ChatSession
     }
     session.thread.frozen_request_prefix = Some(FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: chrono::Utc::now().to_rfc3339(),
         system_prompt: Some("frozen parent".into()),
         tools_canonical: Some(serde_json::json!(names.into_iter().map(|name| {
@@ -518,6 +519,50 @@ async fn capability_check_uses_frozen_tools_then_active_catalog_and_command_allo
     assert!(!user::parent_can_answer(&session));
     session.tool_catalog = None;
     assert!(user::parent_can_answer(&session));
+}
+
+#[tokio::test]
+async fn code_mode_approval_routing_respects_execution_catalog_and_mandatory_human() {
+    for (mandatory, idle) in [(false, false), (false, true), (true, false)] {
+        let fixture = fixture().await;
+        let parent = parent(&fixture, false).await;
+        {
+            let mut session = parent.lock().await;
+            session.thread.code_mode_enabled = Some(true);
+            let prefix = session.thread.frozen_request_prefix.as_mut().unwrap();
+            prefix.code_mode = true;
+            prefix.tools_canonical =
+                Some(serde_json::json!([{"type":"function","function":{"name":"python"}}]));
+            assert!(user::parent_can_answer(&session));
+            if idle {
+                session.runtime.state = crate::chat::types::SessionState::Idle;
+                session.tool_catalog = None;
+            }
+        }
+        let reason = if mandatory {
+            crate::chat::tools::PROTECTED_CONFIG_APPROVAL
+        } else {
+            "mode policy: ask"
+        };
+        let call = fixture.call("shell");
+        let mut future = Box::pin(request(&fixture.app, &fixture.ccx, &call, reason));
+        let pending = ready(&fixture, &mut future, &parent).await;
+        assert_eq!(pending.requires_human, mandatory);
+        let session = parent.lock().await;
+        if mandatory {
+            assert_eq!(session.pending_questions[0].questions[0].id, pending.id);
+            assert!(session.messages.iter().any(|message| message
+                .content
+                .content_text_only()
+                .contains("Waiting for the user")));
+        } else {
+            assert!(session.pending_questions.is_empty());
+            assert!(session.messages.iter().any(|message| message
+                .content
+                .content_text_only()
+                .contains("Use agent_approval")));
+        }
+    }
 }
 
 #[tokio::test]

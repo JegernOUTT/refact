@@ -175,6 +175,20 @@ pub struct ToolExecutionResult {
 #[async_trait]
 pub trait ToolRegistry: Send + Sync {
     async fn get_tools_for_mode(&self, mode: &str, model_id: Option<&str>) -> Vec<ToolDesc>;
+    async fn mode_has_python(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        execution_scope: Option<&str>,
+        intent: ToolCatalogIntent,
+    ) -> bool {
+        self.acquire_tool_catalog_with_intent(mode, model_id, execution_scope, intent)
+            .await
+            .index
+            .tools
+            .iter()
+            .any(|tool| tool.name == "python")
+    }
     async fn get_tools_index_for_mode(
         &self,
         mode: &str,

@@ -79,21 +79,79 @@ async fn second_run_is_refused_while_earlier_run_is_in_background() {
     assert!(registry.reserve_turn("a", "4").acquire().await.is_ok());
 }
 #[tokio::test]
-async fn lru_evicts_idle_sessions_beyond_limit() {
+async fn new_worker_starts_while_idle_cap_workers_are_busy() {
     let (_dir, app, registry) = fixture(1).await;
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
+    let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), b.ensure_ready(&app, false))
+        .await
+        .expect("busy worker must not delay a different chat's startup")
+        .unwrap();
+    assert_eq!(feed(&mut a, "x").await, 42);
+    assert!(b.has_worker());
+}
+
+async fn wait_for_recycled_worker(registry: &KernelRegistry, chat_id: &str) {
+    let slot = registry.0.slots.lock().unwrap()[chat_id].clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(session) = slot.session.try_lock() {
+                if session.client.is_none() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("idle worker was not recycled");
+}
+
+#[tokio::test]
+async fn lru_evicts_idle_sessions_beyond_limit() {
+    let (_dir, app, registry) = fixture(1).await;
+    let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
+    a.ensure_ready(&app, false).await.unwrap();
     drop(a);
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
-    assert!(registry.0.slots.lock().unwrap()["a"]
-        .session
-        .try_lock()
-        .unwrap()
-        .client
-        .is_none());
+    let mut c = registry.reserve_turn("c", "3").acquire().await.unwrap();
+    c.ensure_ready(&app, false).await.unwrap();
+    feed(&mut c, "x = 42").await;
+    assert!(registry.session_status("a").live);
+
+    drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
+    assert!(registry.session_status("b").live);
+    assert_eq!(feed(&mut c, "x").await, 42);
 }
+
+#[tokio::test]
+async fn new_worker_applies_a_lower_idle_cap_without_waiting_for_release() {
+    let (dir, app, registry) = fixture(2).await;
+    let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
+    a.ensure_ready(&app, false).await.unwrap();
+    drop(a);
+    let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
+    b.ensure_ready(&app, false).await.unwrap();
+    drop(b);
+    assert!(registry.session_status("a").live);
+    assert!(registry.session_status("b").live);
+
+    std::fs::write(
+        dir.path().join("project/.refact/coordination.yaml"),
+        "python_max_live_sessions: 1\n",
+    )
+    .unwrap();
+    let mut c = registry.reserve_turn("c", "3").acquire().await.unwrap();
+    c.ensure_ready(&app, false).await.unwrap();
+    wait_for_recycled_worker(&registry, "a").await;
+    assert!(registry.session_status("b").live);
+    assert!(c.has_worker());
+}
+
 #[tokio::test]
 async fn evicted_session_restores_from_snapshot() {
     let (_dir, app, registry) = fixture(1).await;
@@ -104,6 +162,7 @@ async fn evicted_session_restores_from_snapshot() {
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
     let mut a = registry.reserve_turn("a", "3").acquire().await.unwrap();
     assert!(a.ensure_ready(&app, false).await.unwrap().restored);
     assert_eq!(feed(&mut a, "x").await, 42);
@@ -473,6 +532,8 @@ async fn an_evicted_session_that_is_saved_is_not_saved_again() {
     let before = tokio::fs::read(ws.dir().join("state.json")).await.unwrap();
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
+    drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
     assert_eq!(
         tokio::fs::read(ws.dir().join("state.json")).await.unwrap(),
         before
@@ -486,7 +547,7 @@ async fn an_evicted_session_that_is_saved_is_not_saved_again() {
 }
 
 #[tokio::test]
-async fn an_eviction_save_that_fails_still_starts_the_new_session() {
+async fn failed_idle_eviction_save_restores_last_snapshot_with_note() {
     let (_dir, app, registry) = fixture(1).await;
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
@@ -499,6 +560,7 @@ async fn an_eviction_save_that_fails_still_starts_the_new_session() {
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
     let mut a = registry.reserve_turn("a", "3").acquire().await.unwrap();
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert!(start.restored);
@@ -834,6 +896,7 @@ async fn an_oversized_state_is_refused_and_the_saved_one_stays() {
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
     let mut a = registry.reserve_turn("a", "3").acquire().await.unwrap();
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert_eq!(
@@ -863,6 +926,7 @@ async fn an_eviction_without_a_saved_state_says_the_session_starts_empty() {
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     drop(b);
+    wait_for_recycled_worker(&registry, "a").await;
     let mut a = registry.reserve_turn("a", "3").acquire().await.unwrap();
     let start = a.ensure_ready(&app, false).await.unwrap();
     assert_eq!((start.restored, start.reset_reason), (false, None));
@@ -1053,4 +1117,413 @@ fn the_large_state_note_counts_the_unmeasured_variables_it_does_not_name() {
     assert!(!large_state_note(30_000_000, false, &largest, 2).contains("more of unknown size"));
     assert!(large_state_note(30_000_000, false, &largest[..1], 4)
         .contains("; 4 variables of unknown size."));
+}
+
+#[tokio::test]
+async fn idle_recycler_coalesces_releases_and_joins_on_shutdown() {
+    let (_dir, app, registry) = fixture(1).await;
+    let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
+    a.ensure_ready(&app, false).await.unwrap();
+    let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
+    let pause = arm_pause(workspace.dir(), "idle_recycle");
+    let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
+    b.ensure_ready(&app, false).await.unwrap();
+    drop(a);
+    drop(b);
+    pause.reached().await;
+    let (signal, abort) = {
+        let state = registry.0.idle_recycler.lock().unwrap();
+        let (signal, task) = state.task.as_ref().unwrap();
+        assert_eq!(signal.capacity(), 1);
+        (signal.clone(), task.abort_handle())
+    };
+    for run in 0..20 {
+        drop(registry.reserve_turn("b", &format!("burst-{run}")));
+    }
+    {
+        let state = registry.0.idle_recycler.lock().unwrap();
+        let (current_signal, task) = state.task.as_ref().unwrap();
+        assert_eq!(task.id(), abort.id());
+        assert!(signal.same_channel(current_signal));
+        assert_eq!(current_signal.max_capacity(), 1);
+        assert_eq!(current_signal.capacity(), 0);
+    }
+    registry.shutdown_all().await;
+    assert!(abort.is_finished());
+    assert!(signal.is_closed());
+    registry.schedule_idle_recycle();
+    assert!(registry.0.idle_recycler.lock().unwrap().task.is_none());
+}
+
+#[tokio::test]
+async fn idle_recycler_skips_a_locked_session_and_does_not_count_dead_workers() {
+    let (_dir, app, registry) = fixture(3).await;
+    for id in ["a", "b", "c"] {
+        let mut lease = registry.reserve_turn(id, "1").acquire().await.unwrap();
+        lease.ensure_ready(&app, false).await.unwrap();
+    }
+    let (a, c) = {
+        let slots = registry.0.slots.lock().unwrap();
+        (slots["a"].clone(), slots["c"].clone())
+    };
+    let locked = a.session.clone().lock_owned().await;
+    let (dead, receiver) = mpsc::unbounded_channel();
+    drop(receiver);
+    *c.kill.lock().unwrap() = Some(dead);
+    assert!(!registry.session_status("c").live);
+
+    registry.0.idle_cap.store(2, Ordering::Relaxed);
+    registry.recycle_idle().await;
+    assert!(registry.session_status("b").live);
+    registry.0.idle_cap.store(1, Ordering::Relaxed);
+    registry.recycle_idle().await;
+    assert!(locked.client.is_some());
+    assert!(registry.session_status("b").live);
+    drop(locked);
+    registry.recycle_idle().await;
+    assert!(!registry.session_status("a").live);
+    assert!(registry.session_status("b").live);
+}
+
+#[tokio::test]
+async fn startup_health_is_chat_scoped_until_ready_or_drop() {
+    let registry = KernelRegistry::new(WorkerBackend::InThread);
+    let ticket = registry.reserve_turn("affected", "call");
+    let dir = tempfile::tempdir().unwrap();
+    let mut worker = registry.spawn_worker(&ticket.slot, dir.path(), 0).unwrap();
+    arm_save_fault(dir.path(), "ready_timeout");
+    let failure = registry
+        .wait_for_worker_ready(&ticket.slot, &mut worker, dir.path())
+        .await
+        .unwrap_err();
+    assert!(failure.contains("no answer within 5 s"));
+    assert_eq!(
+        registry.chat_worker_start_failure("affected").as_deref(),
+        Some("The Python worker did not become ready for this chat.")
+    );
+    assert_eq!(registry.worker_start_failure(), None);
+
+    let other = registry.reserve_turn("other", "call");
+    let mut worker = registry.spawn_worker(&other.slot, dir.path(), 0).unwrap();
+    registry
+        .wait_for_worker_ready(&other.slot, &mut worker, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(registry.chat_worker_start_failure("other"), None);
+    assert!(registry.chat_worker_start_failure("affected").is_some());
+
+    let mut worker = registry.spawn_worker(&ticket.slot, dir.path(), 0).unwrap();
+    registry
+        .wait_for_worker_ready(&ticket.slot, &mut worker, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(registry.chat_worker_start_failure("affected"), None);
+
+    arm_save_fault(dir.path(), "ready_timeout");
+    assert!(registry
+        .wait_for_worker_ready(&ticket.slot, &mut worker, dir.path())
+        .await
+        .is_err());
+    registry.drop_chat("affected").await;
+    assert_eq!(registry.chat_worker_start_failure("affected"), None);
+    let _new = registry.reserve_turn("affected", "new-call");
+    assert_eq!(registry.chat_worker_start_failure("affected"), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn early_worker_exit_keeps_stderr_out_of_health_records() {
+    let registry = KernelRegistry::default();
+    let ticket = registry.reserve_turn("affected", "call");
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = KernelClient::spawn(
+        WorkerCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo /private/worker/details >&2; exit 9".into(),
+            ],
+            env: HashMap::new(),
+            cwd: Some(dir.path().into()),
+        },
+        ClientOptions::default(),
+    )
+    .unwrap();
+    let error = registry
+        .wait_for_worker_ready(&ticket.slot, &mut client, dir.path())
+        .await
+        .unwrap_err();
+    assert!(error.contains("/private/worker/details"));
+    assert_eq!(
+        registry.chat_worker_start_failure("affected").as_deref(),
+        Some("The Python worker did not become ready for this chat.")
+    );
+    assert_eq!(registry.worker_start_failure(), None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn transient_spawn_errors_are_chat_scoped() {
+    let registry = KernelRegistry::default();
+    let ticket = registry.reserve_turn("affected", "call");
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("engine");
+    for errno in [
+        libc::EAGAIN,
+        libc::EWOULDBLOCK,
+        libc::EMFILE,
+        libc::ENFILE,
+        libc::ENOMEM,
+    ] {
+        *ticket.slot.start_failure.lock().unwrap() = None;
+        let failure = classify_process_spawn_error(
+            program.clone(),
+            Some(dir.path()),
+            io::Error::from_raw_os_error(errno),
+        );
+        let detail = registry.record_spawn_failure(&ticket.slot, failure);
+        assert!(detail.contains(&program.display().to_string()));
+        assert_eq!(registry.worker_start_failure(), None);
+        assert!(registry
+            .chat_worker_start_failure("affected")
+            .unwrap()
+            .contains("system resources"));
+    }
+}
+
+#[tokio::test]
+async fn missing_project_directory_does_not_set_worker_start_health() {
+    let registry = KernelRegistry::default();
+    let ticket = registry.reserve_turn("affected", "call");
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    let failure = registry
+        .spawn_worker(&ticket.slot, &missing, 0)
+        .err()
+        .unwrap();
+    assert!(failure.contains("Cannot use Python worker project directory"));
+    assert!(failure.contains(&missing.display().to_string()));
+    assert_eq!(registry.worker_start_failure(), None);
+    assert_eq!(registry.chat_worker_start_failure("affected"), None);
+}
+
+#[tokio::test]
+async fn global_exec_health_omits_path_and_clears_on_ready() {
+    let registry = KernelRegistry::new(WorkerBackend::InThread);
+    let ticket = registry.reserve_turn("affected", "call");
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("missing-engine");
+    let failure = spawn_worker_process(
+        WorkerCommand {
+            program: program.clone(),
+            args: vec![],
+            env: HashMap::new(),
+            cwd: Some(dir.path().into()),
+        },
+        ClientOptions::default(),
+    )
+    .err()
+    .unwrap();
+    let detail = registry.record_spawn_failure(&ticket.slot, failure);
+    assert!(detail.contains(&program.display().to_string()));
+    assert_eq!(
+        registry.worker_start_failure().as_deref(),
+        Some(ENGINE_CHANGED)
+    );
+    assert_eq!(registry.chat_worker_start_failure("affected"), None);
+    let mut worker = registry.spawn_worker(&ticket.slot, dir.path(), 0).unwrap();
+    assert_eq!(
+        registry.worker_start_failure().as_deref(),
+        Some(ENGINE_CHANGED)
+    );
+    registry
+        .wait_for_worker_ready(&ticket.slot, &mut worker, dir.path())
+        .await
+        .unwrap();
+    assert_eq!(registry.worker_start_failure(), None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn process_backend_command_reexecutes_the_running_linux_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = process_worker_command(dir.path()).ok().unwrap();
+    assert_eq!(command.program, Path::new("/proc/self/exe"));
+    assert_eq!(command.cwd.as_deref(), Some(dir.path()));
+}
+
+#[tokio::test]
+async fn idle_recycler_replaces_closed_task_and_accepts_wake_from_plain_thread() {
+    let registry = KernelRegistry::default();
+    let (signal, receiver) = mpsc::channel(1);
+    drop(receiver);
+    let old = tokio::spawn(std::future::pending());
+    let old_id = old.id();
+    registry.0.idle_recycler.lock().unwrap().task = Some((signal, old));
+    registry.schedule_idle_recycle();
+    let (signal, new_id) = {
+        let state = registry.0.idle_recycler.lock().unwrap();
+        let (signal, task) = state.task.as_ref().unwrap();
+        (signal.clone(), task.id())
+    };
+    assert_ne!(new_id, old_id);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while signal.capacity() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| registry.schedule_idle_recycle())
+            .join()
+            .unwrap()
+    });
+    assert_eq!(signal.capacity(), 0);
+    registry.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn idle_sweep_keeps_newest_worker_when_another_becomes_busy_during_save() {
+    let (_dir, app, registry) = fixture(3).await;
+    registry.0.idle_recycler.lock().unwrap().closed = true;
+    for id in ["a", "b", "c"] {
+        let mut lease = registry
+            .reserve_turn(id, "initial")
+            .acquire()
+            .await
+            .unwrap();
+        lease.ensure_ready(&app, false).await.unwrap();
+        if id == "a" {
+            feed(&mut lease, "x = 42").await;
+        }
+    }
+    let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
+    let save = arm_pause(workspace.dir(), "snapshot_requested");
+    registry.0.idle_cap.store(1, Ordering::Relaxed);
+    let (_, _busy) = tokio::join!(registry.recycle_idle(), async {
+        save.reached().await;
+        let busy = registry.reserve_turn("b", "next").acquire().await.unwrap();
+        assert!(busy.has_worker());
+        save.release();
+        busy
+    });
+    assert!(!registry.session_status("a").live);
+    assert!(registry.session_status("b").running);
+    assert!(registry.session_status("c").live);
+}
+
+#[tokio::test]
+async fn idle_sweep_keeps_the_only_idle_worker_when_a_newer_worker_becomes_busy() {
+    let (_dir, app, registry) = fixture(3).await;
+    registry.0.idle_recycler.lock().unwrap().closed = true;
+    for id in ["a", "b", "c"] {
+        let mut lease = registry
+            .reserve_turn(id, "initial")
+            .acquire()
+            .await
+            .unwrap();
+        lease.ensure_ready(&app, false).await.unwrap();
+        if id == "a" {
+            feed(&mut lease, "x = 42").await;
+        }
+    }
+    let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
+    let save = arm_pause(workspace.dir(), "snapshot_requested");
+    registry.0.idle_cap.store(1, Ordering::Relaxed);
+    let (_, _busy) = tokio::join!(registry.recycle_idle(), async {
+        save.reached().await;
+        let busy = registry.reserve_turn("c", "next").acquire().await.unwrap();
+        assert!(busy.has_worker());
+        save.release();
+        busy
+    });
+    assert!(!registry.session_status("a").live);
+    assert!(registry.session_status("c").running);
+    assert!(registry.session_status("b").live);
+}
+
+#[test]
+fn chat_worker_start_health_expires_at_ttl_without_affecting_global_health() {
+    let registry = KernelRegistry::default();
+    let ticket = registry.reserve_turn("affected", "call");
+    let recorded = Instant::now();
+    *ticket.slot.start_failure.lock().unwrap() = Some((recorded, "chat failure".into()));
+    *registry.0.worker_start_failure.lock().unwrap() = Some(ENGINE_CHANGED.into());
+    let deadline = recorded + CHAT_WORKER_START_FAILURE_TTL;
+    assert_eq!(
+        registry
+            .chat_worker_start_failure_at("affected", deadline - Duration::from_nanos(1))
+            .as_deref(),
+        Some("chat failure")
+    );
+    assert_eq!(
+        registry.chat_worker_start_failure_at("affected", deadline),
+        None
+    );
+    assert_eq!(
+        registry.worker_start_failure().as_deref(),
+        Some(ENGINE_CHANGED)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ready_timeout_kills_silent_worker_and_reports_its_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = KernelClient::spawn(
+        WorkerCommand {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "printf 'startup diagnostic\n' >&2; exec /bin/sleep 60".into(),
+            ],
+            env: HashMap::new(),
+            cwd: Some(dir.path().into()),
+        },
+        ClientOptions::default(),
+    )
+    .unwrap();
+    let error = ready(&mut client, dir.path()).await.unwrap_err();
+    assert!(error.contains("no answer within 5 s"), "{error}");
+    assert!(
+        error.contains("Exited") && error.contains("startup diagnostic"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn idle_recount_does_not_reacquire_the_slots_map() {
+    let (_dir, app, registry) = fixture(3).await;
+    registry.0.idle_recycler.lock().unwrap().closed = true;
+    for id in ["a", "b", "c"] {
+        let mut lease = registry
+            .reserve_turn(id, "initial")
+            .acquire()
+            .await
+            .unwrap();
+        lease.ensure_ready(&app, false).await.unwrap();
+    }
+    let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
+    let first_eviction = arm_pause(workspace.dir(), "idle_recycle");
+    registry.0.idle_cap.store(1, Ordering::Relaxed);
+    let ((), ()) = tokio::join!(registry.recycle_idle(), async {
+        first_eviction.reached().await;
+        let poisoned = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _slots = registry.0.slots.lock().unwrap();
+                    panic!("poison the slots mutex after the sweep took its snapshot");
+                })
+                .join()
+        });
+        assert!(poisoned.is_err());
+        assert!(registry.0.slots.is_poisoned());
+        first_eviction.release();
+    });
+    registry.0.slots.clear_poison();
+    assert!(!registry.session_status("a").live);
+    assert!(!registry.session_status("b").live);
+    assert!(registry.session_status("c").live);
 }

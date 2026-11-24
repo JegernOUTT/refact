@@ -223,6 +223,7 @@ export type ThreadParams = {
 
   previous_response_id?: string;
   auto_enrichment_enabled?: boolean | null;
+  code_mode_enabled?: boolean | null;
   auto_compact_enabled?: boolean | null;
   reactive_compact_attempts?: number | null;
   worktree?: WorktreeMeta | null;
@@ -265,9 +266,12 @@ export function isPushMode(value: unknown): value is PushMode {
   return value === "preempt" || value === "append" || value === "when_idle";
 }
 
+export type CodeModeStatus = { active: boolean; reason: string | null };
+
 export type RuntimeState = {
   python_runs?: PythonRunSnapshot[];
   python_approvals?: PythonApprovalRequest[];
+  code_mode?: CodeModeStatus | null;
   recovery?: RecoveryRecord | null;
   waiting_interruptible?: boolean;
   state: SessionState;
@@ -473,6 +477,7 @@ export type EventEnvelope =
       chat_id: string;
       seq: string;
       type: "thread_updated";
+      code_mode_enabled?: boolean | null;
       worktree?: WorktreeMeta | null;
       [key: string]: unknown;
     }
@@ -578,6 +583,7 @@ export type EventEnvelope =
       chat_id: string;
       seq: string;
       type: "runtime_updated";
+      code_mode?: CodeModeStatus | null;
       waiting_interruptible?: boolean;
       state: string;
       error?: string;

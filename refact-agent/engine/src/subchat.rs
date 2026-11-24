@@ -1840,6 +1840,7 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         thread.include_project_info = inherited.include_project_info.clone();
         thread.checkpoints_enabled = inherited.checkpoints_enabled.clone();
         thread.auto_enrichment_enabled = inherited.auto_enrichment_enabled.clone();
+        thread.code_mode_enabled = inherited.code_mode_enabled;
         thread.auto_compact_enabled = inherited.auto_compact_enabled.clone();
         thread.auto_compression_cap = inherited.auto_compression_cap.clone();
         thread.auto_compression_cap_pending = inherited.auto_compression_cap_pending.clone();
@@ -4852,6 +4853,8 @@ async fn subchat_stream_for_thread(
         worktree,
         context_chat_id,
         context_root_id,
+        turn_child_ceiling,
+        context_app,
     ) = {
         let cgcx = ccx.lock().await;
         (
@@ -4863,6 +4866,8 @@ async fn subchat_stream_for_thread(
             cgcx.execution_scope_worktree(),
             cgcx.chat_id.clone(),
             cgcx.root_chat_id.clone(),
+            cgcx.child_tool_ceiling.clone(),
+            cgcx.app.clone(),
         )
     };
 
@@ -4919,6 +4924,108 @@ async fn subchat_stream_for_thread(
         ..Default::default()
     });
 
+    if only_deterministic_messages {
+        return Ok(vec![messages]);
+    }
+    let app = if thread.code_mode_enabled == Some(true) {
+        context_app
+    } else {
+        AppState::from_gcx(gcx.clone()).await
+    };
+    use crate::tools::tools_list::{
+        project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
+    };
+    let mode_catalog = if thread.code_mode_enabled == Some(true) {
+        Some(crate::tools::tools_list::chat_execution_catalog(&app, &thread, Some(model_id)).await)
+    } else {
+        None
+    };
+    let mut authority = if mode_catalog.is_some() {
+        provider_tool_ceiling(&app, &thread.id).await
+    } else {
+        Default::default()
+    };
+    if let Some(turn_ceiling) = turn_child_ceiling {
+        authority.1 = Some(authority.1.as_ref().map_or_else(
+            || turn_ceiling.clone(),
+            |saved| crate::agents::tool_authority::intersect(&turn_ceiling, saved),
+        ));
+    }
+    let authorized_tools = mode_catalog.as_ref().map(|catalog| {
+        catalog
+            .index
+            .tools
+            .iter()
+            .filter(|tool| {
+                tools.iter().any(|base| base.name == tool.name)
+                    && provider_tool_allowed(&authority, &tool.name)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let execution_tools = authorized_tools.as_deref().unwrap_or(&tools);
+    let (provider, code_mode) =
+        project_provider_tools(&app, &thread, model_rec.supports_tools, &tools, |name| {
+            execution_tools.iter().any(|tool| tool.name == name)
+        })
+        .await;
+    let code_mode = if let Some(catalog) = mode_catalog.as_ref().filter(|_| !tools.is_empty()) {
+        if code_mode.as_ref().is_some_and(|status| !status.active)
+            && !tools.iter().any(|tool| tool.name == "python")
+        {
+            crate::tools::tools_list::code_mode_status(
+                &app,
+                &thread,
+                model_rec.supports_tools,
+                catalog.index.tools.iter().any(|tool| tool.name == "python"),
+                execution_tools.iter().any(|tool| tool.name == "python"),
+            )
+            .await
+        } else {
+            code_mode
+        }
+    } else {
+        code_mode
+    };
+    let session = if live_thread.is_some() {
+        app.chat.sessions.read().await.get(&thread.id).cloned()
+    } else {
+        None
+    };
+    if let Some(session) = session.filter(|_| !tools.is_empty()) {
+        let mut session = session.lock().await;
+        if crate::tools::tools_list::same_provider_thread(&session.thread, &thread) {
+            session.set_code_mode_status(code_mode.clone());
+        }
+    }
+    let active = code_mode.as_ref().is_some_and(|status| status.active);
+    let (mcp_lazy, restricted) = mode_catalog.as_ref().map_or((false, false), |catalog| {
+        crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority)
+    });
+    let mut provider_tools = provider.into_owned();
+    if active {
+        crate::tools::tools_list::describe_code_mode_for_authority(
+            &app,
+            &thread.id,
+            &mut provider_tools,
+            execution_tools,
+            mcp_lazy,
+            restricted,
+        )
+        .await;
+    }
+    crate::chat::prompts::refresh_code_mode_prompt(
+        &app,
+        &mut messages,
+        &thread,
+        execution_tools,
+        &provider_tools,
+        active,
+        mcp_lazy,
+        restricted,
+    )
+    .await;
+
     let mut parameters = if live_thread.is_some() {
         crate::chat::prepare::sampling_parameters_for_thread(
             &caps.user_defaults,
@@ -4945,12 +5052,13 @@ async fn subchat_stream_for_thread(
         allow_tool_prerun: false,
         supports_tools: model_rec.supports_tools,
         cache_control,
+        code_mode: active,
+        code_mode_mcp_lazy: mcp_lazy,
+        code_mode_engine_restricted: restricted,
+        code_mode_execution_tools: active.then(|| execution_tools.to_vec()),
         ..Default::default()
     };
-
-    if only_deterministic_messages {
-        return Ok(vec![messages]);
-    }
+    let tools = provider_tools;
 
     let messages_count = messages.len();
     let tools_count = tools.len();
@@ -4979,7 +5087,6 @@ async fn subchat_stream_for_thread(
     // Stateless helper chats ordinarily have no Review binding and are immediately
     // Ready. A bound child waits in its own worker, then retries this exact attempt;
     // a new nonce would resubmit preflight forever instead of consuming its batch.
-    let app = AppState::from_gcx(gcx.clone()).await;
     let execution = app.agent_executions.get(&meta.chat_id);
     let (prepared, _operation) = loop {
         if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -5556,7 +5663,265 @@ async fn subchat_single_internal(
     .await
 }
 #[cfg(test)]
+pub(crate) mod lazy_mcp_fixture {
+    use super::*;
+
+    struct LazyMcpFixtureTool(ToolDesc);
+
+    #[async_trait::async_trait]
+    impl crate::tools::tools_description::Tool for LazyMcpFixtureTool {
+        async fn tool_execute(
+            &mut self,
+            _: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
+            _: &String,
+            _: &std::collections::HashMap<String, serde_json::Value>,
+        ) -> Result<(bool, Vec<crate::call_validation::ContextEnum>), String> {
+            unreachable!()
+        }
+        fn tool_description(&self) -> ToolDesc {
+            self.0.clone()
+        }
+    }
+
+    pub(crate) fn install(app: &mut AppState, include_shell: bool) {
+        use crate::tools::tools_description::Tool;
+        app.tool_registry = Arc::new(
+            crate::app_state::AppToolRegistry::with_fixture_tool_factory(
+                app.gcx.clone(),
+                Arc::new(move || {
+                    let python = crate::tools::tool_python::ToolPython::default();
+                    let mut cat = python.tool_description();
+                    cat.name = "cat".into();
+                    let mut tools: Vec<Box<dyn Tool + Send>> =
+                        vec![Box::new(LazyMcpFixtureTool(cat))];
+                    if include_shell {
+                        let mut shell = python.tool_description();
+                        shell.name = "shell".into();
+                        tools.push(Box::new(LazyMcpFixtureTool(shell)));
+                    }
+                    for n in 0..16 {
+                        let mut desc = python.tool_description();
+                        desc.name = format!("mcp_fixture_{n}");
+                        desc.source.source_type = refact_tool_api::ToolSourceType::Integration;
+                        tools.push(Box::new(LazyMcpFixtureTool(desc)));
+                    }
+                    tools.push(Box::new(python));
+                    tools
+                }),
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
 mod subchat_tests {
+    #[tokio::test]
+    async fn code_mode_subchat_provider_wire_respects_per_turn_tools() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use serde_json::Value;
+        let gcx = make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let mut app = app;
+        super::lazy_mcp_fixture::install(&mut app, false);
+        let lazy = app
+            .tool_registry
+            .acquire_tool_catalog("agent", None, None)
+            .await;
+        assert_eq!(lazy.index.mcp_total_count, 16);
+        assert!(lazy.index.mcp_lazy_mode);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route("/v1/chat/completions", post(
+            |State(tx): State<tokio::sync::mpsc::UnboundedSender<Value>>, Json(body): Json<Value>| async move {
+                tx.send(body).unwrap();
+                ([("content-type", "text/event-stream")], concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ))
+            }
+        )).with_state(tx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        );
+        let model = "test/code-mode-child";
+        let mut caps = CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    name: model.into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_000,
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        {
+            let mut state = app.model.caps.write().await;
+            state.caps = Some(Arc::new(caps));
+            state.loaded_project_root = Some(Some(root.path().into()));
+            state.last_attempted_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        }
+        let id = "restricted-code-mode-child";
+        let session =
+            crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+                .await
+                .unwrap();
+        let mut off_cat = None;
+        for (enabled, subset, force_final) in [
+            (false, vec!["cat"], false),
+            (true, vec!["cat"], false),
+            (true, vec!["cat", "python"], false),
+            (true, vec![], true),
+            (true, vec!["python"], false),
+            (true, vec!["python", "mcp_fixture_0"], false),
+        ] {
+            let thread = {
+                let mut locked = session.lock().await;
+                locked.thread.model = model.into();
+                locked.thread.mode = "agent".into();
+                locked.thread.code_mode_enabled = Some(enabled);
+                locked.thread.include_project_info = false;
+                locked.thread.clone()
+            };
+            let messages = vec![
+                ChatMessage::new(
+                    "system".into(),
+                    crate::chat::prompt_snippets::python_tool_instructions(
+                        &["cat".into(), "shell".into()].into_iter().collect(),
+                        false,
+                        false,
+                        false,
+                    ),
+                ),
+                ChatMessage::new("user".into(), "Finish the task".into()),
+            ];
+            let mut ccx = crate::at_commands::at_commands::AtCommandsContext::new_from_app(
+                app.clone(),
+                32_000,
+                1,
+                false,
+                messages.clone(),
+                id.into(),
+                None,
+                model.into(),
+                None,
+                None,
+            )
+            .await;
+            let all = subset == ["python"];
+            let implicit_mcp = subset.contains(&"mcp_fixture_0");
+            ccx.child_tool_ceiling = Some(if all {
+                ToolsPolicy::All
+            } else {
+                ToolsPolicy::Only(subset.iter().map(|name| (*name).to_owned()).collect())
+            });
+            let ccx = Arc::new(tokio::sync::Mutex::new(ccx));
+            if force_final {
+                let mut config = test_subchat_config();
+                config.model = model.into();
+                config.mode = "agent".into();
+                config.parent_inherited_launch = Some(thread);
+                super::run_forced_final_answer_turn(
+                    ccx,
+                    &config,
+                    messages,
+                    &mut 0,
+                    &mut Default::default(),
+                )
+                .await
+                .unwrap();
+            } else {
+                super::subchat_single_internal(
+                    ccx,
+                    model,
+                    "agent",
+                    messages,
+                    (!all).then(|| subset.iter().map(|name| (*name).to_owned()).collect()),
+                    false,
+                    None,
+                    256,
+                    None,
+                    CacheControl::Off,
+                    false,
+                    None,
+                    false,
+                    Some(&thread),
+                )
+                .await
+                .unwrap();
+            }
+            let body = rx.try_recv().unwrap();
+            let tools = body["tools"].as_array().map_or(&[][..], Vec::as_slice);
+            if force_final {
+                assert!(tools.is_empty(), "forced answer sent tools: {tools:?}");
+                assert!(session
+                    .lock()
+                    .await
+                    .runtime
+                    .code_mode
+                    .as_ref()
+                    .is_some_and(|status| status.active));
+            } else if !enabled {
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0]["function"]["name"], "cat");
+                off_cat = Some(tools.to_vec());
+            } else if subset == ["cat"] {
+                assert_eq!(Some(tools.to_vec()), off_cat);
+                let locked = session.lock().await;
+                assert_eq!(
+                    locked
+                        .runtime
+                        .code_mode
+                        .as_ref()
+                        .and_then(|status| status.reason.as_deref()),
+                    Some("This chat's tool allowlist doesn't include python.")
+                );
+            } else {
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0]["function"]["name"], "python");
+                let description = tools[0]["function"]["description"].as_str().unwrap();
+                if !implicit_mcp {
+                    assert!(description.contains("cat("));
+                }
+                assert!(!description.contains("shell(") && !description.contains("run("));
+                let system = body["messages"][0]["content"].as_str().unwrap();
+                assert!(system.contains("scripts cannot change files outside ARTIFACTS_DIR"));
+                assert!(!system.contains("Builds and tests:"));
+                assert_eq!(description.contains("mcp_search("), all || implicit_mcp);
+                assert_eq!(
+                    system.contains(crate::chat::prompt_snippets::CODE_MODE_MCP),
+                    all || implicit_mcp
+                );
+                assert_eq!(description.contains("engine("), all);
+                assert_eq!(
+                    system.contains(crate::chat::prompt_snippets::PYTHON_ENGINE_BULLET.trim()),
+                    all
+                );
+            }
+        }
+        server.abort();
+    }
+
     #[tokio::test]
     async fn subchat_catalog_keeps_tools_outside_mode() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -8333,6 +8698,7 @@ mod subchat_tests {
             include_project_info: false,
             checkpoints_enabled: false,
             auto_enrichment_enabled: Some(false),
+            code_mode_enabled: Some(false),
             auto_compact_enabled: Some(false),
             tool_use: "cat".into(),
             ..Default::default()
@@ -8356,6 +8722,7 @@ mod subchat_tests {
             "include_project_info",
             "checkpoints_enabled",
             "auto_enrichment_enabled",
+            "code_mode_enabled",
             "auto_compact_enabled",
             "tool_use",
         ] {

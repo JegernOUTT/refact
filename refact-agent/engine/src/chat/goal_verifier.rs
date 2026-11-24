@@ -538,6 +538,20 @@ struct GoalVerifierPrepareInputs {
     options: ChatPrepareOptions,
 }
 
+impl GoalVerifierPrepareInputs {
+    fn apply_provider_exposure(
+        &mut self,
+        supports_tools: bool,
+        active: bool,
+        catalog: &refact_runtime_api::ToolCatalogSnapshot,
+    ) {
+        self.options.supports_tools = supports_tools;
+        self.options.code_mode = active;
+        self.options.code_mode_mcp_lazy = catalog.index.mcp_lazy_mode;
+        self.options.code_mode_execution_tools = active.then(|| catalog.index.tools.clone());
+    }
+}
+
 fn goal_text_for_verifier(session: &ChatSession) -> Result<String, String> {
     crate::chat::goal_role::try_synthesize_current_goal(session)?
         .or_else(|| session.goal.as_ref().map(|goal| goal.content.clone()))
@@ -586,6 +600,10 @@ fn goal_verifier_prepare_inputs_from_parts(
         parallel_tool_calls: Some(false),
         cache_control: CacheControl::Ephemeral,
         frozen_request_prefix: thread.frozen_request_prefix.clone(),
+        code_mode_mcp_lazy: false,
+        code_mode_engine_restricted: false,
+        code_mode: false,
+        code_mode_execution_tools: None,
     };
     GoalVerifierPrepareInputs {
         thread,
@@ -933,6 +951,95 @@ async fn defer_verifier_readiness(
     }
 }
 
+async fn verifier_provider_tools(
+    app: &AppState,
+    thread: &ThreadParams,
+    model_rec: &crate::caps::ChatModelRecord,
+    messages: &mut Vec<ChatMessage>,
+) -> (
+    Vec<ToolDesc>,
+    Option<refact_runtime_api::ToolCatalogSnapshot>,
+) {
+    let projected = if thread.code_mode_enabled == Some(true) {
+        let catalog = crate::tools::tools_list::chat_execution_catalog(
+            &app,
+            &thread,
+            Some(&model_rec.base.id),
+        )
+        .await;
+        let authority = crate::tools::tools_list::provider_tool_ceiling(&app, &thread.id).await;
+        let (tools, status) = crate::tools::tools_list::project_provider_tools(
+            &app,
+            &thread,
+            model_rec.supports_tools,
+            &catalog.index.tools,
+            |name| crate::tools::tools_list::provider_tool_allowed(&authority, name),
+        )
+        .await;
+        let active = status.is_some_and(|status| status.active);
+        let mut tools = tools.into_owned();
+        let catalog = if active {
+            let mut authorized = (*catalog).clone();
+            authorized.index.tools.retain(|tool| {
+                crate::tools::tools_list::provider_tool_allowed(&authority, &tool.name)
+            });
+            let (mcp_lazy, restricted) =
+                crate::tools::tools_list::code_mode_python_authority(&catalog.index, &authority);
+            authorized.index.mcp_lazy_mode = mcp_lazy;
+            if restricted || mcp_lazy != catalog.index.mcp_lazy_mode {
+                crate::tools::tools_list::describe_code_mode_for_authority(
+                    &app,
+                    &thread.id,
+                    &mut tools,
+                    &authorized.index.tools,
+                    authorized.index.mcp_lazy_mode,
+                    restricted,
+                )
+                .await;
+            }
+            super::prompts::refresh_code_mode_prompt(
+                &app,
+                messages,
+                &thread,
+                &authorized.index.tools,
+                &tools,
+                true,
+                authorized.index.mcp_lazy_mode,
+                restricted,
+            )
+            .await;
+            super::generation::refresh_code_mode_mcp_hint(
+                messages,
+                true,
+                authorized.index.mcp_lazy_mode,
+            );
+            Some(authorized)
+        } else {
+            None
+        };
+        catalog.map(|catalog| (tools, catalog))
+    } else {
+        None
+    };
+    if let Some((tools, catalog)) = projected {
+        (tools, Some(catalog))
+    } else {
+        let scope = thread
+            .worktree
+            .as_ref()
+            .map(|worktree| worktree.root.to_string_lossy());
+        let index = app
+            .tool_registry
+            .get_tools_index_for_mode_and_scope(
+                &thread.mode,
+                Some(&model_rec.base.id),
+                scope.as_deref(),
+            )
+            .await;
+        (index.tools, None)
+    }
+}
+
 pub async fn run_goal_verifier(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
@@ -978,26 +1085,16 @@ pub async fn run_goal_verifier(
         .await
         .map_err(|e| e.message)?;
     let model_rec = crate::caps::resolve_chat_model(caps, &thread.model)?;
-    let execution_scope = thread
-        .worktree
-        .as_ref()
-        .map(|worktree| worktree.root.to_string_lossy().into_owned());
-    let tools_for_gen = app
-        .tool_registry
-        .get_tools_index_for_mode_and_scope(
-            &thread.mode,
-            Some(&model_rec.base.id),
-            execution_scope.as_deref(),
-        )
-        .await;
-    let prepare_inputs = goal_verifier_prepare_inputs_from_parts(
-        thread,
-        messages,
-        goal_text,
-        criteria,
-        chat_id,
-        tools_for_gen.tools,
+    let mut messages = messages;
+    let (tools, code_mode_catalog) =
+        verifier_provider_tools(&app, &thread, &model_rec, &mut messages).await;
+    let mut prepare_inputs = goal_verifier_prepare_inputs_from_parts(
+        thread, messages, goal_text, criteria, chat_id, tools,
     );
+    prepare_inputs.options.supports_tools = model_rec.supports_tools;
+    if let Some(catalog) = code_mode_catalog {
+        prepare_inputs.apply_provider_exposure(model_rec.supports_tools, true, &catalog);
+    }
     let model_n_ctx = if model_rec.base.n_ctx > 0 {
         model_rec.base.n_ctx
     } else {
@@ -1038,8 +1135,7 @@ pub async fn run_goal_verifier(
         worktree: prepare_inputs.thread.worktree.clone(),
     };
     let mut sampling_parameters = prepare_inputs.sampling_parameters;
-    let mut options = prepare_inputs.options;
-    options.supports_tools = model_rec.supports_tools;
+    let options = prepare_inputs.options;
     let prepared = prepare_chat_passthrough(
         gcx,
         Arc::new(AMutex::new(ccx)),
@@ -2216,6 +2312,7 @@ mod tests {
         let mut session = session_with_goal();
         session.thread.frozen_request_prefix = Some(FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             system_prompt: Some("cached system".to_string()),
             tools_canonical: Some(json!([{"name": "finish"}])),
@@ -2264,6 +2361,92 @@ mod tests {
             serde_json::to_value(&inputs.tools).unwrap(),
             serde_json::to_value(&tools).unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn code_mode_inactive_child_verifier_uses_off_tool_array() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let mut session = session_with_goal();
+        session.thread.mode = "agent".into();
+        session.thread.parent_id = Some("parent".into());
+        session.thread.link_type = Some("subagent".into());
+        session.active_command.allowed_tools = vec!["cat".into()];
+        let id = session.thread.id.clone();
+        let mut thread = session.thread.clone();
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id, Arc::new(AMutex::new(session)));
+        let model = crate::caps::ChatModelRecord {
+            supports_tools: true,
+            ..Default::default()
+        };
+        thread.code_mode_enabled = Some(false);
+        let (off, projection) =
+            verifier_provider_tools(&app, &thread, &model, &mut Vec::new()).await;
+        assert!(projection.is_none());
+        assert!(off.iter().any(|tool| tool.name == "python"));
+        thread.code_mode_enabled = Some(true);
+        let (on, projection) =
+            verifier_provider_tools(&app, &thread, &model, &mut Vec::new()).await;
+        assert!(projection.is_none());
+        assert_eq!(
+            serde_json::to_vec(&on).unwrap(),
+            serde_json::to_vec(&off).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_verifier_preserves_projected_frozen_prefix_and_execution_tools() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let mut session = session_with_goal();
+        session.thread.code_mode_enabled = Some(true);
+        session.thread.mode = "agent".into();
+        let catalog =
+            crate::tools::tools_list::chat_execution_catalog(&app, &session.thread, None).await;
+        let (tools, status) = crate::tools::tools_list::project_provider_tools(
+            &app,
+            &session.thread,
+            true,
+            &catalog.index.tools,
+            |_| true,
+        )
+        .await;
+        let active = status.unwrap().active;
+        assert!(active);
+        let mut prefix = crate::chat::trajectories::new_frozen_request_prefix(
+            Some("cached system".into()),
+            serde_json::json!([]),
+        );
+        prefix.code_mode = true;
+        session.thread.frozen_request_prefix = Some(prefix.clone());
+        let mut inputs = goal_verifier_prepare_inputs(&session, tools.into_owned()).unwrap();
+        inputs.apply_provider_exposure(true, active, &catalog);
+        assert_eq!(inputs.options.frozen_request_prefix, Some(prefix));
+        assert!(inputs.options.code_mode);
+        assert!(inputs.tools.iter().any(|tool| tool.name == "python"));
+        assert!(!inputs.tools.iter().any(|tool| tool.name == "cat"));
+        assert!(inputs
+            .options
+            .code_mode_execution_tools
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "cat"));
     }
 
     #[test]

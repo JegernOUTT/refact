@@ -908,6 +908,15 @@ pub fn apply_setparams_patch(
             }
         }
     }
+    if let Some(val) = patch.get("code_mode_enabled") {
+        if val.is_null() || val.is_boolean() {
+            let enabled = val.as_bool();
+            if thread.code_mode_enabled != enabled {
+                thread.code_mode_enabled = enabled;
+                changed = true;
+            }
+        }
+    }
     if let Some(val) = patch.get("auto_compact_enabled") {
         if val.is_null() {
             if thread.auto_compact_enabled.is_some() {
@@ -998,6 +1007,16 @@ pub fn apply_setparams_patch(
         obj.remove("chat_id");
         obj.remove("seq");
         obj.remove("worktree_id");
+        if let Some(value) = patch.get("code_mode_enabled") {
+            if value.is_null() || value.is_boolean() {
+                obj.insert(
+                    "code_mode_enabled".into(),
+                    serde_json::json!(thread.code_mode_enabled),
+                );
+            } else {
+                obj.remove("code_mode_enabled");
+            }
+        }
         if patch.get("mode").and_then(|v| v.as_str()).is_some() {
             obj.insert("mode".to_string(), serde_json::json!(thread.mode));
         }
@@ -3588,6 +3607,7 @@ mod tests {
             app.clone(),
             restored.clone(),
             thread.clone(),
+            thread.model.clone(),
             chat_id.clone(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(tokio::sync::Notify::new()),

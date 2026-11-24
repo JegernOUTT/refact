@@ -826,6 +826,60 @@ async fn handle_retry_from_index(
     QueueCommandOutcome::Finished
 }
 
+#[tokio::test]
+async fn code_mode_queued_set_params_keeps_prefix_until_request_and_drops_invalid_patch() {
+    let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+    let mut session = ChatSession::new("queued-code-mode".into());
+    session.thread.mode = "brainstorming".into();
+    session.thread.frozen_request_prefix =
+        Some(crate::chat::trajectories::new_frozen_request_prefix(
+            Some("old".into()),
+            serde_json::json!([]),
+        ));
+    let prefix = session.thread.frozen_request_prefix.clone();
+    let mut events = session.subscribe();
+    let session_arc = Arc::new(AMutex::new(session));
+    let context = QueueCommandContext {
+        app,
+        session_arc: session_arc.clone(),
+        request_id: "queued-code-mode-toggle".into(),
+        priority: false,
+        native_guard: None,
+        supervision_guard: None,
+        board_operation: AMutex::new(None),
+    };
+    for (preference, expected) in [
+        (serde_json::json!(true), Some(serde_json::json!(true))),
+        (serde_json::json!("false"), None),
+    ] {
+        assert!(matches!(
+            handle_set_params(
+                &context,
+                serde_json::json!({"code_mode_enabled":preference})
+            )
+            .await,
+            QueueCommandOutcome::Finished
+        ));
+        let session = session_arc.lock().await;
+        assert_eq!(session.thread.code_mode_enabled, Some(true));
+        assert_eq!(session.thread.frozen_request_prefix, prefix);
+        assert!(session
+            .runtime
+            .code_mode
+            .as_ref()
+            .is_some_and(|status| !status.active));
+        let mut saw_thread_update = false;
+        while let Ok(event) = events.try_recv() {
+            let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+            if event["type"] == "thread_updated" {
+                saw_thread_update = true;
+                assert_eq!(event.get("code_mode_enabled"), expected.as_ref());
+            }
+        }
+        assert!(saw_thread_update);
+    }
+}
+
 async fn handle_set_params(
     context: &QueueCommandContext,
     patch: serde_json::Value,
@@ -908,8 +962,11 @@ async fn handle_set_params(
     }
     let old_model = session.thread.model.clone();
     let old_mode = session.thread.mode.clone();
+    let old_code_mode = session.thread.code_mode_enabled;
+    let old_worktree = session.thread.worktree.clone();
     let (mut changed, sanitized_patch) = apply_setparams_patch(&mut session.thread, &patch);
     let mode_changed = session.thread.mode != old_mode;
+    let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
     let worktree_message = worktree_update
         .as_ref()
         .filter(|update| update.changed)
@@ -921,6 +978,10 @@ async fn handle_set_params(
         session.thread.worktree = update.worktree;
         changed |= update.changed;
     }
+    let refresh_code_mode = mode_changed
+        || code_mode_changed
+        || session.thread.model != old_model
+        || session.thread.worktree != old_worktree;
 
     let title_in_patch = patch.get("title").and_then(|v| v.as_str());
     let is_gen_in_patch = patch.get("is_title_generated").and_then(|v| v.as_bool());
@@ -966,15 +1027,15 @@ async fn handle_set_params(
         session.release_turn_only_state();
     }
     if mode_changed {
-        // The frozen prefix pins the old mode's prompt and tool schemas; the new mode needs fresh ones.
-        session.thread.frozen_request_prefix = None;
-        session.thread.previous_response_id = None;
-        session.reset_cache_guard_snapshot();
+        session.invalidate_request_prefix();
     }
     if let Some(message) = worktree_message {
         session.add_message(message);
     }
     drop(session);
+    if refresh_code_mode {
+        crate::chat::generation::refresh_code_mode_status(&app, &session_arc).await;
+    }
     if changed {
         maybe_save_trajectory_with_intent(
             app.clone(),
@@ -1892,6 +1953,7 @@ mod branch_artifacts_tests {
             let destination = Arc::new(AMutex::new(ChatSession::new(destination_id.into())));
             let prefix = frozen.then(|| refact_chat_api::FrozenRequestPrefix {
                 schema_version: 1,
+                code_mode: false,
                 created_at: "original".into(),
                 system_prompt: Some("destination-owned frozen system".into()),
                 tools_canonical: Some(serde_json::json!([])),

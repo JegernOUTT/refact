@@ -1115,7 +1115,7 @@ mod tests {
                 crate::app_state::AppToolRegistry::with_fixture_tool_factory(
                     base.gcx.clone(),
                     Arc::new(|| {
-                        ["output_fixture", "get_goal"]
+                        ["output_fixture", "get_goal", "python"]
                             .into_iter()
                             .map(|name| {
                                 Box::new(DeterministicTool {
@@ -1161,6 +1161,65 @@ mod tests {
     #[test]
     fn tool_results_are_truncated_for_the_model_by_default() {
         assert!(!ExecuteToolsOptions::default().results_for_script);
+    }
+
+    #[tokio::test]
+    async fn code_mode_hidden_authorized_tool_still_dispatches_directly() {
+        let app = output_fixture_app().await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let live = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            "output-fixture-code-mode",
+        )
+        .await
+        .unwrap();
+        let thread = live.lock().await.thread.clone();
+        assert_eq!(thread.code_mode_enabled, Some(true));
+        let catalog = app
+            .tool_registry
+            .acquire_tool_catalog("agent", None, None)
+            .await;
+        let (provider, status) = crate::tools::tools_list::project_provider_tools(
+            &app,
+            &thread,
+            true,
+            &catalog.index.tools,
+            |_| true,
+        )
+        .await;
+        assert!(status.as_ref().unwrap().active);
+        {
+            let mut session = live.lock().await;
+            session.set_code_mode_status(status);
+            session.tool_catalog = Some(catalog.clone());
+        }
+        assert!(!provider.iter().any(|tool| tool.name == "output_fixture"));
+        assert!(catalog
+            .index
+            .tools
+            .iter()
+            .any(|tool| tool.name == "output_fixture"));
+        let (messages, _) = execute_tools(
+            app.clone(),
+            &[deterministic_tool_call("hidden-direct", "output_fixture")],
+            &[],
+            &thread,
+            "agent",
+            None,
+            ExecuteToolsOptions::default(),
+        )
+        .await;
+        assert_eq!(
+            messages[0].content.content_text_only(),
+            "deterministic result"
+        );
+        app.runtime.tool_jobs.shutdown().await;
     }
 
     #[tokio::test]

@@ -300,6 +300,7 @@ async fn tools_set_enabled_and_refresh() {
     ));
     other.lock().await.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: "zone-frozen".into(),
         system_prompt: None,
         tools_canonical: None,

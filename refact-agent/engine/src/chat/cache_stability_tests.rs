@@ -164,6 +164,7 @@ async fn gcx_with_models_and_modes(
 fn frozen_prefix(system_prompt: &str, tools_canonical: Value) -> FrozenRequestPrefix {
     FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: "2026-05-29T00:00:00Z".to_string(),
         system_prompt: Some(system_prompt.to_string()),
         tools_canonical: Some(tools_canonical),

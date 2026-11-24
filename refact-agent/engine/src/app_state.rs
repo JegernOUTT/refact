@@ -760,13 +760,8 @@ impl AppToolRegistry {
             tokio::task::yield_now().await;
             return fixture_tool_factory();
         }
-        let root = crate::files_correction::get_active_project_path(gcx.clone()).await;
-        let settings = match root {
-            Some(ref root) => crate::runtime_settings::coordination_for_project(root)
-                .await
-                .ok(),
-            None => None,
-        };
+        let python_enabled =
+            crate::tools::tools_list::python_enabled_for_project(gcx.clone()).await;
         let mut tools = crate::tools::tools_list::get_tools_for_mode_with_intent(
             gcx,
             mode,
@@ -781,7 +776,7 @@ impl AppToolRegistry {
             },
         )
         .await;
-        if settings.as_ref().is_some_and(|s| !s.python_tool_enabled) {
+        if !python_enabled {
             tools.retain(|t| t.tool_description().name != "python");
         }
         tools
@@ -1147,6 +1142,37 @@ pub(crate) fn tool_catalog_snapshot_rollout_enabled_for(value: Option<&str>) -> 
 
 #[async_trait]
 impl ToolRegistry for AppToolRegistry {
+    async fn mode_has_python(
+        &self,
+        mode: &str,
+        model_id: Option<&str>,
+        _execution_scope: Option<&str>,
+        _intent: refact_runtime_api::ToolCatalogIntent,
+    ) -> bool {
+        #[cfg(any(test, feature = "bench"))]
+        if let Some(factory) = &self.fixture_tool_factory {
+            return factory()
+                .iter()
+                .any(|tool| tool.tool_description().name == "python");
+        }
+        let python = crate::tools::tool_python::ToolPython::default();
+        if !crate::tools::tools_description::Tool::config(&python)
+            .unwrap_or_default()
+            .enabled
+        {
+            return false;
+        }
+        let mode = crate::yaml_configs::customization_registry::map_legacy_mode_to_id(mode);
+        crate::yaml_configs::customization_registry::get_mode_config(
+            self.gcx.clone(),
+            mode,
+            model_id,
+        )
+        .await
+        .is_some_and(|mode| mode.tools.iter().any(|name| name == "python"))
+            && crate::tools::tools_list::python_enabled_for_project(self.gcx.clone()).await
+    }
+
     async fn get_tools_for_mode(
         &self,
         mode: &str,

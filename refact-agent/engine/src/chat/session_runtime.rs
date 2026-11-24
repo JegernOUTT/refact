@@ -1189,6 +1189,7 @@ async fn get_or_create_session_under_transition(
 
     if is_new {
         session.thread.auto_enrichment_enabled = Some(true);
+        session.thread.code_mode_enabled = Some(true);
         if let Some(mode_config) = crate::yaml_configs::customization_registry::get_mode_config(
             gcx.clone(),
             &session.thread.mode,

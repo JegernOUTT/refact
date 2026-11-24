@@ -1915,6 +1915,7 @@ pub fn new_frozen_request_prefix(
 ) -> FrozenRequestPrefix {
     FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: chrono::Utc::now().to_rfc3339(),
         system_prompt: normalize_system_prompt(system_prompt),
         tools_canonical: Some(tools_canonical),
@@ -1926,6 +1927,7 @@ pub(crate) fn new_legacy_incomplete_frozen_request_prefix(
 ) -> FrozenRequestPrefix {
     FrozenRequestPrefix {
         schema_version: 1,
+        code_mode: false,
         created_at: chrono::Utc::now().to_rfc3339(),
         system_prompt: normalize_system_prompt(system_prompt),
         tools_canonical: None,
@@ -1984,6 +1986,15 @@ pub fn ensure_frozen_prefix(
     system_prompt: Option<String>,
     tools_canonical: Option<serde_json::Value>,
 ) -> Option<FrozenRequestPrefix> {
+    ensure_frozen_prefix_for_exposure(session, system_prompt, tools_canonical, false)
+}
+
+pub(crate) fn ensure_frozen_prefix_for_exposure(
+    session: &mut ChatSession,
+    system_prompt: Option<String>,
+    tools_canonical: Option<serde_json::Value>,
+    code_mode: bool,
+) -> Option<FrozenRequestPrefix> {
     let system_prompt = normalize_system_prompt(system_prompt);
     if system_prompt.is_none() && tools_canonical.is_none() {
         return None;
@@ -2005,6 +2016,7 @@ pub fn ensure_frozen_prefix(
             if !frozen_prefix_has_tools(prefix) {
                 if let Some(tools_canonical) = tools_canonical {
                     prefix.tools_canonical = Some(tools_canonical);
+                    prefix.code_mode = code_mode;
                     changed = true;
                 }
             }
@@ -2017,10 +2029,11 @@ pub fn ensure_frozen_prefix(
             }
         }
         None => {
-            let prefix = match tools_canonical {
+            let mut prefix = match tools_canonical {
                 Some(tools_canonical) => new_frozen_request_prefix(system_prompt, tools_canonical),
                 None => new_legacy_incomplete_frozen_request_prefix(system_prompt),
             };
+            prefix.code_mode = code_mode;
             session.thread.frozen_request_prefix = Some(prefix.clone());
             session.increment_version();
             Some(prefix)
@@ -2893,6 +2906,7 @@ fn is_known_trajectory_top_level_key(key: &str) -> bool {
             | "parallel_tool_calls"
             | "active_skill"
             | "auto_enrichment_enabled"
+            | "code_mode_enabled"
             | "buddy_meta"
             | "auto_compact_enabled"
             | "frozen_request_prefix"
@@ -3862,6 +3876,7 @@ async fn load_trajectory_candidate_with_delivery_view(
             .map(|s| s.to_string()),
 
         auto_enrichment_enabled: t.get("auto_enrichment_enabled").and_then(|v| v.as_bool()),
+        code_mode_enabled: t.get("code_mode_enabled").and_then(|v| v.as_bool()),
 
         buddy_meta: t
             .get("buddy_meta")
@@ -4358,6 +4373,7 @@ I'm your **Task Planner**. I handle the complete task lifecycle - from investiga
         auto_approve_dangerous_commands: true,
         autonomous_no_confirm: false,
         auto_enrichment_enabled: Some(false),
+        code_mode_enabled: Some(true),
         task_meta: Some(task_meta),
         worktree: None,
         version: 1,
@@ -4484,6 +4500,7 @@ pub async fn save_trajectory_as_with_intent_checked(
         previous_response_id: thread.previous_response_id.clone(),
         active_skill: thread.active_skill.clone(),
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
+        code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: thread.buddy_meta.clone(),
         auto_compact_enabled: thread.auto_compact_enabled,
         frozen_request_prefix: thread.frozen_request_prefix.clone(),
@@ -5358,6 +5375,9 @@ fn trajectory_value_from_snapshot(
     }
     if let Some(auto_enrich) = snapshot.auto_enrichment_enabled {
         trajectory["auto_enrichment_enabled"] = json!(auto_enrich);
+    }
+    if let Some(enabled) = snapshot.code_mode_enabled {
+        trajectory["code_mode_enabled"] = json!(enabled);
     }
     if let Some(ref buddy_meta) = snapshot.buddy_meta {
         trajectory["buddy_meta"] = serde_json::to_value(buddy_meta).unwrap_or_default();
@@ -7030,6 +7050,7 @@ fn apply_external_delete_to_session(
         id: chat_id.to_string(),
         ..Default::default()
     };
+    session.runtime.code_mode = None;
     session.created_at = chrono::Utc::now().to_rfc3339();
     session.wake_up_at = None;
     session.waiting_for_card_ids.clear();
@@ -7057,6 +7078,7 @@ fn apply_loaded_external_update_to_session(
     session.runtime.recovery = loaded.recovery;
     session.recovery_budget = None;
     session.thread = loaded.thread;
+    session.runtime.code_mode = None;
     session.reset_compaction_runtime_state();
     session.set_goal_ledger(loaded.goal_ledger);
     session.goal_verification_blocked_until_ms = loaded.goal_verification_blocked_until_ms;
@@ -7195,6 +7217,7 @@ pub async fn refresh_session_from_trajectory_if_stale(
     );
     session.task_goal_messages = None;
     drop(session);
+    super::generation::refresh_code_mode_status(&app, &session_arc).await;
     if let Err(error) =
         crate::tasks::goal::hydrate_session_task_goal(app.gcx.clone(), &session_arc).await
     {
@@ -7281,6 +7304,8 @@ async fn apply_loaded_external_update_with_repair(
         }
         return false;
     }
+    let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+    super::generation::refresh_code_mode_status(&app, &session_arc).await;
     if let Some(repaired_version) = repaired_version {
         if let Err(e) = persist_loaded_trajectory_repair_raw(gcx.clone(), &repair_patch).await {
             warn!(
@@ -7464,6 +7489,10 @@ async fn apply_loaded_external_delete_with_revalidation(
             (repaired_version, true)
         }
     };
+    if applied_to_session {
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        super::generation::refresh_code_mode_status(&app, &session_arc).await;
+    }
     if let Some(repaired_version) = repaired_version {
         let applied_repair_patch = same_source_repair_patch.as_ref().unwrap_or(&repair_patch);
         if let Err(e) =
@@ -14053,6 +14082,7 @@ mod tests {
             previous_response_id: None,
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,
@@ -19729,6 +19759,7 @@ mod tests {
                 browser_meta: None,
                 active_skill: None,
                 auto_enrichment_enabled: None,
+                code_mode_enabled: None,
                 buddy_meta: None,
                 auto_compact_enabled: None,
                 frozen_request_prefix: None,
@@ -20802,6 +20833,7 @@ mod tests {
             previous_response_id: None,
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,
@@ -20850,6 +20882,7 @@ mod tests {
         ]);
         let frozen_request_prefix = FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: "2026-05-29T00:00:00Z".to_string(),
             system_prompt: Some("verbatim system".to_string()),
             tools_canonical: Some(tools_canonical.clone()),

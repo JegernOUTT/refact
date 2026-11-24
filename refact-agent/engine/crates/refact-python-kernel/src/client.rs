@@ -16,6 +16,121 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::mpsc,
 };
+#[cfg(any(test, not(target_os = "linux")))]
+#[derive(Debug, PartialEq, Eq)]
+struct ImageIdentity {
+    path: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    device_inode: (u64, u64),
+}
+
+#[cfg(any(test, not(target_os = "linux")))]
+fn matches_running_image(startup: &ImageIdentity, candidate: Option<&ImageIdentity>) -> bool {
+    candidate == Some(startup)
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ImageIdentity {
+    fn current() -> io::Result<Self> {
+        let path = std::env::current_exe()?.canonicalize()?;
+        let metadata = path.metadata()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path,
+            len: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(unix)]
+            device_inode: (metadata.dev(), metadata.ino()),
+        })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+static STARTUP_IMAGE: std::sync::OnceLock<io::Result<ImageIdentity>> = std::sync::OnceLock::new();
+
+pub fn capture_running_image() {
+    #[cfg(not(target_os = "linux"))]
+    STARTUP_IMAGE.get_or_init(ImageIdentity::current);
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RunningImageError {
+    #[error("The engine binary was replaced or removed since this engine started ({}). Restart the engine to use the python tool.", .0.display())]
+    Changed(PathBuf),
+    #[error("Cannot identify the engine binary to start the Python worker: {0}")]
+    Inspect(io::Error),
+}
+
+pub fn running_image_program() -> Result<PathBuf, RunningImageError> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let startup = STARTUP_IMAGE
+            .get()
+            .ok_or_else(|| {
+                io::Error::other("engine executable identity was not captured at startup")
+            })
+            .and_then(|identity| {
+                identity
+                    .as_ref()
+                    .map_err(|e| io::Error::new(e.kind(), e.to_string()))
+            })
+            .map_err(RunningImageError::Inspect)?;
+        let candidate = match ImageIdentity::current() {
+            Ok(identity) => Some(identity),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(RunningImageError::Inspect(e)),
+        };
+        if matches_running_image(startup, candidate.as_ref()) {
+            Ok(candidate.unwrap().path)
+        } else {
+            Err(RunningImageError::Changed(startup.path.clone()))
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn running_image_identity_rejects_missing_renamed_and_replaced_files() {
+    fn image(path: &str) -> ImageIdentity {
+        ImageIdentity {
+            path: path.into(),
+            len: 123,
+            modified: std::time::SystemTime::UNIX_EPOCH,
+            #[cfg(unix)]
+            device_inode: (1, 10),
+        }
+    }
+
+    let startup = image("engine");
+    assert!(matches_running_image(&startup, Some(&image("engine"))));
+    assert!(!matches_running_image(&startup, None));
+    assert!(!matches_running_image(&startup, Some(&image("engine.old"))));
+    for candidate in [
+        ImageIdentity {
+            len: 124,
+            ..image("engine")
+        },
+        ImageIdentity {
+            modified: startup.modified + Duration::from_secs(1),
+            ..image("engine")
+        },
+        #[cfg(unix)]
+        ImageIdentity {
+            device_inode: (1, 11),
+            ..image("engine")
+        },
+    ] {
+        assert!(!matches_running_image(&startup, Some(&candidate)));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerCommand {
     pub program: PathBuf,
@@ -80,7 +195,7 @@ impl KernelClient {
         let (kill, mut kill_rx) = mpsc::unbounded_channel();
         let output_events = events.clone();
         let output_kill = kill.clone();
-        let output = tokio::spawn(async move {
+        let mut output = tokio::spawn(async move {
             loop {
                 let read = async {
                     let mut header = [0; 4];
@@ -120,7 +235,7 @@ impl KernelClient {
         });
         let tail = Arc::new(Mutex::new(Vec::new()));
         let stderr_tail = tail.clone();
-        let error_reader = tokio::spawn(async move {
+        let mut error_reader = tokio::spawn(async move {
             let mut b = [0; 4096];
             while let Ok(n) = stderr.read(&mut b).await {
                 if n == 0 {
@@ -151,13 +266,53 @@ impl KernelClient {
             let mut ticker =
                 tokio::time::interval(Duration::from_millis(options.memory_poll_ms.max(1)));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let memory_limit = async {
+                let Some(pid) = pid else {
+                    return std::future::pending().await;
+                };
+                let pid = sysinfo::Pid::from_u32(pid);
+                loop {
+                    ticker.tick().await;
+                    let rss = tokio::task::spawn_blocking(move || {
+                        let mut system = sysinfo::System::new();
+                        system.refresh_processes_specifics(
+                            sysinfo::ProcessesToUpdate::Some(&[pid]),
+                            true,
+                            sysinfo::ProcessRefreshKind::nothing().with_memory(),
+                        );
+                        system.process(pid).map(|p| p.memory()).unwrap_or(0)
+                    })
+                    .await
+                    .unwrap_or(0);
+                    polled.store(rss, Ordering::Relaxed);
+                    if options.memory_limit_bytes > 0 && rss > options.memory_limit_bytes {
+                        break rss;
+                    }
+                }
+            };
             let mut exceeded = None;
-            let status = loop {
-                tokio::select! {status=child.wait()=>break status,_=kill_rx.recv()=>{let _=child.start_kill();break child.wait().await},_=ticker.tick()=>{if let Some(pid)=pid {let pid=sysinfo::Pid::from_u32(pid);let rss=tokio::task::spawn_blocking(move||{let mut system=sysinfo::System::new();system.refresh_processes_specifics(sysinfo::ProcessesToUpdate::Some(&[pid]),true,sysinfo::ProcessRefreshKind::nothing().with_memory());system.process(pid).map(|p|p.memory()).unwrap_or(0)}).await.unwrap_or(0);polled.store(rss,Ordering::Relaxed);if options.memory_limit_bytes>0&&rss>options.memory_limit_bytes{exceeded=Some(rss);let _=child.start_kill();break child.wait().await}}}}
+            let status = tokio::select! {
+                status = child.wait() => status,
+                _ = kill_rx.recv() => {
+                    let _ = child.start_kill();
+                    child.wait().await
+                },
+                rss = memory_limit => {
+                    exceeded = Some(rss);
+                    let _ = child.start_kill();
+                    child.wait().await
+                },
             };
             writer.abort();
-            let _ = output.await;
-            let _ = error_reader.await;
+            if tokio::time::timeout(Duration::from_secs(1), async {
+                let _ = tokio::join!(&mut output, &mut error_reader);
+            })
+            .await
+            .is_err()
+            {
+                output.abort();
+                error_reader.abort();
+            }
             if let Some(rss_bytes) = exceeded {
                 let _ = events.send(ClientEvent::MemoryExceeded {
                     rss_bytes,

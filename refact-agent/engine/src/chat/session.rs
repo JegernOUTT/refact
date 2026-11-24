@@ -1963,6 +1963,7 @@ impl ChatSession {
         compression_reason: Option<CompressionReason>,
     ) -> ChatEvent {
         ChatEvent::RuntimeUpdated {
+            code_mode: self.runtime.code_mode.clone(),
             interruption: self.runtime.interruption.clone(),
             waiting_interruptible: self.runtime.waiting_interruptible,
             goal_active: self.goal_active,
@@ -1988,6 +1989,26 @@ impl ChatSession {
             self.compression_reason,
         );
         self.emit(event);
+    }
+
+    pub(crate) fn set_code_mode_status(&mut self, status: Option<refact_chat_api::CodeModeStatus>) {
+        if self.runtime.code_mode != status {
+            self.runtime.code_mode = status;
+            let event = self.runtime_update_event(
+                self.runtime.state,
+                self.runtime.error.clone(),
+                self.is_compressing,
+                self.compression_phase,
+                self.compression_reason,
+            );
+            self.emit(event);
+        }
+    }
+
+    pub(crate) fn invalidate_request_prefix(&mut self) {
+        self.thread.frozen_request_prefix = None;
+        self.thread.previous_response_id = None;
+        self.reset_cache_guard_snapshot();
     }
 
     pub fn reset_compaction_runtime_state(&mut self) {

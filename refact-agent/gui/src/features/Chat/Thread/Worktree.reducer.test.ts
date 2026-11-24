@@ -196,22 +196,32 @@ describe("Worktree chat thread reducer", () => {
     );
   });
 
-  test("thread params patch sends context token cap", () => {
-    const thread: ChatThread = {
-      id: "chat-context-cap",
-      messages: [],
-      model: "gpt-4",
-      mode: "agent",
-      tool_use: "agent",
-      new_chat_suggested: { wasSuggested: false },
-      context_tokens_cap: 128000,
-    };
+  test.each([false, true])(
+    "thread params patch sends context token cap but never writes Code mode (%s)",
+    (codeMode) => {
+      const thread: ChatThread = {
+        id: "chat-context-cap",
+        messages: [],
+        model: "gpt-4",
+        mode: "agent",
+        tool_use: "agent",
+        new_chat_suggested: { wasSuggested: false },
+        context_tokens_cap: 128000,
+        code_mode_enabled: codeMode,
+      };
 
-    expect(buildThreadParamsPatch(thread, true)).toHaveProperty(
-      "context_tokens_cap",
-      128000,
-    );
-  });
+      expect(buildThreadParamsPatch(thread, true)).toHaveProperty(
+        "context_tokens_cap",
+        128000,
+      );
+      expect(buildThreadParamsPatch(thread, true)).not.toHaveProperty(
+        "code_mode_enabled",
+      );
+      expect(buildThreadParamsPatch(thread, false)).not.toHaveProperty(
+        "code_mode_enabled",
+      );
+    },
+  );
 
   test("companion threads never push execution params", () => {
     const buddyMeta = {

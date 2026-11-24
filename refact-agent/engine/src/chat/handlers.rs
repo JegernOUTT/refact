@@ -345,6 +345,28 @@ async fn prepare_snapshot_job(
 ) -> SnapshotResult<Option<PreparedSubscriptionSnapshot>> {
     let (_preparing, rx, seq, closed, messages, snapshot) = loop {
         let preparing = preparations.acquire().await?;
+        let inputs = session
+            .try_lock()
+            .map(|locked| {
+                (
+                    locked.thread.clone(),
+                    locked.active_command.allowed_tools.clone(),
+                    locked.active_command.model_override.clone(),
+                )
+            })
+            .ok();
+        let Some((thread, allowed, model_override)) = inputs else {
+            drop(preparing);
+            drop(session.lock().await);
+            continue;
+        };
+        let status = super::generation::compute_code_mode_status(
+            &app,
+            &thread,
+            allowed.clone(),
+            model_override.as_deref(),
+        )
+        .await;
         let captured = snapshot_work({
             let session = session.clone();
             let app = app.clone();
@@ -352,7 +374,13 @@ async fn prepare_snapshot_job(
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(None);
                 }
-                let session = session.try_lock()?;
+                let mut session = session.try_lock()?;
+                if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
+                    && session.active_command.allowed_tools == allowed
+                    && session.active_command.model_override == model_override
+                {
+                    session.set_code_mode_status(status);
+                }
                 if recovery && session.closed {
                     return Ok(None);
                 }
@@ -383,11 +411,6 @@ async fn prepare_snapshot_job(
         }
     };
     let (snapshot, background_agents) = snapshot.await;
-    session
-        .lock()
-        .await
-        .upsert_background_agents(background_agents);
-
     let started_at = perf_diagnostics::is_enabled().then(Instant::now);
     let result = serialize_snapshot_bootstrap(&chat_id, seq, snapshot, messages).await;
     if let Some(started_at) = started_at {
@@ -409,6 +432,11 @@ async fn prepare_snapshot_job(
                 .map(|bootstrap| (bootstrap.initial.len() - b"data: \n\n".len()) as u64),
         );
     }
+    drop(_preparing);
+    session
+        .lock()
+        .await
+        .upsert_background_agents(background_agents);
     Ok(Some(PreparedSubscriptionSnapshot {
         rx,
         seq,
@@ -1377,6 +1405,8 @@ pub async fn handle_v1_chat_command(
         }
         let old_model = session.thread.model.clone();
         let old_mode = session.thread.mode.clone();
+        let old_code_mode = session.thread.code_mode_enabled;
+        let old_worktree = session.thread.worktree.clone();
         let (mut changed, sanitized_patch) =
             super::queue::apply_setparams_patch(&mut session.thread, patch);
         let worktree_message = worktree_update
@@ -1401,6 +1431,11 @@ pub async fn handle_v1_chat_command(
         }
 
         let mode_changed = session.thread.mode != old_mode;
+        let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
+        let refresh_code_mode = mode_changed
+            || code_mode_changed
+            || session.thread.model != old_model
+            || session.thread.worktree != old_worktree;
         if mode_changed {
             let model_id = if session.thread.model.is_empty() {
                 None
@@ -1511,6 +1546,9 @@ pub async fn handle_v1_chat_command(
             result: Some(serde_json::json!({"applied": true})),
         });
         drop(session);
+        if refresh_code_mode {
+            super::generation::refresh_code_mode_status(&app, &session_arc).await;
+        }
         if changed {
             super::trajectories::maybe_save_trajectory_with_intent(
                 app.clone(),
@@ -1854,6 +1892,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn code_mode_set_params_roundtrips_and_refreshes_runtime_status() {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(root.path()).await;
+        let chat_id = "code-mode-set-params";
+        let session =
+            get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
+                .await
+                .unwrap();
+        let mut events = {
+            let mut session = session.lock().await;
+            assert_eq!(session.thread.code_mode_enabled, Some(true));
+            session.thread.code_mode_enabled = None;
+            session.thread.mode = "brainstorming".into();
+            session.add_message(crate::call_validation::ChatMessage::new(
+                "user".into(),
+                "hello".into(),
+            ));
+            session.subscribe()
+        };
+        for (i, enabled) in [(0, Some(true)), (1, Some(false)), (2, None)] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "client_request_id": format!("code-mode-{i}"),
+                "type": "set_params",
+                "patch": {"code_mode_enabled": enabled},
+            }))
+            .unwrap();
+            let response =
+                handle_v1_chat_command(State(app.clone()), Path(chat_id.into()), body.into())
+                    .await
+                    .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let session = session.lock().await;
+            assert_eq!(session.thread.code_mode_enabled, enabled);
+            if enabled == Some(true) {
+                let status = session.runtime.code_mode.as_ref().unwrap();
+                assert!(!status.active);
+                assert_eq!(
+                    status.reason.as_deref(),
+                    Some("This mode doesn't include the python tool.")
+                );
+            } else {
+                assert!(session.runtime.code_mode.is_none());
+            }
+            let mut saw_thread_update = false;
+            while let Ok(event) = events.try_recv() {
+                let value: serde_json::Value = serde_json::from_str(&event).unwrap();
+                if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some() {
+                    assert_eq!(value["code_mode_enabled"], serde_json::json!(enabled));
+                    saw_thread_update = true;
+                }
+            }
+            assert!(saw_thread_update);
+            drop(session);
+            let loaded =
+                crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
+                    .await
+                    .unwrap();
+            assert_eq!(loaded.thread.code_mode_enabled, enabled);
+        }
+        let invalid = serde_json::json!({"type":"set_params","client_request_id":"invalid-code-mode","patch":{"code_mode_enabled":"true"}});
+        let response = handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat_id.into()),
+            serde_json::to_vec(&invalid).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(session.lock().await.thread.code_mode_enabled, None);
+        let mut saw_thread_update = false;
+        while let Ok(event) = events.try_recv() {
+            let event: serde_json::Value = serde_json::from_str(&event).unwrap();
+            if event["type"] == "thread_updated" {
+                saw_thread_update = true;
+                assert!(event.get("code_mode_enabled").is_none());
+            }
+        }
+        assert!(saw_thread_update);
+    }
+
+    #[tokio::test]
     async fn multiplex_validates_all_ids_before_loading_sessions() {
         let workspace = tempfile::tempdir().unwrap();
         let app = test_app_with_workspace(workspace.path()).await;
@@ -1977,6 +2096,31 @@ mod tests {
             "unexpected snapshot after bootstrap: {frame}"
         );
         Some(frame)
+    }
+
+    #[tokio::test]
+    async fn code_mode_snapshot_wait_does_not_hold_preparation_permit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(workspace.path()).await;
+        let blocked = insert_test_session(&app, "snapshot-held").await;
+        let free = insert_test_session(&app, "snapshot-free").await;
+        let held = blocked.lock().await;
+        let permits = Arc::new(Semaphore::new(1));
+        let mut waiting = Box::pin(prepare_snapshot_job(
+            app.clone(),
+            blocked.clone(),
+            "snapshot-held".into(),
+            false,
+            false,
+            permits.clone(),
+        ));
+        assert!(futures::poll!(&mut waiting).is_pending());
+        assert!(permits.try_acquire().is_ok());
+        let ready = prepare_snapshot_job(app, free, "snapshot-free".into(), false, false, permits)
+            .await
+            .unwrap();
+        assert!(ready.is_some());
+        drop(held);
     }
 
     #[tokio::test]

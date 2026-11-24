@@ -325,7 +325,7 @@ pub struct CoordinationSettings {
     pub python_max_nested_calls: usize,
     /// Maximum concurrent nested tool calls.
     pub python_max_parallel_calls: usize,
-    /// Maximum live Python worker processes.
+    /// Maximum idle Python workers kept; running scripts do not count toward this cap.
     pub python_max_live_sessions: usize,
     /// Per-project size limit of Python workspaces.
     pub python_disk_quota_bytes: u64,

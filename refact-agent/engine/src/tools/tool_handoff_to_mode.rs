@@ -1007,6 +1007,7 @@ async fn finalize_handoff_inner(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
+        code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: None,
         auto_compact_enabled: thread.auto_compact_enabled,
         frozen_request_prefix: None,

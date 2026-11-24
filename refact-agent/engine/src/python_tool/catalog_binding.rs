@@ -2,6 +2,38 @@ use refact_python_catalog::{build_catalog, CatalogOptions, PythonCatalog};
 use refact_tool_api::ToolDesc;
 
 pub const INTRO: &str = "Run Python 3 (Monty subset), including top-level await, to compose tools. The last expression is returned. Nested tools return ToolResult envelopes (ok, data, text, files, diffs, images, error, truncated). PermissionError means a call was denied; TypeError means invalid arguments. Variables persist per chat; restart clears variables, not files. A long run continues in the background; its result arrives in this chat by itself and starts your next turn, so do not poll for it.\n\n";
+
+pub(crate) const CODE_MODE_INTRO: &str = "Code mode is active. Call tool functions from this python tool; discover them with tools() and help(name).\n\n";
+
+pub(crate) fn describe_code_mode(tool: &mut ToolDesc) {
+    tool.description = format!(
+        "{CODE_MODE_INTRO}{}",
+        tool.description.replace(
+            "take keyword arguments: the same arguments as the direct tool of the same name.",
+            "take the keyword arguments listed below.",
+        )
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn code_mode_rewrites_the_real_catalog_direct_call_sentence() {
+    use crate::tools::tools_description::Tool;
+    let tool = crate::tools::tool_python::ToolPython::default();
+    let mut description = tool.tool_description();
+    let mut cat = description.clone();
+    cat.name = "cat".into();
+    description.description = format!("{INTRO}{}", catalog(&[cat], false, 50_000).description);
+    let original =
+        "take keyword arguments: the same arguments as the direct tool of the same name.";
+    assert!(description.description.contains(original));
+    describe_code_mode(&mut description);
+    assert!(!description.description.contains(original));
+    assert!(description
+        .description
+        .contains("take the keyword arguments listed below."));
+}
+
 pub fn catalog(tools: &[ToolDesc], mcp_lazy: bool, max_chars: usize) -> PythonCatalog {
     catalog_with_llm(tools, mcp_lazy, max_chars, false)
 }

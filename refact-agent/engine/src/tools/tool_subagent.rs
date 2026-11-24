@@ -796,6 +796,7 @@ fn inherited_thread(
     thread.include_project_info = parent.include_project_info.clone();
     thread.checkpoints_enabled = parent.checkpoints_enabled.clone();
     thread.auto_enrichment_enabled = parent.auto_enrichment_enabled.clone();
+    thread.code_mode_enabled = parent.code_mode_enabled;
     thread.auto_compact_enabled = parent.auto_compact_enabled.clone();
     thread.auto_compression_cap = parent.auto_compression_cap.clone();
     thread.auto_compression_cap_pending = parent.auto_compression_cap_pending.clone();
@@ -2004,6 +2005,7 @@ mod tests {
             include_project_info: false,
             checkpoints_enabled: false,
             auto_enrichment_enabled: Some(false),
+            code_mode_enabled: Some(false),
             auto_compact_enabled: Some(false),
             auto_compression_cap: Some(6789),
             auto_compression_cap_pending: true,
@@ -2033,6 +2035,7 @@ mod tests {
             "include_project_info",
             "checkpoints_enabled",
             "auto_enrichment_enabled",
+            "code_mode_enabled",
             "auto_compact_enabled",
             "auto_compression_cap",
             "auto_compression_cap_pending",

@@ -34,8 +34,8 @@ use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use super::goal_monitor::handle_goal_turn_end;
 use super::types::*;
 use super::trajectories::{
-    check_external_reload_pending, ensure_frozen_prefix, first_system_prompt,
-    frozen_prefix_is_complete, maybe_save_trajectory_background_with_intent,
+    check_external_reload_pending, ensure_frozen_prefix_for_exposure, first_system_prompt,
+    maybe_save_trajectory_background_with_intent,
 };
 use super::tools::{process_tool_calls_once, ToolStepOutcome};
 use super::prepare::{
@@ -402,6 +402,47 @@ fn build_mcp_lazy_hint(total: usize) -> String {
     )
 }
 
+pub(crate) fn refresh_code_mode_mcp_hint(
+    messages: &mut Vec<ChatMessage>,
+    active: bool,
+    lazy: bool,
+) {
+    if !active {
+        return;
+    }
+    if !lazy {
+        messages.retain(|message| {
+            message.role != "cd_instruction" || message.tool_call_id != MCP_LAZY_INDEX_MARKER
+        });
+        return;
+    }
+    let content = || {
+        ChatContent::SimpleText(format!(
+            "💿 MCP Tools — Lazy Mode Active. {}",
+            super::prompt_snippets::CODE_MODE_MCP
+        ))
+    };
+    if let Some(message) = messages.iter_mut().find(|message| {
+        message.role == "cd_instruction" && message.tool_call_id == MCP_LAZY_INDEX_MARKER
+    }) {
+        message.content = content();
+    } else {
+        let index = messages
+            .iter()
+            .position(|message| message.role == "system")
+            .map_or(0, |index| index + 1);
+        messages.insert(
+            index,
+            ChatMessage {
+                role: "cd_instruction".into(),
+                tool_call_id: MCP_LAZY_INDEX_MARKER.into(),
+                content: content(),
+                ..Default::default()
+            },
+        );
+    }
+}
+
 fn inject_mcp_lazy_hint(session: &mut ChatSession, total: usize) -> bool {
     let active = match refact_core::active_context::active_context(&session.messages) {
         Ok(active) => active.messages,
@@ -753,6 +794,61 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
             info!("Injected MCP lazy discovery hint with {} tools", mcp_total);
         }
     }
+}
+
+pub(crate) async fn refresh_code_mode_status(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+) {
+    let (thread, allowed, model_override) = {
+        let session = session_arc.lock().await;
+        (
+            session.thread.clone(),
+            session.active_command.allowed_tools.clone(),
+            session.active_command.model_override.clone(),
+        )
+    };
+    let status = compute_code_mode_status(app, &thread, allowed, model_override.as_deref()).await;
+    let mut session = session_arc.lock().await;
+    if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
+        && session.active_command.model_override == model_override
+    {
+        session.set_code_mode_status(status);
+    }
+}
+
+pub(crate) async fn compute_code_mode_status(
+    app: &AppState,
+    thread: &ThreadParams,
+    allowed: Vec<String>,
+    model_override: Option<&str>,
+) -> Option<refact_chat_api::CodeModeStatus> {
+    use crate::tools::tools_list::{
+        code_mode_status, provider_tool_allowed, provider_child_tool_ceiling,
+    };
+    if thread.code_mode_enabled != Some(true) {
+        return None;
+    }
+    let intent = tool_catalog_intent_for_thread(app, &thread).await;
+    let scope = thread
+        .worktree
+        .as_ref()
+        .map(|worktree| worktree.root.to_string_lossy().into_owned());
+    let effective_model = effective_generation_model(&thread.model, model_override);
+    let model = (!effective_model.is_empty()).then_some(effective_model);
+    let has_python = app
+        .tool_registry
+        .mode_has_python(&thread.mode, model, scope.as_deref(), intent)
+        .await;
+    let authority = (allowed, provider_child_tool_ceiling(app, &thread.id).await);
+    code_mode_status(
+        app,
+        &thread,
+        crate::tools::tools_list::provider_model_supports_tools(app, effective_model).await,
+        has_python,
+        provider_tool_allowed(&authority, "python"),
+    )
+    .await
 }
 
 async fn prepare_session_knowledge_inner(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
@@ -1617,6 +1713,15 @@ fn generation_chat_label(thread: &ThreadParams) -> String {
     }
 }
 
+pub(crate) fn effective_generation_model<'a>(
+    stored: &'a str,
+    model_override: Option<&'a str>,
+) -> &'a str {
+    model_override
+        .filter(|model| !model.is_empty())
+        .unwrap_or(stored)
+}
+
 async fn start_generation_iteration(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
@@ -1797,19 +1902,17 @@ async fn start_generation_iteration(
         return GenerationAttemptStart::Stop;
     }
 
-    thread = {
+    let (refreshed_thread, stored_model) = {
         let session = session_arc.lock().await;
         let mut refreshed = session.thread.clone();
-        if let Some(model) = session
-            .active_command
-            .model_override
-            .as_ref()
-            .filter(|m| !m.is_empty())
-        {
-            refreshed.model = model.clone();
-        }
-        refreshed
+        refreshed.model = effective_generation_model(
+            &session.thread.model,
+            session.active_command.model_override.as_deref(),
+        )
+        .to_owned();
+        (refreshed, session.thread.model.clone())
     };
+    thread = refreshed_thread;
 
     // Rebuilds and handoffs replace the conversation but not the preamble.
     ensure_session_preamble(app.clone(), session_arc.clone()).await;
@@ -1881,6 +1984,7 @@ async fn start_generation_iteration(
         app.clone(),
         session_arc.clone(),
         thread.clone(),
+        stored_model,
         chat_id.clone(),
         abort_flag.clone(),
         abort_notify.clone(),
@@ -2797,11 +2901,17 @@ pub async fn run_llm_generation(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     mut thread: ThreadParams,
+    stored_model: String,
     chat_id: String,
     abort_flag: Arc<AtomicBool>,
     abort_notify: Arc<tokio::sync::Notify>,
     stream_prepare_started_at: Option<Instant>,
 ) -> Result<GenerationResult, LlmStreamError> {
+    use crate::tools::tools_list::{
+        project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
+    };
+    let mut stored_thread = thread.clone();
+    stored_thread.model = stored_model;
     let Ok(_board_operation) =
         super::session_runtime::begin_board_operation(&app, &session_arc).await
     else {
@@ -2863,20 +2973,45 @@ pub async fn run_llm_generation(
     let catalog = match existing_catalog {
         Some(catalog) => catalog,
         None => {
-            let catalog = app
-                .tool_registry
-                .acquire_tool_catalog_with_intent(
-                    &thread.mode,
-                    Some(&model_rec.base.id),
-                    execution_scope.as_deref(),
-                    intent,
-                )
-                .await;
-            crate::tools::tools_list::filter_tool_catalog_for_chat(&app, &thread.id, catalog).await
+            crate::tools::tools_list::chat_execution_catalog_with_intent(
+                &app,
+                &thread,
+                Some(&model_rec.base.id),
+                execution_scope.as_deref(),
+                intent,
+            )
+            .await
         }
     };
     let mcp_lazy_active = catalog.index.mcp_lazy_mode;
-    let tools = catalog.index.tools.clone();
+    let authority = if thread.code_mode_enabled == Some(true) {
+        provider_tool_ceiling(&app, &chat_id).await
+    } else {
+        Default::default()
+    };
+    let (tools, code_mode) = project_provider_tools(
+        &app,
+        &thread,
+        model_rec.supports_tools,
+        &catalog.index.tools,
+        |name| provider_tool_allowed(&authority, name),
+    )
+    .await;
+    let code_mode_active = code_mode.as_ref().is_some_and(|status| status.active);
+    let mut tools = tools.into_owned();
+    let (authorized, mcp_lazy_active, restricted) = if code_mode_active {
+        let (authorized, lazy, restricted) = crate::tools::tools_list::render_code_mode_authority(
+            &app,
+            &thread.id,
+            &catalog.index,
+            &authority,
+            &mut tools,
+        )
+        .await;
+        (Some(authorized), lazy, restricted)
+    } else {
+        (None, mcp_lazy_active, false)
+    };
 
     info!(
         "session generation: model={}, tools count = {} (mcp_lazy={})",
@@ -2885,8 +3020,11 @@ pub async fn run_llm_generation(
         mcp_lazy_active
     );
 
-    let (messages, existing_frozen_prefix) = {
+    let (mut messages, existing_frozen_prefix) = {
         let mut session = session_arc.lock().await;
+        if crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+            session.set_code_mode_status(code_mode);
+        }
         let mut messages = refact_core::active_context::active_context(&session.messages)
             .map_err(|error| error.to_string())?
             .messages;
@@ -2902,28 +3040,61 @@ pub async fn run_llm_generation(
         }
         (messages, session.thread.frozen_request_prefix.clone())
     };
-    let canonical_tools = build_canonical_openai_tools_from_aliases(
+    let mut canonical_tools = build_canonical_openai_tools_from_aliases(
         &tools,
         catalog.aliases.clone(),
         model_rec.supports_strict_tools,
         model_rec.supports_tools,
     );
-    let mut installed_frozen_prefix = false;
-    let frozen_request_prefix = if existing_frozen_prefix
-        .as_ref()
-        .is_some_and(frozen_prefix_is_complete)
-    {
-        existing_frozen_prefix
-    } else {
-        let system_prompt = first_system_prompt(&messages);
+    if code_mode_active {
+        super::prepare::enrich_handoff_schema(
+            gcx.clone(),
+            &mut canonical_tools.tools,
+            &canonical_tools.alias_registry,
+        )
+        .await;
+    }
+    let old_system_prompt = first_system_prompt(&messages);
+    super::prompts::refresh_code_mode_prompt(
+        &app,
+        &mut messages,
+        &thread,
+        authorized.as_deref().unwrap_or(&catalog.index.tools),
+        &tools,
+        code_mode_active,
+        mcp_lazy_active,
+        restricted,
+    )
+    .await;
+    refresh_code_mode_mcp_hint(&mut messages, code_mode_active, mcp_lazy_active);
+    let system_prompt = first_system_prompt(&messages);
+    let canonical_value = serde_json::Value::Array(canonical_tools.tools);
+    let exposure_changed = existing_frozen_prefix.as_ref().is_some_and(|prefix| {
+        prefix.code_mode != code_mode_active
+            || (code_mode_active && prefix.tools_canonical.as_ref() != Some(&canonical_value))
+            || (old_system_prompt != system_prompt && prefix.system_prompt != system_prompt)
+    });
+    let (frozen_request_prefix, installed_frozen_prefix) = {
         let mut session = session_arc.lock().await;
-        installed_frozen_prefix = ensure_frozen_prefix(
+        if !crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+            return Err(
+                "Chat parameters changed while preparing the request. Please retry."
+                    .to_string()
+                    .into(),
+            );
+        }
+        if exposure_changed {
+            session.invalidate_request_prefix();
+            thread.previous_response_id = None;
+        }
+        let installed = ensure_frozen_prefix_for_exposure(
             &mut session,
             system_prompt,
-            Some(serde_json::Value::Array(canonical_tools.tools.clone())),
+            Some(canonical_value),
+            code_mode_active,
         )
         .is_some();
-        session.thread.frozen_request_prefix.clone()
+        (session.thread.frozen_request_prefix.clone(), installed)
     };
     if installed_frozen_prefix {
         maybe_save_trajectory_background_with_intent(
@@ -2996,6 +3167,9 @@ pub async fn run_llm_generation(
         parallel_tool_calls: thread.parallel_tool_calls,
         cache_control: CacheControl::Ephemeral,
         frozen_request_prefix: frozen_request_prefix.clone(),
+        code_mode: code_mode_active,
+        code_mode_mcp_lazy: mcp_lazy_active,
+        code_mode_execution_tools: code_mode_active.then(|| catalog.index.tools.clone()),
         ..Default::default()
     };
 
@@ -3035,6 +3209,13 @@ pub async fn run_llm_generation(
 
     {
         let mut session = session_arc.lock().await;
+        if !crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+            return Err(
+                "Chat parameters changed while preparing the request. Please retry."
+                    .to_string()
+                    .into(),
+            );
+        }
         session.last_prompt_messages = prepared.limited_messages.clone();
         session.tool_catalog = Some(catalog);
         save_rag_results_to_session(&mut session, &prepared.rag_results);
@@ -4296,6 +4477,491 @@ fn maybe_downgrade_bogus_tool_calls_finish_reason(result: &mut ChoiceFinal, stag
 mod tests {
     use super::*;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
+
+    async fn assert_code_mode_introspection_matches_wire(
+        app: &AppState,
+        session: &Arc<AMutex<ChatSession>>,
+        root: &std::path::Path,
+        model: &str,
+        tools: &[serde_json::Value],
+        system: &str,
+        restricted: bool,
+    ) {
+        use crate::http::routers::v1::system_prompt::{
+            handle_v1_prepend_system_prompt_and_maybe_more_initial_messages,
+            PrependSystemPromptPost, PrependSystemPromptResponse,
+        };
+        use crate::python_tool::engine_fns::{lookup, EngineCtx, NestedCalls};
+        let thread = session.lock().await.thread.clone();
+        let catalog =
+            crate::tools::tools_list::chat_execution_catalog(app, &thread, Some(model)).await;
+        let (id, messages) = {
+            let mut live = session.lock().await;
+            if restricted {
+                assert_eq!(catalog.index.mcp_total_count, 16);
+                assert!(catalog.index.tools.iter().any(|tool| tool.name == "shell"));
+                live.thread.frozen_request_prefix = None;
+            }
+            live.tool_catalog = Some(catalog.clone());
+            (live.chat_id.clone(), live.messages[..2].to_vec())
+        };
+        let post = PrependSystemPromptPost {
+            messages,
+            chat_meta: ChatMeta {
+                chat_id: id.clone(),
+                chat_mode: "agent".into(),
+                include_project_info: false,
+                ..Default::default()
+            },
+        };
+        let response = handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
+            axum::extract::State(app.clone()),
+            serde_json::to_vec(&post).unwrap().into(),
+        )
+        .await
+        .unwrap();
+        let preview: PrependSystemPromptResponse =
+            serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap())
+                .unwrap();
+        assert!(
+            session
+                .lock()
+                .await
+                .runtime
+                .code_mode
+                .as_ref()
+                .unwrap()
+                .active
+        );
+        assert_eq!(
+            preview.messages[0].content.content_text_only().trim(),
+            system.trim()
+        );
+        if restricted {
+            let live = session.lock().await;
+            let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
+            let preview_python =
+                &prefix.tools_canonical.as_ref().unwrap()[0]["function"]["description"];
+            let python = tools
+                .iter()
+                .find(|tool| tool["function"]["name"] == "python")
+                .unwrap();
+            let description = python["function"]["description"].as_str().unwrap();
+            assert_eq!(preview_python, description);
+            for item in [
+                "shell(",
+                "run(",
+                "mcp_search(",
+                "mcp_call(",
+                crate::chat::prompt_snippets::CODE_MODE_MCP,
+            ] {
+                assert!(
+                    !description.contains(item),
+                    "advertised {item} in description"
+                );
+                assert!(!system.contains(item), "advertised {item} in prompt");
+            }
+            assert!(!system.contains("Builds and tests:"));
+        }
+        let ccx = AtCommandsContext::new_from_app(
+            app.clone(),
+            8192,
+            1,
+            false,
+            vec![],
+            id.clone(),
+            None,
+            model.into(),
+            None,
+            None,
+        )
+        .await;
+        let mut introspection_app = app.clone();
+        if !restricted {
+            crate::subchat::lazy_mcp_fixture::install(&mut introspection_app, false);
+            app.gcx.tool_catalog_generations.advance_integrations();
+            let fresh = crate::tools::tools_list::chat_execution_catalog(
+                &introspection_app,
+                &thread,
+                Some(model),
+            )
+            .await;
+            assert!(tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "handoff_to_mode"));
+            assert!(!fresh
+                .index
+                .tools
+                .iter()
+                .any(|tool| tool.name == "handoff_to_mode"));
+        }
+        let context = EngineCtx {
+            app: introspection_app,
+            ccx: Arc::new(AMutex::new(ccx)),
+            chat_id: id,
+            run_id: "wire-test".into(),
+            outer_tool_call_id: "wire-test".into(),
+            project_root: Some(root.into()),
+            settings: refact_work_core::coordination_settings(),
+            llm: None,
+            run_privacy: Default::default(),
+            nested: NestedCalls {
+                used: 1,
+                limit: 1,
+                parallel_limit: 1,
+            },
+            plan: Default::default(),
+            run: None,
+            completing: Default::default(),
+        };
+        let introspection =
+            (lookup("chat.tools").unwrap().handler)(&context, &json!({"names_only":true}))
+                .await
+                .unwrap();
+        if !restricted {
+            app.gcx.tool_catalog_generations.advance_integrations();
+        }
+        assert!(Arc::ptr_eq(
+            session.lock().await.tool_catalog.as_ref().unwrap(),
+            &catalog
+        ));
+        let names = tools
+            .iter()
+            .map(|tool| tool["function"]["name"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(introspection.data["tools"], json!(names));
+    }
+
+    #[test]
+    fn code_mode_mcp_hint_tracks_threshold_without_changing_history() {
+        let history = vec![ChatMessage {
+            role: "cd_instruction".into(),
+            tool_call_id: MCP_LAZY_INDEX_MARKER.into(),
+            content: ChatContent::SimpleText(build_mcp_lazy_hint(16)),
+            ..Default::default()
+        }];
+        let mut request = history.clone();
+        refresh_code_mode_mcp_hint(&mut request, true, false);
+        assert!(request.is_empty());
+        refresh_code_mode_mcp_hint(&mut request, true, true);
+        refresh_code_mode_mcp_hint(&mut request, true, true);
+        assert_eq!(request.len(), 1);
+        assert!(request[0]
+            .content
+            .content_text_only()
+            .contains(super::super::prompt_snippets::CODE_MODE_MCP));
+        let mut off = history.clone();
+        refresh_code_mode_mcp_hint(&mut off, false, false);
+        assert_eq!(
+            off[0].content.content_text_only(),
+            history[0].content.content_text_only()
+        );
+        assert!(history[0]
+            .content
+            .content_text_only()
+            .contains("mcp_tool_search"));
+    }
+
+    #[tokio::test]
+    async fn code_mode_status_reports_scoped_and_global_worker_failures() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let id = "worker-health-code-mode";
+        let session =
+            crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
+                .await
+                .unwrap();
+        session.lock().await.thread.mode = "agent".into();
+        let registry = &app.python_tool.registry;
+        refresh_code_mode_status(&app, &session).await;
+        assert!(
+            session
+                .lock()
+                .await
+                .runtime
+                .code_mode
+                .as_ref()
+                .unwrap()
+                .active
+        );
+        registry.record_chat_worker_start_failure_for_test(id, "local worker fixture");
+        let local = registry.chat_worker_start_failure(id).unwrap();
+        refresh_code_mode_status(&app, &session).await;
+        assert_eq!(
+            session.lock().await.runtime.code_mode,
+            Some(refact_chat_api::CodeModeStatus {
+                active: false,
+                reason: Some(format!("Python worker failed to start: {local}"))
+            })
+        );
+        registry.record_worker_start_failure_for_test("global worker fixture");
+        let global = registry.worker_start_failure().unwrap();
+        assert_ne!(local, global);
+        refresh_code_mode_status(&app, &session).await;
+        assert_eq!(
+            session.lock().await.runtime.code_mode,
+            Some(refact_chat_api::CodeModeStatus {
+                active: false,
+                reason: Some(format!("Python worker failed to start: {global}"))
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn code_mode_model_override_and_toggle_use_effective_model_on_provider_wire() {
+        use axum::{extract::State, routing::post, Json, Router};
+        use crate::caps::ChatModelRecord;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().to_path_buf()];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let router = Router::new().route("/v1/chat/completions", post(
+            |State(tx): State<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>, Json(body): Json<serde_json::Value>| async move {
+                tx.send(body).unwrap();
+                ([("content-type", "text/event-stream")], concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                ))
+            }
+        )).with_state(tx);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        );
+        let model = "test/code-mode";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            "stored/model".into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: "stored/model".into(),
+                    ..Default::default()
+                },
+                supports_tools: false,
+                ..Default::default()
+            }),
+        );
+        caps.chat_models.insert(
+            model.into(),
+            Arc::new(ChatModelRecord {
+                base: BaseModelRecord {
+                    id: model.into(),
+                    name: model.into(),
+                    tokenizer: "fake".into(),
+                    n_ctx: 32_000,
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    ..Default::default()
+                },
+                supports_tools: true,
+                supports_agent: true,
+                ..Default::default()
+            }),
+        );
+        {
+            let mut state = app.model.caps.write().await;
+            state.caps = Some(Arc::new(caps));
+            state.loaded_project_root = Some(Some(root.path().to_path_buf()));
+            state.last_attempted_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        }
+        let chat_id = "code-mode-wire";
+        let session = crate::chat::get_or_create_session_with_trajectory(
+            app.clone(),
+            &app.chat.sessions,
+            chat_id,
+        )
+        .await
+        .unwrap();
+        {
+            let mut session = session.lock().await;
+            session.thread.model = "stored/model".into();
+            session.active_command.model_override = Some(model.into());
+            session.thread.mode = "agent".into();
+            session.thread.code_mode_enabled = Some(false);
+            session.thread.include_project_info = false;
+            session.add_message(ChatMessage::new(
+                "system".into(),
+                super::super::prompt_snippets::python_tool_instructions(
+                    &Default::default(),
+                    false,
+                    false,
+                    false,
+                ),
+            ));
+            session.add_message(ChatMessage::new("user".into(), "hello".into()));
+        }
+        let mut active_prefix = None;
+        let mut restricted_app = app.clone();
+        crate::subchat::lazy_mcp_fixture::install(&mut restricted_app, true);
+        for (turn, enabled) in [false, true, true, true].into_iter().enumerate() {
+            let restricted = turn == 3;
+            let app = if restricted { &restricted_app } else { &app };
+            if restricted {
+                gcx.tool_catalog_generations.advance_integrations();
+                let mut live = session.lock().await;
+                live.active_command.allowed_tools = vec!["python".into(), "cat".into()];
+                live.tool_catalog = None;
+            }
+            if turn == 1 {
+                assert!(session.lock().await.thread.frozen_request_prefix.is_some());
+                let command = serde_json::json!({"type":"set_params","client_request_id":"wire-toggle","patch":{"code_mode_enabled":true}});
+                let response = crate::chat::handlers::handle_v1_chat_command(
+                    State(app.clone()),
+                    axum::extract::Path(chat_id.into()),
+                    serde_json::to_vec(&command).unwrap().into(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(response.status(), axum::http::StatusCode::OK);
+                assert!(session
+                    .lock()
+                    .await
+                    .runtime
+                    .code_mode
+                    .as_ref()
+                    .is_some_and(|status| status.active));
+            }
+            if turn > 0 {
+                let mut session = session.lock().await;
+                session.add_message(ChatMessage::new("user".into(), "hello again".into()));
+                session.thread.previous_response_id = Some("kept-provider-response".into());
+            }
+            match start_generation_iteration(app, &session, &gcx).await {
+                GenerationAttemptStart::Generated {
+                    result: Ok(GenerationResult::Completed),
+                    ..
+                } => {}
+                GenerationAttemptStart::Generated {
+                    result: Err(error),
+                    ..
+                } => panic!("generation failed: {}", error.message),
+                _ => panic!("generation did not complete"),
+            }
+            let body = rx.try_recv().unwrap();
+            assert_eq!(body["model"], model);
+            let tools = body["tools"].as_array().unwrap();
+            let has_tool = |name| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"].as_str() == Some(name))
+            };
+            assert!(has_tool("python"));
+            assert_eq!(has_tool("cat"), !enabled);
+            if enabled && !restricted {
+                let handoff = tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "handoff_to_mode")
+                    .unwrap();
+                assert!(handoff["function"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Available modes:"));
+                assert!(
+                    handoff["function"]["parameters"]["properties"]["target_mode"]["enum"]
+                        .is_array()
+                );
+            }
+            let system = body["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(system.contains("The only direct tools are"), enabled);
+            if enabled && !restricted {
+                let thread = session.lock().await.thread.clone();
+                let catalog =
+                    crate::tools::tools_list::chat_execution_catalog(app, &thread, Some(model))
+                        .await;
+                let mut expected = catalog
+                    .index
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "python")
+                    .unwrap()
+                    .clone();
+                crate::python_tool::catalog_binding::describe_code_mode(&mut expected);
+                assert_eq!(
+                    tools
+                        .iter()
+                        .find(|tool| tool["function"]["name"] == "python")
+                        .unwrap(),
+                    &expected.into_openai_style(false)
+                );
+            }
+            if turn == 1 || restricted {
+                assert_code_mode_introspection_matches_wire(
+                    app,
+                    &session,
+                    root.path(),
+                    model,
+                    tools,
+                    system,
+                    restricted,
+                )
+                .await;
+            }
+            let live = session.lock().await;
+            let prefix = live.thread.frozen_request_prefix.as_ref().unwrap();
+            assert_eq!(prefix.code_mode, enabled);
+            if enabled && !restricted {
+                let frozen_handoff = prefix
+                    .tools_canonical
+                    .as_ref()
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "handoff_to_mode")
+                    .unwrap();
+                assert!(
+                    frozen_handoff["function"]["parameters"]["properties"]["target_mode"]["enum"]
+                        .is_array()
+                );
+            }
+            if turn == 1 {
+                assert!(live.thread.previous_response_id.is_none());
+                active_prefix = Some(prefix.clone());
+            } else if turn == 2 {
+                assert_eq!(live.thread.frozen_request_prefix, active_prefix);
+                assert_eq!(
+                    live.thread.previous_response_id.as_deref(),
+                    Some("kept-provider-response")
+                );
+            }
+        }
+        let mut thread = session.lock().await.thread.clone();
+        let stored_model = thread.model.clone();
+        thread.model = model.into();
+        session.lock().await.thread.model = "changed/model".into();
+        let result = run_llm_generation(
+            app.clone(),
+            session.clone(),
+            thread,
+            stored_model,
+            chat_id.into(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        )
+        .await;
+        assert!(matches!(result, Err(error) if error.message.contains("Chat parameters changed")));
+        assert!(rx.try_recv().is_err());
+        server.abort();
+    }
 
     #[test]
     fn review_context_delivery_compares_only_the_latest_payload() {

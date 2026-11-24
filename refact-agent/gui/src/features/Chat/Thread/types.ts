@@ -7,6 +7,7 @@ import { ToolConfirmationPauseReason, Usage } from "../../../services/refact";
 import { SystemPrompts } from "../../../services/refact/prompts";
 import type {
   BoardInterruption,
+  CodeModeStatus,
   CompressionPhase,
   CompressionReason,
   ReviewReadiness,
@@ -174,6 +175,7 @@ export type ChatThread = {
   active_skill?: string | null;
 
   auto_enrichment_enabled?: boolean;
+  code_mode_enabled?: boolean | null;
   auto_compact_enabled?: boolean;
   worktree?: WorktreeMeta | null;
   goal?: GoalSnapshot | null;
@@ -247,6 +249,7 @@ export type ChatThreadRuntime = {
   attached_images: ImageFile[];
   attached_text_files: TextFile[];
   background_agents: Record<string, BackgroundAgentSummary>;
+  code_mode?: CodeModeStatus | null;
   pythonRuns?: Record<string, PythonRunState>;
   pythonApprovals?: Record<string, PythonApprovalRequest>;
   confirmation: ThreadConfirmation;

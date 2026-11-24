@@ -546,22 +546,16 @@ pub async fn system_prompt_add_extra_instructions(
         }
     }
 
-    let python_instructions = if tool_names.contains("python") {
-        let options =
-            crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
-        let engine = options.engine
-            && !crate::tools::tools_list::python_engine_hidden(&app, &chat_meta.chat_id).await;
-        let (names, read_only) =
-            crate::tools::tool_python::code_mode_prompt(&app, &tool_names, mode_id, None).await;
-        crate::chat::prompt_snippets::python_tool_instructions(
-            &names,
-            options.llm,
-            engine,
-            read_only,
-        )
-    } else {
-        String::new()
-    };
+    let python_instructions = python_instructions_for_tools(
+        &app,
+        &chat_meta.chat_id,
+        &tool_names,
+        mode_id,
+        None,
+        false,
+        false,
+    )
+    .await;
     system_prompt = system_prompt.replace("%CODE_MODE%", &python_instructions);
 
     if system_prompt.contains("%MODELS_INFO%") {
@@ -1596,6 +1590,95 @@ mod tests {
                 assert!(!rendered.contains(retired));
             }
         }
+    }
+}
+
+async fn python_instructions_for_tools(
+    app: &AppState,
+    chat_id: &str,
+    tool_names: &HashSet<String>,
+    mode_id: &str,
+    controls: Option<&[String]>,
+    mcp_lazy: bool,
+    restricted: bool,
+) -> String {
+    if !tool_names.contains("python") {
+        return String::new();
+    }
+    let options =
+        crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
+    let engine = options.engine
+        && !restricted
+        && !crate::tools::tools_list::python_engine_hidden(app, chat_id).await;
+    let (names, read_only) =
+        crate::tools::tool_python::code_mode_prompt(app, tool_names, mode_id, None).await;
+    match controls {
+        Some(controls) => super::prompt_snippets::code_mode_tool_instructions(
+            &names,
+            options.llm,
+            engine,
+            read_only,
+            controls,
+            mcp_lazy,
+        ),
+        None => {
+            super::prompt_snippets::python_tool_instructions(&names, options.llm, engine, read_only)
+        }
+    }
+}
+
+pub(crate) async fn refresh_code_mode_prompt(
+    app: &AppState,
+    messages: &mut [ChatMessage],
+    thread: &refact_chat_api::ThreadParams,
+    execution_tools: &[refact_tool_api::ToolDesc],
+    provider_tools: &[refact_tool_api::ToolDesc],
+    active: bool,
+    mcp_lazy: bool,
+    restricted: bool,
+) {
+    let Some(system) = messages
+        .first_mut()
+        .filter(|message| message.role == "system")
+    else {
+        return;
+    };
+    let ChatContent::SimpleText(text) = &mut system.content else {
+        return;
+    };
+    let range = super::prompt_snippets::python_instructions_range(text);
+    if range.is_none() && !text.contains("%CODE_MODE%") {
+        return;
+    }
+    if !active
+        && !text.contains(super::prompt_snippets::CODE_MODE_CALLS)
+        && !text.contains("%CODE_MODE%")
+    {
+        return;
+    }
+    let controls = provider_tools
+        .iter()
+        .filter(|tool| tool.name != "python")
+        .map(|tool| tool.name.clone())
+        .collect::<Vec<_>>();
+    let names = execution_tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    let rendered = python_instructions_for_tools(
+        app,
+        &thread.id,
+        &names,
+        &thread.mode,
+        active.then_some(controls.as_slice()),
+        mcp_lazy,
+        restricted,
+    )
+    .await;
+    if let Some(range) = range {
+        text.replace_range(range, rendered.trim_end());
+    } else {
+        *text = text.replace("%CODE_MODE%", &rendered);
     }
 }
 

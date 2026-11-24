@@ -166,73 +166,79 @@ pub async fn build_canonical_openai_tools(
         .collect();
 
     if supports_tools {
-        let handoff_alias = alias_registry
-            .get_alias("handoff_to_mode")
-            .unwrap_or("handoff_to_mode");
-        if let Some(idx) = openai_tools.iter().position(|t| {
-            t.get("function")
-                .and_then(|f| f.get("name"))
-                .and_then(|n| n.as_str())
-                .map(|n| n == handoff_alias)
-                .unwrap_or(false)
-        }) {
-            if let Some(registry) =
-                crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await
-            {
-                let mut mode_lines = Vec::new();
-                let mut mode_ids = Vec::new();
-                let mut modes: Vec<_> = registry.modes.values().collect();
-                modes.sort_by(|a, b| a.id.cmp(&b.id));
-                for mode in modes {
-                    if mode.specific {
-                        continue;
-                    }
-                    let title = if mode.title.is_empty() {
-                        mode.id.clone()
-                    } else {
-                        mode.title.clone()
-                    };
-                    let mut desc = mode.description.clone();
-                    if desc.len() > 120 {
-                        desc = format!("{}...", desc.chars().take(120).collect::<String>());
-                    }
-                    mode_lines.push(format!(
-                        "- {}: {}",
-                        mode.id,
-                        if desc.is_empty() { title } else { desc }
-                    ));
-                    mode_ids.push(mode.id.clone());
+        enrich_handoff_schema(gcx, &mut openai_tools, &alias_registry).await;
+    }
+    CanonicalOpenAiTools {
+        tools: openai_tools,
+        alias_registry,
+    }
+}
+
+pub(crate) async fn enrich_handoff_schema(
+    gcx: Arc<GlobalContext>,
+    openai_tools: &mut [Value],
+    alias_registry: &ToolAliasRegistry,
+) {
+    let handoff_alias = alias_registry
+        .get_alias("handoff_to_mode")
+        .unwrap_or("handoff_to_mode");
+    if let Some(idx) = openai_tools.iter().position(|t| {
+        t.get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(|n| n.as_str())
+            .map(|n| n == handoff_alias)
+            .unwrap_or(false)
+    }) {
+        if let Some(registry) =
+            crate::yaml_configs::customization_registry::get_project_registry(gcx.clone()).await
+        {
+            let mut mode_lines = Vec::new();
+            let mut mode_ids = Vec::new();
+            let mut modes: Vec<_> = registry.modes.values().collect();
+            modes.sort_by(|a, b| a.id.cmp(&b.id));
+            for mode in modes {
+                if mode.specific {
+                    continue;
                 }
-                let mode_list = mode_lines.join("\n");
-                if let Some(func) = openai_tools[idx].get_mut("function") {
-                    if let Some(desc_val) = func.get_mut("description") {
-                        let desc = desc_val.as_str().unwrap_or("");
-                        let enriched = format!("{}\n\nAvailable modes:\n{}", desc, mode_list);
-                        *desc_val = serde_json::Value::String(enriched);
-                    }
-                    if let Some(params) = func.get_mut("parameters") {
-                        if let Some(props) = params.get_mut("properties") {
-                            if let Some(target_mode) = props.get_mut("target_mode") {
-                                let desc =
-                                    format!("Target mode ID. Available modes:\n{}", mode_list);
-                                target_mode["description"] = serde_json::Value::String(desc);
-                                target_mode["enum"] = serde_json::Value::Array(
-                                    mode_ids
-                                        .into_iter()
-                                        .map(serde_json::Value::String)
-                                        .collect(),
-                                );
-                            }
+                let title = if mode.title.is_empty() {
+                    mode.id.clone()
+                } else {
+                    mode.title.clone()
+                };
+                let mut desc = mode.description.clone();
+                if desc.len() > 120 {
+                    desc = format!("{}...", desc.chars().take(120).collect::<String>());
+                }
+                mode_lines.push(format!(
+                    "- {}: {}",
+                    mode.id,
+                    if desc.is_empty() { title } else { desc }
+                ));
+                mode_ids.push(mode.id.clone());
+            }
+            let mode_list = mode_lines.join("\n");
+            if let Some(func) = openai_tools[idx].get_mut("function") {
+                if let Some(desc_val) = func.get_mut("description") {
+                    let desc = desc_val.as_str().unwrap_or("");
+                    let enriched = format!("{}\n\nAvailable modes:\n{}", desc, mode_list);
+                    *desc_val = serde_json::Value::String(enriched);
+                }
+                if let Some(params) = func.get_mut("parameters") {
+                    if let Some(props) = params.get_mut("properties") {
+                        if let Some(target_mode) = props.get_mut("target_mode") {
+                            let desc = format!("Target mode ID. Available modes:\n{}", mode_list);
+                            target_mode["description"] = serde_json::Value::String(desc);
+                            target_mode["enum"] = serde_json::Value::Array(
+                                mode_ids
+                                    .into_iter()
+                                    .map(serde_json::Value::String)
+                                    .collect(),
+                            );
                         }
                     }
                 }
             }
         }
-    }
-
-    CanonicalOpenAiTools {
-        tools: openai_tools,
-        alias_registry,
     }
 }
 
@@ -296,6 +302,10 @@ pub struct ChatPrepareOptions {
     pub parallel_tool_calls: Option<bool>,
     pub cache_control: CacheControl,
     pub frozen_request_prefix: Option<FrozenRequestPrefix>,
+    pub code_mode: bool,
+    pub code_mode_mcp_lazy: bool,
+    pub code_mode_engine_restricted: bool,
+    pub code_mode_execution_tools: Option<Vec<ToolDesc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,6 +331,10 @@ impl Default for ChatPrepareOptions {
             parallel_tool_calls: None,
             cache_control: CacheControl::Off,
             frozen_request_prefix: None,
+            code_mode_mcp_lazy: false,
+            code_mode_engine_restricted: false,
+            code_mode: false,
+            code_mode_execution_tools: None,
         }
     }
 }
@@ -338,14 +352,36 @@ async fn select_canonical_openai_tools(
     mode_supports_strict: bool,
     supports_tools: bool,
     frozen_request_prefix: Option<&FrozenRequestPrefix>,
+    code_mode: bool,
+    execution_tools: &[ToolDesc],
 ) -> CanonicalOpenAiTools {
-    if let Some(openai_tools) = frozen_openai_tools(frozen_request_prefix).filter(|frozen| {
-        tools
-            .iter()
-            .any(crate::tools::tools_list::is_builtin_web_search)
-            == frozen.iter().any(|tool| {
-                tool.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
-            })
+    let prefix = frozen_request_prefix.filter(|prefix| prefix.code_mode == code_mode);
+    if code_mode {
+        let alias_registry = build_registry_from_names(
+            &execution_tools
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>(),
+        );
+        let mut canonical = build_canonical_openai_tools_from_aliases(
+            tools,
+            alias_registry,
+            mode_supports_strict,
+            supports_tools,
+        );
+        if supports_tools {
+            enrich_handoff_schema(gcx, &mut canonical.tools, &canonical.alias_registry).await;
+        }
+        return canonical;
+    }
+    if let Some(openai_tools) = frozen_openai_tools(prefix).filter(|frozen| {
+        supports_tools
+            && tools
+                .iter()
+                .any(crate::tools::tools_list::is_builtin_web_search)
+                == frozen.iter().any(|tool| {
+                    tool.pointer("/function/name").and_then(Value::as_str) == Some("web_search")
+                })
     }) {
         let tool_names: Vec<String> = tools.iter().map(|tool| tool.name.clone()).collect();
         return CanonicalOpenAiTools {
@@ -413,6 +449,10 @@ pub async fn prepare_chat_passthrough(
             parallel_tool_calls: Some(false),
             cache_control: options.cache_control,
             frozen_request_prefix: None,
+            code_mode_mcp_lazy: false,
+            code_mode_engine_restricted: false,
+            code_mode: false,
+            code_mode_execution_tools: None,
         };
         &companion_options
     } else {
@@ -434,7 +474,11 @@ pub async fn prepare_chat_passthrough(
             !is_never_model_visible(message) && message.role != COMPRESSION_REPORT_ROLE
         })
         .collect();
-    let tool_names: HashSet<String> = tools.iter().map(|x| x.name.clone()).collect();
+    let execution_tools = options
+        .code_mode_execution_tools
+        .as_deref()
+        .unwrap_or(&tools);
+    let tool_names: HashSet<String> = execution_tools.iter().map(|x| x.name.clone()).collect();
 
     // 1. Resolve model early to get reasoning params before history limiting
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
@@ -501,7 +545,7 @@ pub async fn prepare_chat_passthrough(
             }
         }
     }
-    let messages = if options.prepend_system_prompt {
+    let mut messages = if options.prepend_system_prompt {
         let (msgs, _) = prepend_the_right_system_prompt_and_maybe_more_initial_messages(
             app.clone(),
             messages,
@@ -517,6 +561,19 @@ pub async fn prepare_chat_passthrough(
     } else {
         messages
     };
+    if options.prepend_system_prompt && options.code_mode_execution_tools.is_some() {
+        super::prompts::refresh_code_mode_prompt(
+            &app,
+            &mut messages,
+            thread,
+            execution_tools,
+            &tools,
+            true,
+            options.code_mode_mcp_lazy,
+            options.code_mode_engine_restricted,
+        )
+        .await;
+    }
     // 4. Run @-commands
     let (mut messages, _) = if options.allow_at_commands {
         let mut messages = messages;
@@ -566,8 +623,27 @@ pub async fn prepare_chat_passthrough(
         model_record.supports_strict_tools,
         options.supports_tools,
         options.frozen_request_prefix.as_ref(),
+        options.code_mode,
+        execution_tools,
     )
     .await;
+    let matching_frozen_prefix = options.frozen_request_prefix.as_ref().filter(|prefix| {
+        prefix.code_mode == options.code_mode
+            && (!options.code_mode
+                || prefix.tools_canonical.as_ref().and_then(Value::as_array)
+                    == Some(&canonical_tools.tools))
+    });
+    let previous_response_id = if matching_frozen_prefix.is_none()
+        && (options.code_mode
+            || options
+                .frozen_request_prefix
+                .as_ref()
+                .is_some_and(|prefix| prefix.code_mode))
+    {
+        None
+    } else {
+        thread.previous_response_id.clone()
+    };
     let native_web_search_enabled = options.supports_tools
         && crate::tools::tools_list::native_web_search_for_request(
             gcx.clone(),
@@ -609,10 +685,7 @@ pub async fn prepare_chat_passthrough(
     // we should send only the new tail items (tool outputs and/or new user message).
     if !companion
         && model_record.base.wire_format == WireFormat::OpenaiResponses
-        && thread
-            .previous_response_id
-            .as_ref()
-            .is_some_and(|s| !s.is_empty())
+        && previous_response_id.as_ref().is_some_and(|s| !s.is_empty())
     {
         let tail = responses_stateful_tail(limited_adapted_msgs.clone());
         let mut stitched = Vec::new();
@@ -623,8 +696,7 @@ pub async fn prepare_chat_passthrough(
         limited_adapted_msgs = stitched;
     }
 
-    limited_adapted_msgs =
-        apply_frozen_system_prompt(limited_adapted_msgs, options.frozen_request_prefix.as_ref());
+    limited_adapted_msgs = apply_frozen_system_prompt(limited_adapted_msgs, matching_frozen_prefix);
     limited_adapted_msgs = fit_outbound_images_to_budget(
         limited_adapted_msgs,
         refact_core::image_policy::OUTBOUND_IMAGE_BASE64_BUDGET,
@@ -670,7 +742,7 @@ pub async fn prepare_chat_passthrough(
     llm_request.native_web_search_enabled = native_web_search_enabled;
 
     if !companion && model_record.base.wire_format == WireFormat::OpenaiResponses {
-        llm_request = llm_request.with_previous_response_id(thread.previous_response_id.clone());
+        llm_request = llm_request.with_previous_response_id(previous_response_id);
     }
 
     if model_record.base.id.starts_with("openrouter/")
@@ -1064,7 +1136,9 @@ mod tests {
             .into_iter()
             .map(|t| t.tool_description())
             .collect::<Vec<_>>();
-        let initial = select_canonical_openai_tools(gcx.clone(), &tools, false, true, None).await;
+        let initial =
+            select_canonical_openai_tools(gcx.clone(), &tools, false, true, None, false, &tools)
+                .await;
         let bytes = serde_json::to_vec(&initial.tools).unwrap();
         let frozen = FrozenRequestPrefix {
             tools_canonical: Some(json!(initial.tools)),
@@ -1076,7 +1150,9 @@ mod tests {
                 tool.description
             );
         }
-        let next = select_canonical_openai_tools(gcx, &tools, false, true, Some(&frozen)).await;
+        let next =
+            select_canonical_openai_tools(gcx, &tools, false, true, Some(&frozen), false, &tools)
+                .await;
         assert_eq!(bytes, serde_json::to_vec(&next.tools).unwrap());
     }
 
@@ -1260,6 +1336,171 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn code_mode_enriches_handoff_schema_for_unfrozen_requests() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), "agent", None)
+            .await
+            .into_iter()
+            .map(|tool| tool.tool_description())
+            .filter(|tool| tool.name == "handoff_to_mode")
+            .collect::<Vec<_>>();
+        let canonical =
+            select_canonical_openai_tools(gcx, &tools, false, true, None, true, &tools).await;
+        let handoff = &canonical.tools[0]["function"];
+        assert!(handoff["description"]
+            .as_str()
+            .unwrap()
+            .contains("Available modes:"));
+        assert!(handoff["parameters"]["properties"]["target_mode"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mode| mode == "agent"));
+    }
+
+    #[tokio::test]
+    async fn code_mode_frozen_prefix_controls_text_and_responses_chain() {
+        use crate::tools::tools_description::Tool;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let id = "test/frozen-responses";
+        let base = crate::caps::BaseModelRecord {
+            id: id.into(),
+            name: id.into(),
+            tokenizer: "fake".into(),
+            n_ctx: 8192,
+            wire_format: WireFormat::OpenaiResponses,
+            ..Default::default()
+        };
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            id.into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: base.clone(),
+                supports_tools: true,
+                ..Default::default()
+            }),
+        );
+        {
+            let mut state = app.model.caps.write().await;
+            state.caps = Some(Arc::new(caps));
+            state.last_attempted_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+        }
+        let tools = vec![crate::tools::tool_python::ToolPython::default().tool_description()];
+        let tokenizer = HasTokenizerAndEot::new(
+            crate::tokens::cached_tokenizer(gcx.clone(), &base)
+                .await
+                .unwrap(),
+        );
+        for matches in [true, false] {
+            let mut schema = tools[0].clone().into_openai_style(false);
+            if !matches {
+                schema["function"]["description"] = json!("stale description");
+            }
+            let messages = vec![
+                ChatMessage::new("system".into(), "fresh text".into()),
+                ChatMessage::new("user".into(), "hello".into()),
+            ];
+            let ccx = AtCommandsContext::new_from_app(
+                app.clone(),
+                8192,
+                1,
+                false,
+                messages.clone(),
+                "frozen-responses".into(),
+                None,
+                id.into(),
+                None,
+                None,
+            )
+            .await;
+            let thread = ThreadParams {
+                model: id.into(),
+                previous_response_id: Some("prior-response".into()),
+                ..Default::default()
+            };
+            let options = ChatPrepareOptions {
+                prepend_system_prompt: false,
+                allow_at_commands: false,
+                allow_tool_prerun: false,
+                code_mode: true,
+                code_mode_execution_tools: Some(tools.clone()),
+                frozen_request_prefix: Some(FrozenRequestPrefix {
+                    code_mode: true,
+                    system_prompt: Some("frozen text".into()),
+                    tools_canonical: Some(json!([schema])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let outcome = prepare_chat_passthrough(
+                gcx.clone(),
+                Arc::new(AMutex::new(ccx)),
+                &tokenizer,
+                messages,
+                &thread,
+                id,
+                "agent",
+                tools.clone(),
+                &ChatMeta {
+                    chat_id: "frozen-responses".into(),
+                    include_project_info: false,
+                    ..Default::default()
+                },
+                &mut make_sampling_params(),
+                &options,
+            )
+            .await
+            .unwrap();
+            let PrepareOutcome::Ready(prepared) = outcome else {
+                panic!("unexpected pending")
+            };
+            assert_eq!(
+                prepared.llm_request.previous_response_id.as_deref(),
+                matches.then_some("prior-response")
+            );
+            assert_eq!(
+                prepared.llm_request.messages[0].content.content_text_only(),
+                if matches { "frozen text" } else { "fresh text" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn code_mode_frozen_schema_requires_matching_full_canonical_schema() {
+        use crate::tools::tools_description::Tool;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let tools = [crate::tools::tool_python::ToolPython::default().tool_description()];
+        let current = tools[0].clone().into_openai_style(false);
+        for (name, description) in [
+            ("python", "stale description"),
+            ("ask_questions", "stale description"),
+        ] {
+            let prefix = FrozenRequestPrefix {
+                code_mode: true,
+                tools_canonical: Some(
+                    json!([{"type":"function","function":{"name":name,"description":description}}]),
+                ),
+                ..Default::default()
+            };
+            let selected = select_canonical_openai_tools(
+                gcx.clone(),
+                &tools,
+                false,
+                true,
+                Some(&prefix),
+                true,
+                &tools,
+            )
+            .await;
+            assert_eq!(selected.tools, vec![current.clone()]);
+        }
+    }
+
+    #[tokio::test]
     async fn search_catalog_does_not_reuse_stale_frozen_schemas() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let tools = crate::tools::tools_list::get_tools_for_mode(gcx.clone(), "agent", None)
@@ -1271,8 +1512,16 @@ mod tests {
             tools_canonical: Some(json!([])),
             ..Default::default()
         };
-        let selected =
-            select_canonical_openai_tools(gcx.clone(), &tools, false, true, Some(&frozen)).await;
+        let selected = select_canonical_openai_tools(
+            gcx.clone(),
+            &tools,
+            false,
+            true,
+            Some(&frozen),
+            false,
+            &tools,
+        )
+        .await;
         assert!(selected
             .tools
             .iter()
@@ -1285,7 +1534,8 @@ mod tests {
             ),
             ..Default::default()
         };
-        let selected = select_canonical_openai_tools(gcx, &[], false, true, Some(&frozen)).await;
+        let selected =
+            select_canonical_openai_tools(gcx, &[], false, true, Some(&frozen), false, &[]).await;
         assert!(!selected
             .tools
             .iter()

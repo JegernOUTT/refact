@@ -1,12 +1,18 @@
 use std::collections::{HashMap, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use refact_python_kernel::client::{ClientEvent, ClientOptions, KernelClient, WorkerCommand};
+use refact_python_kernel::client::{
+    running_image_program, ClientEvent, ClientOptions, KernelClient, RunningImageError,
+    WorkerCommand,
+};
 use refact_python_kernel::protocol::{KernelCommand, KernelEvent, VariableSize};
 use serde_json::Value;
-use tokio::sync::{oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
 
 use crate::app_state::AppState;
 use super::workspace::{
@@ -87,11 +93,43 @@ struct Slot {
     queue: Mutex<Queue>,
     session: Arc<AsyncMutex<Session>>,
     last_reset: Mutex<Option<String>>,
+    start_failure: Mutex<Option<(Instant, String)>>,
     last_restored: std::sync::atomic::AtomicBool,
 }
+impl Slot {
+    fn is_idle_worker(&self, queue: &Queue) -> bool {
+        queue.active.is_none() && self.has_live_worker()
+    }
+
+    fn has_live_worker(&self) -> bool {
+        self.live.load(Ordering::SeqCst)
+            && self
+                .kill
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|kill| !kill.is_closed())
+    }
+}
+
+#[derive(Default)]
+struct IdleRecycler {
+    task: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    closed: bool,
+}
+impl Drop for IdleRecycler {
+    fn drop(&mut self) {
+        if let Some((_, task)) = &self.task {
+            task.abort();
+        }
+    }
+}
+
 struct Inner {
     slots: Mutex<HashMap<String, Arc<Slot>>>,
-    startup: AsyncMutex<()>,
+    idle_recycler: Mutex<IdleRecycler>,
+    idle_cap: AtomicUsize,
+    worker_start_failure: Mutex<Option<String>>,
     backend: WorkerBackend,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -112,9 +150,145 @@ impl KernelRegistry {
     pub fn new(backend: WorkerBackend) -> Self {
         Self(Arc::new(Inner {
             slots: Mutex::new(HashMap::new()),
-            startup: AsyncMutex::new(()),
+            idle_recycler: Mutex::default(),
+            idle_cap: AtomicUsize::new(0),
+            worker_start_failure: Mutex::new(None),
             backend,
         }))
+    }
+    pub fn worker_start_failure(&self) -> Option<String> {
+        self.0.worker_start_failure.lock().unwrap().clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn record_worker_start_failure_for_test(&self, _reason: &str) {
+        *self.0.worker_start_failure.lock().unwrap() = Some(ENGINE_CHANGED.into());
+    }
+    #[cfg(test)]
+    pub(crate) fn record_chat_worker_start_failure_for_test(&self, chat_id: &str, _reason: &str) {
+        let ticket = self.reserve_turn(chat_id, "test-start-failure");
+        *ticket.slot.start_failure.lock().unwrap() =
+            Some((Instant::now(), CHAT_WORKER_NOT_READY.into()));
+    }
+    pub fn chat_worker_start_failure(&self, chat_id: &str) -> Option<String> {
+        self.chat_worker_start_failure_at(chat_id, Instant::now())
+    }
+    fn chat_worker_start_failure_at(&self, chat_id: &str, now: Instant) -> Option<String> {
+        let slot = self.0.slots.lock().unwrap().get(chat_id).cloned()?;
+        let failure = slot.start_failure.lock().unwrap();
+        let (recorded_at, message) = failure.as_ref()?;
+        (now.saturating_duration_since(*recorded_at) < CHAT_WORKER_START_FAILURE_TTL)
+            .then(|| message.clone())
+    }
+    fn schedule_idle_recycle(&self) {
+        let mut recycler = self.0.idle_recycler.lock().unwrap();
+        if recycler.closed {
+            return;
+        }
+        if let Some((signal, task)) = &recycler.task {
+            if !task.is_finished()
+                && !matches!(
+                    signal.try_send(()),
+                    Err(mpsc::error::TrySendError::Closed(()))
+                )
+            {
+                return;
+            }
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Some((_, old)) = recycler.task.take() {
+            old.abort();
+        }
+        let (signal, _) = recycler.task.insert({
+            let (signal, mut wake) = mpsc::channel(1);
+            let registry = Arc::downgrade(&self.0);
+            let task = runtime.spawn(async move {
+                while wake.recv().await.is_some() {
+                    let Some(inner) = registry.upgrade() else {
+                        break;
+                    };
+                    KernelRegistry(inner).recycle_idle().await;
+                }
+            });
+            (signal, task)
+        });
+        let _ = signal.try_send(());
+    }
+    async fn recycle_idle(&self) {
+        let slots: Vec<_> = self.0.slots.lock().unwrap().values().cloned().collect();
+        let mut idle = Vec::new();
+        for slot in &slots {
+            let q = slot.queue.lock().unwrap();
+            if slot.is_idle_worker(&q) {
+                idle.push((q.used, slot.clone()));
+            }
+        }
+        idle.sort_by_key(|(used, _)| *used);
+        for (used, slot) in idle {
+            let Ok(mut session) = slot.session.clone().try_lock_owned() else {
+                continue;
+            };
+            let cap = self.0.idle_cap.load(Ordering::Relaxed);
+            let other_idle = slots
+                .iter()
+                .filter(|other| {
+                    if Arc::ptr_eq(other, &slot) {
+                        return false;
+                    }
+                    let Ok(_session) = other.session.try_lock() else {
+                        return false;
+                    };
+                    other.is_idle_worker(&other.queue.lock().unwrap())
+                })
+                .take(cap)
+                .count();
+            if other_idle < cap {
+                break;
+            }
+            {
+                let q = slot.queue.lock().unwrap();
+                if !slot.is_idle_worker(&q) || q.used != used {
+                    continue;
+                }
+                slot.live.store(false, Ordering::SeqCst);
+            }
+            recycle_worker(&mut session, &slot).await;
+        }
+    }
+    fn spawn_worker(
+        &self,
+        slot: &Slot,
+        root: &Path,
+        memory_limit_bytes: u64,
+    ) -> Result<KernelClient, String> {
+        spawn_worker(self.0.backend, root, memory_limit_bytes)
+            .map_err(|failure| self.record_spawn_failure(slot, failure))
+    }
+    fn record_spawn_failure(&self, slot: &Slot, failure: SpawnFailure) -> String {
+        if let Some(summary) = failure.global {
+            *self.0.worker_start_failure.lock().unwrap() = Some(summary);
+        } else if let Some(summary) = failure.chat {
+            *slot.start_failure.lock().unwrap() = Some((Instant::now(), summary));
+        }
+        failure.detail
+    }
+    async fn wait_for_worker_ready(
+        &self,
+        slot: &Slot,
+        client: &mut KernelClient,
+        dir: &Path,
+    ) -> Result<(), String> {
+        let result = ready(client, dir)
+            .await
+            .map_err(|e| format!("Failed to start Python worker: {e}"));
+        if result.is_ok() {
+            *self.0.worker_start_failure.lock().unwrap() = None;
+        }
+        *slot.start_failure.lock().unwrap() = result
+            .is_err()
+            .then(|| (Instant::now(), CHAT_WORKER_NOT_READY.into()));
+        result
     }
     pub fn reserve_turn(&self, chat_id: &str, tool_call_id: &str) -> TurnTicket {
         let slot = self
@@ -136,6 +310,7 @@ impl KernelRegistry {
                         used: Instant::now(),
                     }),
                     last_reset: Mutex::new(None),
+                    start_failure: Mutex::new(None),
                     last_restored: std::sync::atomic::AtomicBool::new(false),
                     session: Arc::new(AsyncMutex::new(Session {
                         client: None,
@@ -198,15 +373,8 @@ impl KernelRegistry {
             return SessionStatus::default();
         };
         let q = slot.queue.lock().unwrap();
-        let live = slot.live.load(std::sync::atomic::Ordering::SeqCst)
-            && slot
-                .kill
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|kill| !kill.is_closed());
         SessionStatus {
-            live,
+            live: slot.has_live_worker(),
             running: q.active.is_some(),
             background: q.background.is_some(),
         }
@@ -249,6 +417,15 @@ impl KernelRegistry {
         }
     }
     pub async fn shutdown_all(&self) {
+        let recycler_task = {
+            let mut recycler = self.0.idle_recycler.lock().unwrap();
+            recycler.closed = true;
+            recycler.task.take()
+        };
+        if let Some((_, task)) = recycler_task {
+            task.abort();
+            let _ = task.await;
+        }
         let slots: Vec<_> = self.0.slots.lock().unwrap().values().cloned().collect();
         let shutdown = async {
             for slot in slots {
@@ -266,11 +443,11 @@ impl KernelRegistry {
         let _ = tokio::time::timeout(Duration::from_secs(5), shutdown).await;
     }
 }
-fn release(slot: &Slot, id: u64) {
+fn release(slot: &Slot, id: u64) -> bool {
     let mut q = slot.queue.lock().unwrap();
     if q.active != Some(id) {
         q.waiting.retain(|(n, _)| *n != id);
-        return;
+        return false;
     }
     q.active = None;
     q.background = None;
@@ -281,6 +458,7 @@ fn release(slot: &Slot, id: u64) {
             break;
         }
     }
+    q.active.is_none() && slot.has_live_worker()
 }
 pub struct TurnTicket {
     registry: KernelRegistry,
@@ -324,8 +502,8 @@ impl TurnTicket {
 }
 impl Drop for TurnTicket {
     fn drop(&mut self) {
-        if !self.transferred {
-            release(&self.slot, self.id);
+        if !self.transferred && release(&self.slot, self.id) {
+            self.registry.schedule_idle_recycle();
         }
     }
 }
@@ -351,7 +529,9 @@ impl Drop for SessionLease {
             }
         }
         self.session.take();
-        release(&self.slot, self.id);
+        if release(&self.slot, self.id) {
+            self.registry.schedule_idle_recycle();
+        }
     }
 }
 impl SessionLease {
@@ -404,8 +584,6 @@ impl SessionLease {
             .await
     }
 
-    /// The engine-wide start lock covers only counting live sessions, eviction and the spawn;
-    /// the new worker's Ready wait and restore run under this chat's own slot.
     pub async fn ensure_ready_at(
         &mut self,
         app: &AppState,
@@ -415,6 +593,10 @@ impl SessionLease {
         let workspace = PythonWorkspace::for_chat(app, &self.chat_id).await?;
         workspace.ensure_dirs().await?;
         let settings = crate::runtime_settings::coordination_for_project(&root).await?;
+        self.registry
+            .0
+            .idle_cap
+            .store(settings.python_max_live_sessions, Ordering::Relaxed);
         let s = self.session.as_mut().unwrap();
         s.workspace = Some(workspace.clone());
         s.max_state_bytes = settings.python_max_state_bytes;
@@ -437,92 +619,30 @@ impl SessionLease {
                 notes: std::mem::take(&mut s.notes),
             });
         }
-        let backend = self.registry.0.backend;
-        let spawn = || spawn_worker(backend, &root, settings.python_max_memory_bytes);
-        {
-            let _startup = self.registry.0.startup.lock().await;
-            let mut idle: Vec<_> = self
-                .registry
-                .0
-                .slots
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|slot| !Arc::ptr_eq(slot, &self.slot))
-                .cloned()
-                .collect();
-            idle.sort_by_key(|slot| slot.queue.lock().unwrap().used);
-            let mut live = 0;
-            let mut candidates = vec![];
-            for slot in idle {
-                if let Ok(session) = slot.session.clone().try_lock_owned() {
-                    if session.client.is_some() {
-                        live += 1;
-                        if slot.queue.lock().unwrap().active.is_none() {
-                            candidates.push((slot.clone(), session));
-                        }
-                    }
-                } else if slot.live.load(std::sync::atomic::Ordering::SeqCst) {
-                    live += 1;
-                }
-            }
-            while live >= settings.python_max_live_sessions {
-                if candidates.is_empty() {
-                    return Err("Python live-session limit reached: every worker is busy".into());
-                }
-                let (victim_slot, mut victim) = candidates.remove(0);
-                if victim.dirty {
-                    let unsaved = match persist_session(&mut victim, &victim_slot).await {
-                        Err(reason) => Some(reason),
-                        Ok(outcome) if outcome.not_saved.is_some() => {
-                            Some(over_limit(outcome.bytes, victim.max_state_bytes))
-                        }
-                        Ok(_) => None,
-                    };
-                    if let Some(reason) = unsaved {
-                        let fallback = match &victim.workspace {
-                            Some(saved)
-                                if matches!(saved.pin(false, false).await, Pin::Pinned(_)) =>
-                            {
-                                "variables come from the last successful save"
-                            }
-                            _ => "the session starts empty",
-                        };
-                        victim.notes.push(format!(
-                            "the session was closed to free a worker and its last changes were not saved ({reason}); {fallback}"
-                        ));
-                    }
-                }
-                if let Some(mut client) = victim.client.take() {
-                    let _ = client.kill().await;
-                }
-                victim_slot
-                    .live
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                live -= 1;
-            }
-            let client = spawn()?;
-            *self.slot.kill.lock().unwrap() = client.kill_handle();
-            s.client = Some(client);
-            s.dirty = false;
-            s.keep_saved = false;
-            self.slot
-                .live
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-        let (restored, note) = match start_worker(s, &self.slot, &workspace, restart, &spawn).await
-        {
-            Ok(started) => started,
-            Err(e) => {
-                if let Some(mut client) = s.client.take() {
-                    let _ = client.kill().await;
-                }
-                self.slot
-                    .live
-                    .store(false, std::sync::atomic::Ordering::SeqCst);
-                return Err(e);
-            }
+        let spawn = || {
+            self.registry
+                .spawn_worker(&self.slot, &root, settings.python_max_memory_bytes)
         };
+        let client = spawn()?;
+        *self.slot.kill.lock().unwrap() = client.kill_handle();
+        s.client = Some(client);
+        s.dirty = false;
+        s.keep_saved = false;
+        self.slot.live.store(true, Ordering::SeqCst);
+        self.registry.schedule_idle_recycle();
+        let (restored, note) =
+            match start_worker(s, &self.slot, &workspace, restart, &self.registry, &spawn).await {
+                Ok(started) => started,
+                Err(e) => {
+                    if let Some(mut client) = s.client.take() {
+                        let _ = client.kill().await;
+                    }
+                    self.slot
+                        .live
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                    return Err(e);
+                }
+            };
         let start = SessionStart {
             restored,
             reset_reason: s.reset_reason.take(),
@@ -563,6 +683,36 @@ impl SessionLease {
         *self.slot.last_reset.lock().unwrap() = s.reset_reason.clone();
     }
 }
+async fn recycle_worker(session: &mut Session, slot: &Slot) {
+    #[cfg(test)]
+    if let Some(workspace) = &session.workspace {
+        pause_point(workspace.dir(), "idle_recycle").await;
+    }
+    if session.dirty {
+        let unsaved = match persist_session(session, slot).await {
+            Err(reason) => Some(reason),
+            Ok(outcome) if outcome.not_saved.is_some() => {
+                Some(over_limit(outcome.bytes, session.max_state_bytes))
+            }
+            Ok(_) => None,
+        };
+        if let Some(reason) = unsaved {
+            let fallback = match &session.workspace {
+                Some(saved) if matches!(saved.pin(false, false).await, Pin::Pinned(_)) => {
+                    "variables come from the last successful save"
+                }
+                _ => "the session starts empty",
+            };
+            session.notes.push(format!(
+                "the session was closed to free a worker and its last changes were not saved ({reason}); {fallback}"
+            ));
+        }
+    }
+    *slot.kill.lock().unwrap() = None;
+    if let Some(mut client) = session.client.take() {
+        let _ = client.kill().await;
+    }
+}
 fn worker_env() -> HashMap<String, String> {
     let mut env = HashMap::new();
     if cfg!(windows) {
@@ -574,31 +724,148 @@ fn worker_env() -> HashMap<String, String> {
     }
     env
 }
+
+const CHAT_WORKER_NOT_READY: &str = "The Python worker did not become ready for this chat.";
+const CHAT_WORKER_START_FAILURE_TTL: Duration = Duration::from_secs(120);
+
+const ENGINE_CHANGED: &str =
+    "The engine binary was replaced or removed since this engine started; restart the engine.";
+
+struct SpawnFailure {
+    detail: String,
+    global: Option<String>,
+    chat: Option<String>,
+}
+
+impl SpawnFailure {
+    fn exec(detail: String, kind: io::ErrorKind) -> Self {
+        Self {
+            detail,
+            global: Some(format!(
+                "The Python worker executable could not be started ({kind:?})."
+            )),
+            chat: None,
+        }
+    }
+
+    fn image(error: RunningImageError) -> Self {
+        let detail = error.to_string();
+        match error {
+            RunningImageError::Changed(_) => Self {
+                detail,
+                global: Some(ENGINE_CHANGED.into()),
+                chat: None,
+            },
+            RunningImageError::Inspect(e) => Self::exec(detail, e.kind()),
+        }
+    }
+}
+
 fn spawn_worker(
     backend: WorkerBackend,
     root: &Path,
     memory_limit_bytes: u64,
-) -> Result<KernelClient, String> {
+) -> Result<KernelClient, SpawnFailure> {
     let options = ClientOptions {
         memory_limit_bytes,
         memory_poll_ms: 250,
     };
     match backend {
-        WorkerBackend::Process => KernelClient::spawn(
-            WorkerCommand {
-                program: std::env::current_exe().map_err(|e| e.to_string())?,
-                args: vec![crate::self_exec::PYTHON_WORKER_ARG.into()],
-                env: worker_env(),
-                cwd: Some(root.to_path_buf()),
-            },
-            options,
-        ),
+        WorkerBackend::Process => spawn_worker_process(process_worker_command(root)?, options),
         WorkerBackend::InThread => KernelClient::spawn_in_thread(
             Box::new(refact_python_kernel::hostfs::HostFs::new(Default::default())),
             options,
-        ),
+        )
+        .map_err(|e| SpawnFailure {
+            detail: format!("Failed to start Python worker thread: {e}"),
+            global: None,
+            chat: None,
+        }),
     }
-    .map_err(|e| e.to_string())
+}
+
+fn process_worker_command(root: &Path) -> Result<WorkerCommand, SpawnFailure> {
+    check_worker_cwd(root)?;
+    Ok(WorkerCommand {
+        program: running_image_program().map_err(SpawnFailure::image)?,
+        args: vec![crate::self_exec::PYTHON_WORKER_ARG.into()],
+        env: worker_env(),
+        cwd: Some(root.to_path_buf()),
+    })
+}
+
+fn check_worker_cwd(root: &Path) -> Result<(), SpawnFailure> {
+    let metadata = root.metadata().and_then(|metadata| {
+        if metadata.is_dir() {
+            Ok(())
+        } else {
+            Err(io::Error::from(io::ErrorKind::NotADirectory))
+        }
+    });
+    #[cfg(unix)]
+    let metadata = metadata.and_then(|()| {
+        let path = std::ffi::CString::new(root.as_os_str().as_encoded_bytes())?;
+        if unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    });
+    metadata.map_err(|e| SpawnFailure {
+        detail: format!(
+            "Cannot use Python worker project directory {}: {e}",
+            root.display()
+        ),
+        global: None,
+        chat: None,
+    })
+}
+
+fn spawn_worker_process(
+    command: WorkerCommand,
+    options: ClientOptions,
+) -> Result<KernelClient, SpawnFailure> {
+    let program = command.program.clone();
+    let cwd = command.cwd.clone();
+    KernelClient::spawn(command, options)
+        .map_err(|e| classify_process_spawn_error(program, cwd.as_deref(), e))
+}
+
+fn classify_process_spawn_error(
+    program: PathBuf,
+    cwd: Option<&Path>,
+    e: io::Error,
+) -> SpawnFailure {
+    let kind = e.kind();
+    let detail = format!(
+        "Failed to start Python worker using {}: {e}",
+        program.display()
+    );
+    #[cfg(unix)]
+    let resource_errno = e.raw_os_error().is_some_and(|n| {
+        [
+            libc::EAGAIN,
+            libc::EWOULDBLOCK,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOMEM,
+        ]
+        .contains(&n)
+    });
+    #[cfg(not(unix))]
+    let resource_errno = false;
+    if resource_errno || matches!(kind, io::ErrorKind::WouldBlock | io::ErrorKind::OutOfMemory) {
+        return SpawnFailure { detail, global: None, chat: Some("The Python worker could not start because system resources were temporarily unavailable.".into()) };
+    }
+    if let Some(root) = cwd {
+        if let Err(failure) = check_worker_cwd(root) {
+            return failure;
+        }
+    }
+    if kind == io::ErrorKind::NotFound && matches!(program.try_exists(), Ok(false)) {
+        return SpawnFailure::image(RunningImageError::Changed(program));
+    }
+    SpawnFailure::exec(detail, kind)
 }
 async fn event(client: &mut KernelClient) -> Result<KernelEvent, String> {
     reply(client, Duration::from_secs(5)).await
@@ -616,11 +883,37 @@ async fn ready(client: &mut KernelClient, dir: &Path) -> Result<(), String> {
     if interrupted(dir, "ready_timeout") {
         return Err("Python worker gave no answer within 5 s".into());
     }
-    match event(client).await? {
-        KernelEvent::Ready {
+    let startup = tokio::time::timeout(Duration::from_secs(5), client.next_event()).await;
+    match startup {
+        Ok(ClientEvent::Kernel(KernelEvent::Ready {
             ..
-        } => Ok(()),
-        _ => Err("Python worker did not send Ready".into()),
+        })) => Ok(()),
+        Ok(ClientEvent::Kernel(_)) => Err("Python worker did not send Ready".into()),
+        Ok(other) => Err(format!("Python worker failure: {other:?}")),
+        Err(_) => {
+            let _ = client.kill().await;
+            let exit = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let event @ ClientEvent::Exited {
+                        ..
+                    } = client.next_event().await
+                    {
+                        break event;
+                    }
+                }
+            })
+            .await;
+            let mut detail = "Python worker gave no answer within 5 s".to_owned();
+            if let Ok(
+                event @ ClientEvent::Exited {
+                    ..
+                },
+            ) = exit
+            {
+                detail.push_str(&format!("; {event:?}"));
+            }
+            Err(detail)
+        }
     }
 }
 /// Writing or reading a whole snapshot gets time in proportion to its size: 100 ms per MiB,
@@ -639,10 +932,13 @@ async fn start_worker(
     slot: &Slot,
     workspace: &PythonWorkspace,
     restart: bool,
+    registry: &KernelRegistry,
     spawn: &(dyn Fn() -> Result<KernelClient, String> + Sync),
 ) -> Result<(bool, Option<String>), String> {
     let client = s.client.as_mut().ok_or("Python worker not initialized")?;
-    ready(client, workspace.dir()).await?;
+    registry
+        .wait_for_worker_ready(slot, client, workspace.dir())
+        .await?;
     if restart {
         return Ok((false, None));
     }
@@ -692,7 +988,9 @@ async fn start_worker(
                 }
                 let client = spawn()?;
                 *slot.kill.lock().unwrap() = client.kill_handle();
-                ready(s.client.insert(client), workspace.dir()).await?;
+                registry
+                    .wait_for_worker_ready(slot, s.client.insert(client), workspace.dir())
+                    .await?;
                 return Ok((false, Some(keep_saved(s, &reason))));
             }
         }
@@ -812,6 +1110,8 @@ async fn save(
         })
         .await
         .map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    pause_point(workspace.dir(), "snapshot_requested").await;
     let estimate = [s.last_bytes, client.rss_bytes()]
         .into_iter()
         .flatten()

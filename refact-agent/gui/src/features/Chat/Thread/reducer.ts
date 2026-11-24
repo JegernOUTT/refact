@@ -87,6 +87,7 @@ import {
   setTaskWidgetExpanded,
   setTaskGoalExpanded,
   setAutoEnrichmentEnabled,
+  setCodeModeEnabled,
   setAutoCompactEnabled,
   markMemoryEnrichmentUserTouched,
   setManualPreviewItems,
@@ -144,6 +145,7 @@ const createChatThread = (
     include_project_info: true,
     context_tokens_cap: undefined,
     auto_enrichment_enabled: true,
+    code_mode_enabled: true,
   };
 };
 
@@ -206,6 +208,7 @@ function createPersistedThreadRuntime(
   runtime.thread.title = tab.title ?? "New Chat";
   runtime.thread.tool_use = toolUse;
   runtime.thread.mode = normalizeLegacyMode(tab.mode);
+  runtime.thread.code_mode_enabled = undefined;
   runtime.session_state = tab.session_state;
 
   if (tab.is_buddy_chat) {
@@ -594,6 +597,10 @@ function valueOrExisting<T>(value: T | undefined, existing: T): T {
   return value;
 }
 
+function isCodeModePreference(value: unknown): value is boolean | null {
+  return value === null || typeof value === "boolean";
+}
+
 function applyRestoredThread(
   rt: Draft<ChatThreadRuntime>,
   payload: ReturnType<typeof restoreChat>["payload"],
@@ -685,6 +692,10 @@ function applyRestoredThread(
       payload.auto_enrichment_enabled,
       existing.auto_enrichment_enabled,
     ),
+    code_mode_enabled: valueOrExisting(
+      payload.code_mode_enabled,
+      existing.code_mode_enabled,
+    ),
     auto_compact_enabled: valueOrExisting(
       payload.auto_compact_enabled,
       existing.auto_compact_enabled,
@@ -739,6 +750,7 @@ const metadataActions = new Set<string>([
   openBuddyChat.type,
   newBuddyChatAction.type,
   setAutoEnrichmentEnabled.type,
+  setCodeModeEnabled.type,
   setAutoCompactEnabled.type,
   markMemoryEnrichmentUserTouched.type,
   setManualPreviewItems.type,
@@ -948,6 +960,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(createChatWithId, (state, action) => {
     const {
       id,
+      isNewChat,
       title,
       isTaskChat,
       openTab,
@@ -1005,6 +1018,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
     const newRuntime = createThreadRuntime(state.tool_use, null, effectiveMode);
 
     newRuntime.thread.id = id;
+    if (!isNewChat) newRuntime.thread.code_mode_enabled = undefined;
     newRuntime.thread.model =
       model ?? lastParams.model ?? currentRt?.thread.model ?? "";
     newRuntime.thread.boost_reasoning =
@@ -1189,6 +1203,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
       buddy_chat_kind: "conversation",
       workflow_id: null,
     };
+    newRuntime.thread.code_mode_enabled = undefined;
     if (title) newRuntime.thread.title = title;
     state.threads[chat_id] = newRuntime;
     state.open_thread_ids.push(chat_id);
@@ -1220,6 +1235,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(setAutoEnrichmentEnabled, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
     if (rt) rt.thread.auto_enrichment_enabled = action.payload.value;
+  });
+
+  builder.addCase(setCodeModeEnabled, (state, action) => {
+    const rt = getRuntime(state, action.payload.chatId);
+    if (rt) rt.thread.code_mode_enabled = action.payload.value;
   });
 
   builder.addCase(setAutoCompactEnabled, (state, action) => {
@@ -1882,6 +1902,11 @@ export const chatReducer = createReducer(initialState, (builder) => {
             typeof event.thread.auto_enrichment_enabled === "boolean"
               ? (event.thread.auto_enrichment_enabled as boolean)
               : existing?.auto_enrichment_enabled ?? false,
+          code_mode_enabled:
+            event.thread.code_mode_enabled === undefined ||
+            isCodeModePreference(event.thread.code_mode_enabled)
+              ? event.thread.code_mode_enabled
+              : existing?.code_mode_enabled,
           auto_compact_enabled:
             typeof event.thread.auto_compact_enabled === "boolean"
               ? event.thread.auto_compact_enabled
@@ -1937,6 +1962,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
             existingRuntime?.review_readiness,
           ),
           recovery: event.runtime.recovery ?? null,
+          code_mode: event.runtime.code_mode,
           session_state: snapshotState,
           waiting_interruptible: event.runtime.waiting_interruptible === true,
           interruption: event.runtime.interruption ?? null,
@@ -2160,6 +2186,9 @@ export const chatReducer = createReducer(initialState, (builder) => {
           const rawAe = params.auto_enrichment_enabled;
           rt.thread.auto_enrichment_enabled =
             rawAe == null ? undefined : (rawAe as boolean);
+        }
+        if (isCodeModePreference(params.code_mode_enabled)) {
+          rt.thread.code_mode_enabled = params.code_mode_enabled;
         }
         if ("auto_compact_enabled" in params) {
           const rawCompact = params.auto_compact_enabled;
@@ -2564,6 +2593,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
         rt.session_state = newState;
         rt.waiting_interruptible = event.waiting_interruptible === true;
         rt.interruption = event.interruption ?? null;
+        if ("code_mode" in event) rt.code_mode = event.code_mode;
 
         // Update streaming/waiting flags based on state
         switch (newState) {

@@ -1552,6 +1552,7 @@ async fn create_investigation_chat(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: Some(true),
+        code_mode_enabled: Some(true),
         buddy_meta: Some(crate::buddy::types::BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "investigation".to_string(),

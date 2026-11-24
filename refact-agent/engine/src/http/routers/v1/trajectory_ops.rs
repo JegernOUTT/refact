@@ -985,6 +985,7 @@ pub async fn handle_mode_transition_apply(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
+        code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: None,
         auto_compact_enabled: thread.auto_compact_enabled,
         frozen_request_prefix: thread.frozen_request_prefix.clone(),
@@ -1221,6 +1222,7 @@ pub async fn handle_planner_from_transition(
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: thread.auto_enrichment_enabled,
+        code_mode_enabled: thread.code_mode_enabled,
         buddy_meta: None,
         auto_compact_enabled: thread.auto_compact_enabled,
         frozen_request_prefix: thread.frozen_request_prefix.clone(),
@@ -1293,6 +1295,7 @@ mod tests {
         });
         session.thread.frozen_request_prefix = Some(refact_chat_api::FrozenRequestPrefix {
             schema_version: 1,
+            code_mode: false,
             created_at: "old".into(),
             system_prompt: Some("old".into()),
             tools_canonical: Some(json!([])),
@@ -2025,10 +2028,12 @@ mod tests {
             previous_response_id: Some("resp_source".to_string()),
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: Some(refact_chat_api::FrozenRequestPrefix {
                 schema_version: 1,
+                code_mode: false,
                 created_at: "2026-05-29T00:00:00Z".to_string(),
                 system_prompt: Some("source system".to_string()),
                 tools_canonical: Some(
@@ -2672,6 +2677,7 @@ mod tests {
             previous_response_id: None,
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,

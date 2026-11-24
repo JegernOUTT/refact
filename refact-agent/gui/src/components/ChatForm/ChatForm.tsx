@@ -32,6 +32,7 @@ import {
   BrowserToggleButton,
   WandButton,
   AutoEnrichmentToggleButton,
+  CodeModeToggleButton,
   AutoCompactToggleButton,
   ThreadInfoButton,
 } from "../Buttons";
@@ -1049,6 +1050,17 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                     hidden: !isComposerExpanded || isCompanionChat,
                     content: (
                       <AutoEnrichmentToggleButton
+                        disabled={isStreaming || isWaiting}
+                      />
+                    ),
+                  },
+                  {
+                    id: "codeMode",
+                    row: "bottom",
+                    side: "right",
+                    hidden: !isComposerExpanded || isCompanionChat,
+                    content: (
+                      <CodeModeToggleButton
                         disabled={isStreaming || isWaiting}
                       />
                     ),

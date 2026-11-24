@@ -622,9 +622,13 @@ fn tools<'a>(
 ) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
     Box::pin(async move {
         let session = this_session(ctx).await?;
-        let (thread, catalog) = {
+        let (thread, catalog, model_override) = {
             let s = session.lock().await;
-            (s.thread.clone(), s.tool_catalog.clone())
+            (
+                s.thread.clone(),
+                s.tool_catalog.clone(),
+                s.active_command.model_override.clone(),
+            )
         };
         let Some(catalog) = catalog else {
             return Ok(EngineOutput::new(
@@ -632,7 +636,33 @@ fn tools<'a>(
                 "this chat has no tool catalog yet",
             ));
         };
-        let names: Vec<String> = catalog.index.tools.iter().map(|t| t.name.clone()).collect();
+        use crate::tools::tools_list::{
+            project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
+        };
+        let enabled = thread.code_mode_enabled == Some(true);
+        let model = crate::chat::effective_generation_model(
+            &thread.model,
+            model_override.as_deref().filter(|_| enabled),
+        );
+        let authority = if enabled {
+            provider_tool_ceiling(&ctx.app, &thread.id).await
+        } else {
+            Default::default()
+        };
+        let (tools, status) = project_provider_tools(
+            &ctx.app,
+            &thread,
+            crate::tools::tools_list::provider_model_supports_tools(&ctx.app, model).await,
+            &catalog.index.tools,
+            |name| provider_tool_allowed(&authority, name),
+        )
+        .await;
+        let model = if status.is_some_and(|status| status.active) {
+            model
+        } else {
+            thread.model.as_str()
+        };
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
         if args.get("names_only").and_then(Value::as_bool) == Some(true) {
             return Ok(EngineOutput::new(
                 json!({"mode":thread.mode,"tools":names,"mcp_lazy":catalog.index.mcp_lazy_mode,"mcp_total":catalog.index.mcp_total_count,"catalog_ready":true}),
@@ -642,7 +672,7 @@ fn tools<'a>(
         let mode = crate::yaml_configs::customization_registry::get_mode_config(
             ctx.app.gcx.clone(),
             &thread.mode,
-            Some(&thread.model),
+            Some(model),
         )
         .await;
         let rules = mode
@@ -650,9 +680,7 @@ fn tools<'a>(
             .map(|m| m.tool_confirm.rules.clone())
             .unwrap_or_default();
         let mut asks = 0;
-        let rows: Vec<Value> = catalog
-            .index
-            .tools
+        let rows: Vec<Value> = tools
             .iter()
             .map(|tool| {
                 let rule = crate::yaml_configs::customization_registry::match_tool_confirm_action(&rules, &tool.name);

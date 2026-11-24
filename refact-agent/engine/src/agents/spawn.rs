@@ -4724,10 +4724,11 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
     if !config.tools.allows_tool("python") {
         return None;
     }
-    let mode_tools = app
+    let catalog = app
         .tool_registry
         .acquire_tool_catalog(&config.mode, Some(&config.model), None)
-        .await
+        .await;
+    let mode_tools = catalog
         .index
         .tools
         .iter()
@@ -4742,6 +4743,37 @@ async fn effective_child_code_mode(app: &AppState, config: &SubchatConfig) -> Op
     }
     let options =
         crate::python_tool::catalog_binding::BindOptions::for_project(app.gcx.clone()).await;
+    let mut thread = config.parent_inherited_launch.clone().unwrap_or_default();
+    thread.worktree = config.worktree.clone();
+    let (tools, status) = crate::tools::tools_list::project_provider_tools(
+        app,
+        &thread,
+        crate::tools::tools_list::provider_model_supports_tools(app, &config.model).await,
+        &catalog.index.tools,
+        |name| config.tools.allows_tool(name),
+    )
+    .await;
+    if status.is_some_and(|status| status.active) {
+        let (mcp_lazy, restricted) = crate::tools::tools_list::code_mode_python_authority(
+            &catalog.index,
+            &(Vec::new(), Some(config.tools.clone())),
+        );
+        let controls = tools
+            .iter()
+            .filter(|tool| tool.name != "python")
+            .map(|tool| tool.name.clone())
+            .collect::<Vec<_>>();
+        return Some(crate::chat::prompt_snippets::code_mode_tool_instructions(
+            &names,
+            options.llm,
+            options.engine
+                && !restricted
+                && !crate::tools::tools_list::python_engine_hidden(app, &thread.id).await,
+            read_only,
+            &controls,
+            mcp_lazy,
+        ));
+    }
     child_code_mode_instructions(
         &config.tools,
         &names,
@@ -4784,40 +4816,14 @@ fn inherited_system_text(messages: &mut [ChatMessage]) -> Option<&mut String> {
 fn inherited_code_mode_range(text: &str) -> Option<std::ops::Range<usize>> {
     use crate::chat::prompt_snippets as snippets;
 
-    let heading = snippets::PYTHON_TOOL_INSTRUCTIONS.lines().next()?;
-    let last_line = snippets::PYTHON_TOOL_INSTRUCTIONS.lines().last()?;
-    text.match_indices(heading)
-        .filter(|(start, _)| *start == 0 || text.as_bytes()[start - 1] == b'\n')
-        .find_map(|(start, _)| {
-            let tail = &text[start..];
-            let end = tail.find(last_line)? + last_line.len();
-            let section = &tail[..end];
-            let mut names: std::collections::HashSet<String> = snippets::PYTHON_EXAMPLE_CALLS
-                .iter()
-                .filter(|(_, call)| section.contains(call))
-                .map(|(name, _)| (*name).into())
-                .collect();
-            if section.contains(snippets::PYTHON_RUN_BULLET) {
-                names.insert(refact_python_catalog::RUN_TOOL.into());
-            }
-            let expected = snippets::python_tool_instructions(
-                &names,
-                section.contains(snippets::PYTHON_LLM_BULLET),
-                section.contains(snippets::PYTHON_ENGINE_BULLET),
-                section.contains(snippets::PYTHON_READ_ONLY_BULLET),
-            );
-            if section != expected.trim_end() {
-                return None;
-            }
-            let parent = format!("\n{PARENT_CODE_MODE_ARTIFACTS}");
-            let rest = &tail[end..];
-            if let Some(suffix) = rest.strip_prefix(&parent) {
-                if suffix.is_empty() || suffix.starts_with('\n') {
-                    return Some(start..start + end + parent.len());
-                }
-            }
-            (rest.is_empty() || rest.starts_with('\n')).then_some(start..start + end)
-        })
+    let mut range = snippets::python_instructions_range(text)?;
+    let parent = format!("\n{PARENT_CODE_MODE_ARTIFACTS}");
+    if let Some(suffix) = text[range.end..].strip_prefix(&parent) {
+        if suffix.is_empty() || suffix.starts_with('\n') {
+            range.end += parent.len();
+        }
+    }
+    Some(range)
 }
 
 async fn refresh_inherited_code_mode(
@@ -6428,6 +6434,41 @@ mod supervised_rollback_tests {
 
 #[cfg(test)]
 mod python_prompt_tests {
+    #[tokio::test]
+    async fn code_mode_child_launch_renders_only_authorized_helpers() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut app = AppState::from_gcx(gcx).await;
+        crate::subchat::lazy_mcp_fixture::install(&mut app, false);
+        let root = tempfile::tempdir().unwrap();
+        *app.workspace
+            .documents_state
+            .workspace_folders
+            .lock()
+            .unwrap() = vec![root.path().into()];
+        let mut config: SubchatConfig = serde_json::from_value(serde_json::json!({
+            "tool_name":"subagent", "stateful":true, "autonomous_no_confirm":false,
+            "auto_approve_editing_tools":false, "auto_approve_dangerous_commands":false,
+            "tools":{"Only":["python","cat"]}, "max_steps":1,
+            "prepend_system_prompt":false,"model":"model","mode":"agent","n_ctx":4096,
+            "max_new_tokens":512,"cache_control":"ephemeral","soft_abort":false,
+            "subchat_depth":1,"final_step_force_answer":false,"trace_parent":{},
+            "parent_inherited_launch": crate::chat::types::ThreadParams {
+                code_mode_enabled: Some(true), ..Default::default()
+            }
+        }))
+        .unwrap();
+        let prompt = effective_child_code_mode(&app, &config).await.unwrap();
+        assert!(prompt.contains("The only direct tools are `python`."));
+        assert!(prompt.contains("scripts cannot change files outside ARTIFACTS_DIR"));
+        assert!(
+            !prompt.contains("Builds and tests:")
+                && !prompt.contains(crate::chat::prompt_snippets::CODE_MODE_MCP)
+        );
+        config.tools =
+            crate::subchat::ToolsPolicy::Only(vec!["python".into(), "mcp_fixture_0".into()]);
+        let prompt = effective_child_code_mode(&app, &config).await.unwrap();
+        assert!(prompt.contains(crate::chat::prompt_snippets::CODE_MODE_MCP));
+    }
     use super::*;
     use std::collections::HashSet;
 

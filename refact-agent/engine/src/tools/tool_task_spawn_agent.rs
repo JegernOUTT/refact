@@ -1348,6 +1348,7 @@ pub(crate) fn build_agent_thread_params(
         browser_meta: None,
         active_skill: None,
         auto_enrichment_enabled: None,
+        code_mode_enabled: Some(true),
         buddy_meta: None,
         auto_compact_enabled: None,
         frozen_request_prefix: None,

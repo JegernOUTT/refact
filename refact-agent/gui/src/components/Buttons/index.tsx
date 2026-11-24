@@ -13,5 +13,6 @@ export { UnifiedSendButton } from "./UnifiedSendButton";
 export { BrowserToggleButton } from "./BrowserToggleButton";
 export { WandButton } from "./WandButton";
 export { AutoEnrichmentToggleButton } from "./AutoEnrichmentToggleButton";
+export { CodeModeToggleButton } from "./CodeModeToggleButton";
 export { AutoCompactToggleButton } from "./AutoCompactToggleButton";
 export { ThreadInfoButton } from "./ThreadInfoButton";

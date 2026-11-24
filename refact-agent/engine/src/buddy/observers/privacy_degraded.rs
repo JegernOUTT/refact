@@ -70,6 +70,7 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
         previous_response_id: None,
         active_skill: None,
         auto_enrichment_enabled: None,
+        code_mode_enabled: Some(true),
         buddy_meta: Some(BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "system".to_string(),

@@ -20,4 +20,5 @@ pub fn run_if_requested() {
         }
         unreachable!();
     }
+    refact_python_kernel::client::capture_running_image();
 }

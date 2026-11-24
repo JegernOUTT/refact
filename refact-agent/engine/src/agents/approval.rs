@@ -188,12 +188,34 @@ pub async fn request_with_parking(
         .get(&target.parent_id)
         .cloned()
         .ok_or("parent session unavailable for approval")?;
+    let mandatory_human = crate::chat::tools::requires_actual_human_approval(reason);
+    let cold_thread = {
+        let parent = parent_session.lock().await;
+        (!mandatory_human
+            && parent.tool_catalog.is_none()
+            && parent
+                .thread
+                .frozen_request_prefix
+                .as_ref()
+                .is_some_and(|prefix| prefix.code_mode))
+        .then(|| parent.thread.clone())
+    };
+    let resolved = if let Some(thread) = &cold_thread {
+        let model = (!thread.model.is_empty()).then_some(thread.model.as_str());
+        Some(crate::tools::tools_list::chat_execution_catalog(app, thread, model).await)
+    } else {
+        None
+    };
     let (parent_thread, escalate) = {
         let parent = parent_session.lock().await;
+        let resolved = resolved.as_deref().filter(|_| {
+            cold_thread.as_ref().is_some_and(|thread| {
+                crate::tools::tools_list::same_provider_thread(&parent.thread, thread)
+            })
+        });
         (
             parent.thread.clone(),
-            crate::chat::tools::requires_actual_human_approval(reason)
-                || !user::parent_can_answer(&parent),
+            mandatory_human || !user::parent_can_answer_with_catalog(&parent, resolved),
         )
     };
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -212,7 +234,7 @@ pub async fn request_with_parking(
         tool_call_id: call.id.clone(),
         tool_name: call.function.name.clone(),
         args,
-        requires_human: crate::chat::tools::requires_actual_human_approval(reason),
+        requires_human: mandatory_human,
         digest: child_worktree
             .as_ref()
             .map(|worktree| worktree.root.to_string_lossy().into_owned()),

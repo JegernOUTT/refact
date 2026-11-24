@@ -224,3 +224,29 @@ async fn chat_tools_report_mode_rules_and_flags() {
     assert_eq!(out[0]["catalog_ready"], true);
     assert!(out[1].as_array().unwrap().iter().all(Value::is_string));
 }
+
+#[tokio::test]
+async fn code_mode_chat_tools_reports_projected_provider_names() {
+    let (_dir, app, _) = fixture().await;
+    let catalog = app
+        .tool_registry
+        .acquire_tool_catalog("agent", Some("model"), None)
+        .await;
+    assert!(catalog.index.tools.iter().any(|tool| tool.name == "cat"));
+    {
+        let live = session(&app).await;
+        let mut live = live.lock().await;
+        live.tool_catalog = Some(catalog);
+        live.thread.code_mode_enabled = Some(true);
+    }
+    let response = result(
+        &run(
+            &app,
+            "(await engine('chat.tools', names_only=True))['data']['tools']",
+        )
+        .await,
+    );
+    let names = response.as_array().expect("provider names");
+    assert!(names.iter().any(|name| name == "python"));
+    assert!(!names.iter().any(|name| name == "cat"));
+}

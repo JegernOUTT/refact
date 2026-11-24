@@ -603,6 +603,7 @@ mod tests {
             previous_response_id: None,
             active_skill: None,
             auto_enrichment_enabled: None,
+            code_mode_enabled: None,
             buddy_meta: None,
             auto_compact_enabled: None,
             frozen_request_prefix: None,

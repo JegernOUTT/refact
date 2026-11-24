@@ -2,7 +2,17 @@
 import { expect, test, describe, beforeEach } from "vitest";
 import { chatReducer } from "./reducer";
 import type { Chat } from "./types";
-import { newChatAction, applyChatEvent } from "./actions";
+import {
+  newChatAction,
+  applyChatEvent,
+  restoreChat,
+  createChatWithId,
+} from "./actions";
+import {
+  selectCodeModeEnabledById,
+  selectCodeModeStatusById,
+} from "./selectors";
+import { store } from "../../../app/store";
 import type {
   ChatEventEnvelope,
   DeltaOp,
@@ -16,6 +26,167 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
     const emptyState = chatReducer(undefined, { type: "@@INIT" });
     initialState = chatReducer(emptyState, newChatAction(undefined));
     chatId = initialState.current_thread_id;
+  });
+
+  describe("Code mode", () => {
+    const enabled = (chat: Chat, id: string) =>
+      selectCodeModeEnabledById({ ...store.getState(), chat }, id);
+    const status = (chat: Chat, id: string) =>
+      selectCodeModeStatusById({ ...store.getState(), chat }, id);
+
+    const snapshot = (
+      id: string,
+    ): Extract<ChatEventEnvelope, { type: "snapshot" }> => ({
+      chat_id: id,
+      seq: "1",
+      type: "snapshot",
+      thread: {
+        id,
+        title: "Code mode chat",
+        model: "gpt-4",
+        mode: "agent",
+        tool_use: "agent",
+        boost_reasoning: false,
+        context_tokens_cap: null,
+        include_project_info: true,
+        checkpoints_enabled: true,
+        is_title_generated: false,
+      },
+      runtime: {
+        state: "idle",
+        paused: false,
+        error: null,
+        queue_size: 0,
+        pause_reasons: [],
+        queued_items: [],
+      },
+      background_agents: [],
+      messages: [],
+    });
+
+    test("defaults new chats on but takes server snapshots as authoritative", () => {
+      expect(enabled(initialState, chatId)).toBe(true);
+      const id = "identified-new-chat";
+      const newChat = chatReducer(
+        initialState,
+        createChatWithId({ id, isNewChat: true }),
+      );
+      expect(enabled(newChat, id)).toBe(true);
+      const event = snapshot(chatId);
+      let state = chatReducer(initialState, applyChatEvent(event));
+      expect(enabled(state, chatId)).toBe(false);
+      for (const [index, value] of [false, true, null].entries()) {
+        state = chatReducer(
+          state,
+          applyChatEvent({
+            ...event,
+            seq: String(index + 2),
+            thread: { ...event.thread, code_mode_enabled: value },
+          }),
+        );
+        expect(enabled(state, chatId)).toBe(value ?? false);
+      }
+    });
+
+    test("treats omitted values on old chats as off and merges restores and thread updates", () => {
+      const id = "old-chat";
+      const record = {
+        id,
+        title: "Old chat",
+        messages: [],
+        model: "gpt-4",
+        tool_use: "agent" as const,
+        createdAt: "",
+        updatedAt: "",
+      };
+      let state = chatReducer(initialState, restoreChat(record));
+      expect(enabled(state, id)).toBe(false);
+      state = chatReducer(state, applyChatEvent(snapshot(id)));
+      expect(enabled(state, id)).toBe(false);
+      state = chatReducer(
+        state,
+        restoreChat({ ...record, code_mode_enabled: true }),
+      );
+      state = chatReducer(state, restoreChat(record));
+      expect(enabled(state, id)).toBe(true);
+      const update = { chat_id: id, type: "thread_updated" } as const;
+      state = chatReducer(state, applyChatEvent({ ...update, seq: "2" }));
+      expect(enabled(state, id)).toBe(true);
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...update, seq: "3", code_mode_enabled: null }),
+      );
+      expect(enabled(state, id)).toBe(false);
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...update, seq: "4", code_mode_enabled: true }),
+      );
+      expect(enabled(state, id)).toBe(true);
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...update, seq: "5", code_mode_enabled: false }),
+      );
+      expect(enabled(state, id)).toBe(false);
+    });
+
+    test("ignores non-boolean, non-null Code mode values on the SSE wire", () => {
+      const event = snapshot(chatId);
+      let state = chatReducer(
+        initialState,
+        applyChatEvent({
+          ...event,
+          thread: { ...event.thread, code_mode_enabled: true },
+        }),
+      );
+      const invalidSnapshot = {
+        ...event,
+        seq: "2",
+        thread: { ...event.thread, code_mode_enabled: 0 },
+      } as unknown as ChatEventEnvelope;
+      state = chatReducer(state, applyChatEvent(invalidSnapshot));
+      expect(enabled(state, chatId)).toBe(true);
+      const invalidUpdate = {
+        chat_id: chatId,
+        type: "thread_updated",
+        seq: "3",
+        code_mode_enabled: "false",
+      } as unknown as ChatEventEnvelope;
+      state = chatReducer(state, applyChatEvent(invalidUpdate));
+      expect(enabled(state, chatId)).toBe(true);
+    });
+
+    test("loads effective status from snapshots and replaces it only on explicit runtime updates", () => {
+      const event = snapshot(chatId);
+      const unavailable = { active: false, reason: "Python tool missing" };
+      const active = { active: true, reason: null };
+      let state = chatReducer(
+        initialState,
+        applyChatEvent({
+          ...event,
+          thread: { ...event.thread, code_mode_enabled: true },
+          runtime: { ...event.runtime, code_mode: unavailable },
+        }),
+      );
+      expect(status(state, chatId)).toEqual(unavailable);
+      const update = {
+        chat_id: chatId,
+        type: "runtime_updated",
+        state: "idle",
+      } as const;
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...update, seq: "2", code_mode: active }),
+      );
+      expect(status(state, chatId)).toEqual(active);
+      state = chatReducer(state, applyChatEvent({ ...update, seq: "3" }));
+      expect(status(state, chatId)).toEqual(active);
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...update, seq: "4", code_mode: null }),
+      );
+      expect(status(state, chatId)).toBeNull();
+      expect(enabled(state, chatId)).toBe(true);
+    });
   });
 
   describe("applyChatEvent - snapshot", () => {
