@@ -3,10 +3,9 @@ mod indexing_refresh;
 mod projection;
 pub(crate) mod refresh;
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::sse::KeepAlive;
 use axum::response::{IntoResponse, Response, Sse};
@@ -30,11 +29,9 @@ pub(crate) fn router() -> Router<AppState> {
 
 async fn subscribe(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, Response> {
-    super::work::authorize(&app, &headers, peer.map(|p| p.0))
-        .map_err(IntoResponse::into_response)?;
+    super::work::authorize(&app, &headers).map_err(IntoResponse::into_response)?;
     let mut values = headers.get_all("last-event-id").iter();
     let resume = match (values.next(), values.next()) {
         (Some(value), None) => value.to_str().ok().and_then(hub::Cursor::parse),

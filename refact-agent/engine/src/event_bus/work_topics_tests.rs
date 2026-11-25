@@ -26,7 +26,6 @@ impl Fixture {
         .await;
         let config = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
         config.daemon_auth_token = token.map(str::to_owned);
-        config.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
         let app = AppState::from_gcx(gcx).await;
         let router = crate::http::routers::v1::make_v1_router(app.clone()).with_state(app.clone());

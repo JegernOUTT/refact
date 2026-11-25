@@ -1,9 +1,5 @@
 use super::*;
 
-fn operator_peer() -> Option<ConnectInfo<SocketAddr>> {
-    Some(ConnectInfo("127.0.0.1:12345".parse().unwrap()))
-}
-
 async fn json_body(response: Response<Body>) -> Value {
     serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap()
 }
@@ -43,7 +39,6 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
             assert!(handle_v1_provider_oauth_start(
                 State(app.clone()),
                 path(),
-                operator_peer(),
                 HeaderMap::new(),
                 hyper::body::Bytes::new()
             )
@@ -53,7 +48,6 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
         assert!(handle_v1_provider_oauth_exchange(
             State(app.clone()),
             path(),
-            operator_peer(),
             HeaderMap::new(),
             hyper::body::Bytes::from(r#"{"session_id":"unused","code":"unused"}"#)
         )
@@ -62,7 +56,6 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
         let logout = handle_v1_provider_oauth_logout(
             State(app.clone()),
             path(),
-            operator_peer(),
             HeaderMap::new(),
             hyper::body::Bytes::new(),
         )
@@ -230,7 +223,6 @@ async fn legacy_anthropic_alias_keeps_identity_and_models_without_oauth() {
     assert!(handle_v1_provider_oauth_logout(
         State(app.clone()),
         path(),
-        operator_peer(),
         HeaderMap::new(),
         hyper::body::Bytes::new()
     )
@@ -309,7 +301,6 @@ async fn console_persistence_is_mode_bound_and_logout_preserves_subscription() {
     handle_v1_provider_oauth_logout(
         State(app),
         path(),
-        operator_peer(),
         HeaderMap::new(),
         hyper::body::Bytes::new(),
     )
@@ -352,7 +343,6 @@ async fn native_cleanup_after_backend_change_never_clears_oauth_tokens() {
         Path(ProviderPathParams {
             name: "work-native".into(),
         }),
-        operator_peer(),
         HeaderMap::new(),
         hyper::body::Bytes::from(r#"{"session_id":"already-cancelled"}"#),
     )
@@ -370,7 +360,6 @@ async fn native_cleanup_after_backend_change_never_clears_oauth_tokens() {
         Path(ProviderPathParams {
             name: "work-native".into(),
         }),
-        operator_peer(),
         HeaderMap::new(),
         hyper::body::Bytes::from(r#"{"session_id":"unknown","code":""}"#),
     )

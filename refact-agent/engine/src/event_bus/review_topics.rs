@@ -279,12 +279,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("project");
             std::fs::create_dir(&root).unwrap();
-            let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
                 dir.path().join("cache"),
                 dir.path().join("config"),
             )
             .await;
-            Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
             let app = gcx.app_state(gcx.clone());
             start(&gcx);

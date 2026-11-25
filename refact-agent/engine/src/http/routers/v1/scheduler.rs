@@ -30,21 +30,10 @@ fn automation_error(error: String) -> ScratchError {
     ScratchError::new(code, error)
 }
 
-fn automation_authorize(headers: &axum::http::HeaderMap) -> Result<(), ScratchError> {
-    if !super::work::protected_origin_allowed(headers) {
-        return Err(ScratchError::new(
-            StatusCode::FORBIDDEN,
-            "cross-origin automation request refused".into(),
-        ));
-    }
-    Ok(())
-}
 pub async fn handle_v1_scheduler_automation_post(
     State(app): State<AppState>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<automation::DefinitionRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
     let rt = automation::active(&app).await.map_err(automation_error)?;
     automation::save(&rt, None, request)
         .await
@@ -54,10 +43,8 @@ pub async fn handle_v1_scheduler_automation_post(
 pub async fn handle_v1_scheduler_automation_put(
     State(app): State<AppState>,
     Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<automation::DefinitionRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
     let rt = automation::active(&app).await.map_err(automation_error)?;
     automation::save(&rt, Some(&id), request)
         .await
@@ -67,10 +54,8 @@ pub async fn handle_v1_scheduler_automation_put(
 pub async fn handle_v1_scheduler_automation_delete(
     State(app): State<AppState>,
     Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<automation::RevisionRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
     let rt = automation::active(&app).await.map_err(automation_error)?;
     automation::delete(&rt, &id, request)
         .await
@@ -80,10 +65,8 @@ pub async fn handle_v1_scheduler_automation_delete(
 pub async fn handle_v1_scheduler_automation_control(
     State(app): State<AppState>,
     Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<automation::ControlRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
     let rt = automation::active(&app).await.map_err(automation_error)?;
     automation::control(&rt, &id, request)
         .await
@@ -669,22 +652,6 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod automation_origin_tests {
-    use super::*;
-    #[test]
-    fn opaque_and_cross_origin_mutations_are_refused() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("host", "127.0.0.1:8001".parse().unwrap());
-        headers.insert("origin", "null".parse().unwrap());
-        assert!(automation_authorize(&headers).is_err());
-        headers.insert("origin", "https://evil.example".parse().unwrap());
-        assert!(automation_authorize(&headers).is_err());
-        headers.insert("origin", "http://127.0.0.1:8001".parse().unwrap());
-        assert!(automation_authorize(&headers).is_ok());
-    }
 }
 
 #[cfg(test)]

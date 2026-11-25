@@ -27,7 +27,6 @@ async fn app(token: Option<&str>) -> (AppState, tempfile::TempDir) {
     .await;
     let inner = Arc::get_mut(&mut gcx).unwrap();
     inner.cmdline.daemon_auth_token = token.map(str::to_owned);
-    inner.cmdline.http_host = Some("127.0.0.1".into());
     (AppState::from_gcx(gcx).await, dir)
 }
 
@@ -206,7 +205,7 @@ async fn cursor_cannot_select_another_worker_or_a_future_version() {
 }
 
 #[tokio::test]
-async fn existing_worker_auth_guard_applies_before_stream_access() {
+async fn daemon_token_guards_managed_streams_and_standalone_streams_are_open() {
     let (managed, _dir) = app(Some(AUTH)).await;
     publish_caps(&managed, 4);
     let managed_cursor = next(&mut subscribe(&managed, None).await).await.id;
@@ -218,11 +217,11 @@ async fn existing_worker_auth_guard_applies_before_stream_access() {
     }
 
     let (local, _dir) = app(None).await;
-    let remote = request(&local, None, "192.0.2.1:9000", None).await;
-    assert_eq!(remote.status(), StatusCode::UNAUTHORIZED);
-    let loopback = request(&local, None, "127.0.0.1:9000", None).await;
-    assert_eq!(loopback.status(), StatusCode::OK);
-    assert_eq!(next(&mut loopback.into_body()).await.event, "snapshot");
+    for peer in ["192.0.2.1:9000", "127.0.0.1:9000"] {
+        let response = request(&local, None, peer, None).await;
+        assert_eq!(response.status(), StatusCode::OK, "{peer}");
+        assert_eq!(next(&mut response.into_body()).await.event, "snapshot");
+    }
 }
 
 #[tokio::test]

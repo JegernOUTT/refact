@@ -1,7 +1,5 @@
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, Path, State},
+    extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -18,13 +16,10 @@ pub fn router() -> Router<AppState> {
 async fn authorize(
     app: &AppState,
     headers: &HeaderMap,
-    peer: Option<SocketAddr>,
     chat_id: &str,
     job_id: &str,
 ) -> Result<(), StatusCode> {
-    if !super::work::protected_origin_allowed(headers)
-        || super::work::authorize(app, headers, peer).is_err()
-    {
+    if super::work::authorize(app, headers).is_err() {
         return Err(StatusCode::FORBIDDEN);
     }
     crate::event_bus::task_state::authorize_explicit_job(app, chat_id, job_id)
@@ -35,17 +30,16 @@ async fn authorize(
 async fn result(
     State(app): State<AppState>,
     Path((chat_id, job_id)): Path<(String, String)>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, StatusCode> {
-    authorize(&app, &headers, peer.map(|peer| peer.0), &chat_id, &job_id).await?;
+    authorize(&app, &headers, &chat_id, &job_id).await?;
     let snapshot = crate::chat::tool_job_delivery::checked_snapshot(&app, &chat_id, &job_id)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
     if !snapshot.status.is_terminal() || snapshot.result.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
-    authorize(&app, &headers, peer.map(|peer| peer.0), &chat_id, &job_id).await?;
+    authorize(&app, &headers, &chat_id, &job_id).await?;
     let mut response = Json(snapshot).into_response();
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -61,10 +55,9 @@ async fn result(
 async fn cancel(
     State(app): State<AppState>,
     Path((chat_id, job_id)): Path<(String, String)>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    authorize(&app, &headers, peer.map(|peer| peer.0), &chat_id, &job_id).await?;
+    authorize(&app, &headers, &chat_id, &job_id).await?;
     app.runtime
         .tool_jobs
         .cancel(&chat_id, &job_id)

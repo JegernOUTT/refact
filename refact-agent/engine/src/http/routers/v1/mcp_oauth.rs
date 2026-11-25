@@ -1,8 +1,7 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::{Deserialize, Serialize};
@@ -142,11 +141,10 @@ struct McpOAuthStartResponse {
 
 pub async fn handle_v1_mcp_oauth_start(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let req: McpOAuthStartRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -301,11 +299,10 @@ pub struct McpOAuthExchangeRequest {
 
 pub async fn handle_v1_mcp_oauth_exchange(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let req: McpOAuthExchangeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -546,11 +543,10 @@ pub(crate) async fn mcp_oauth_logout(
 
 pub async fn handle_v1_mcp_oauth_logout(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let req: McpOAuthLogoutRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -571,11 +567,10 @@ pub struct McpOAuthCancelRequest {
 
 pub async fn handle_v1_mcp_oauth_cancel(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     let req: McpOAuthCancelRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

@@ -1,12 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -471,18 +470,8 @@ pub(crate) async fn load_projection(config_dir: &Path) -> BrowserSettingsProject
     project_redacted(settings, revision)
 }
 
-fn authorize(
-    app: &AppState,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: &HeaderMap,
-) -> Result<(), ScratchError> {
-    if !headers.contains_key(header::ORIGIN) || !super::work::protected_origin_allowed(headers) {
-        return Err(ScratchError::new(
-            StatusCode::FORBIDDEN,
-            "Trusted browser origin required".into(),
-        ));
-    }
-    super::work::authorize(app, headers, peer.map(|peer| peer.0)).map_err(|_| {
+fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
+    super::work::authorize(app, headers).map_err(|_| {
         ScratchError::new(
             StatusCode::UNAUTHORIZED,
             "Browser settings authorization required".into(),
@@ -507,10 +496,9 @@ async fn saved_settings(config_dir: &Path) -> Result<BrowserSettings, ScratchErr
 
 pub async fn handle_v1_browser_settings_reveal_launch(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Response, ScratchError> {
-    authorize(&app, peer, &headers)?;
+    authorize(&app, &headers)?;
     let config_dir = &app.gcx.config_dir;
     let mut state = DISK_STATE.lock().await;
     let settings = saved_settings(config_dir).await?;
@@ -583,11 +571,10 @@ fn patch_settings(
 
 pub async fn handle_v1_browser_settings_post(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body: hyper::body::Bytes,
 ) -> Result<StatusCode, ScratchError> {
-    authorize(&app, peer, &headers)?;
+    authorize(&app, &headers)?;
     let patch = serde_json::from_slice::<Value>(&body).map_err(|_| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -710,9 +697,6 @@ mod tests {
 
         for path in ["/reveal", "/settings"] {
             for (origin, token, status) in [
-                (None, token, StatusCode::FORBIDDEN),
-                (Some("null"), token, StatusCode::FORBIDDEN),
-                (Some("http://other.test"), token, StatusCode::FORBIDDEN),
                 (origin, None, StatusCode::UNAUTHORIZED),
                 (origin, Some("wrong"), StatusCode::UNAUTHORIZED),
             ] {

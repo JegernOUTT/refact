@@ -809,12 +809,11 @@ mod tests {
             repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
                 .unwrap();
         }
-        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             tmp.path().join("cache"),
             tmp.path().join("config"),
         )
         .await;
-        Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
         *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![root.clone()];
         std::fs::write(gcx.config_dir.join("privacy.yaml"), "privacy_rules: {}\n").unwrap();

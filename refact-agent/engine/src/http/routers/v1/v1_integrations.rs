@@ -1,6 +1,5 @@
 use std::path::PathBuf;
-use std::net::SocketAddr;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::Deserialize;
@@ -19,15 +18,10 @@ struct IntegrationGetPost {
 
 pub async fn handle_v1_integration_get(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
-    crate::integrations::mcp::event_state::authorize_operator(
-        &app,
-        &headers,
-        peer.map(|peer| peer.0),
-    )?;
+    crate::integrations::mcp::event_state::authorize_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let post = serde_json::from_slice::<IntegrationGetPost>(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -219,16 +213,11 @@ pub struct IntegrationsMcpLogsRequest {
 
 pub async fn handle_v1_integrations_mcp_logs(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    crate::integrations::mcp::event_state::authorize_operator(
-        &app,
-        &headers,
-        peer.map(|peer| peer.0),
-    )?;
+    crate::integrations::mcp::event_state::authorize_operator(&app, &headers)?;
     let post = serde_json::from_slice::<IntegrationsMcpLogsRequest>(&body_bytes).map_err(|e| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

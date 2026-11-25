@@ -142,7 +142,7 @@ async fn proxy_to_worker(
     }
     if request.method() == axum::http::Method::POST
         && normalized_voice_stream_command(&worker_path)
-        && !crate::http::routers::v1::work::protected_origin_allowed(request.headers())
+        && !super::auth::protected_origin_allowed(request.headers())
     {
         return json_response(
             StatusCode::FORBIDDEN,

@@ -2,8 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
-use std::net::SocketAddr;
-use axum::extract::{ConnectInfo, Path};
+use axum::extract::Path;
 use axum::extract::Query;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
@@ -260,10 +259,9 @@ pub async fn handle_delete_task(
 async fn authorize_explicit_task_read(
     app: &AppState,
     headers: &HeaderMap,
-    peer: Option<SocketAddr>,
     task_id: &str,
 ) -> Result<crate::event_bus::task_state::AuthorizedTaskRead, (StatusCode, String)> {
-    if !super::work::protected_origin_allowed(headers) || super::work::authorize(app, headers, peer).is_err() {
+    if super::work::authorize(app, headers).is_err() {
         return Err((StatusCode::FORBIDDEN, "Operator authorization required".into()));
     }
     crate::event_bus::task_state::authorize_explicit_task(app, task_id)
@@ -275,10 +273,9 @@ pub async fn handle_list_task_memories(
     State(app): State<AppState>,
     Path(task_id): Path<String>,
     Query(query): Query<TaskMemoriesQuery>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<TaskMemoriesApiResponse>, (StatusCode, String)> {
-    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let task = authorize_explicit_task_read(&app, &headers, &task_id).await?;
     let since = query
         .since
         .as_deref()
@@ -368,10 +365,9 @@ pub async fn handle_task_memories_triage_done(
 pub async fn handle_task_memory_facets(
     State(app): State<AppState>,
     Path(task_id): Path<String>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<TaskMemoryFacetsResponse>, (StatusCode, String)> {
-    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let task = authorize_explicit_task_read(&app, &headers, &task_id).await?;
     let result = task_memory_facets_from_dir(task.dir(), &task_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -1355,10 +1351,9 @@ pub async fn handle_get_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
     Query(query): Query<GetDocumentQuery>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<TaskDocumentDetail>, (StatusCode, String)> {
-    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let task = authorize_explicit_task_read(&app, &headers, &task_id).await?;
     let result = get_task_document_from_dir(task.dir(), &slug, query.version)
         .await
         .map_err(map_doc_error)?;
@@ -1458,10 +1453,9 @@ pub async fn handle_pin_task_document(
 pub async fn handle_history_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<TaskDocumentHistoryResponse>, (StatusCode, String)> {
-    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let task = authorize_explicit_task_read(&app, &headers, &task_id).await?;
     let result = history_task_document_from_dir(task.dir(), &task_id, &slug)
         .await
         .map_err(map_doc_error)?;

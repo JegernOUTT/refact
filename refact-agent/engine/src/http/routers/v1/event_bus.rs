@@ -87,23 +87,15 @@ fn principal(
     headers: &HeaderMap,
     peer: Option<SocketAddr>,
 ) -> Result<(Principal, Access), ErrorCode> {
-    if !super::work::protected_origin_allowed(headers) {
-        return Err(ErrorCode::Unauthorized);
-    }
     if let Some(observation) = headers.get("x-refact-observation") {
         if observation != "1"
             || app.gcx.cmdline.daemon_auth_token.is_some()
             || !app.gcx.cmdline.project_id.is_empty()
-            || !peer.is_some_and(|a| a.ip().is_loopback())
             || headers.contains_key(header::AUTHORIZATION)
         {
             return Err(ErrorCode::Unauthorized);
         }
-        super::work::authorize(app, headers, peer).map_err(|_| ErrorCode::Unauthorized)?;
-        return Ok((
-            Principal::new("loopback-observation".into()),
-            Access::Observation,
-        ));
+        return Ok((Principal::new("observation".into()), Access::Observation));
     }
     if peer.is_some_and(|a| a.ip().is_loopback())
         && crate::daemon::auth::bearer_token_from_headers(headers)
@@ -114,7 +106,7 @@ fn principal(
             Access::Broker,
         ));
     }
-    super::work::authorize(app, headers, peer).map_err(|_| ErrorCode::Unauthorized)?;
+    super::work::authorize(app, headers).map_err(|_| ErrorCode::Unauthorized)?;
     Ok((Principal::new("engine-operator".into()), Access::Operator))
 }
 
@@ -311,6 +303,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_engine_serves_the_bus_to_any_peer_and_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        let app = AppState::from_gcx(gcx).await;
+        let router = crate::http::routers::v1::make_v1_router(app.clone()).with_state(app);
+        for (peer, origin) in [
+            ([192, 168, 0, 121], Some("http://192.168.0.106:8004")),
+            ([192, 168, 0, 121], Some("https://foreign.invalid")),
+            ([127, 0, 0, 1], None),
+        ] {
+            let mut request = Request::builder()
+                .uri("/event-bus")
+                .header(header::HOST, "192.168.0.106:8004");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from((peer, 62046))));
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{peer:?} {origin:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn authorizes_a_single_worker_subscription_without_creating_chats() {
         let (router, _dir) = route().await;
         let response = router
@@ -348,11 +370,6 @@ mod tests {
         let conn = &hello["payload"]["connection_id"];
         let project = &hello["payload"]["identity"]["project_id"];
         let ops = [
-            (
-                "https://foreign.invalid",
-                json!({"topic":"worker.health","scope":{"kind":"project","project_id":project}}),
-                StatusCode::FORBIDDEN,
-            ),
             (
                 "http://localhost",
                 json!({"topic":"chat.thread","scope":{"kind":"project","project_id":project,"chat_id":"never-created"}}),

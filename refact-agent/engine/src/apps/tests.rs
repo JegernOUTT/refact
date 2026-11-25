@@ -78,7 +78,7 @@ async fn runtime_refuses_process_sources_without_private_automation_permissions(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn worker_http_accepts_large_state_without_weakening_view_origin_or_cas() {
+async fn worker_http_accepts_large_state_without_weakening_view_token_or_cas() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -153,16 +153,10 @@ async fn worker_http_accepts_large_state_without_weakening_view_origin_or_cas() 
 
     let conflict = router
         .clone()
-        .oneshot(request(bytes.clone(), "http://localhost:8001"))
+        .oneshot(request(bytes, "http://localhost:8001"))
         .await
         .unwrap();
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
-    let denied = router
-        .clone()
-        .oneshot(request(bytes, "null"))
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     let mut wrong_view = command;
     wrong_view["expected_revision"] = json!(1);
     wrong_view["view_token"] = json!("wrong");
@@ -986,8 +980,7 @@ async fn apps_bus_authorization_and_legacy_routes_return_not_found() {
     use hyper::body::HttpBody;
     use tower::ServiceExt;
 
-    let mut gcx = crate::global_context::tests::make_test_gcx().await;
-    std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
+    let gcx = crate::global_context::tests::make_test_gcx().await;
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let router = crate::http::routers::v1::make_v1_router(app.clone()).with_state(app);
     let peer = ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 54321)));

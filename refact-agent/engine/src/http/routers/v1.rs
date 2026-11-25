@@ -1938,7 +1938,7 @@ mod router_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn automation_router_keeps_origin_authorization_and_private_runtime() {
+    async fn automation_router_accepts_any_origin_or_peer() {
         let dir = tempfile::tempdir().unwrap();
         let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -1947,7 +1947,6 @@ mod router_tests {
         .await;
         let cmdline = &mut std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline;
         cmdline.daemon_auth_token = Some("automation-router-token".into());
-        cmdline.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
         let app = AppState::from_gcx(gcx).await;
         let runtime = crate::scheduler::automation_api::active(&app)
@@ -1959,68 +1958,21 @@ mod router_tests {
             "deliveries":[],"lifecycle":{"kind":"on_demand"},
             "policy":{"idempotent":false,"max_pending_events":10,"max_event_bytes":1024}});
         let initial = runtime
-            .save(0, vec![serde_json::from_value(definition.clone()).unwrap()])
+            .save(0, vec![serde_json::from_value(definition).unwrap()])
             .await
             .unwrap();
         assert_eq!(initial.definitions.len(), 1);
         let revision =
             serde_json::json!({"expected_catalog_revision":initial.revision,"expected_revision":1});
-        let save = serde_json::json!({"expected_catalog_revision":initial.revision,
-            "expected_revision":1,"definition":definition});
-        let control = serde_json::json!({"expected_catalog_revision":initial.revision,
-            "expected_revision":1,"operation":"enable"});
         let router = make_v1_router(app.clone()).with_state(app.clone());
-        for (method, uri, body) in [
-            ("POST", "/scheduler/automation", save.clone()),
-            ("PUT", "/scheduler/automation/private-automation", save),
-            (
-                "DELETE",
-                "/scheduler/automation/private-automation",
-                revision.clone(),
-            ),
-            (
-                "POST",
-                "/scheduler/automation/private-automation/control",
-                control,
-            ),
-        ] {
-            let (status, body) = automation_request(
-                &router,
-                method,
-                uri,
-                body,
-                None,
-                Some("127.0.0.1:7"),
-                Some("http://evil.example"),
-            )
-            .await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
-            assert!(!body.to_string().contains("private-automation"));
-            assert_eq!(
-                serde_json::to_value(runtime.list().unwrap()).unwrap(),
-                serde_json::to_value(&initial).unwrap()
-            );
-        }
-        let (status, _) = automation_request(
-            &router,
-            "DELETE",
-            "/scheduler/automation/private-automation",
-            revision.clone(),
-            Some("automation-router-token"),
-            Some("127.0.0.1:7"),
-            Some("http://evil.example"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(runtime.list().unwrap().definitions.len(), 1);
         let (status, body) = automation_request(
             &router,
             "DELETE",
             "/scheduler/automation/private-automation",
             revision,
             None,
-            None,
-            Some("http://127.0.0.1:8001"),
+            Some("192.0.2.7:7"),
+            Some("http://evil.example"),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{body}");

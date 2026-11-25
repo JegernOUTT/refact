@@ -482,8 +482,7 @@ mod tests {
 
     async fn test_app() -> (tempfile::TempDir, AppState) {
         let temp = tempfile::tempdir().unwrap();
-        let mut gcx = crate::global_context::tests::make_test_gcx().await;
-        std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
+        let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
         (temp, AppState::from_gcx(gcx).await)
     }
@@ -913,12 +912,11 @@ mod tests {
         )
         .unwrap();
         let cache = temp.path().join("cache");
-        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             cache.clone(),
             temp.path().join("config"),
         )
         .await;
-        std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
         let app = AppState::from_gcx(gcx).await;
         let service = WorktreeService::new(cache, source.clone()).unwrap();

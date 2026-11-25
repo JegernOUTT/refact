@@ -1,10 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -90,14 +89,10 @@ impl RefreshQueue {
 
 pub(crate) async fn handle_v1_provider_quotas_refresh(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(request): Json<QuotaRefreshRequest>,
 ) -> Response {
-    if !work::protected_origin_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "origin denied").into_response();
-    }
-    if let Err(error) = work::authorize(&app, &headers, peer.map(|peer| peer.0)) {
+    if let Err(error) = work::authorize(&app, &headers) {
         return error.into_response();
     }
     if let Some(name) = &request.provider_name {
@@ -474,7 +469,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn quota_refresh_requires_worker_auth_and_same_origin_and_acknowledges_without_fetch() {
+    async fn quota_refresh_requires_worker_auth_and_acknowledges_without_fetch() {
         use axum::{body::Body, http::Request, routing::post, Router};
         use tower::ServiceExt;
 
@@ -502,11 +497,6 @@ mod tests {
             (
                 "fixture-worker-token",
                 "https://cross-origin.invalid",
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                "fixture-worker-token",
-                "http://localhost:8080",
                 StatusCode::ACCEPTED,
             ),
         ] {

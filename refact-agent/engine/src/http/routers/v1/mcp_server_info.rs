@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::Json;
 use hyper::Body;
@@ -71,11 +69,10 @@ pub(crate) struct McpServerInfoResponse {
 
 pub async fn handle_v1_mcp_server_info(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(params): Json<McpServerInfoRequest>,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     require_admitted(&app, &params.config_path)?;
     let response = mcp_server_info(app.gcx.clone(), params.config_path).await?;
     require_admitted(&app, &response.config_path)?;
@@ -97,11 +94,10 @@ pub async fn handle_v1_mcp_server_info(
 
 pub async fn handle_v1_mcp_server_reconnect(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
-    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    event_state::authorize_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let post = serde_json::from_slice::<McpServerReconnectRequest>(&body_bytes).map_err(|e| {
         ScratchError::new(

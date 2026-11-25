@@ -795,93 +795,10 @@ pub async fn handle_v1_files_read(
     ))
 }
 
-fn trusted_open_origin(headers: &axum::http::HeaderMap) -> bool {
-    use std::net::IpAddr;
-    use url::Host;
-
-    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
-        return true;
-    };
-    let Some(origin) = origin
-        .to_str()
-        .ok()
-        .and_then(|origin| url::Url::parse(origin).ok())
-    else {
-        return false;
-    };
-    if origin.scheme() == "vscode-webview" {
-        return origin.host().is_some() && matches!(origin.path(), "" | "/");
-    }
-    if origin.path() != "/"
-        || origin.query().is_some()
-        || origin.fragment().is_some()
-        || !origin.username().is_empty()
-        || origin.password().is_some()
-    {
-        return false;
-    }
-    if !matches!(origin.scheme(), "http" | "https") {
-        return false;
-    }
-    let local_host = match origin.host() {
-        Some(Host::Domain(domain)) if domain == "localhost" => return true,
-        Some(Host::Domain(domain)) if domain == "refactai" => {
-            return origin.scheme() == "http" && origin.port().is_none();
-        }
-        Some(Host::Ipv4(ip)) if ip.is_loopback() => return true,
-        Some(Host::Ipv6(ip)) if ip.is_loopback() => return true,
-        Some(Host::Domain(domain)) => domain
-            .strip_suffix(".local")
-            .is_some_and(|label| !label.is_empty() && !label.ends_with('.')),
-        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
-        None => false,
-    };
-    let Some(port) = origin.port_or_known_default() else {
-        return false;
-    };
-    let Some(request_host) = headers
-        .get(axum::http::header::HOST)
-        .and_then(|host| host.to_str().ok())
-        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
-    else {
-        return false;
-    };
-    let request_port = request_host
-        .port_u16()
-        .unwrap_or(port_default(origin.scheme()));
-    let request_name = request_host
-        .host()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let same_host = match origin.host() {
-        Some(Host::Domain(domain)) => request_name == domain,
-        Some(Host::Ipv4(ip)) => request_name.parse::<IpAddr>().ok() == Some(IpAddr::V4(ip)),
-        Some(Host::Ipv6(ip)) => request_name.parse::<IpAddr>().ok() == Some(IpAddr::V6(ip)),
-        None => false,
-    };
-    local_host && same_host && request_port == port
-}
-
-fn port_default(scheme: &str) -> u16 {
-    if scheme == "https" {
-        443
-    } else {
-        80
-    }
-}
-
 async fn explicit_browse_path(
     gcx: Arc<GlobalContext>,
-    headers: &axum::http::HeaderMap,
     requested: &PathBuf,
 ) -> Result<PathBuf, ScratchError> {
-    if !trusted_open_origin(&headers) {
-        return Err(ScratchError::new(
-            StatusCode::FORBIDDEN,
-            "Opening files is not allowed from this origin".to_string(),
-        ));
-    }
     if !requested.is_absolute() {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -911,11 +828,10 @@ async fn explicit_browse_path(
 
 pub async fn handle_v1_files_browse(
     State(app): State<AppState>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<TreeQuery>,
 ) -> Result<Json<TreeResponse>, ScratchError> {
     let requested = PathBuf::from(request.path.unwrap_or_default());
-    let path = explicit_browse_path(app.gcx.clone(), &headers, &requested).await?;
+    let path = explicit_browse_path(app.gcx.clone(), &requested).await?;
     if !path.is_dir() {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -935,14 +851,13 @@ pub async fn handle_v1_files_browse(
 
 pub async fn handle_v1_files_open(
     State(app): State<AppState>,
-    headers: axum::http::HeaderMap,
     Json(request): Json<OpenRequest>,
 ) -> Result<Json<ReadResponse>, ScratchError> {
     let requested = PathBuf::from(&request.path);
-    if trusted_open_origin(&headers) && requested.is_absolute() {
+    if requested.is_absolute() {
         await_python_output(&app, &requested).await?;
     }
-    let canonical = explicit_browse_path(app.gcx.clone(), &headers, &requested).await?;
+    let canonical = explicit_browse_path(app.gcx.clone(), &requested).await?;
     await_python_output(&app, &canonical).await?;
     let can_edit = validated_existing_path(app.gcx.clone(), &requested)
         .await
@@ -1713,7 +1628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browse_rejects_untrusted_origin_before_listing() {
+    async fn browse_lists_for_any_origin() {
         let outside = tempfile::tempdir().unwrap();
         tokio::fs::write(outside.path().join("private-name.txt"), "data")
             .await
@@ -1741,9 +1656,9 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(response.status(), StatusCode::OK);
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert!(!String::from_utf8_lossy(&body).contains("private-name.txt"));
+        assert!(String::from_utf8_lossy(&body).contains("private-name.txt"));
     }
 
     #[cfg(unix)]
@@ -1843,11 +1758,11 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(inside_opened["can_edit"], true);
 
-        for (origin, expected) in [
-            ("https://evil.example", StatusCode::FORBIDDEN),
-            ("null", StatusCode::FORBIDDEN),
-            ("http://localhost.evil.example:5173", StatusCode::FORBIDDEN),
-            ("http://localhost:5173", StatusCode::OK),
+        for origin in [
+            "https://evil.example",
+            "null",
+            "http://localhost.evil.example:5173",
+            "http://localhost:5173",
         ] {
             let response = router
                 .clone()
@@ -1864,11 +1779,10 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected, "{origin}");
+            assert_eq!(response.status(), StatusCode::OK, "{origin}");
             let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-            assert_eq!(
+            assert!(
                 String::from_utf8_lossy(&body).contains("external"),
-                expected == StatusCode::OK,
                 "{origin}"
             );
         }

@@ -1,8 +1,6 @@
-use std::net::SocketAddr;
-
 use axum::{
-    extract::{ConnectInfo, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::State,
+    http::{HeaderMap, StatusCode},
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -55,25 +53,7 @@ fn instance_digest(app: &AppState) -> String {
     )
 }
 
-fn guard(
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: &HeaderMap,
-    token: Option<&str>,
-    port: u16,
-) -> Result<(), StatusCode> {
-    if !peer.is_some_and(|ConnectInfo(addr)| addr.ip().is_loopback())
-        || headers.contains_key(header::ORIGIN)
-    {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let valid_host = headers
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.parse::<hyper::http::uri::Authority>().ok())
-        .is_some_and(|a| matches!(a.host(), "127.0.0.1" | "[::1]") && a.port_u16() == Some(port));
-    if !valid_host || headers.get("sec-fetch-site").is_some_and(|v| v != "none") {
-        return Err(StatusCode::FORBIDDEN);
-    }
+fn guard(headers: &HeaderMap, token: Option<&str>) -> Result<(), StatusCode> {
     if let Some(token) = token.filter(|t| !t.is_empty()) {
         if !headers
             .get("x-refact-observation-token")
@@ -89,7 +69,6 @@ fn guard(
 
 pub async fn identity(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<EngineIdentity>, StatusCode> {
     let capability = app
@@ -99,12 +78,7 @@ pub async fn identity(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|secret| observation_capability(secret, &instance_digest(&app)));
-    guard(
-        peer,
-        &headers,
-        capability.as_deref(),
-        app.gcx.cmdline.http_port,
-    )?;
+    guard(&headers, capability.as_deref())?;
     Ok(Json(EngineIdentity {
         schema_version: 1,
         instance_id: super::buddy_native_approvals::native_engine_identity().into(),
@@ -158,7 +132,6 @@ pub(crate) fn project(session: &crate::chat::types::ChatSession, now: u64) -> Op
 
 pub async fn live(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<LiveSnapshot>, StatusCode> {
     let capability = app
@@ -168,12 +141,7 @@ pub async fn live(
         .as_deref()
         .filter(|s| !s.is_empty())
         .map(|secret| observation_capability(secret, &instance_digest(&app)));
-    guard(
-        peer,
-        &headers,
-        capability.as_deref(),
-        app.gcx.cmdline.http_port,
-    )?;
+    guard(&headers, capability.as_deref())?;
     let loaded = {
         let sessions = app
             .chat
@@ -211,6 +179,7 @@ pub async fn live(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header;
     use std::sync::Arc;
 
     #[tokio::test]
@@ -255,11 +224,7 @@ mod tests {
             .insert("closed".into(), Arc::new(tokio::sync::Mutex::new(closed)));
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, "127.0.0.1:18799".parse().unwrap());
-        let peer = || Some(ConnectInfo("127.0.0.1:42".parse().unwrap()));
-        let snapshot = live(State(app.clone()), peer(), headers.clone())
-            .await
-            .unwrap()
-            .0;
+        let snapshot = live(State(app.clone()), headers.clone()).await.unwrap().0;
         assert_eq!(
             snapshot
                 .chats
@@ -286,15 +251,13 @@ mod tests {
         drop(sessions);
         let _busy = busy.lock().await;
         assert_eq!(
-            live(State(app.clone()), peer(), headers.clone())
-                .await
-                .err(),
+            live(State(app.clone()), headers.clone()).await.err(),
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
         drop(_busy);
         let _writing = app.chat.sessions.write().await;
         assert_eq!(
-            live(State(app.clone()), peer(), headers).await.err(),
+            live(State(app.clone()), headers).await.err(),
             Some(StatusCode::SERVICE_UNAVAILABLE)
         );
     }
@@ -310,32 +273,17 @@ mod tests {
             capability,
             observation_capability("other-secret", "spawn-one")
         );
-        let peer = || Some(ConnectInfo("127.0.0.1:42".parse().unwrap()));
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, "127.0.0.1:8001".parse().unwrap());
         headers.insert(
             header::AUTHORIZATION,
             format!("Bearer {secret}").parse().unwrap(),
         );
         assert_eq!(
-            guard(peer(), &headers, Some(&capability), 8001),
+            guard(&headers, Some(&capability)),
             Err(StatusCode::UNAUTHORIZED)
         );
         headers.insert("x-refact-observation-token", capability.parse().unwrap());
-        assert!(guard(peer(), &headers, Some(&capability), 8001).is_ok());
-        for host in ["evil.example:8001", "localhost:8001", "127.0.0.1:8002"] {
-            headers.insert(header::HOST, host.parse().unwrap());
-            assert_eq!(
-                guard(peer(), &headers, None, 8001),
-                Err(StatusCode::FORBIDDEN)
-            );
-        }
-        headers.insert(header::HOST, "127.0.0.1:8001".parse().unwrap());
-        headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
-        assert_eq!(
-            guard(peer(), &headers, None, 8001),
-            Err(StatusCode::FORBIDDEN)
-        );
+        assert!(guard(&headers, Some(&capability)).is_ok());
     }
 
     #[test]
@@ -377,24 +325,17 @@ mod tests {
         assert!(project(&session, 1000).is_none());
     }
     #[test]
-    fn observation_guard_requires_peer_and_rejects_all_browser_origins() {
-        let peer = || Some(ConnectInfo("127.0.0.1:1234".parse().unwrap()));
+    fn observation_guard_checks_only_the_daemon_capability() {
         let mut headers = HeaderMap::new();
-        headers.insert(header::HOST, "127.0.0.1:8001".parse().unwrap());
+        headers.insert(header::HOST, "evil.example:9000".parse().unwrap());
+        headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        headers.insert("sec-fetch-site", "cross-site".parse().unwrap());
+        assert!(guard(&headers, None).is_ok());
         assert_eq!(
-            guard(None, &headers, None, 8001),
-            Err(StatusCode::FORBIDDEN)
-        );
-        assert_eq!(
-            guard(peer(), &headers, Some("secret"), 8001),
+            guard(&headers, Some("secret")),
             Err(StatusCode::UNAUTHORIZED)
         );
         headers.insert("x-refact-observation-token", "secret".parse().unwrap());
-        assert!(guard(peer(), &headers, Some("secret"), 8001).is_ok());
-        headers.insert(header::ORIGIN, "http://127.0.0.1:8001".parse().unwrap());
-        assert_eq!(
-            guard(peer(), &headers, Some("secret"), 8001),
-            Err(StatusCode::FORBIDDEN)
-        );
+        assert!(guard(&headers, Some("secret")).is_ok());
     }
 }

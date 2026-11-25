@@ -1,7 +1,5 @@
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
@@ -36,98 +34,16 @@ impl IntoResponse for WorkError {
     }
 }
 
-pub(crate) fn protected_origin_allowed(headers: &HeaderMap) -> bool {
-    let mut origins = headers.get_all(header::ORIGIN).iter();
-    let Some(origin) = origins.next() else {
-        return true;
+pub(crate) fn authorize(app: &AppState, headers: &HeaderMap) -> Result<(), WorkError> {
+    let Some(expected) = app.gcx.cmdline.daemon_auth_token.as_deref() else {
+        return Ok(());
     };
-    if origins.next().is_some() {
-        return false;
+    let denied = || WorkError::new("unauthorized", "daemon authorization required", false);
+    let token = crate::daemon::auth::bearer_token_from_headers(headers).ok_or_else(denied)?;
+    if !expected.is_empty() && crate::daemon::auth::token_matches(token, expected) {
+        return Ok(());
     }
-    let Ok(origin) = origin.to_str() else {
-        return false;
-    };
-    if origin.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
-    if crate::daemon::auth::origin_is_trusted_ide_webview(origin) {
-        return true;
-    }
-    let Some((scheme, authority)) = origin.split_once("://") else {
-        return false;
-    };
-    if !matches!(scheme, "http" | "https")
-        || authority.is_empty()
-        || authority.ends_with(':')
-        || authority.parse::<axum::http::uri::Authority>().is_err()
-        || authority.contains(['/', '?', '#', '@', ',', '\\'])
-    {
-        return false;
-    }
-    let Ok(origin_url) = url::Url::parse(origin) else {
-        return false;
-    };
-    let mut hosts = headers.get_all(header::HOST).iter();
-    let Some(host) = hosts.next() else {
-        return false;
-    };
-    if hosts.next().is_some() {
-        return false;
-    }
-    let Ok(host) = host.to_str() else {
-        return false;
-    };
-    if host.is_empty()
-        || host.ends_with(':')
-        || host.parse::<axum::http::uri::Authority>().is_err()
-        || host.bytes().any(|b| b.is_ascii_whitespace())
-        || host.contains(['/', '?', '#', '@', ',', '\\'])
-    {
-        return false;
-    }
-    let Ok(host_url) = url::Url::parse(&format!("{scheme}://{host}")) else {
-        return false;
-    };
-    origin_url.origin() == host_url.origin()
-}
-
-pub(crate) fn authorize(
-    app: &AppState,
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-) -> Result<(), WorkError> {
-    let denied = || {
-        WorkError::new(
-            "unauthorized",
-            "daemon authorization or trusted local transport required",
-            false,
-        )
-    };
-    if let Some(expected) = app.gcx.cmdline.daemon_auth_token.as_deref() {
-        let token = crate::daemon::auth::bearer_token_from_headers(headers).ok_or_else(denied)?;
-        if !expected.is_empty() && crate::daemon::auth::token_matches(token, expected) {
-            return Ok(());
-        }
-        return Err(denied());
-    }
-    let bind = crate::http::resolve_http_bind_addr(
-        app.gcx.cmdline.http_host.as_deref(),
-        app.gcx.cmdline.inside_container,
-        app.gcx.cmdline.http_port,
-    )
-    .map_err(|_| denied())?;
-    if !bind.ip().is_loopback() || !peer.is_some_and(|peer| peer.ip().is_loopback()) {
-        return Err(denied());
-    }
-    if headers.get(header::ORIGIN).is_some_and(|origin| {
-        origin
-            .to_str()
-            .ok()
-            .is_none_or(|origin| !crate::daemon::auth::origin_allowed_for_loopback_or_ide(origin))
-    }) {
-        return Err(denied());
-    }
-    Ok(())
+    Err(denied())
 }
 
 async fn caller(app: &AppState, query: &WorkQuery) -> Result<scope::WorkCaller, WorkError> {
@@ -159,11 +75,10 @@ type ExtractedQuery = Result<Query<WorkQuery>, axum::extract::rejection::QueryRe
 /// or everything this project recorded when no path is given.
 pub async fn forget_provenance(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     query: ExtractedQuery,
 ) -> Result<Json<serde_json::Value>, WorkError> {
-    authorize(&app, &headers, peer.map(|p| p.0))?;
+    authorize(&app, &headers)?;
     let Query(query) = query.map_err(|_| WorkError::invalid("invalid Work query"))?;
     if query.states.is_some() || query.scope.is_some() || query.cursor.is_some() {
         return Err(WorkError::invalid(
@@ -181,4 +96,53 @@ pub async fn forget_provenance(
         .await
         .map_err(|_| WorkError::unavailable())?;
     Ok(Json(serde_json::json!({ "removed": removed })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{header, HeaderValue};
+
+    async fn app(token: Option<&str>) -> (AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        std::sync::Arc::get_mut(&mut gcx)
+            .unwrap()
+            .cmdline
+            .daemon_auth_token = token.map(str::to_owned);
+        (AppState::from_gcx(gcx).await, dir)
+    }
+
+    fn headers(origin: &str, token: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("192.168.0.106:8004"));
+        headers.insert(header::ORIGIN, HeaderValue::from_str(origin).unwrap());
+        if let Some(token) = token {
+            let bearer = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+            headers.insert(header::AUTHORIZATION, bearer);
+        }
+        headers
+    }
+
+    #[tokio::test]
+    async fn standalone_engine_enforces_no_client_authorization() {
+        let (app, _dir) = app(None).await;
+        assert!(authorize(&app, &HeaderMap::new()).is_ok());
+        for origin in ["http://192.168.0.106:8004", "https://evil.example", "null"] {
+            assert!(authorize(&app, &headers(origin, None)).is_ok(), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_token_stays_mandatory_for_managed_workers() {
+        let (app, _dir) = app(Some("worker-token")).await;
+        let origin = "http://127.0.0.1:8001";
+        assert!(authorize(&app, &HeaderMap::new()).is_err());
+        assert!(authorize(&app, &headers(origin, Some("wrong"))).is_err());
+        assert!(authorize(&app, &headers(origin, Some("worker-token"))).is_ok());
+    }
 }

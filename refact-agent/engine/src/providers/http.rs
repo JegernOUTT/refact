@@ -1,11 +1,10 @@
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -2736,19 +2735,15 @@ pub(crate) async fn oauth_base_provider_for_instance(
     Ok(identity.base_provider)
 }
 
-fn authorize_oauth_operator(
-    app: &AppState,
-    peer: Option<ConnectInfo<SocketAddr>>,
-    headers: &HeaderMap,
-) -> Result<(), ScratchError> {
+fn authorize_oauth_operator(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
     use crate::http::routers::v1::work;
-    if headers.contains_key("x-refact-observation") || !work::protected_origin_allowed(headers) {
+    if headers.contains_key("x-refact-observation") {
         return Err(ScratchError::new(
             StatusCode::FORBIDDEN,
             "OAuth operator authorization required".into(),
         ));
     }
-    work::authorize(app, headers, peer.map(|peer| peer.0)).map_err(|_| {
+    work::authorize(app, headers).map_err(|_| {
         ScratchError::new(
             StatusCode::UNAUTHORIZED,
             "OAuth operator authorization required".into(),
@@ -2759,11 +2754,10 @@ fn authorize_oauth_operator(
 pub async fn handle_v1_provider_oauth_start(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_oauth_operator(&app, peer, &headers)?;
+    authorize_oauth_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     validate_instance_id_for_http(&params.name)?;
     let base_provider = oauth_base_provider_for_instance(&gcx, &params.name).await?;
@@ -3137,11 +3131,10 @@ pub struct OAuthExchangeRequest {
 pub async fn handle_v1_provider_oauth_exchange(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_oauth_operator(&app, peer, &headers)?;
+    authorize_oauth_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     let request: OAuthExchangeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -3335,11 +3328,10 @@ pub async fn handle_v1_provider_oauth_exchange(
 pub async fn handle_v1_provider_oauth_logout(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_oauth_operator(&app, peer, &headers)?;
+    authorize_oauth_operator(&app, &headers)?;
     let gcx = app.gcx.clone();
     validate_instance_id_for_http(&params.name)?;
     let base_provider = oauth_base_provider_for_instance(&gcx, &params.name).await?;

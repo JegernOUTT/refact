@@ -54,7 +54,6 @@ mod tests {
         .await;
         let cmdline = &mut std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline;
         cmdline.daemon_auth_token = token.map(Into::into);
-        cmdline.http_host = Some("127.0.0.1".into());
         let app = AppState::from_gcx(gcx).await;
         (
             crate::http::routers::v1::make_v1_router(app.clone()).with_state(app),
@@ -181,13 +180,6 @@ mod tests {
                     own(json!({"variant": "some-variant"})),
                     StatusCode::BAD_REQUEST,
                     "variant selector",
-                ),
-                (
-                    Some(TOKEN),
-                    "https://foreign.invalid",
-                    own(json!({})),
-                    StatusCode::FORBIDDEN,
-                    "cross-origin",
                 ),
                 (
                     Some("wrong-token"),

@@ -930,6 +930,7 @@ when the daemon is bound to loopback (`127.0.0.1` or `::1`); non-loopback binds 
 or daemon auth and refuse to start otherwise. The worker forward token is the daemon auth token when
 present, otherwise the hook token.
 Daemon bind defaults to `127.0.0.1`; explicit `bind: 0.0.0.0` keeps LAN exposure opt-in. Daemon mDNS uses `mdns.enabled: true|false`; omitted means auto-advertise only for non-loopback binds. Advertisements use the generic `Refact Daemon` instance name and include TXT `auth=required|none`.
+The engine's own HTTP routes enforce no client authorization: no loopback-peer, bind-address, Origin, Host or `sec-fetch-site` checks. The only engine-side credential is the daemon token (`REFACT_DAEMON_TOKEN`) on daemon-managed workers, together with the broker secret and observation capability derived from that launch; access control for remote clients belongs to the daemon.
 
 Worker endpoint `POST /v1/hooks/fire` accepts:
 

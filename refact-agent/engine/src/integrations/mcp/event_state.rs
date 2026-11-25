@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock, Weak};
@@ -163,15 +162,8 @@ struct OAuthFlow {
     expires_at_ms: i64,
 }
 
-pub(crate) fn authorize_operator(
-    app: &AppState,
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-) -> Result<(), ScratchError> {
-    if headers.contains_key("x-refact-observation")
-        || !work::protected_origin_allowed(headers)
-        || work::authorize(app, headers, peer).is_err()
-    {
+pub(crate) fn authorize_operator(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
+    if headers.contains_key("x-refact-observation") || work::authorize(app, headers).is_err() {
         return Err(ScratchError::new(
             StatusCode::FORBIDDEN,
             "MCP operator authorization required".into(),

@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 
@@ -9,13 +7,9 @@ use crate::app_state::AppState;
 
 pub(crate) async fn handle_v1_caps_refresh(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Response {
-    if !super::work::protected_origin_allowed(&headers) {
-        return (StatusCode::FORBIDDEN, "origin denied").into_response();
-    }
-    if let Err(error) = super::work::authorize(&app, &headers, peer.map(|peer| peer.0)) {
+    if let Err(error) = super::work::authorize(&app, &headers) {
         return error.into_response();
     }
     let Ok(_refresh) = app.gcx.client_state_refresh.explicit_caps_refresh.try_lock() else {

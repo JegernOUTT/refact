@@ -1,9 +1,8 @@
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::post, Extension, Router};
@@ -43,10 +42,9 @@ pub(crate) fn router() -> Router<AppState> {
 async fn refresh(
     State(app): State<AppState>,
     Extension(limit): Extension<Arc<RefreshLimit>>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     request: Request<Body>,
 ) -> Response {
-    let mut response = match super::super::work::authorize(&app, request.headers(), peer.map(|p| p.0)) {
+    let mut response = match super::super::work::authorize(&app, request.headers()) {
         Err(error) => error.into_response(),
         Ok(()) if !request.body().is_end_stream() => (
             StatusCode::BAD_REQUEST,
@@ -83,6 +81,9 @@ async fn refresh(
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use axum::extract::ConnectInfo;
     use axum::http::Method;
     use serde_json::Value;
     use tower::ServiceExt;
@@ -100,7 +101,6 @@ mod tests {
         .await;
         let inner = Arc::get_mut(&mut gcx).unwrap();
         inner.cmdline.daemon_auth_token = token.map(str::to_owned);
-        inner.cmdline.http_host = Some("127.0.0.1".into());
         (AppState::from_gcx(gcx).await, dir)
     }
 
@@ -208,23 +208,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn standalone_refresh_checks_both_loopback_peer_and_origin() {
+    async fn standalone_refresh_needs_no_credentials_from_any_peer_or_origin() {
         let (app, _dir) = test_app(None).await;
-        let router = router().with_state(app);
-        for (peer, origin, status) in [
-            ("192.0.2.1:7", None, StatusCode::UNAUTHORIZED),
-            (
-                "127.0.0.1:7",
-                Some("https://untrusted.example"),
-                StatusCode::UNAUTHORIZED,
-            ),
-            ("127.0.0.1:7", Some("http://localhost:3000"), StatusCode::ACCEPTED),
+        for (peer, origin) in [
+            ("192.0.2.1:7", None),
+            ("127.0.0.1:7", Some("https://untrusted.example")),
+            ("192.0.2.1:7", Some("http://devbox.lan:8001")),
         ] {
+            let router = router().with_state(app.clone());
             assert_eq!(
                 request(&router, Method::POST, ROUTE, None, peer, origin)
                     .await
                     .status(),
-                status
+                StatusCode::ACCEPTED,
+                "{peer} {origin:?}"
             );
         }
     }

@@ -1,7 +1,6 @@
-use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::Deserialize;
@@ -23,14 +22,12 @@ pub struct ReadMemoryRequest {
 
 pub async fn read_memory(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(request): Json<ReadMemoryRequest>,
 ) -> Result<Json<serde_json::Value>, ScratchError> {
     let forbidden = || ScratchError::new(StatusCode::FORBIDDEN, "Memory read refused".into());
-    if !super::work::protected_origin_allowed(&headers)
-        || headers.contains_key("x-refact-observation")
-        || super::work::authorize(&app, &headers, peer.map(|peer| peer.0)).is_err()
+    if headers.contains_key("x-refact-observation")
+        || super::work::authorize(&app, &headers).is_err()
     {
         return Err(forbidden());
     }

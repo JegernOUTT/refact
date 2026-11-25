@@ -322,7 +322,6 @@ mod tests {
         )
         .await;
         let cmdline = &mut Arc::get_mut(&mut gcx).unwrap().cmdline;
-        cmdline.http_host = Some("127.0.0.1".into());
         cmdline.project_id.clear();
         if !observation {
             cmdline.daemon_auth_token = Some(OPERATOR.into());
@@ -479,13 +478,6 @@ mod tests {
                     "http://localhost",
                     StatusCode::BAD_REQUEST,
                     "invalid_scope",
-                ),
-                (
-                    2,
-                    good,
-                    "https://foreign.invalid",
-                    StatusCode::FORBIDDEN,
-                    "unauthorized",
                 ),
             ] {
                 let (status, body) =
@@ -817,12 +809,6 @@ mod tests {
                 payload.clone(),
                 true,
                 "http://localhost",
-                StatusCode::FORBIDDEN,
-            ),
-            (
-                payload,
-                false,
-                "https://foreign.invalid",
                 StatusCode::FORBIDDEN,
             ),
             (

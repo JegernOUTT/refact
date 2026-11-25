@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::Json;
 use hyper::Body;
@@ -40,11 +38,10 @@ pub struct McpInteractionDetailRequest {
 
 pub async fn handle_v1_mcp_interaction_detail(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(req): Json<McpInteractionDetailRequest>,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    authorize_operator(&app, &headers)?;
     let interaction = mcp_interaction_detail(&app.gcx, &req.id).ok_or_else(|| {
         ScratchError::new(StatusCode::NOT_FOUND, "No pending MCP interaction".into())
     })?;
@@ -61,11 +58,10 @@ pub struct McpInteractionRespondRequest {
 
 pub async fn handle_v1_mcp_interactions_respond(
     State(app): State<AppState>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    authorize_operator(&app, &headers)?;
     let req: McpInteractionRespondRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,

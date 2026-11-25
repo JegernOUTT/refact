@@ -1,6 +1,4 @@
-use std::net::SocketAddr;
-
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use base64::Engine;
@@ -115,29 +113,18 @@ pub async fn handle_v1_voice_download(
     }
 }
 
-fn authorize_stream_command(
-    app: &AppState,
-    headers: &HeaderMap,
-    peer: Option<ConnectInfo<SocketAddr>>,
-) -> Result<(), ScratchError> {
-    if !super::work::protected_origin_allowed(headers) {
-        return Err(ScratchError::new(
-            StatusCode::FORBIDDEN,
-            "Voice command origin is not allowed".to_string(),
-        ));
-    }
-    super::work::authorize(app, headers, peer.map(|peer| peer.0))
+fn authorize_stream_command(app: &AppState, headers: &HeaderMap) -> Result<(), ScratchError> {
+    super::work::authorize(app, headers)
         .map_err(|error| ScratchError::new(StatusCode::UNAUTHORIZED, error.message))
 }
 
 pub async fn handle_v1_voice_stream_start(
     State(app): State<AppState>,
     Path(session_id): Path<String>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_stream_command(&app, &headers, peer)?;
+    authorize_stream_command(&app, &headers)?;
     if !scope_id(&session_id) {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -175,11 +162,10 @@ pub async fn handle_v1_voice_stream_start(
 pub async fn handle_v1_voice_stream_chunk(
     State(app): State<AppState>,
     Path(session_id): Path<String>,
-    peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     body: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
-    authorize_stream_command(&app, &headers, peer)?;
+    authorize_stream_command(&app, &headers)?;
     let session_arc = app
         .chat
         .voice_service
@@ -234,7 +220,10 @@ fn decode_pcm_s16le(bytes: &[u8]) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{header, Request};
     use axum::Router;
     use serde_json::{json, Value};
@@ -257,8 +246,6 @@ mod tests {
         .await;
         let cmdline = &mut std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline;
         cmdline.daemon_auth_token = token.map(str::to_owned);
-        cmdline.http_host = Some("127.0.0.1".into());
-        cmdline.inside_container = false;
         let app = AppState::from_gcx(gcx).await;
         (
             crate::http::routers::v1::make_v1_router(app.clone()).with_state(app.clone()),
@@ -329,11 +316,6 @@ mod tests {
         for (token, origin, expected) in [
             (None, None, StatusCode::UNAUTHORIZED),
             (Some("wrong-token"), None, StatusCode::UNAUTHORIZED),
-            (
-                Some(WORKER_TOKEN),
-                Some("https://foreign.example"),
-                StatusCode::FORBIDDEN,
-            ),
         ] {
             for (path, body) in [
                 ("/voice/stream/new/start", r#"{"language":"de"}"#),
@@ -363,28 +345,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tokenless_voice_stream_commands_require_trusted_loopback_transport() {
+    async fn tokenless_voice_stream_commands_need_no_credentials_from_any_peer() {
         let (router, app, _dir) = route_with_token(None).await;
-        for (peer, expected) in [
-            (None, StatusCode::UNAUTHORIZED),
-            (
-                Some("192.0.2.5:43123".parse().unwrap()),
-                StatusCode::UNAUTHORIZED,
-            ),
-            (Some("127.0.0.1:43123".parse().unwrap()), StatusCode::OK),
+        for peer in [
+            None,
+            Some("192.0.2.5:43123".parse().unwrap()),
+            Some("127.0.0.1:43123".parse().unwrap()),
         ] {
             for (action, body) in [
                 ("start", "{}"),
                 ("chunk", r#"{"audio_data":"AAA=","is_final":false}"#),
             ] {
                 let path = format!("/voice/stream/local/{action}");
-                let (status, _) = call_as(&router, "POST", &path, body, None, None, peer).await;
-                assert_eq!(status, expected, "{path}");
+                let origin = Some("https://foreign.example");
+                let (status, _) = call_as(&router, "POST", &path, body, None, origin, peer).await;
+                assert_eq!(status, StatusCode::OK, "{path} {peer:?}");
             }
-            assert_eq!(
-                app.chat.voice_service.has_session("local").await,
-                expected == StatusCode::OK
-            );
+            assert!(app.chat.voice_service.has_session("local").await);
         }
     }
 
