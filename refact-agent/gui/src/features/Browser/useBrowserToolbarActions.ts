@@ -1,7 +1,10 @@
-import { useEffect, useCallback, useRef } from "react";
+import { useEffect, useCallback, useRef, useState } from "react";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { browserApi } from "../../services/refact/browser";
-import type { BrowserAnnotation } from "../../services/refact/browser";
+import type {
+  BrowserAnnotation,
+  BrowserSelection,
+} from "../../services/refact/browser";
 import {
   selectBrowserRuntime,
   shiftPendingToolbarAction,
@@ -12,7 +15,11 @@ import {
 } from "./browserSlice";
 import { addThreadImage } from "../Chat/Thread/actions";
 import { formatBrowserDraftBlock, insertBrowserDraft } from "./draftInsert";
-import { runPickerPolling } from "./pickerPolling";
+import {
+  requestBusTopicReset,
+  useBusProjection,
+  useBusTopic,
+} from "../../services/refact/eventBus/store";
 
 function formatAnnotationsText(annotations: BrowserAnnotation[]): string {
   if (annotations.length === 0) return "(no annotations)";
@@ -29,26 +36,97 @@ function formatAnnotationsText(annotations: BrowserAnnotation[]): string {
     .join("\n");
 }
 
+type PickerSession = {
+  runtimeId: string;
+  token?: number;
+  completed: Map<number, BrowserSelection["picker"]["picked"]>;
+  stopped: boolean;
+  finish: (picked: BrowserSelection["picker"]["picked"]) => void;
+};
+
 export function useBrowserToolbarActions(chatId: string) {
   const dispatch = useAppDispatch();
   const runtime = useAppSelector((state) =>
     selectBrowserRuntime(state, chatId),
   );
+  const runtimeId = runtime?.connected ? runtime.runtime_id : undefined;
+  const runtimeIdRef = useRef(runtimeId);
+  runtimeIdRef.current = runtimeId;
   const pendingActions = runtime?.pending_toolbar_actions ?? [];
   const nextAction = pendingActions.length > 0 ? pendingActions[0] : null;
+  const [processing, setProcessing] = useState(false);
   const processingRef = useRef(false);
+  const interest = runtimeId
+    ? { topic: "browser.selection", resource_id: chatId }
+    : undefined;
+  const { data: selection, error: selectionError } =
+    useBusProjection<BrowserSelection>(interest);
+  const currentSelection =
+    selection?.runtime_id === runtimeId ? selection : undefined;
+  const selectionRef = useRef({ selection: currentSelection, selectionError });
+  selectionRef.current = { selection: currentSelection, selectionError };
+  const pickerRef = useRef<PickerSession>();
 
   const [browserScreenshot] = browserApi.useBrowserScreenshotMutation();
   const [browserContext] = browserApi.useBrowserContextMutation();
   const [browserCurl] = browserApi.useBrowserCurlMutation();
   const [browserElementPick] = browserApi.useBrowserElementPickMutation();
-  const [browserElementPickResult] =
-    browserApi.useBrowserElementPickResultMutation();
   const [browserElementPickCancel] =
     browserApi.useBrowserElementPickCancelMutation();
   const [browserAnnotateStart] = browserApi.useBrowserAnnotateStartMutation();
-  const [browserAnnotateResult] = browserApi.useBrowserAnnotateResultMutation();
   const [browserAnnotateClear] = browserApi.useBrowserAnnotateClearMutation();
+
+  const cancelPicker = useCallback(() => {
+    void browserElementPickCancel({ chat_id: chatId })
+      .unwrap()
+      .catch(() => undefined);
+  }, [browserElementPickCancel, chatId]);
+
+  useEffect(
+    () => () => {
+      const session = pickerRef.current;
+      if (!session) return;
+      pickerRef.current = undefined;
+      session.stopped = true;
+      session.finish(null);
+      if (
+        session.token !== undefined &&
+        runtimeIdRef.current === session.runtimeId
+      )
+        cancelPicker();
+    },
+    [cancelPicker, runtimeId],
+  );
+
+  useBusTopic(interest, (frame) => {
+    const session = pickerRef.current;
+    if (!session || frame.type !== "snapshot") return;
+    const selected = frame.payload as BrowserSelection;
+    if (selected.runtime_id !== session.runtimeId) return;
+    const picker = selected.picker;
+    if (picker.active) return;
+    if (session.token === undefined) {
+      if (!session.completed.has(picker.token))
+        session.completed.set(picker.token, picker.picked);
+    } else if (picker.token === session.token) {
+      pickerRef.current = undefined;
+      session.finish(picker.picked);
+    }
+  });
+
+  const previousRuntimeId = useRef(runtimeId);
+  useEffect(() => {
+    const previous = previousRuntimeId.current;
+    previousRuntimeId.current = runtimeId;
+    if (previous && runtimeId && previous !== runtimeId) {
+      dispatch(
+        requestBusTopicReset({
+          topic: "browser.selection",
+          resource_id: chatId,
+        }),
+      );
+    }
+  }, [chatId, dispatch, runtimeId]);
 
   const notifyError = useCallback(
     (action: string, err: unknown) => {
@@ -77,9 +155,13 @@ export function useBrowserToolbarActions(chatId: string) {
         }
         case "annotate_send": {
           try {
-            const annotResult = await browserAnnotateResult({
-              chat_id: chatId,
-            }).unwrap();
+            const { selection, selectionError } = selectionRef.current;
+            if (!selection)
+              throw new Error(
+                selectionError?.message ??
+                  "Browser annotations are not available",
+              );
+            const annotations = selection.annotations.items;
             const screenshotResult = await browserScreenshot({
               chat_id: chatId,
               full_page: false,
@@ -95,7 +177,7 @@ export function useBrowserToolbarActions(chatId: string) {
                 },
               }),
             );
-            const annotText = formatAnnotationsText(annotResult.annotations);
+            const annotText = formatAnnotationsText(annotations);
             insertBrowserDraft(
               formatBrowserDraftBlock(
                 "Browser Annotations",
@@ -144,18 +226,35 @@ export function useBrowserToolbarActions(chatId: string) {
         }
 
         case "pick_element": {
+          if (!runtimeId) throw new Error("Browser selection is not available");
+          const session: PickerSession = {
+            runtimeId,
+            completed: new Map(),
+            stopped: false,
+            finish: () => undefined,
+          };
+          const result = new Promise<BrowserSelection["picker"]["picked"]>(
+            (finish) => {
+              session.finish = finish;
+            },
+          );
+          pickerRef.current = session;
           dispatch(setPickerActive({ chatId, active: true }));
           try {
-            await browserElementPick({ chat_id: chatId }).unwrap();
-            const picked = await runPickerPolling({
-              poll: () =>
-                browserElementPickResult({ chat_id: chatId }).unwrap(),
-              cancel: () =>
-                browserElementPickCancel({ chat_id: chatId })
-                  .unwrap()
-                  .catch((_: unknown) => undefined),
-              wait: (ms) => new Promise<void>((r) => setTimeout(r, ms)),
-            });
+            const { token } = await browserElementPick({
+              chat_id: chatId,
+            }).unwrap();
+            if (session.stopped) {
+              if (runtimeIdRef.current === session.runtimeId) cancelPicker();
+              break;
+            }
+            session.token = token;
+            if (session.completed.has(token)) {
+              pickerRef.current = undefined;
+              session.finish(session.completed.get(token) ?? null);
+            }
+            session.completed.clear();
+            const picked = await result;
             if (picked) {
               const text = `Selector: ${picked.selector}\nText: ${
                 picked.innerText
@@ -166,6 +265,7 @@ export function useBrowserToolbarActions(chatId: string) {
               );
             }
           } finally {
+            if (pickerRef.current === session) pickerRef.current = undefined;
             dispatch(setPickerActive({ chatId, active: false }));
           }
           break;
@@ -254,19 +354,19 @@ export function useBrowserToolbarActions(chatId: string) {
       browserContext,
       browserCurl,
       browserElementPick,
-      browserElementPickResult,
-      browserElementPickCancel,
+      cancelPicker,
       browserAnnotateStart,
-      browserAnnotateResult,
       browserAnnotateClear,
       chatId,
       dispatch,
+      runtimeId,
     ],
   );
 
   useEffect(() => {
-    if (!nextAction || processingRef.current) return;
+    if (!nextAction || processing || processingRef.current) return;
     processingRef.current = true;
+    setProcessing(true);
     dispatch(shiftPendingToolbarAction({ chatId }));
 
     void executeAction(nextAction)
@@ -275,6 +375,7 @@ export function useBrowserToolbarActions(chatId: string) {
       })
       .finally(() => {
         processingRef.current = false;
+        setProcessing(false);
       });
-  }, [nextAction, chatId, dispatch, executeAction, notifyError]);
+  }, [nextAction, processing, chatId, dispatch, executeAction, notifyError]);
 }

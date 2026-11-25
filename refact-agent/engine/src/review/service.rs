@@ -68,12 +68,386 @@ where
     .await
     .map_err(|e| Error::Invalid(format!("review worker failed: {e}")))?
 }
+
+#[cfg(any(test, not(any(unix, windows))))]
+const REVIEW_DB: &str = ".refact/reviews/reviews.sqlite";
+
+#[cfg(any(unix, windows))]
+mod chat_readers {
+    use super::{Error, Result, Review, ReviewStore};
+    use cap_fs_ext::DirExt;
+    use cap_std::fs::Dir;
+    #[cfg(unix)]
+    use std::collections::VecDeque;
+    use std::io::ErrorKind;
+    use std::path::Path;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::sync::{Arc, Mutex};
+
+    #[cfg(unix)]
+    const LIMIT: usize = 8;
+    #[cfg(unix)]
+    type FileIdentity = (u64, u64, u32, u32, u32);
+    #[cfg(windows)]
+    type FileIdentity = (u64, [u8; 16], u32);
+    #[cfg(windows)]
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    type DbIdentity = [FileIdentity; 3];
+
+    struct Probe {
+        identity: DbIdentity,
+        _config: Dir,
+        _reviews: Dir,
+        #[cfg(any(target_os = "linux", windows))]
+        _database: cap_std::fs::File,
+    }
+
+    #[cfg(unix)]
+    type Reader = (PathBuf, Probe, Arc<ReviewStore>);
+    #[cfg(unix)]
+    pub(super) struct ChatReaders(Mutex<VecDeque<Reader>>);
+    #[cfg(unix)]
+    pub(super) static READERS: ChatReaders = ChatReaders::new();
+
+    #[cfg(unix)]
+    fn stamp(meta: &cap_std::fs::Metadata) -> FileIdentity {
+        use cap_fs_ext::OsMetadataExt;
+        (meta.dev(), meta.ino(), meta.mode(), meta.uid(), meta.gid())
+    }
+
+    #[cfg(windows)]
+    fn stamp(
+        file: &impl std::os::windows::io::AsRawHandle,
+        meta: &cap_std::fs::Metadata,
+    ) -> Result<FileIdentity> {
+        use cap_fs_ext::OsMetadataExt;
+        use std::os::windows::io::RawHandle;
+
+        #[repr(C)]
+        #[derive(Default)]
+        struct FileIdInfo {
+            volume: u64,
+            id: [u8; 16],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandleEx(
+                file: RawHandle,
+                class: i32,
+                info: *mut std::ffi::c_void,
+                size: u32,
+            ) -> i32;
+        }
+
+        let attributes = meta.file_attributes();
+        if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(unsafe_store_file());
+        }
+        let mut info = FileIdInfo::default();
+        const FILE_ID_INFO_CLASS: i32 = 18;
+        if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FILE_ID_INFO_CLASS,
+                std::ptr::from_mut(&mut info).cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok((info.volume, info.id, attributes))
+    }
+
+    fn unsafe_store_file() -> Error {
+        Error::Invalid("unsafe store file".into())
+    }
+
+    fn regular_file(meta: &cap_std::fs::Metadata) -> bool {
+        #[cfg(windows)]
+        {
+            use cap_fs_ext::OsMetadataExt;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return false;
+            }
+        }
+        meta.is_file()
+    }
+
+    fn probe(root: &Path) -> Result<Option<Probe>> {
+        match open_probe(root) {
+            Err(Error::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn open_probe(root: &Path) -> Result<Probe> {
+        let root = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let config = root.open_dir_nofollow(".refact")?;
+        let reviews = config.open_dir_nofollow("reviews")?;
+        let disk_meta = reviews.symlink_metadata("reviews.sqlite")?;
+        if !regular_file(&disk_meta) {
+            return Err(unsafe_store_file());
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        let database = {
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            #[cfg(target_os = "linux")]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                // Closing a normal POSIX descriptor could release SQLite's process-wide locks.
+                options.custom_flags(libc::O_PATH);
+            }
+            reviews.open_with("reviews.sqlite", &options)?
+        };
+        #[cfg(any(target_os = "linux", windows))]
+        let database_meta = database.metadata()?;
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let database_meta = disk_meta;
+        if !regular_file(&database_meta) {
+            return Err(unsafe_store_file());
+        }
+        for sidecar in [
+            "reviews.sqlite-journal",
+            "reviews.sqlite-wal",
+            "reviews.sqlite-shm",
+        ] {
+            match reviews.symlink_metadata(sidecar) {
+                Ok(metadata) if regular_file(&metadata) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Ok(_) => return Err(unsafe_store_file()),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(unix)]
+        let identity = [
+            stamp(&config.dir_metadata()?),
+            stamp(&reviews.dir_metadata()?),
+            stamp(&database_meta),
+        ];
+        #[cfg(windows)]
+        let identity = [
+            stamp(&config, &config.dir_metadata()?)?,
+            stamp(&reviews, &reviews.dir_metadata()?)?,
+            stamp(&database, &database_meta)?,
+        ];
+        Ok(Probe {
+            identity,
+            _config: config,
+            _reviews: reviews,
+            #[cfg(any(target_os = "linux", windows))]
+            _database: database,
+        })
+    }
+
+    fn still_current(root: &Path, identity: DbIdentity) -> Result<bool> {
+        Ok(probe(root)?.is_some_and(|current| current.identity == identity))
+    }
+
+    #[cfg(unix)]
+    fn find(
+        readers: &VecDeque<Reader>,
+        root: &Path,
+        stamp: DbIdentity,
+    ) -> Option<Arc<ReviewStore>> {
+        readers
+            .iter()
+            .find(|(path, probe, _)| path == root && probe.identity == stamp)
+            .map(|(_, _, reader)| Arc::clone(reader))
+    }
+
+    #[cfg(unix)]
+    impl ChatReaders {
+        const fn new() -> Self {
+            Self(Mutex::new(VecDeque::new()))
+        }
+
+        fn cached_reader(&self, root: &Path, stamp: DbIdentity) -> Option<Arc<ReviewStore>> {
+            find(
+                &self.0.lock().unwrap_or_else(|e| e.into_inner()),
+                root,
+                stamp,
+            )
+        }
+
+        pub(super) fn lookup(&self, root: &Path, chat_id: &str) -> Result<Option<Review>> {
+            for _ in 0..2 {
+                let Some(before) = probe(root)? else {
+                    return Ok(None);
+                };
+                if let Some(reader) = self.cached_reader(root, before.identity) {
+                    let result = reader.get_for_chat(chat_id);
+                    if still_current(root, before.identity)? {
+                        return result;
+                    }
+                    continue;
+                }
+                let opened = ReviewStore::open(root);
+                if !still_current(root, before.identity)? {
+                    continue;
+                }
+                let reader = Arc::new(opened?);
+                let result = reader.get_for_chat(chat_id);
+                if still_current(root, before.identity)? {
+                    if result.is_ok() {
+                        let evicted = {
+                            let mut readers = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if find(&readers, root, before.identity).is_none() {
+                                let evicted = if readers.len() >= LIMIT {
+                                    readers.pop_front()
+                                } else {
+                                    None
+                                };
+                                readers.push_back((root.to_path_buf(), before, reader));
+                                evicted
+                            } else {
+                                None
+                            }
+                        };
+                        drop(evicted);
+                    }
+                    return result;
+                }
+            }
+            Err(Error::Invalid("review store identity changed".into()))
+        }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn lookup(root: &Path, chat_id: &str) -> Result<Option<Review>> {
+        for _ in 0..2 {
+            let Some(before) = probe(root)? else {
+                return Ok(None);
+            };
+            let opened = ReviewStore::open(root);
+            if !still_current(root, before.identity)? {
+                continue;
+            }
+            let reader = opened?;
+            let result = reader.get_for_chat(chat_id);
+            if still_current(root, before.identity)? {
+                return result;
+            }
+        }
+        Err(Error::Invalid("review store identity changed".into()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::review::service::REVIEW_DB;
+        #[cfg(unix)]
+        use refact_review_core::{Actor, ActorKind, Mutation, Operation, Origin};
+
+        #[cfg(unix)]
+        #[test]
+        fn active_review_reuses_reader_but_observes_writes_and_replacement() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let store = ReviewStore::open(root).unwrap();
+            let first = store
+                .create("owner", "first", Origin::Local, "first")
+                .unwrap();
+            let readers = ChatReaders::new();
+            let load = || readers.lookup(root, "owner").unwrap();
+            assert_eq!(load().unwrap().id, first.id);
+            let stamp = probe(root).unwrap().unwrap().identity;
+            let reader = readers.cached_reader(root, stamp).unwrap();
+
+            store
+                .mutate(
+                    &first.id,
+                    Mutation {
+                        expected_revision: first.revision,
+                        request_key: "rename".into(),
+                        actor: Actor {
+                            kind: ActorKind::User,
+                            id: "user".into(),
+                        },
+                        at_ms: 1,
+                        operation: Operation::Rename {
+                            title: "updated".into(),
+                        },
+                    },
+                )
+                .unwrap();
+            drop(store);
+            assert_eq!(load().unwrap().title, "updated");
+            assert!(still_current(root, stamp).unwrap());
+            assert!(Arc::ptr_eq(
+                &reader,
+                &readers.cached_reader(root, stamp).unwrap()
+            ));
+
+            std::fs::rename(root.join(REVIEW_DB), root.join("old.sqlite")).unwrap();
+            assert!(load().is_none());
+            assert!(!root.join(REVIEW_DB).exists());
+            let replacement = ReviewStore::open(root)
+                .unwrap()
+                .create("owner", "replacement", Origin::Local, "replacement")
+                .unwrap();
+            assert_eq!(load().unwrap().id, replacement.id);
+        }
+
+        #[test]
+        fn review_identity_rejects_a_replaced_database() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            drop(ReviewStore::open(root).unwrap());
+            let before = probe(root).unwrap().unwrap();
+            let db = root.join(REVIEW_DB);
+            std::fs::rename(&db, root.join("old.sqlite")).unwrap();
+            drop(ReviewStore::open(root).unwrap());
+            assert!(!still_current(root, before.identity).unwrap());
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn unsafe_sidecar_prevents_reusing_cached_reader() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            ReviewStore::open(root)
+                .unwrap()
+                .create("owner", "review", Origin::Local, "first")
+                .unwrap();
+            let readers = ChatReaders::new();
+            assert!(readers.lookup(root, "owner").unwrap().is_some());
+            std::os::unix::fs::symlink("reviews.sqlite", root.join(format!("{REVIEW_DB}-shm")))
+                .unwrap();
+            assert!(matches!(
+                readers.lookup(root, "owner"),
+                Err(Error::Invalid(_))
+            ));
+        }
+    }
+}
+
 pub async fn get_for_chat(root: PathBuf, chat_id: String) -> Result<Option<Review>> {
-    if !root.join(".refact/reviews/reviews.sqlite").exists() {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        let result = chat_readers::READERS.lookup(&root, &chat_id);
+        #[cfg(windows)]
+        let result = chat_readers::lookup(&root, &chat_id);
+        #[cfg(not(any(unix, windows)))]
+        let result = open_for_chat(&root, &chat_id);
+        result
+    })
+    .await
+    .map_err(|e| Error::Invalid(format!("review worker failed: {e}")))?
+}
+
+#[cfg(not(any(unix, windows)))]
+fn open_for_chat(root: &std::path::Path, chat_id: &str) -> Result<Option<Review>> {
+    if !root.join(REVIEW_DB).exists() {
         return Ok(None);
     }
-    with_store(root, move |s| s.get_for_chat(&chat_id)).await
+    ReviewStore::open(root)?.get_for_chat(chat_id)
 }
+
 pub async fn load_owned(root: PathBuf, chat_id: String, review_id: String) -> Result<Review> {
     with_store(root, move |s| {
         let r = s.load(&review_id)?;
@@ -951,6 +1325,11 @@ mod lookup_side_effect_tests {
     async fn absent_review_lookups_do_not_create_project_state() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().to_path_buf();
+        assert!(super::get_for_chat(root.clone(), "owner".into())
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!root.join(".refact").exists());
         assert!(
             super::for_agent(root.clone(), "owner".into(), "ordinary-child".into())
                 .await

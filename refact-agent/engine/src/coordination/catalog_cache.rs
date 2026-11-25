@@ -14,28 +14,29 @@ struct Publications {
 }
 
 #[derive(Default)]
-pub(crate) struct SessionPublications(
-    Mutex<Publications>,
-    Mutex<HashMap<String, Option<std::path::PathBuf>>>,
-);
+pub(crate) struct SessionPublications {
+    publications: Mutex<Publications>,
+    source_roots: Mutex<HashMap<String, Option<std::path::PathBuf>>>,
+    pub(crate) activity: crate::http::routers::v1::chat_activity::ActivitySessions,
+}
 
 impl SessionPublications {
     pub(crate) fn record_source_root(&self, id: &str, root: Option<std::path::PathBuf>) {
-        self.1
+        self.source_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.into(), root);
     }
 
     pub(crate) fn retain_source_roots(&self, keep: impl Fn(&str) -> bool) {
-        self.1
+        self.source_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|id, _| keep(id));
     }
 
     pub(crate) fn source_root_hint(&self, id: &str) -> Option<Option<std::path::PathBuf>> {
-        self.1
+        self.source_roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
@@ -43,17 +44,19 @@ impl SessionPublications {
     }
 
     pub(crate) fn publish(&self, id: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.publications.lock().unwrap_or_else(|e| e.into_inner());
         state.seq = state.seq.wrapping_add(1);
         let seq = state.seq;
         state.sessions.push_back((seq, id.into()));
         while state.sessions.len() > 4096 {
             state.sessions.pop_front();
         }
+        crate::event_bus::work_topics::session_changed();
     }
     pub(crate) fn invalidate(&self) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.publications.lock().unwrap_or_else(|e| e.into_inner());
         state.epoch = state.epoch.wrapping_add(1);
+        crate::event_bus::work_topics::session_changed();
     }
 }
 
@@ -65,6 +68,8 @@ fn publications() -> &'static Mutex<Publications> {
 pub fn invalidate_sources() {
     let mut state = publications().lock().unwrap_or_else(|e| e.into_inner());
     state.epoch = state.epoch.wrapping_add(1);
+    crate::event_bus::work_topics::WORK_CHANGED.bump();
+    crate::event_bus::work_topics::ORGANIZATION_CHANGED.bump();
 }
 
 pub(crate) fn publish_session(id: &str) {
@@ -75,6 +80,7 @@ pub(crate) fn publish_session(id: &str) {
     while state.sessions.len() > 4096 {
         state.sessions.pop_front();
     }
+    crate::event_bus::work_topics::session_changed();
 }
 
 struct Entry {
@@ -171,7 +177,7 @@ pub(super) async fn neutral(
         .chat
         .sessions
         .1
-         .0
+        .publications
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .epoch;
@@ -187,7 +193,7 @@ pub(super) async fn neutral(
             .chat
             .sessions
             .1
-             .0
+            .publications
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let entry = entries.get(&key);
@@ -273,7 +279,7 @@ pub(super) async fn neutral(
         .chat
         .sessions
         .1
-         .0
+        .publications
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if state.epoch != epoch

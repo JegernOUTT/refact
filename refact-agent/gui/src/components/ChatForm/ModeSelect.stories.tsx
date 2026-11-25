@@ -1,7 +1,6 @@
 import type { Meta, StoryObj } from "@storybook/react";
 import { within, userEvent } from "@storybook/testing-library";
 import { fn } from "@storybook/test";
-import { goodChatModes, goodPing } from "../../__fixtures__/msw";
 import { ChatStoryHarness } from "../../__stories__/ChatStoryHarness";
 import { ModeSelect } from "./ModeSelect";
 
@@ -19,11 +18,6 @@ const meta = {
       </ChatStoryHarness>
     ),
   ],
-  parameters: {
-    msw: {
-      handlers: [goodChatModes, goodPing],
-    },
-  },
 } satisfies Meta<typeof ModeSelect>;
 
 export default meta;

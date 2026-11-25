@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { setupListeners } from "@reduxjs/toolkit/query";
 import { act } from "react-dom/test-utils";
 import { within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
@@ -10,6 +11,11 @@ import {
   type TaskMemoriesResponse,
 } from "../../../services/refact/taskMemoriesApi";
 import { updateConfig } from "../../Config/configSlice";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 
 HTMLElement.prototype.hasPointerCapture = () => false;
 
@@ -286,8 +292,15 @@ describe("MemoryInboxPanel", () => {
     ).toBeInTheDocument();
   });
 
-  it("search filters client-side", async () => {
+  it("search filters immediately and explicitly requests the debounced server query", async () => {
     mockMemories();
+    const searches: (string | null)[] = [];
+    server.use(
+      http.get("*/v1/task/:taskId/memories", ({ request }) => {
+        searches.push(new URL(request.url).searchParams.get("search"));
+        return HttpResponse.json(memoriesResponse);
+      }),
+    );
 
     const { user } = render(<MemoryInboxPanel taskId="task-1" />, {
       preloadedState: CONFIG_STATE,
@@ -302,6 +315,7 @@ describe("MemoryInboxPanel", () => {
       ).not.toBeInTheDocument();
       expect(screen.getByText("Archive stale notes")).toBeInTheDocument();
     });
+    await waitFor(() => expect(searches).toEqual([null, "stale"]));
   });
 
   it("clicking all tags reveals the chip cloud", async () => {
@@ -334,6 +348,7 @@ describe("MemoryInboxPanel", () => {
   });
 
   it("isolates optimistic pin state across task ids", async () => {
+    mockMemories();
     let resolvePin: (response: HttpResponse) => void = () => undefined;
     server.use(
       http.get("*/v1/task/:taskId/memories", ({ params }) =>
@@ -438,7 +453,7 @@ describe("MemoryInboxPanel", () => {
     });
   });
 
-  it("pin_success_does_not_leave_stale_optimistic_override", async () => {
+  it("retains a confirmed pin until an explicit refresh replaces it", async () => {
     server.use(
       http.get("*/v1/task/:taskId/memories", () =>
         HttpResponse.json({
@@ -473,9 +488,11 @@ describe("MemoryInboxPanel", () => {
     await screen.findByRole("button", { name: "Pin" });
     await user.click(screen.getByRole("button", { name: "Pin" }));
 
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Pin" })).toBeInTheDocument();
-    });
+    await screen.findByText("Server confirmed pinning “decision.md”.");
+    expect(screen.getByRole("button", { name: "Unpin" })).toBeEnabled();
+
+    await user.click(screen.getByRole("button", { name: "Refresh memories" }));
+    expect(await screen.findByRole("button", { name: "Pin" })).toBeEnabled();
   });
 
   it("pin_failure_rolls_back_to_previous_value", async () => {
@@ -533,7 +550,7 @@ describe("MemoryInboxPanel", () => {
     await waitFor(() => expect(pinRequests).toBe(2));
   });
 
-  it("archive_success_removes_entry_until_server_resurrects", async () => {
+  it("removes a confirmed archive until an explicit refresh replaces the results", async () => {
     server.use(
       http.get("*/v1/task/:taskId/memories", () =>
         HttpResponse.json({
@@ -571,9 +588,15 @@ describe("MemoryInboxPanel", () => {
       await screen.findByRole("button", { name: "Confirm archive" }),
     );
 
-    await waitFor(() => {
-      expect(screen.getByText("Use scoped memory index")).toBeInTheDocument();
-    });
+    await screen.findByText("Server confirmed archiving “decision.md”.");
+    expect(
+      screen.queryByText("Use scoped memory index"),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh memories" }));
+    expect(
+      await screen.findByText("Use scoped memory index"),
+    ).toBeInTheDocument();
   });
 
   it("archive_failure_rolls_back", async () => {
@@ -768,6 +791,160 @@ describe("MemoryInboxPanel", () => {
     ).toBeInTheDocument();
     expect(triageRequests).toHaveLength(2);
     await screen.findByText(/0 new since/);
+  });
+
+  it("marks changed memories stale without fetching on bus traffic, focus, or reconnect", async () => {
+    const memoryTopic = {
+      topic: "task.memories" as const,
+      resource_id: "task-1",
+    };
+    const otherTopic = { ...memoryTopic, resource_id: "task-2" };
+    const bus = coreBusFixture([
+      { ...memoryTopic, payload: { revision: 1 } },
+      { ...otherTopic, payload: { revision: 3 } },
+    ]);
+    const reads: string[] = [];
+    mockMemories();
+    server.use(
+      ...bus.handlers,
+      http.get("*/v1/task/:taskId/memories", () => {
+        reads.push("list");
+        return HttpResponse.json(memoriesResponse);
+      }),
+      http.get("*/v1/task/:taskId/memories/facets", ({ params }) => {
+        reads.push("facets");
+        return HttpResponse.json({
+          task_id: params.taskId,
+          namespaces: ["task"],
+          tags: ["planner"],
+          kinds: ["decision"],
+          total_count: 1,
+          pinned_count: 0,
+        });
+      }),
+    );
+
+    const { user, store, unmount } = render(
+      <MemoryInboxPanel taskId="task-1" />,
+      {
+        preloadedState: {
+          config: { ...CONFIG_STATE.config, engineServed: true },
+        },
+      },
+    );
+    const stopListeners = setupListeners(store.dispatch);
+    try {
+      act(() => {
+        store.dispatch(startEventBus());
+      });
+      await screen.findByText("Use scoped memory index");
+      const refresh = await screen.findByRole("button", {
+        name: "Refresh memories",
+      });
+      await waitFor(() => expect(refresh).toBeEnabled());
+      await waitFor(() => {
+        expect(
+          Object.values(store.getState().eventBus.byKey).some(
+            (projection) =>
+              projection?.frame?.topic === "task.memories" &&
+              projection.frame.seq === "0",
+          ),
+        ).toBe(true);
+      });
+      expect([...reads].sort()).toEqual(["facets", "list"]);
+      expect(screen.queryByText(/may be out of date/)).not.toBeInTheDocument();
+      expect(
+        bus.controls.some(
+          ({ replace }) =>
+            replace?.some(
+              ({ topic, scope }) =>
+                topic === "task.memories" &&
+                scope.kind === "project" &&
+                scope.resource_id === "task-1",
+            ),
+        ),
+      ).toBe(true);
+
+      act(() => {
+        bus.push({ ...otherTopic, payload: { revision: 4 } });
+        bus.push({ ...memoryTopic, payload: { revision: 1 } });
+      });
+      await waitFor(() => {
+        expect(
+          Object.values(store.getState().eventBus.byKey).some(
+            (projection) =>
+              projection?.frame?.topic === "task.memories" &&
+              projection.frame.seq === "1",
+          ),
+        ).toBe(true);
+      });
+      expect(screen.queryByText(/may be out of date/)).not.toBeInTheDocument();
+
+      act(() => {
+        bus.push({ ...memoryTopic, payload: { revision: 2 } });
+      });
+      await screen.findByText(/may be out of date/);
+      expect(screen.getByText("Use scoped memory index")).toBeInTheDocument();
+      act(() => {
+        window.dispatchEvent(new Event("blur"));
+        window.dispatchEvent(new Event("focus"));
+        window.dispatchEvent(new Event("offline"));
+        window.dispatchEvent(new Event("online"));
+        bus.close();
+      });
+      await waitFor(() => expect(bus.requests.length).toBeGreaterThan(1), {
+        timeout: 4000,
+      });
+      expect([...reads].sort()).toEqual(["facets", "list"]);
+
+      await user.click(refresh);
+      await waitFor(() =>
+        expect(
+          screen.queryByText(/may be out of date/),
+        ).not.toBeInTheDocument(),
+      );
+      expect([...reads].sort()).toEqual(["facets", "facets", "list", "list"]);
+
+      const key = bus.controls
+        .flatMap(({ replace }) => replace ?? [])
+        .find(
+          ({ topic, scope }) =>
+            topic === "task.memories" &&
+            scope.kind === "project" &&
+            scope.resource_id === "task-1",
+        );
+      expect(key).toBeDefined();
+      act(() => {
+        bus.send({
+          v: 1,
+          topic: "_bus",
+          type: "topic_error",
+          payload: {
+            topic: key?.topic,
+            scope: key?.scope,
+            code: "unauthorized",
+          },
+        });
+      });
+      await screen.findByText("Task memories are no longer available");
+      expect(
+        screen.queryByText("Use scoped memory index"),
+      ).not.toBeInTheDocument();
+      expect(reads).toHaveLength(4);
+
+      unmount();
+      await waitFor(() => expect(bus.controls.at(-1)?.replace).toEqual([]));
+      act(() => {
+        bus.push({ ...memoryTopic, payload: { revision: 3 } });
+      });
+      expect(reads).toHaveLength(4);
+    } finally {
+      stopListeners();
+      act(() => {
+        store.dispatch(stopEventBus());
+      });
+      bus.close();
+    }
   });
 
   it("fences memory feedback when the engine endpoint changes", async () => {

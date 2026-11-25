@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
@@ -18,15 +18,13 @@ import {
   SegmentedControl,
   Surface,
 } from "../../../components/ui";
-import { useAppSelector } from "../../../hooks";
 import {
-  projectApiUrl,
-  resolveDaemonBaseUrl,
   useListProjectsQuery,
   useRestartProjectMutation,
   type DaemonWorker,
 } from "../../../services/refact/daemon";
-import { selectConfig } from "../../Config/configSlice";
+import { encodeVariant } from "../../../services/refact/eventBus/variant";
+import { useDaemonWorkerProjections } from "../Scheduler/useDaemonWorkerProjections";
 import type {
   ProviderQuotaFact,
   ProviderQuotaListResponse,
@@ -61,8 +59,6 @@ import {
 import { UsageCharts } from "./UsageCharts";
 import styles from "./Usage.module.css";
 
-const REQUEST_TIMEOUT_MS = 5_000;
-const MAX_CONCURRENT_REQUESTS = 3;
 const LOW_PLAN_REMAINING_RATIO = 0.1;
 
 type RangePreset = "7d" | "30d" | "90d";
@@ -81,7 +77,7 @@ const RANGE_DAYS: Record<RangePreset, number> = {
 
 type UsageFetchState =
   | { state: "loading" }
-  | { state: "ready"; inputs: ProjectUsageInput[]; unavailableSlugs: string[] };
+  | { state: "ready"; inputs: ProjectUsageInput[]; unavailableIds: string[] };
 
 type TokenPlanWarning = {
   key: string;
@@ -109,91 +105,6 @@ function isStatsSummary(data: unknown): data is StatsSummary {
     Array.isArray(record.by_provider) &&
     Array.isArray(record.by_day)
   );
-}
-
-async function fetchJsonWithTimeout(url: string): Promise<unknown> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(
-    () => controller.abort(),
-    REQUEST_TIMEOUT_MS,
-  );
-  try {
-    const response = await fetch(url, {
-      credentials: "same-origin",
-      signal: controller.signal,
-    });
-    if (!response.ok) throw new Error("Request failed");
-    return (await response.json()) as unknown;
-  } finally {
-    window.clearTimeout(timeout);
-  }
-}
-
-async function fetchProjectSummaries(
-  daemonBase: string,
-  workers: DaemonWorker[],
-  query: string,
-): Promise<{ inputs: ProjectUsageInput[]; unavailableSlugs: string[] }> {
-  const inputs: ProjectUsageInput[] = [];
-  const unavailableSlugs: string[] = [];
-  let nextIndex = 0;
-
-  async function run() {
-    while (nextIndex < workers.length) {
-      const worker = workers[nextIndex];
-      nextIndex += 1;
-      try {
-        const data = await fetchJsonWithTimeout(
-          `${projectApiUrl(
-            daemonBase,
-            worker.project_id,
-            "/stats/llm/summary",
-          )}${query}`,
-        );
-        if (isStatsSummary(data)) {
-          inputs.push({
-            projectId: worker.project_id,
-            slug: worker.slug,
-            summary: data,
-          });
-        } else {
-          unavailableSlugs.push(worker.slug);
-        }
-      } catch {
-        unavailableSlugs.push(worker.slug);
-      }
-    }
-  }
-
-  await Promise.all(
-    Array.from(
-      { length: Math.min(MAX_CONCURRENT_REQUESTS, workers.length) },
-      run,
-    ),
-  );
-  inputs.sort((left, right) => left.slug.localeCompare(right.slug));
-  unavailableSlugs.sort((left, right) => left.localeCompare(right));
-  return { inputs, unavailableSlugs };
-}
-
-async function collectBounded<T, R>(
-  items: T[],
-  collect: (item: T) => Promise<R>,
-  concurrency = MAX_CONCURRENT_REQUESTS,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let nextIndex = 0;
-  async function run() {
-    while (nextIndex < items.length) {
-      const index = nextIndex;
-      nextIndex += 1;
-      results[index] = await collect(items[index]);
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, run),
-  );
-  return results;
 }
 
 function isQuotaListResponse(data: unknown): data is ProviderQuotaListResponse {
@@ -273,33 +184,6 @@ function isQuotaSnapshot(value: unknown): value is ProviderQuotaSnapshot {
     Array.isArray(snapshot.facts) &&
     snapshot.facts.every(isQuotaFact)
   );
-}
-
-async function fetchProjectQuotas(
-  daemonBase: string,
-  workers: DaemonWorker[],
-): Promise<ProjectQuotaResult[]> {
-  return collectBounded(workers, async (worker) => {
-    try {
-      const data = await fetchJsonWithTimeout(
-        projectApiUrl(daemonBase, worker.project_id, "/providers/quotas"),
-      );
-      if (!isQuotaListResponse(data)) throw new Error("Invalid response");
-      return {
-        projectId: worker.project_id,
-        slug: worker.slug,
-        state: "ready" as const,
-        quotas: data.quotas,
-      };
-    } catch {
-      return {
-        projectId: worker.project_id,
-        slug: worker.slug,
-        state: "error" as const,
-        quotas: [],
-      };
-    }
-  });
 }
 
 function quotaWarning(
@@ -548,23 +432,22 @@ function QuotaSection({ quotaState }: { quotaState: QuotaFetchState }) {
 type NotCountedRowProps = {
   worker: DaemonWorker;
   reason: string;
-  onWoke?: () => void;
+  wakeable: boolean;
 };
 
-function NotCountedRow({ worker, reason, onWoke }: NotCountedRowProps) {
+function NotCountedRow({ worker, reason, wakeable }: NotCountedRowProps) {
   const [restart, restartState] = useRestartProjectMutation();
   return (
     <li className={styles.stoppedRow}>
       <span className={styles.stoppedSlug}>{worker.slug}</span>
       <span className={styles.stoppedNote}>{reason}</span>
-      {onWoke && (
+      {wakeable && (
         <Button
           leftIcon={Power}
           loading={restartState.isLoading}
           onClick={() =>
             void restart(worker.project_id)
               .unwrap()
-              .then(onWoke)
               .catch(() => undefined)
           }
           size="sm"
@@ -730,15 +613,12 @@ function UsageContent({ aggregated, warnings }: UsageContentProps) {
 }
 
 export function UsagePage() {
-  const config = useAppSelector(selectConfig);
-  const daemonBase = resolveDaemonBaseUrl(config);
   const [preset, setPreset] = useState<RangePreset>("30d");
   const {
     data: workers,
     isLoading: workersLoading,
-    isError: workersError,
-    refetch,
-  } = useListProjectsQuery(undefined);
+    error: workersError,
+  } = useListProjectsQuery();
 
   const readyWorkers = useMemo(
     () => (workers ?? []).filter(isReadyWorker),
@@ -752,40 +632,58 @@ export function UsagePage() {
   const from = daysAgoIsoDate(RANGE_DAYS[preset] - 1);
   const to = todayIsoDate();
 
-  const [usage, setUsage] = useState<UsageFetchState>({ state: "loading" });
-  useEffect(() => {
-    let active = true;
-    setUsage({ state: "loading" });
-    void fetchProjectSummaries(
-      daemonBase,
-      readyWorkers,
-      `?from=${from}&to=${to}`,
-    ).then((result) => {
-      if (active) setUsage({ state: "ready", ...result });
-    });
-    return () => {
-      active = false;
-    };
-  }, [daemonBase, readyWorkers, from, to]);
-
+  const readyIds = readyWorkers.map((worker) => worker.project_id);
+  const usageVariant = encodeVariant("usage-summary", { from, to });
+  const summaries = useDaemonWorkerProjections<unknown>(
+    "metrics.overview",
+    usageVariant ? readyIds : [],
+    usageVariant,
+  );
+  const quotas = useDaemonWorkerProjections<unknown>(
+    "provider.quota",
+    readyIds,
+  );
+  const usage = useMemo<UsageFetchState>(() => {
+    if ([...summaries.values()].some((projection) => projection.isLoading))
+      return { state: "loading" };
+    const inputs: ProjectUsageInput[] = [];
+    const unavailableIds: string[] = [];
+    for (const worker of readyWorkers) {
+      const summary = summaries.get(worker.project_id)?.data;
+      if (isStatsSummary(summary)) {
+        inputs.push({
+          projectId: worker.project_id,
+          slug: worker.slug,
+          summary,
+        });
+      } else {
+        unavailableIds.push(worker.project_id);
+      }
+    }
+    inputs.sort((left, right) => left.slug.localeCompare(right.slug));
+    return { state: "ready", inputs, unavailableIds };
+  }, [readyWorkers, summaries]);
   const aggregated = useMemo(
     () => (usage.state === "ready" ? aggregateUsage(usage.inputs) : null),
     [usage],
   );
-
-  const [quotaState, setQuotaState] = useState<QuotaFetchState>({
-    state: "loading",
-  });
-  useEffect(() => {
-    let active = true;
-    setQuotaState({ state: "loading" });
-    void fetchProjectQuotas(daemonBase, readyWorkers).then((projects) => {
-      if (active) setQuotaState({ state: "ready", projects });
-    });
-    return () => {
-      active = false;
+  const quotaState = useMemo<QuotaFetchState>(() => {
+    if ([...quotas.values()].some((projection) => projection.isLoading))
+      return { state: "loading" };
+    return {
+      state: "ready",
+      projects: readyWorkers.map((worker) => {
+        const data = quotas.get(worker.project_id)?.data;
+        const valid = isQuotaListResponse(data);
+        return {
+          projectId: worker.project_id,
+          slug: worker.slug,
+          state: valid ? "ready" : "error",
+          quotas: valid ? data.quotas : [],
+        };
+      }),
     };
-  }, [daemonBase, readyWorkers]);
+  }, [quotas, readyWorkers]);
   const warnings = useMemo(
     () =>
       quotaState.state === "ready" ? quotaWarnings(quotaState.projects) : [],
@@ -794,7 +692,7 @@ export function UsagePage() {
 
   const notCountedWorkers = useMemo(() => {
     if (usage.state !== "ready") return [];
-    const unavailable = new Set(usage.unavailableSlugs);
+    const unavailable = new Set(usage.unavailableIds);
     return [
       ...stoppedWorkers.map((worker) => ({
         worker,
@@ -802,7 +700,7 @@ export function UsagePage() {
         wakeable: true,
       })),
       ...readyWorkers
-        .filter((worker) => unavailable.has(worker.slug))
+        .filter((worker) => unavailable.has(worker.project_id))
         .map((worker) => ({
           worker,
           reason: "not counted (stats unavailable)",
@@ -860,7 +758,7 @@ export function UsagePage() {
             {notCountedWorkers.map(({ worker, reason, wakeable }) => (
               <NotCountedRow
                 key={worker.project_id}
-                onWoke={wakeable ? () => void refetch() : undefined}
+                wakeable={wakeable}
                 reason={reason}
                 worker={worker}
               />

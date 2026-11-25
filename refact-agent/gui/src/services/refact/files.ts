@@ -1,7 +1,13 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import {
+  createApi,
+  fetchBaseQuery,
+  skipToken,
+} from "@reduxjs/toolkit/query/react";
 
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
 import type { ResolvedPrivacyZone } from "./privacy";
 
 export const FILES_TREE_REQUEST_TIMEOUT_MS = 15_000;
@@ -40,7 +46,6 @@ export type FilesSearchRequest = {
   sort: FilesSort;
   direction: FilesDirection;
   show_ignored: boolean;
-  projectIdentity: string;
 };
 
 export type ReadFileRequest = {
@@ -106,7 +111,7 @@ export const imageDataUrl = (
 
 export const filesApi = createApi({
   reducerPath: "filesApi",
-  tagTypes: ["File", "Tree"],
+  tagTypes: ["File"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, { getState }) => {
       const token = (getState() as RootState).config.apiKey;
@@ -115,32 +120,8 @@ export const filesApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    searchFiles: builder.query<FilesSearchResponse, FilesSearchRequest>({
-      queryFn: async (
-        { projectIdentity: _identity, ...params },
-        api,
-        _options,
-        baseQuery,
-      ) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            "/v1/files/search",
-            params,
-          ),
-          credentials: "same-origin",
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as FilesSearchResponse };
-      },
-    }),
-    getFilesTree: builder.query<
-      FilesTreeResponse,
-      string | { path: string; manual: true }
-    >({
-      queryFn: async (request, api, _extraOptions, baseQuery) => {
-        const path = typeof request === "string" ? request : request.path;
-        const manual = typeof request !== "string";
+    browseFiles: builder.query<FilesTreeResponse, string>({
+      queryFn: async (path, api, _extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const controller = new AbortController();
         const timeoutState = { expired: false };
@@ -153,13 +134,9 @@ export const filesApi = createApi({
         let result: Awaited<ReturnType<typeof baseQuery>>;
         try {
           result = await baseQuery({
-            url: buildApiUrlFromState(
-              state,
-              manual ? "/v1/files/browse" : "/v1/files/tree",
-              manual ? undefined : { path },
-            ),
-            method: manual ? "POST" : "GET",
-            body: manual ? { path } : undefined,
+            url: buildApiUrlFromState(state, "/v1/files/browse"),
+            method: "POST",
+            body: { path },
             credentials: "same-origin",
             redirect: "follow",
             signal: controller.signal,
@@ -181,12 +158,6 @@ export const filesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as FilesTreeResponse };
       },
-      providesTags: (_result, _error, request) => [
-        {
-          type: "Tree",
-          id: typeof request === "string" ? request : request.path,
-        },
-      ],
     }),
     readFile: builder.query<ReadFileResponse, ReadFileRequest>({
       queryFn: async (request, api, _extraOptions, baseQuery) => {
@@ -242,5 +213,47 @@ export const filesApi = createApi({
   }),
 });
 
-export const { useGetFilesTreeQuery, useReadFileQuery, useWriteFileMutation } =
-  filesApi;
+export const { useReadFileQuery, useWriteFileMutation } = filesApi;
+
+function useFilesVariant<T>(variant: string | undefined, active: boolean) {
+  const projection = useBusProjection<T>(
+    variant ? { topic: "workspace.files", variant } : undefined,
+  );
+  if (!active || variant) return projection;
+  return {
+    ...projection,
+    isError: true,
+    error: { code: "invalid_scope", message: "The file selector is too long." },
+  };
+}
+
+export function useGetFilesTreeQuery(
+  request: string | { path: string; manual: true },
+) {
+  const manual = typeof request !== "string";
+  const variant = manual
+    ? undefined
+    : encodeVariant("tree", { path: request || undefined });
+  const live = useFilesVariant<FilesTreeResponse>(variant, !manual);
+  const browse = filesApi.useBrowseFilesQuery(
+    manual ? request.path : skipToken,
+  );
+  return manual ? { ...browse, data: browse.currentData } : live;
+}
+
+export function useSearchFilesQuery(
+  request: FilesSearchRequest | typeof skipToken,
+) {
+  const variant =
+    request === skipToken
+      ? undefined
+      : encodeVariant("search", {
+          q: request.q,
+          root: request.root,
+          limit: request.limit,
+          sort: request.sort,
+          direction: request.direction,
+          show_ignored: request.show_ignored,
+        });
+  return useFilesVariant<FilesSearchResponse>(variant, request !== skipToken);
+}

@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: setup_skills
 title: Setup Skills
 description: Guided setup for project-specific skills
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

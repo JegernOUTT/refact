@@ -1,0 +1,884 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use parking_lot::{Mutex, RwLock};
+use refact_core::provider_types::ProviderDefaults;
+use tokio::sync::Notify;
+
+use super::{CapsMetadata, ModesMetadata, Section, SectionUpdate};
+use crate::caps::CodeAssistantCaps;
+use crate::global_context::GlobalContext;
+
+#[derive(Default)]
+pub(crate) struct MetadataRefresh {
+    caps: RefreshSection,
+    legacy_caps: RefreshSection,
+    caps_revisions: tokio::sync::watch::Sender<()>,
+    pub(crate) explicit_caps_refresh: tokio::sync::Mutex<()>,
+    provider_files: RefreshSection,
+    modes: RefreshSection,
+    pub(crate) privacy_matches_changed: Notify,
+    pub(crate) project_projections: tokio::sync::Notify,
+    pub(crate) project_projection_generation: parking_lot::Mutex<u64>,
+    pub(crate) quota_refresh: crate::event_bus::providers::RefreshQueue,
+    discovered: Mutex<Option<(Arc<CodeAssistantCaps>, HashMap<String, u64>)>>,
+    #[cfg(test)]
+    observed_provider_files: RefreshSection,
+}
+
+pub(crate) struct CurrentCapsGeneration<'a> {
+    _guard: parking_lot::RwLockReadGuard<'a, u64>,
+}
+
+#[derive(Default)]
+struct RefreshSection {
+    generation: RwLock<u64>,
+    changed: Notify,
+    writer_released: Notify,
+}
+
+pub(crate) struct GenerationWriter<'a> {
+    guard: Option<parking_lot::RwLockWriteGuard<'a, u64>>,
+    released: &'a Notify,
+}
+
+impl std::ops::Deref for GenerationWriter<'_> {
+    type Target = u64;
+    fn deref(&self) -> &Self::Target { self.guard.as_deref().unwrap() }
+}
+
+impl std::ops::DerefMut for GenerationWriter<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { self.guard.as_deref_mut().unwrap() }
+}
+
+impl Drop for GenerationWriter<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.released.notify_waiters();
+    }
+}
+
+impl RefreshSection {
+    fn write(&self) -> GenerationWriter<'_> {
+        GenerationWriter { guard: Some(self.generation.write()), released: &self.writer_released }
+    }
+
+    fn update(&self) {
+        let mut generation = self.write();
+        *generation = generation.wrapping_add(1);
+        self.changed.notify_one();
+    }
+
+    fn current(&self) -> u64 {
+        *self.generation.read()
+    }
+
+    fn with_current(&self, generation: u64, publish: impl FnOnce()) -> bool {
+        let current = self.generation.read();
+        if *current != generation {
+            return false;
+        }
+        publish();
+        true
+    }
+
+    async fn next(&self, seen: Option<u64>) -> u64 {
+        loop {
+            let current = self.current();
+            if seen != Some(current) {
+                return current;
+            }
+            self.changed.notified().await;
+        }
+    }
+}
+
+impl MetadataRefresh {
+    pub(crate) fn provider_files_changed(&self) {
+        self.provider_files.update();
+    }
+
+    pub(crate) fn caps_changed(&self) {
+        self.caps.update();
+        self.legacy_caps.update();
+        self.caps_revisions.send_replace(());
+    }
+
+    pub(crate) fn modes_changed(&self) {
+        self.modes.update();
+    }
+
+    pub(crate) fn workspace_changed(&self, gcx: &GlobalContext) {
+        crate::privacy::classification_cache::request_warm(gcx);
+        gcx.prompt_hook_metadata.changed();
+        gcx.preamble_cache.invalidate_files();
+        crate::event_bus::projections::workspace_membership_changed(gcx);
+        let mut modes = self.modes.generation.write();
+        let mut caps = self.caps.write();
+        *modes = modes.wrapping_add(1);
+        *caps = caps.wrapping_add(1);
+        self.caps_revisions.send_replace(());
+        gcx.client_state.reset_workspace_with(|| {
+            use crate::event_bus::hub::Partition;
+            use refact_runtime_api::event_bus::{GapReason, Topic};
+
+            for topic in [
+                Topic::CatalogCaps,
+                Topic::CatalogModes,
+                Topic::WorkspaceIndexing,
+            ] {
+                gcx.event_bus.invalidate(
+                    Partition::Project,
+                    crate::event_bus::project_key(gcx, topic),
+                    GapReason::EpochChanged,
+                );
+            }
+        });
+        crate::event_bus::metadata::invalidate_workspace(gcx);
+        self.modes.changed.notify_one();
+        self.legacy_caps.update();
+        self.project_projections.notify_one();
+    }
+
+    pub(crate) fn subscribe_caps_revisions(&self) -> tokio::sync::watch::Receiver<()> {
+        self.caps_revisions.subscribe()
+    }
+
+    pub(crate) fn caps_generation(&self) -> u64 {
+        self.caps.current()
+    }
+
+    pub(crate) fn try_current_caps(
+        &self,
+        generation: u64,
+    ) -> Result<Option<CurrentCapsGeneration<'_>>, ()> {
+        let guard = self.caps.generation.try_read().ok_or(())?;
+        Ok((*guard == generation).then_some(CurrentCapsGeneration {
+            _guard: guard,
+        }))
+    }
+
+    pub(crate) async fn wait_for_caps_generation_reader(&self) {
+        loop {
+            let released = self.caps.writer_released.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if self.caps.generation.try_read().is_some() {
+                return;
+            }
+            released.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_caps_generation_writer(&self) -> GenerationWriter<'_> {
+        self.caps.write()
+    }
+
+    pub(crate) fn with_current_caps(&self, generation: u64, publish: impl FnOnce()) -> bool {
+        self.caps.with_current(generation, publish)
+    }
+
+    pub(crate) fn remember_discovery(
+        &self,
+        caps: Arc<CodeAssistantCaps>,
+        revisions: HashMap<String, u64>,
+    ) {
+        *self.discovered.lock() = Some((caps, revisions));
+    }
+}
+
+pub(crate) async fn run(gcx: Arc<GlobalContext>) {
+    tokio::join!(refresh_caps(&gcx), refresh_modes(&gcx));
+}
+
+async fn refresh_caps(gcx: &Arc<GlobalContext>) {
+    let refresh = &gcx.client_state_refresh;
+    let mut seen_legacy = refresh.legacy_caps.current();
+    let mut seen_files = refresh.provider_files.current();
+    let mut defaults = Some(ProviderDefaults::default());
+    let mut projection_dirty = false;
+    let _ = refresh_local_caps(gcx, seen_files, &mut defaults, &mut projection_dirty).await;
+    let _ = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
+    loop {
+        tokio::select! {
+            biased;
+            generation = refresh.provider_files.next(Some(seen_files)) => {
+                seen_files = generation;
+                for _ in 0..3 {
+                    if matches!(refresh_local_caps(gcx, generation, &mut defaults, &mut projection_dirty).await, LocalRefresh::Applied) || refresh.provider_files.current() != generation {
+                        break;
+                    }
+                }
+                #[cfg(test)]
+                refresh.observed_provider_files.update();
+            }
+            generation = refresh.legacy_caps.next(Some(seen_legacy)) => {
+                seen_legacy = generation;
+                let _ = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
+            }
+        }
+    }
+}
+
+async fn read_provider_config(
+    gcx: &GlobalContext,
+    ids: Vec<String>,
+) -> std::io::Result<refact_providers::LocalProviderConfig> {
+    let root = gcx.config_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let files =
+            crate::files_in_workspace::read_config_yaml_dir(&root, "providers.d", |name| {
+                name == "defaults.yaml"
+                    || std::path::Path::new(name)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|id| {
+                            refact_providers::identity::validate_provider_instance_id(id).is_ok()
+                        })
+            })?;
+        Ok(refact_providers::local_provider_config(files, &ids))
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+fn normalized_defaults(
+    observed: &refact_providers::LocalProviderConfig,
+) -> Result<ProviderDefaults, ()> {
+    let content = observed.defaults.as_ref().map_err(|_| ())?.as_deref();
+    ProviderDefaults::from_yaml_read_only(content).map_err(|_| ())
+}
+
+enum LocalRefresh {
+    Applied,
+    Retry,
+}
+
+async fn refresh_local_caps(
+    gcx: &Arc<GlobalContext>,
+    file_generation: u64,
+    previous_defaults: &mut Option<ProviderDefaults>,
+    projection_dirty: &mut bool,
+) -> LocalRefresh {
+    let refresh = &gcx.client_state_refresh;
+    let reader = gcx.caps_state.read().await.reading_lock.clone();
+    let _reading = reader.lock().await;
+    let generation = refresh.caps_generation();
+    let (observed_revision, revisions, ids) = {
+        let registry = gcx.providers.read().await;
+        (
+            registry.revision(),
+            registry.instance_revisions().clone(),
+            registry.disk_instance_ids().cloned().collect(),
+        )
+    };
+    let observed = match read_provider_config(gcx, ids).await {
+        Ok(observed) => observed,
+        Err(_) => {
+            *projection_dirty = true;
+            let mut published = false;
+            refresh.provider_files.with_current(file_generation, || {
+                published = refresh.with_current_caps(generation, || {
+                    gcx.client_state.publish(SectionUpdate::CapsUnavailable)
+                });
+            });
+            return if published {
+                LocalRefresh::Applied
+            } else {
+                LocalRefresh::Retry
+            };
+        }
+    };
+    let defaults = normalized_defaults(&observed);
+    let (registry_revision, providers, committed_generation, changed) = {
+        let mut registry = gcx.providers.write().await;
+        let mut state = gcx.caps_state.write().await;
+        let mut committed = None;
+        refresh.provider_files.with_current(file_generation, || {
+            let mut current = refresh.caps.write();
+            if *current != generation {
+                return;
+            }
+            let Some(provider_changed) =
+                registry.reconcile_disk(observed, observed_revision, &revisions)
+            else {
+                return;
+            };
+            let defaults_changed = defaults
+                .as_ref()
+                .is_ok_and(|defaults| previous_defaults.as_ref() != Some(defaults));
+            let changed = provider_changed || defaults_changed;
+            if changed {
+                *current = current.wrapping_add(1);
+                state.caps = None;
+                state.last_attempted_ts = 0;
+                gcx.tool_catalog_generations.advance_capabilities();
+                *gcx.caps_config_probe.lock().unwrap() = None;
+            }
+            *projection_dirty |= changed;
+            committed = Some((*current, changed));
+        });
+        let Some((committed_generation, changed)) = committed else {
+            return LocalRefresh::Retry;
+        };
+        let providers = registry
+            .iter()
+            .filter_map(|(id, provider)| {
+                registry
+                    .instance_revisions()
+                    .get(id)
+                    .map(|revision| (*revision, provider.clone_box()))
+            })
+            .collect::<Vec<_>>();
+        (
+            registry.revision(),
+            providers,
+            committed_generation,
+            changed,
+        )
+    };
+    if !*projection_dirty {
+        return LocalRefresh::Applied;
+    }
+    if let (true, Ok(defaults)) = (changed, &defaults) {
+        *previous_defaults = Some(defaults.clone());
+    }
+    let discovery = refresh.discovered.lock().clone();
+    let result = crate::caps::project_local_caps(
+        gcx.clone(),
+        providers,
+        discovery,
+        previous_defaults.clone().unwrap_or_default(),
+    )
+    .await;
+    let update = match result {
+        Ok((caps, pending)) => SectionUpdate::Caps(
+            CapsMetadata::from_caps(&caps).with_pending_model_discovery(pending),
+        ),
+        Err(_) => SectionUpdate::CapsUnavailable,
+    };
+    let registry = gcx.providers.read().await;
+    if registry.revision() != registry_revision {
+        return LocalRefresh::Retry;
+    }
+    let mut published = false;
+    refresh.provider_files.with_current(file_generation, || {
+        published =
+            refresh.with_current_caps(committed_generation, || gcx.client_state.publish(update));
+    });
+    if published {
+        *projection_dirty = false;
+        LocalRefresh::Applied
+    } else {
+        LocalRefresh::Retry
+    }
+}
+
+async fn refresh_modes(gcx: &Arc<GlobalContext>) {
+    let mut seen = None;
+    loop {
+        let section = &gcx.client_state_refresh.modes;
+        let generation = section.next(seen).await;
+        seen = Some(generation);
+        let metadata = crate::yaml_configs::customization_registry::load_unscoped_modes(gcx)
+            .await
+            .map(|registry| ModesMetadata::from_modes(registry.modes.values()));
+        section.with_current(generation, || match metadata {
+            Ok(metadata) => gcx.client_state.publish(SectionUpdate::Modes(metadata)),
+            Err(_) => gcx.client_state.invalidate(Section::Modes),
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use axum::body::BoxBody;
+    use axum::extract::State;
+    use axum::response::{IntoResponse, Sse};
+    use hyper::body::HttpBody;
+    use serde_json::{json, Value};
+    use tokio_util::task::AbortOnDropHandle;
+
+    use super::*;
+    use crate::global_context::tests::make_test_gcx_with_dirs;
+    use crate::yaml_configs::customization_registry::{
+        get_project_registry_for_root, invalidate_all_registry_caches,
+    };
+
+    #[tokio::test]
+    async fn burst_coalesces_and_superseded_generation_cannot_publish() {
+        let section = RefreshSection::default();
+        let startup = section.next(None).await;
+        for _ in 0..10_000 {
+            section.update();
+        }
+        let latest = section.next(Some(startup)).await;
+        assert_eq!(latest, startup + 10_000);
+        assert!(!section.with_current(startup, || panic!("stale publication")));
+        assert!(section.with_current(latest, || {}));
+        let next = section.next(Some(latest));
+        tokio::pin!(next);
+        assert!(futures::poll!(&mut next).is_pending());
+        section.update();
+        assert_eq!(next.await, latest + 1);
+    }
+
+    fn write_mode(root: &Path, id: &str, title: &str) {
+        let dir = root.join(".refact/modes");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.yaml")),
+            format!("schema_version: 1\nid: {id}\ntitle: {title}\nprompt: private prompt\n"),
+        )
+        .unwrap();
+    }
+
+    pub(crate) struct SseFrame {
+        pub event: String,
+        pub id: Option<String>,
+        pub data: String,
+    }
+
+    impl SseFrame {
+        fn parse(frame: &str) -> Option<Self> {
+            let mut lines = frame.lines();
+            assert_eq!(
+                lines.next_back(),
+                Some(""),
+                "incomplete SSE frame: {frame:?}"
+            );
+            let mut event = None;
+            let mut id = None;
+            let mut data = Vec::new();
+            let mut comment_only = true;
+            for line in lines {
+                assert!(
+                    !line.is_empty(),
+                    "multiple SSE frames in one chunk: {frame:?}"
+                );
+                if line.starts_with(':') {
+                    continue;
+                }
+                comment_only = false;
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => event = Some(value),
+                    "id" => id = Some(value),
+                    "data" => data.push(value),
+                    _ => {}
+                }
+            }
+            if comment_only {
+                return None;
+            }
+            assert!(!data.is_empty(), "missing data in SSE frame: {frame:?}");
+            Some(Self {
+                event: event.expect("missing event name in SSE frame").into(),
+                id: id.map(str::to_owned),
+                data: data.join("\n"),
+            })
+        }
+    }
+
+    pub(crate) async fn next_axum_sse_frame(body: &mut BoxBody, wait: Duration) -> SseFrame {
+        tokio::time::timeout(wait, async {
+            loop {
+                let bytes = body
+                    .data()
+                    .await
+                    .expect("SSE stream closed")
+                    .expect("SSE body failed");
+                if let Some(frame) = SseFrame::parse(std::str::from_utf8(&bytes).unwrap()) {
+                    return frame;
+                }
+            }
+        })
+        .await
+        .expect("SSE event did not arrive before the deadline")
+    }
+
+    #[test]
+    fn sse_frame_accepts_optional_space_and_ignores_comment_only_frames() {
+        for separator in ["", " "] {
+            assert!(SseFrame::parse(&format!(":{separator}keepalive\n\n")).is_none());
+            let frame = SseFrame::parse(&format!(
+                "event:{separator}change\r\nid:{separator}epoch:12\r\ndata:{separator}{{}}\r\n\r\n"
+            ))
+            .unwrap();
+            assert_eq!(frame.event, "change");
+            assert_eq!(frame.id.as_deref(), Some("epoch:12"));
+            assert_eq!(frame.data, "{}");
+        }
+        let frame = SseFrame::parse("event: snapshot\ndata:  {\ndata: }\n\n").unwrap();
+        assert_eq!(frame.data, " {\n}");
+    }
+
+    async fn frame(body: &mut BoxBody) -> Value {
+        let frame = next_axum_sse_frame(body, Duration::from_secs(5)).await;
+        serde_json::from_str(&frame.data).unwrap()
+    }
+
+    fn mode_title<'a>(metadata: &'a Value, id: &str) -> Option<&'a str> {
+        metadata["modes"]
+            .as_array()?
+            .iter()
+            .find(|mode| mode["id"] == id)?["title"]
+            .as_str()
+    }
+
+    async fn until_section(
+        body: &mut BoxBody,
+        section: &str,
+        matches: impl Fn(&Value) -> bool,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let update = frame(body).await;
+                let value = if update["section"] == section {
+                    &update["value"]
+                } else {
+                    &update["sections"][section]
+                };
+                if !value.is_null() && matches(value) {
+                    return value.clone();
+                }
+            }
+        })
+        .await
+        .expect("expected config projection did not arrive")
+    }
+
+    fn replace_yaml(path: &Path, content: &str) {
+        use std::io::Write;
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        temp.write_all(content.as_bytes()).unwrap();
+        temp.persist(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn global_watcher_pushes_external_edits_and_deletes_without_caps_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let mode_dir = gcx.config_dir.join("modes");
+        std::fs::create_dir(&mode_dir).unwrap();
+        let mode = mode_dir.join("watcher-mode.yml");
+        let marker = |title| {
+            format!("schema_version: 1\nid: watcher-mode\ntitle: {title}\nprompt: private mode prompt\n")
+        };
+        replace_yaml(&mode, &marker("Original"));
+        crate::files_in_workspace::watcher_init(gcx.clone()).await;
+        let mut body = Sse::new(gcx.client_state.subscribe(None).unwrap())
+            .into_response()
+            .into_body();
+        let startup = frame(&mut body).await;
+        assert!(startup["sections"]["caps"].is_null());
+        assert!(startup["sections"]["modes"].is_null());
+        let _worker = AbortOnDropHandle::new(tokio::spawn(run(gcx.clone())));
+        let (startup_modes, startup_caps) = tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut modes, mut caps) = (None, None);
+            loop {
+                let update = frame(&mut body).await;
+                if update["section"] == "modes" {
+                    modes = Some(update["value"].clone());
+                } else if update["section"] == "caps" {
+                    caps = Some(update["value"].clone());
+                }
+                if modes.is_some() && caps.is_some() {
+                    return (modes.unwrap(), caps.unwrap());
+                }
+            }
+        })
+        .await
+        .expect("startup caps and modes must be independently ready");
+        assert_eq!(mode_title(&startup_modes, "watcher-mode"), Some("Original"));
+        assert!(startup_caps["chat_models"].is_object());
+        assert!(startup_caps["metadata"]
+            .get("pending_model_discovery")
+            .is_none());
+        {
+            let next = body.data();
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+        }
+        assert_eq!(gcx.client_state_refresh.provider_files.current(), 0);
+
+        replace_yaml(&mode, &marker("Edited"));
+        let modes = until_section(&mut body, "modes", |value| {
+            mode_title(value, "watcher-mode") == Some("Edited")
+        })
+        .await;
+        assert!(!modes.to_string().contains("private mode prompt"));
+        std::fs::remove_file(&mode).unwrap();
+        until_section(&mut body, "modes", |value| {
+            mode_title(value, "watcher-mode").is_none()
+        })
+        .await;
+
+        let provider_dir = gcx.config_dir.join("providers.d");
+        std::fs::create_dir(&provider_dir).unwrap();
+        let provider = provider_dir.join("local-custom.yaml");
+        let config = |id| {
+            format!("base_provider: custom\nenabled: true\napi_key: private-provider-key\nchat_endpoint: http://127.0.0.1:1/private-route\nenabled_models: [{id}]\ncustom_models:\n  {id}:\n    n_ctx: 4096\n")
+        };
+        replace_yaml(&provider, &config("original"));
+        until_section(&mut body, "caps", |value| {
+            value["chat_models"]["local-custom/original"].is_object()
+        })
+        .await;
+        replace_yaml(&provider, &config("edited"));
+        let edited = until_section(&mut body, "caps", |value| {
+            value["chat_models"]["local-custom/edited"].is_object()
+        })
+        .await;
+        assert!(edited["chat_models"]["local-custom/original"].is_null());
+        assert!(!edited.to_string().contains("private-provider-key"));
+        assert!(!edited.to_string().contains("private-route"));
+        assert_eq!(
+            gcx.providers
+                .read()
+                .await
+                .get("local-custom")
+                .unwrap()
+                .enabled_models(),
+            &["edited"]
+        );
+        assert!(
+            gcx.caps_state.read().await.caps.is_none(),
+            "display caps must not become runtime authority"
+        );
+
+        let unchanged_authority = gcx.client_state_refresh.caps_generation();
+        let processed = &gcx.client_state_refresh.observed_provider_files;
+        let previous = processed.current();
+        replace_yaml(&provider, &config("edited"));
+        tokio::time::timeout(Duration::from_secs(5), processed.next(Some(previous)))
+            .await
+            .expect("same-byte provider write did not reach the producer");
+        assert_eq!(
+            gcx.client_state_refresh.caps_generation(),
+            unchanged_authority
+        );
+
+        let previous = processed.current();
+        replace_yaml(&provider, "[malformed");
+        tokio::time::timeout(Duration::from_secs(5), processed.next(Some(previous)))
+            .await
+            .expect("malformed provider write did not reach the producer");
+        assert_eq!(
+            gcx.providers
+                .read()
+                .await
+                .get("local-custom")
+                .unwrap()
+                .enabled_models(),
+            &["edited"]
+        );
+
+        let defaults = provider_dir.join("defaults.yaml");
+        replace_yaml(&defaults, "chat:\n  model: local-custom/edited\n");
+        until_section(&mut body, "caps", |value| {
+            value["chat_default_model"] == "local-custom/edited"
+        })
+        .await;
+        std::fs::remove_file(&defaults).unwrap();
+        until_section(&mut body, "caps", |value| value["chat_default_model"] == "").await;
+        std::fs::remove_file(&provider).unwrap();
+        until_section(&mut body, "caps", |value| {
+            value["chat_models"]["local-custom/edited"].is_null()
+        })
+        .await;
+        assert!(gcx.providers.read().await.get("local-custom").is_none());
+
+        replace_yaml(&provider_dir.join("gateway.yaml"), "base_provider: litellm\nenabled: true\nendpoint: http://127.0.0.1:1/private-gateway\napi_key: private-gateway-key\ndisplay_name: Private Account Label\nenabled_models: [not-in-local-catalog]\n");
+        let partial = until_section(&mut body, "caps", |value| {
+            value["metadata"]["pending_model_discovery"] == json!(["gateway"])
+        })
+        .await;
+        assert!(!partial.to_string().contains("Private Account Label"));
+        assert!(!partial.to_string().contains("private-gateway"));
+        assert!(partial["chat_models"]["gateway/not-in-local-catalog"].is_null());
+    }
+
+    #[test]
+    fn partial_projection_omits_empty_and_rejects_private_nonidentifiers() {
+        let caps = CodeAssistantCaps::default();
+        let empty = serde_json::to_value(
+            CapsMetadata::from_caps(&caps).with_pending_model_discovery(vec![]),
+        )
+        .unwrap();
+        assert!(empty["metadata"].get("pending_model_discovery").is_none());
+        let partial = serde_json::to_value(
+            CapsMetadata::from_caps(&caps).with_pending_model_discovery(vec![
+                "valid-name".into(),
+                "valid-name".into(),
+                "private account".into(),
+                "/private/file".into(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            partial["metadata"]["pending_model_discovery"],
+            json!(["valid-name"])
+        );
+    }
+
+    #[test]
+    fn external_observation_cannot_overwrite_a_newer_runtime_commit() {
+        use std::collections::BTreeMap;
+        use refact_providers::{local_provider_config, ProviderRegistry};
+        let observe = |id: &str| {
+            local_provider_config(
+                BTreeMap::from([(
+                    "custom.yaml".to_owned(),
+                    Ok(format!(
+            "enabled: true\nchat_endpoint: https://example.invalid/chat\nenabled_models: [{id}]\n"
+        )),
+                )]),
+                &[],
+            )
+        };
+        let mut registry = ProviderRegistry::new();
+        assert_eq!(
+            registry.reconcile_disk(observe("initial"), 0, &HashMap::new()),
+            Some(true)
+        );
+        let revisions = registry.instance_revisions().clone();
+        let revision = registry.revision();
+        let stale = observe("stale");
+        let provider = registry.get_mut("custom").unwrap();
+        provider.set_model_enabled("initial", false);
+        provider.set_model_enabled("committed", true);
+        assert_eq!(registry.reconcile_disk(stale, revision, &revisions), None);
+        assert_eq!(
+            registry.get("custom").unwrap().enabled_models(),
+            &["committed"]
+        );
+
+        let revisions = registry.instance_revisions().clone();
+        let revision = registry.revision();
+        registry.add(refact_providers::create_provider("openai").unwrap());
+        assert_eq!(
+            registry.reconcile_disk(observe("external"), revision, &revisions),
+            Some(true)
+        );
+        assert_eq!(
+            registry.get("custom").unwrap().enabled_models(),
+            &["external"]
+        );
+
+        registry.remove("custom");
+        let revisions = registry.instance_revisions().clone();
+        let revision = registry.revision();
+        registry.add(refact_providers::create_provider("custom").unwrap());
+        registry.remove("custom");
+        assert_eq!(
+            registry.reconcile_disk(observe("stale"), revision, &revisions),
+            None
+        );
+        assert!(registry.get("custom").is_none());
+    }
+
+    #[tokio::test]
+    async fn caps_worker_publishes_startup_and_settings_without_a_caps_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        let context = gcx.clone();
+        let _worker = AbortOnDropHandle::new(tokio::spawn(async move {
+            refresh_caps(&context).await;
+        }));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gcx.caps_state.read().await.caps.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("startup must load caps without a subscriber");
+        let mut body = Sse::new(gcx.client_state.subscribe(None).unwrap())
+            .into_response()
+            .into_body();
+        let startup = frame(&mut body).await;
+        assert_eq!(startup["sections"]["caps"]["chat_default_model"], "");
+
+        crate::providers::http::handle_v1_defaults_update(
+            State(app),
+            json!({"chat":{"model":"offline-test/chat-default"}})
+                .to_string()
+                .into(),
+        )
+        .await
+        .unwrap();
+        let changed = frame(&mut body).await;
+        assert_eq!(changed["section"], "caps");
+        assert_eq!(
+            changed["value"]["chat_default_model"],
+            "offline-test/chat-default"
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_worker_uses_unscoped_workspace_and_reacts_to_its_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let gcx =
+            make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        write_mode(&first, "first_project_mode", "Original");
+        write_mode(&second, "second_project_mode", "Second");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![first.clone()];
+
+        let scoped = get_project_registry_for_root(gcx.clone(), Some(second.clone()), false)
+            .await
+            .unwrap();
+        assert!(scoped.modes.contains_key("second_project_mode"));
+        let mut body = Sse::new(gcx.client_state.subscribe(None).unwrap())
+            .into_response()
+            .into_body();
+        assert!(frame(&mut body).await["sections"]["modes"].is_null());
+
+        let context = gcx.clone();
+        let _worker = AbortOnDropHandle::new(tokio::spawn(async move {
+            refresh_modes(&context).await;
+        }));
+        let metadata = frame(&mut body).await["value"].clone();
+        assert_eq!(
+            mode_title(&metadata, "first_project_mode"),
+            Some("Original")
+        );
+        assert_eq!(mode_title(&metadata, "second_project_mode"), None);
+        assert!(!metadata.to_string().contains("private prompt"));
+
+        write_mode(&first, "first_project_mode", "Edited");
+        invalidate_all_registry_caches(gcx.clone()).await;
+        let metadata = frame(&mut body).await["value"].clone();
+        assert_eq!(mode_title(&metadata, "first_project_mode"), Some("Edited"));
+
+        get_project_registry_for_root(gcx.clone(), Some(second.clone()), false)
+            .await
+            .unwrap();
+        write_mode(&second, "second_project_mode", "Edited while closed");
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![second];
+        gcx.client_state_refresh.workspace_changed(&gcx);
+        let boundary = frame(&mut body).await;
+        assert!(boundary.get("sections").is_some());
+        let metadata = &boundary["sections"]["modes"];
+        assert_eq!(mode_title(metadata, "first_project_mode"), None);
+        let metadata = if metadata.is_null() {
+            frame(&mut body).await["value"].clone()
+        } else {
+            metadata.clone()
+        };
+        assert_eq!(
+            mode_title(&metadata, "second_project_mode"),
+            Some("Edited while closed")
+        );
+        assert_eq!(mode_title(&metadata, "first_project_mode"), None);
+    }
+}

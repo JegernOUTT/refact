@@ -17,7 +17,6 @@ export interface PersistedModeParams {
   increase_max_tokens?: boolean;
   include_project_info?: boolean;
   system_prompt?: SystemPrompts;
-  checkpoints_enabled?: boolean;
   follow_ups_enabled?: boolean;
 }
 
@@ -58,7 +57,10 @@ export function getModeParams(mode: LspChatMode): Partial<PersistedModeParams> {
     if (typeof localStorage === "undefined") return {};
     const stored = localStorage.getItem(getModeKey(mode));
     if (!stored) return {};
-    return JSON.parse(stored) as Partial<PersistedModeParams>;
+    const { checkpoints_enabled: _removed, ...params } = JSON.parse(
+      stored,
+    ) as Partial<PersistedModeParams> & { checkpoints_enabled?: unknown };
+    return params;
   } catch {
     return {};
   }

@@ -5,7 +5,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { ArrowDownToLine, Eraser, Pause, Play } from "lucide-react";
+import { ArrowDownToLine, Eraser, RefreshCw } from "lucide-react";
 import classNames from "classnames";
 
 import {
@@ -44,10 +44,9 @@ export type LogViewerProps = {
   source: BugReportSource;
   filter: string;
   levelFilter: LevelFilter;
-  paused: boolean;
   onFilterChange: (value: string) => void;
   onLevelFilterChange: (value: LevelFilter) => void;
-  onTogglePaused: () => void;
+  onRefreshIde?: () => void;
   onClear?: () => void;
 };
 
@@ -55,10 +54,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
   source,
   filter,
   levelFilter,
-  paused,
   onFilterChange,
   onLevelFilterChange,
-  onTogglePaused,
+  onRefreshIde,
   onClear,
 }) => {
   const viewRef = useRef<HTMLDivElement>(null);
@@ -163,7 +161,9 @@ export const LogViewer: React.FC<LogViewerProps> = ({
         ? "No log file found for this source."
         : filter || levelFilter !== "all"
           ? "No lines match the current filters."
-          : "Waiting for log lines…";
+          : source.key === "webui"
+            ? "Waiting for log lines…"
+            : "No log lines in this snapshot.";
 
   return (
     <div className={styles.panel}>
@@ -197,20 +197,20 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           ))}
         </div>
         <div className={styles.toolbarActions}>
-          <Tooltip>
-            <Tooltip.Trigger asChild>
-              <IconButton
-                aria-label={paused ? "Resume streaming" : "Pause streaming"}
-                icon={paused ? Play : Pause}
-                onClick={onTogglePaused}
-                size="sm"
-                variant="plain"
-              />
-            </Tooltip.Trigger>
-            <Tooltip.Content side="bottom">
-              {paused ? "Resume streaming" : "Pause streaming"}
-            </Tooltip.Content>
-          </Tooltip>
+          {onRefreshIde && (
+            <Tooltip>
+              <Tooltip.Trigger asChild>
+                <IconButton
+                  aria-label="Refresh IDE logs"
+                  icon={RefreshCw}
+                  onClick={onRefreshIde}
+                  size="sm"
+                  variant="plain"
+                />
+              </Tooltip.Trigger>
+              <Tooltip.Content side="bottom">Refresh IDE logs</Tooltip.Content>
+            </Tooltip>
+          )}
           <Tooltip>
             <Tooltip.Trigger asChild>
               <IconButton
@@ -299,9 +299,11 @@ export const LogViewer: React.FC<LogViewerProps> = ({
           </>
         )}
         <span className={styles.statusSep}>·</span>
-        <span className={paused ? styles.statusPaused : styles.statusLive}>
-          {paused ? "paused" : "streaming"}
-        </span>
+        {source.key === "webui" ? (
+          <span className={styles.statusLive}>live capture</span>
+        ) : (
+          <span>snapshot</span>
+        )}
         {source.readError && (
           <>
             <span className={styles.statusSep}>·</span>

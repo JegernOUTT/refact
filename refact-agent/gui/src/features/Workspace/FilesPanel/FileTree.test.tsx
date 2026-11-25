@@ -1,11 +1,18 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import statusDotStyles from "../../../components/ui/StatusDot/StatusDot.module.css";
 import type { PrivacyPolicyResponse } from "../../../services/refact/privacy";
 import { fireEvent, render, screen, waitFor } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
 import { FilesPanel } from "./FilesPanel";
+import { variantParams, workspaceBusFixture } from "./workspaceBusFixture";
 import { parentDirectoryPath, movePathToPrivacyZone } from "./fileTreeModel";
 
 const rootPath = "/workspace";
@@ -49,43 +56,77 @@ const privacyResponse: PrivacyPolicyResponse = {
   has_project_overrides: false,
 };
 
-const installHandlers = () => {
+const renderTree = (
+  entries = (path: string) =>
+    path === rootPath
+      ? [
+          {
+            name: ".env",
+            path: secretPath,
+            kind: "file",
+            size: 7,
+            privacy_zone: privacyResponse.policy.zones[0],
+          },
+        ]
+      : [],
+) => {
+  const paths: string[] = [];
+  const bus = workspaceBusFixture(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic !== "workspace.files" || kind !== "tree") return undefined;
+    const path = params.get("path") ?? "";
+    paths.push(path);
+    return {
+      path,
+      entries:
+        path === ""
+          ? [
+              {
+                name: "workspace",
+                path: rootPath,
+                kind: "dir",
+                size: null,
+                privacy_zone: privacyResponse.policy.zones[1],
+              },
+            ]
+          : entries(path),
+      truncated: false,
+    };
+  });
   server.use(
-    http.get("*/v1/files/tree", ({ request }) => {
-      const path = new URL(request.url).searchParams.get("path") ?? "";
-      return HttpResponse.json({
-        path,
-        entries:
-          path === rootPath
-            ? [
-                {
-                  name: ".env",
-                  path: secretPath,
-                  kind: "file",
-                  size: 7,
-                  privacy_zone: privacyResponse.policy.zones[0],
-                },
-              ]
-            : [
-                {
-                  name: "workspace",
-                  path: rootPath,
-                  kind: "dir",
-                  size: null,
-                  privacy_zone: privacyResponse.policy.zones[1],
-                },
-              ],
-        truncated: false,
-      });
-    }),
+    ...bus.handlers,
     http.get("*/v1/privacy/policy", () => HttpResponse.json(privacyResponse)),
   );
+  onTestFinished(() => bus.close());
+  const view = render(<FilesPanel />, {
+    preloadedState: {
+      config: {
+        host: "web",
+        lspPort: 8123,
+        lspUrl: "http://127.0.0.1:8123",
+        themeProps: {},
+      },
+    },
+  });
+  busStore = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return { ...view, paths };
 };
 
+let busStore: AppStore | undefined;
+
 describe("FileTree privacy zones", () => {
+  afterEach(() => {
+    act(() => {
+      busStore?.dispatch(stopEventBus());
+    });
+    busStore = undefined;
+  });
+
   it("renders a secrets-zone dot with its allowed destinations", async () => {
-    installHandlers();
-    const { user } = render(<FilesPanel />);
+    const { user } = renderTree();
     await user.click(
       await screen.findByRole("treeitem", { name: /workspace/i }),
     );
@@ -106,14 +147,13 @@ describe("FileTree privacy zones", () => {
 
   it("offers zone choices from the file context menu", async () => {
     let savedPolicy: PrivacyPolicyResponse["policy"] | null = null;
-    installHandlers();
     server.use(
       http.post("*/v1/privacy/policy", async ({ request }) => {
         savedPolicy = (await request.json()) as PrivacyPolicyResponse["policy"];
         return HttpResponse.json({ ...privacyResponse, policy: savedPolicy });
       }),
     );
-    const { user } = render(<FilesPanel />);
+    const { user } = renderTree();
     await user.click(
       await screen.findByRole("treeitem", { name: /workspace/i }),
     );
@@ -151,48 +191,29 @@ describe("FileTree privacy zones", () => {
   });
 
   it("keeps privacy requests bounded for a large directory", async () => {
-    let treeRequests = 0;
     let inspectRequests = 0;
     const normal = privacyResponse.policy.zones[1];
     server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        treeRequests += 1;
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        return HttpResponse.json({
-          path,
-          entries:
-            path === rootPath
-              ? Array.from({ length: 500 }, (_, index) => ({
-                  name: `file-${index}.txt`,
-                  path: `${rootPath}/file-${index}.txt`,
-                  kind: "file",
-                  size: index,
-                  privacy_zone: normal,
-                }))
-              : [
-                  {
-                    name: "workspace",
-                    path: rootPath,
-                    kind: "dir",
-                    size: null,
-                    privacy_zone: normal,
-                  },
-                ],
-          truncated: false,
-        });
-      }),
-      http.get("*/v1/privacy/policy", () => HttpResponse.json(privacyResponse)),
       http.post("*/v1/privacy/inspect", () => {
         inspectRequests += 1;
         return HttpResponse.json({});
       }),
     );
-    const { user } = render(<FilesPanel />);
+    const { paths, user } = renderTree(() =>
+      Array.from({ length: 500 }, (_, index) => ({
+        name: `file-${index}.txt`,
+        path: `${rootPath}/file-${index}.txt`,
+        kind: "file",
+        size: index,
+        privacy_zone: normal,
+      })),
+    );
     await user.click(
       await screen.findByRole("treeitem", { name: /workspace/i }),
     );
 
-    await waitFor(() => expect(treeRequests).toBe(2));
+    expect(await screen.findByText("file-499.txt")).toBeVisible();
+    expect(paths).toEqual(["", rootPath]);
     expect(inspectRequests).toBe(0);
   });
 });

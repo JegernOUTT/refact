@@ -24,7 +24,6 @@ use crate::tasks::types::TaskMeta;
 
 const SIDEBAR_PROTOCOL_VERSION: u8 = 2;
 const SIDEBAR_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(60);
-const SIDEBAR_RETRY_DELAY: Duration = Duration::from_secs(5);
 const SIDEBAR_CHATS_PAGE_SIZE: usize = 50;
 
 pub use refact_chat_api::notification_event::{NotificationEvent, NotificationQuestion};
@@ -166,7 +165,7 @@ fn all_receivers_closed(
         && buddy_rx.is_none()
 }
 
-async fn fetch_workspace_roots(gcx: Arc<GlobalContext>) -> (Vec<String>, Option<String>) {
+pub(crate) async fn fetch_workspace_roots(gcx: Arc<GlobalContext>) -> (Vec<String>, Option<String>) {
     let mappings = crate::files_correction::registered_worktree_path_mappings(&gcx.cache_dir);
     let folders = gcx.documents_state.workspace_folders.lock().unwrap();
     let source_roots = folders
@@ -454,19 +453,39 @@ fn load_section_part(
     }
 }
 
-fn spawn_sidebar_section_retry(
+#[derive(Default)]
+struct SidebarRecovery {
+    states: [Option<SidebarSectionStatus>; 4],
+}
+
+impl SidebarRecovery {
+    fn finished(&mut self, section: SidebarSection, status: SidebarSectionStatus) {
+        self.states[section as usize] = Some(status);
+    }
+
+    fn needs_snapshot(&mut self, section: SidebarSection) -> bool {
+        let state = &mut self.states[section as usize];
+        if *state == Some(SidebarSectionStatus::Error) {
+            *state = None;
+            return true;
+        }
+        false
+    }
+}
+
+fn spawn_sidebar_recovery(
     gcx: Arc<GlobalContext>,
     section: SidebarSection,
     generation: u64,
     tx: mpsc::UnboundedSender<InitialSidebarPartMessage>,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(SIDEBAR_RETRY_DELAY).await;
-        let part = load_section_part(gcx, section).await;
-        let _ = tx.send(InitialSidebarPartMessage {
-            generation,
-            part,
-        });
+        let part = tokio::select! {
+            _ = gcx.shutdown.cancelled() => return,
+            _ = tx.closed() => return,
+            part = load_section_part(gcx.clone(), section) => part,
+        };
+        let _ = tx.send(InitialSidebarPartMessage { generation, part });
     });
 }
 
@@ -708,6 +727,7 @@ pub async fn handle_sidebar_subscribe(
             load_generation,
         ));
         let (retry_tx, mut retry_rx) = mpsc::unbounded_channel::<InitialSidebarPartMessage>();
+        let mut recovery = SidebarRecovery::default();
         let mut workspace_settled = false;
         let mut chats_settled = false;
         let mut tasks_settled = false;
@@ -715,7 +735,7 @@ pub async fn handle_sidebar_subscribe(
         let mut bootstrap_complete = false;
         let mut buffered_live_events = VecDeque::new();
         let mut initial_started_at = Instant::now();
-        let shutdown_flag = gcx_for_stream.shutdown_flag.clone();
+        let shutdown = gcx_for_stream.shutdown.clone();
 
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -748,14 +768,7 @@ pub async fn handle_sidebar_subscribe(
                             if let Some(event) = make_event(&seq_counter, &subscription_id, event) {
                                 yield Ok::<_, std::convert::Infallible>(event);
                             }
-                            if status == SidebarSectionStatus::Error {
-                                spawn_sidebar_section_retry(
-                                    gcx_for_stream.clone(),
-                                    section,
-                                    load_generation,
-                                    retry_tx.clone(),
-                                );
-                            }
+                            recovery.finished(section, status);
                         }
                         None => {
                             initial_rx = None;
@@ -795,14 +808,7 @@ pub async fn handle_sidebar_subscribe(
                         if let Some(event) = make_event(&seq_counter, &subscription_id, event) {
                             yield Ok::<_, std::convert::Infallible>(event);
                         }
-                        if status == SidebarSectionStatus::Error {
-                            spawn_sidebar_section_retry(
-                                gcx_for_stream.clone(),
-                                section,
-                                load_generation,
-                                retry_tx.clone(),
-                            );
-                        }
+                        recovery.finished(section, status);
                     }
 
                     for event in try_finish_bootstrap(
@@ -828,6 +834,9 @@ pub async fn handle_sidebar_subscribe(
                 } => {
                     match result {
                         Ok(event) => {
+                            if recovery.needs_snapshot(SidebarSection::Chats) {
+                                spawn_sidebar_recovery(gcx_for_stream.clone(), SidebarSection::Chats, load_generation, retry_tx.clone());
+                            }
                             if !trajectory_event_is_displayable_chat(&event) {
                                 continue;
                             }
@@ -883,6 +892,7 @@ pub async fn handle_sidebar_subscribe(
                     match result {
                         Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                             load_generation = load_generation.wrapping_add(1);
+                            recovery = SidebarRecovery::default();
                             workspace_settled = false;
                             chats_settled = false;
                             tasks_settled = false;
@@ -913,6 +923,9 @@ pub async fn handle_sidebar_subscribe(
                 } => {
                     match result {
                         Ok(task_envelope) => {
+                            if recovery.needs_snapshot(SidebarSection::Tasks) {
+                                spawn_sidebar_recovery(gcx_for_stream.clone(), SidebarSection::Tasks, load_generation, retry_tx.clone());
+                            }
                             let event = SidebarEvent::SectionUpdate {
                                 section: SidebarSection::Tasks,
                                 update: SidebarSectionUpdate::Task(task_envelope.event),
@@ -999,6 +1012,9 @@ pub async fn handle_sidebar_subscribe(
                 } => {
                     match result {
                         Ok(event) => {
+                            if recovery.needs_snapshot(SidebarSection::Buddy) {
+                                spawn_sidebar_recovery(gcx_for_stream.clone(), SidebarSection::Buddy, load_generation, retry_tx.clone());
+                            }
                             let event = SidebarEvent::SectionUpdate {
                                 section: SidebarSection::Buddy,
                                 update: SidebarSectionUpdate::Buddy(event),
@@ -1046,13 +1062,7 @@ pub async fn handle_sidebar_subscribe(
                     yield Ok::<_, std::convert::Infallible>(": hb\n\n".to_string());
                 }
 
-                _ = async {
-                    while !shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                } => {
-                    break;
-                }
+                _ = shutdown.cancelled() => break,
             }
         }
     };
@@ -1069,6 +1079,20 @@ pub async fn handle_sidebar_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_recovery_needs_a_new_event_after_each_failed_load() {
+        let mut recovery = SidebarRecovery::default();
+        assert!(!recovery.needs_snapshot(SidebarSection::Chats));
+        recovery.finished(SidebarSection::Chats, SidebarSectionStatus::Error);
+        assert!(!recovery.needs_snapshot(SidebarSection::Tasks));
+        assert!(recovery.needs_snapshot(SidebarSection::Chats));
+        assert!(!recovery.needs_snapshot(SidebarSection::Chats));
+        recovery.finished(SidebarSection::Chats, SidebarSectionStatus::Error);
+        assert!(recovery.needs_snapshot(SidebarSection::Chats));
+        recovery.finished(SidebarSection::Chats, SidebarSectionStatus::Ready);
+        assert!(!recovery.needs_snapshot(SidebarSection::Chats));
+    }
 
     fn empty_part(section: SidebarSection, status: SidebarSectionStatus) -> InitialSidebarPart {
         let error = (status == SidebarSectionStatus::Error).then(|| "boom".to_string());

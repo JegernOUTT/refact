@@ -1,16 +1,18 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { History } from "lucide-react";
 
 import { Badge, Button, Popover, ToolCard } from "../../components/ui";
 import { Markdown } from "../../components/Markdown";
 import {
   reviewErrorMessage,
-  useGetReviewHistoryQuery,
+  reviewApi,
   type Anchor,
   type HistoricalObject,
 } from "../../services/refact/review";
 import { DISPOSITION_TONE, formatTime, label } from "./labels";
 import { priorRevisions, shortOid } from "./model";
+import { useReviewCacheArgs, useReviewReadSubscription } from "./readOnly";
+import { isStaleReviewRead } from "./reviewAdmission";
 import styles from "./Review.module.css";
 
 const MAX_REVISIONS = 20;
@@ -77,10 +79,18 @@ export function ObjectHistory({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const { data, error, isFetching } = useGetReviewHistoryQuery(
-    { reviewId },
-    { skip: !open },
-  );
+  const queryArgs = useMemo(() => ({ reviewId }), [reviewId]);
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewHistory;
+  const {
+    currentData: data,
+    error,
+    isFetching,
+  } = endpoint.useQueryState(args, {
+    skip: !open || args.cacheOwner === undefined,
+  });
+  const staleRead = isStaleReviewRead(error);
+  useReviewReadSubscription(endpoint, args, open, error);
   const prior = data ? priorRevisions(data, current) : [];
   const shown = prior.slice(0, MAX_REVISIONS);
 
@@ -89,7 +99,7 @@ export function ObjectHistory({
       {open ? (
         <div className={styles.history}>
           {isFetching && <span className={styles.meta}>Loading history…</span>}
-          {error && (
+          {error && !staleRead && (
             <p className={styles.errorText}>{reviewErrorMessage(error)}</p>
           )}
           {data && prior.length === 0 && (

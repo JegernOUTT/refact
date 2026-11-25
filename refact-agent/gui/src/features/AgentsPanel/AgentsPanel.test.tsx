@@ -1,13 +1,19 @@
 import { readFileSync } from "node:fs";
 
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { act } from "react-dom/test-utils";
 import { screen, waitFor } from "@testing-library/react";
-import { delay, http, HttpResponse } from "msw";
+import { http, HttpResponse } from "msw";
+import { coreBusFixture } from "../../__tests__/coreBusFixture";
+import {
+  selectBusProjection,
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import type { AppStore } from "../../app/store";
 
 import type { BackgroundAgentSummary } from "../../services/refact";
 import {
-  backgroundAgentsApi,
   receiveAgentRosterEvent,
   rejectAgentRosterStream,
 } from "../../services/refact/backgroundAgents";
@@ -17,7 +23,10 @@ import { setApiKey, updateConfig } from "../Config/configSlice";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
 import { clearError } from "../Errors/errorsSlice";
 import { clearInformation } from "../Errors/informationSlice";
-import { createDefaultChatState, render } from "../../utils/test-utils";
+import {
+  createDefaultChatState,
+  render as renderWithStore,
+} from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { AgentsSection } from "./AgentsPanel";
 
@@ -72,10 +81,9 @@ function panelState(agents: BackgroundAgentSummary[]) {
   };
   return {
     chat,
-    config: { host: "ide" as const, lspPort: 8001, themeProps: {} },
+    config: { host: "web" as const, dev: true, lspPort: 8001, themeProps: {} },
     agentsPanel: {
       ...agentsPanelSlice.getInitialState(),
-      authorized: true,
       liveAgents: Object.fromEntries(
         agents.map((item) => [item.agent_id, item]),
       ),
@@ -83,9 +91,57 @@ function panelState(agents: BackgroundAgentSummary[]) {
   };
 }
 
+const roster = (payload: unknown, id = chatId) => ({
+  topic: "agents.status" as const,
+  chat_id: id,
+  payload,
+});
+const rootsInterest = { topic: "workspace.roots" } as const;
+const rootsKey = {
+  ...rootsInterest,
+  scope: { kind: "project", project_id: "project-test" },
+};
+const roots = (root = "") => ({
+  ...rootsInterest,
+  payload: { workspace_roots: root ? [root] : [], project_root: root || null },
+});
+const stores: AppStore[] = [];
+const buses: ReturnType<typeof coreBusFixture>[] = [];
+
+function installRosterBus(
+  initial: Parameters<typeof coreBusFixture>[0] = [roster([])],
+  snapshot: Parameters<typeof coreBusFixture>[1] = (key) =>
+    key.topic === rootsInterest.topic ? roots() : undefined,
+) {
+  const bus = coreBusFixture(initial, snapshot);
+  buses.push(bus);
+  server.use(...bus.handlers);
+  return bus;
+}
+
+function render(
+  ui: Parameters<typeof renderWithStore>[0],
+  options?: Parameters<typeof renderWithStore>[1],
+  bus = installRosterBus([
+    roster(
+      Object.values(options?.preloadedState?.agentsPanel?.liveAgents ?? {}),
+    ),
+  ]),
+) {
+  const view = renderWithStore(ui, options);
+  stores.push(view.store);
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return { ...view, bus };
+}
+
 describe("AgentsSection", () => {
-  beforeEach(() => {
-    server.use(http.get("*/v1/background-agents", () => HttpResponse.json([])));
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+    for (const bus of buses.splice(0)) bus.close();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   test("prompts for a chat when the dock has no focused chat", () => {
@@ -100,25 +156,37 @@ describe("AgentsSection", () => {
   });
 
   test("shows loading before an empty state when the focused chat has no agents", async () => {
-    server.use(
-      http.get("*/v1/background-agents", async () => {
-        await delay(50);
-        return HttpResponse.json([]);
-      }),
+    const { bus } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: panelState([]),
+      },
+      installRosterBus([]),
     );
-    render(<AgentsSection chatId={chatId} />, {
-      preloadedState: panelState([]),
-    });
 
     expect(
       screen.getByRole("status", { name: "Loading agents…" }),
     ).toBeInTheDocument();
     expect(screen.queryByText("No agents")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(bus.controls.at(-1)?.replace).toEqual([
+        rootsKey,
+        {
+          topic: "agents.status",
+          scope: {
+            kind: "project",
+            project_id: "project-test",
+            chat_id: chatId,
+          },
+        },
+      ]),
+    );
+    bus.push(roster([]));
     expect(await screen.findByText("No agents")).toBeInTheDocument();
     expect(screen.getByText("No agents are running.")).toBeInTheDocument();
   });
 
-  test("reconciles REST and live rows, counts, and usage by sequence with terminal ties", async () => {
+  test("reconciles bus roster and live rows, counts, and usage by sequence with terminal ties", async () => {
     const running = agent("worker", chatId, "worker-chat", {
       title: "Worker",
       current_tool: "cat",
@@ -127,21 +195,32 @@ describe("AgentsSection", () => {
     const restOnly = agent("rest-only", chatId, null, { tokens_used: 200 });
     const liveDone = agent("live-done", chatId, null, { status: "completed" });
     const restDone = agent("rest-done", chatId, null);
-    server.use(
-      http.get("*/v1/background-agents", () =>
-        HttpResponse.json([
-          running,
-          restOnly,
-          { ...liveDone, status: "running" },
-          { ...restDone, status: "completed" },
-        ]),
-      ),
+    const bus = installRosterBus([
+      roster([
+        running,
+        restOnly,
+        { ...liveDone, status: "running" },
+        { ...restDone, status: "completed" },
+      ]),
+    ]);
+    const { user, store } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: panelState([running, liveDone, restDone]),
+      },
+      bus,
     );
-    const { user, store } = render(<AgentsSection chatId={chatId} />, {
-      preloadedState: panelState([running, liveDone, restDone]),
-    });
 
     expect(await screen.findByText("rest-only")).toBeInTheDocument();
+    act(() => {
+      const source = selectAgentRosterSource(store.getState());
+      store.dispatch(
+        agentsPanelSlice.actions.agentRosterReceived({
+          source,
+          agents: [running, liveDone, restDone],
+        }),
+      );
+    });
     expect(
       screen.getByRole("radio", { name: "Active (2)" }),
     ).toBeInTheDocument();
@@ -209,25 +288,16 @@ describe("AgentsSection", () => {
     expect(screen.queryByText("finished")).not.toBeInTheDocument();
   });
 
-  test("does not carry REST rows or expanded details into another chat or revive stale cached records on return", async () => {
+  test("does not carry status rows or expanded details into another chat or revive stale cached records on return", async () => {
     const worker = agent("worker", chatId, null, {
       progress: "Old chat progress",
     });
     const otherChat = "other-chat";
-    server.use(
-      http.get("*/v1/background-agents", async ({ request }) => {
-        if (new URL(request.url).searchParams.get("chat_id") === otherChat) {
-          await delay(50);
-          return HttpResponse.json([]);
-        }
-        return HttpResponse.json([worker]);
-      }),
-    );
+    const bus = installRosterBus([roster([worker]), roster([], otherChat)]);
     const { user, store, rerender } = render(
       <AgentsSection chatId={chatId} />,
-      {
-        preloadedState: panelState([]),
-      },
+      { preloadedState: panelState([]) },
+      bus,
     );
     await screen.findByText("worker");
     await user.click(screen.getByLabelText("Expand worker"));
@@ -258,42 +328,35 @@ describe("AgentsSection", () => {
     expect(screen.queryByLabelText("Cancel worker")).not.toBeInTheDocument();
   });
 
-  test("shows fetch errors and retry without an empty-state claim, then retains cached rows after a failed refresh", async () => {
-    let fail = true;
-    server.use(
-      http.get("*/v1/background-agents", () =>
-        fail
-          ? HttpResponse.json({ detail: "Unavailable" }, { status: 503 })
-          : HttpResponse.json([agent("cached", chatId, null)]),
-      ),
+  test("shows transport errors without declaring an empty roster and retries explicitly", async () => {
+    const projections: NonNullable<Parameters<typeof coreBusFixture>[0]> = [
+      { ...roster({ code: "unavailable" }), type: "unavailable" },
+    ];
+    const bus = installRosterBus(projections);
+    const { user, store } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: panelState([]),
+      },
+      bus,
     );
-    const { user, store } = render(<AgentsSection chatId={chatId} />, {
-      preloadedState: panelState([]),
-    });
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Agent data is unavailable",
     );
     expect(screen.queryByText("No agents")).not.toBeInTheDocument();
-    fail = false;
+    projections[0] = roster([agent("cached", chatId, null)]);
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("cached");
-    fail = true;
-    act(() => {
-      store.dispatch(
-        backgroundAgentsApi.util.invalidateTags(["BackgroundAgents"]),
-      );
-    });
+    bus.push({ ...roster({ code: "unavailable" }), type: "unavailable" });
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Showing last known agent data",
     );
     expect(screen.getByText("cached")).toBeInTheDocument();
     expect(screen.queryByText("No agents")).not.toBeInTheDocument();
-    fail = false;
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
       expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
     );
-    expect(screen.getByText("cached")).toBeInTheDocument();
     act(() => {
       store.dispatch(
         rejectAgentRosterStream(
@@ -310,6 +373,7 @@ describe("AgentsSection", () => {
     await waitFor(() =>
       expect(screen.queryByRole("alert")).not.toBeInTheDocument(),
     );
+    expect(bus.controls.filter((control) => control.reset)).toHaveLength(3);
   });
 
   test("fences endpoint, token and project switches on the same chat, including old live receipts and controls", async () => {
@@ -317,31 +381,41 @@ describe("AgentsSection", () => {
       tokens_used: 900,
       cost_usd: 7,
     });
-    let withheld = false;
-    const requests: { url: string; authorization: string | null }[] = [];
-    server.use(
-      http.get("*/v1/background-agents", ({ request }) => {
-        requests.push({
-          url: request.url,
-          authorization: request.headers.get("authorization"),
-        });
-        return withheld
-          ? HttpResponse.json({ code: "scope_denied" }, { status: 403 })
-          : HttpResponse.json([worker]);
-      }),
-    );
+    const freshWorker = agent("fresh-project-worker", chatId, null);
+    const projections: NonNullable<Parameters<typeof coreBusFixture>[0]> = [
+      roster([worker]),
+      roots("/old-project"),
+    ];
+    const bus = installRosterBus(projections);
+    const withhold = () => {
+      projections[0] = { ...roster({ code: "revoked" }), type: "unavailable" };
+    };
+    const allow = () => {
+      projections[0] = roster([worker]);
+    };
     const onNavigate = vi.fn();
     const { user, store } = render(
       <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
-      { preloadedState: panelState([]) },
+      {
+        preloadedState: {
+          ...panelState([]),
+          current_project: {
+            name: "old-project",
+            projectRoot: "/old-project",
+          },
+        },
+      },
+      bus,
     );
     await screen.findByText("private-worker");
     const oldSource = selectAgentRosterSource(store.getState());
     const oldTitle = screen.getByRole("button", { name: "private-worker" });
     const oldCancel = screen.getByLabelText("Cancel private-worker");
-    withheld = true;
+    withhold();
     act(() => {
-      store.dispatch(updateConfig({ lspUrl: "http://127.0.0.1:8124" }));
+      store.dispatch(
+        updateConfig({ dev: false, lspUrl: "http://127.0.0.1:8124" }),
+      );
     });
     expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
     expect(screen.getByTestId("agents-aggregate-usage")).not.toHaveTextContent(
@@ -352,10 +426,10 @@ describe("AgentsSection", () => {
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.queryByText("Cancel subtree")).not.toBeInTheDocument();
     await screen.findByRole("alert");
-    withheld = false;
+    allow();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("private-worker");
-    withheld = true;
+    withhold();
     act(() => {
       store.dispatch(setApiKey("new-secret-principal"));
     });
@@ -380,10 +454,48 @@ describe("AgentsSection", () => {
       );
     });
     expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
-    withheld = false;
+    allow();
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("private-worker");
-    withheld = true;
+    expect(selectBusProjection(store.getState(), rootsInterest)).toEqual(
+      roots("/old-project").payload,
+    );
+    expect(bus.requests).toHaveLength(3);
+    const previousRequest = bus.requests[2];
+    expect(previousRequest.signal.aborted).toBe(false);
+    expect(previousRequest.headers.get("authorization")).toBe(
+      "Bearer new-secret-principal",
+    );
+    expect(new URL(previousRequest.url).port).toBe("8124");
+    const previousConnection = bus.controls.at(-1)?.connection_id;
+    const previousProjectSource = selectAgentRosterSource(store.getState());
+    const previousProjectTitle = screen.getByRole("button", {
+      name: "private-worker",
+    });
+    const previousProjectCancel = screen.getByLabelText(
+      "Cancel private-worker",
+    );
+    const firstProjectControl = bus.controls.length;
+    const interest = {
+      topic: "agents.status",
+      scope: { kind: "project", project_id: "project-test", chat_id: chatId },
+    };
+    const rejectOldReceipt = (seq: number) => {
+      act(() => {
+        expect(
+          store.dispatch(
+            receiveAgentRosterEvent(previousProjectSource, {
+              type: "background_agent_updated",
+              chat_id: chatId,
+              seq: String(seq),
+              agent: { ...worker, change_seq: seq },
+            }),
+          ),
+        ).toBe(false);
+      });
+      expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
+    };
+    projections[0] = roster([worker]);
     act(() => {
       store.dispatch(
         setCurrentProjectInfo({
@@ -393,35 +505,117 @@ describe("AgentsSection", () => {
       );
     });
     expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
+    expect(screen.queryByText("No agents")).not.toBeInTheDocument();
     expect(JSON.stringify(store.getState().backgroundAgentsApi)).not.toContain(
       "new-secret-principal",
     );
     expect(store.getState().chat.threads[chatId]).toBeUndefined();
-    await user.click(oldTitle);
-    await user.click(oldCancel);
+    rejectOldReceipt(202);
+    await user.click(previousProjectTitle);
+    await user.click(previousProjectCancel);
     expect(onNavigate).not.toHaveBeenCalled();
     expect(screen.queryByText("Cancel subtree")).not.toBeInTheDocument();
-    await screen.findByRole("alert");
-    expect(requests.at(-1)?.authorization).toBe("Bearer new-secret-principal");
+    await waitFor(() => {
+      expect(previousRequest.signal.aborted).toBe(true);
+      expect(bus.requests).toHaveLength(4);
+      expect(store.getState().eventBus.status).toBe("connected");
+    });
+    const replacement = bus.requests[3];
+    const replacementControl = bus.controls[firstProjectControl];
+    expect(replacement.method).toBe("GET");
+    expect(replacement.url).toBe(previousRequest.url);
+    expect(replacement.headers.get("authorization")).toBe(
+      previousRequest.headers.get("authorization"),
+    );
+    expect(replacementControl.connection_id).not.toBe(previousConnection);
+    expect(replacementControl.reset).toBeUndefined();
+    expect(replacementControl.replace).toEqual([rootsKey]);
     expect(
-      new URL(requests.at(-1)?.url ?? "").searchParams.get("chat_id"),
-    ).toBe(chatId);
-  });
+      selectBusProjection(store.getState(), rootsInterest),
+    ).toBeUndefined();
+    expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Agent data is unavailable",
+    );
 
-  test("denial clears REST and live rows and old receipts cannot restore them before or after fresh recovery", async () => {
-    const worker = agent("rest-private", chatId, null, { cost_usd: 5 });
-    const live = agent("live-private", chatId, null, { cost_usd: 3 });
-    let denied = false;
-    server.use(
-      http.get("*/v1/background-agents", () =>
-        denied
-          ? HttpResponse.json({ code: "policy_unavailable" }, { status: 503 })
-          : HttpResponse.json([worker]),
+    projections.splice(0, projections.length, roots("/other-project"));
+    bus.push(roots("/other-project"));
+    await waitFor(() =>
+      expect(bus.controls[firstProjectControl + 1]?.replace).toEqual([
+        rootsKey,
+        interest,
+      ]),
+    );
+    await waitFor(() =>
+      expect(selectBusProjection(store.getState(), rootsInterest)).toEqual(
+        roots("/other-project").payload,
       ),
     );
-    const { user, store } = render(<AgentsSection chatId={chatId} />, {
-      preloadedState: panelState([]),
+
+    bus.topicError("agents.status", "revoked", undefined, chatId);
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Agent data is hidden",
+      ),
+    );
+    expect(screen.queryByText("No agents")).not.toBeInTheDocument();
+    await act(async () => {
+      bus.push(roster([worker]));
+      await Promise.resolve();
     });
+    expect(screen.getByRole("alert")).toHaveTextContent("Agent data is hidden");
+    expect(screen.queryByText("private-worker")).not.toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        bus.controls
+          .slice(firstProjectControl + 2)
+          .map(({ replace, reset }) => ({ replace, reset })),
+      ).toEqual([{ replace: [] }]),
+    );
+    const retryFrom = bus.controls.length;
+    projections.push(roster([freshWorker]));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("fresh-project-worker")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    rejectOldReceipt(203);
+    expect(screen.getByText("fresh-project-worker")).toBeInTheDocument();
+    expect(bus.requests).toHaveLength(4);
+    expect(replacement.signal.aborted).toBe(false);
+    expect(
+      bus.controls
+        .slice(retryFrom)
+        .map(({ replace, reset }) => ({ replace, reset })),
+    ).toEqual([{ replace: [rootsKey] }, { replace: [rootsKey, interest] }]);
+    expect(
+      bus.controls
+        .slice(firstProjectControl)
+        .every(
+          (control) =>
+            control.connection_id === replacementControl.connection_id,
+        ),
+    ).toBe(true);
+    expect(
+      bus.controls
+        .flatMap((control) => control.replace ?? [])
+        .filter((entry) => entry.topic === "agents.status")
+        .every(
+          (entry) =>
+            entry.scope.kind === "project" && entry.scope.chat_id === chatId,
+        ),
+    ).toBe(true);
+  });
+
+  test("denial clears bus and live rows and old receipts cannot restore them before or after fresh recovery", async () => {
+    const worker = agent("rest-private", chatId, null, { cost_usd: 5 });
+    const live = agent("live-private", chatId, null, { cost_usd: 3 });
+    const bus = installRosterBus([roster([worker])]);
+    const { user, store } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: panelState([]),
+      },
+      bus,
+    );
     await screen.findByText("rest-private");
     const source = selectAgentRosterSource(store.getState());
     act(() => {
@@ -435,12 +629,17 @@ describe("AgentsSection", () => {
       );
     });
     expect(screen.getByText("live-private")).toBeInTheDocument();
-    denied = true;
-    act(() => {
-      store.dispatch(
-        backgroundAgentsApi.util.invalidateTags(["BackgroundAgents"]),
-      );
+    bus.send({
+      v: 1,
+      topic: "_bus",
+      type: "topic_error",
+      payload: {
+        topic: "agents.status",
+        scope: { kind: "project", project_id: "project-test", chat_id: chatId },
+        code: "revoked",
+      },
     });
+    bus.push(roster([agent("queued-old-agent", chatId, null)]));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Agent data is hidden",
     );
@@ -459,7 +658,6 @@ describe("AgentsSection", () => {
     expect(screen.getByTestId("agents-aggregate-usage")).toHaveTextContent(
       "0 tokens",
     );
-    denied = false;
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await screen.findByText("rest-private");
     act(() => {
@@ -473,6 +671,7 @@ describe("AgentsSection", () => {
       );
     });
     expect(screen.queryByText("live-private")).not.toBeInTheDocument();
+    expect(screen.queryByText("queued-old-agent")).not.toBeInTheDocument();
     act(() => {
       store.dispatch(
         receiveAgentRosterEvent(selectAgentRosterSource(store.getState()), {
@@ -484,6 +683,152 @@ describe("AgentsSection", () => {
       );
     });
     expect(screen.getByText("live-private")).toBeInTheDocument();
+  });
+
+  test("hides a previously accepted roster when the authenticated connection is revoked", async () => {
+    const bus = installRosterBus([
+      roster([agent("private-agent", chatId, null)]),
+    ]);
+    const { store } = render(
+      <AgentsSection chatId={chatId} />,
+      {
+        preloadedState: panelState([]),
+      },
+      bus,
+    );
+    await screen.findByText("private-agent");
+    const source = selectAgentRosterSource(store.getState());
+    bus.send({
+      v: 1,
+      topic: "_bus",
+      type: "closing",
+      payload: { code: "revoked" },
+    });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByText("private-agent")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Cancel private-agent"),
+    ).not.toBeInTheDocument();
+    expect(store.getState().agentsPanel.rosters).toEqual({});
+    expect(
+      selectAgentRosterSource(store.getState()).generation,
+    ).toBeGreaterThan(source.generation);
+  });
+
+  test("keeps a same-identity reconnect non-actionable until both fresh roots and fresh roster arrive", async () => {
+    const previous = agent("previous-agent", chatId, "previous-child");
+    const next = agent("fresh-agent", chatId, "fresh-child");
+    const projections = [roots(), roster([previous])];
+    const bus = installRosterBus(projections, () => undefined);
+    const onNavigate = vi.fn();
+    const { store, user } = render(
+      <AgentsSection chatId={chatId} onNavigate={onNavigate} />,
+      { preloadedState: panelState([]) },
+      bus,
+    );
+    const oldTitle = await screen.findByRole("button", {
+      name: "previous-agent",
+    });
+    const oldCancel = screen.getByLabelText("Cancel previous-agent");
+    const oldSource = selectAgentRosterSource(store.getState());
+    const identity = store.getState().eventBus.identity;
+    const beforeReconnect = bus.controls.length;
+    projections.length = 0;
+    bus.close();
+
+    await waitFor(() => {
+      expect(bus.requests).toHaveLength(2);
+      expect(bus.controls[beforeReconnect]?.replace).toEqual([rootsKey]);
+      expect(store.getState().eventBus.status).toBe("connected");
+    });
+    expect(store.getState().eventBus.identity).toEqual(identity);
+    expect(store.getState().agentsPanel.rosters).toEqual({});
+    expect(screen.queryByText("previous-agent")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Cancel previous-agent"),
+    ).not.toBeInTheDocument();
+    await user.click(oldTitle);
+    await user.click(oldCancel);
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(screen.queryByText("Cancel subtree")).not.toBeInTheDocument();
+
+    bus.push(roots());
+    const key = {
+      topic: "agents.status",
+      scope: { ...rootsKey.scope, chat_id: chatId },
+    };
+    await waitFor(() =>
+      expect(bus.controls[beforeReconnect + 1]?.replace).toEqual([
+        rootsKey,
+        key,
+      ]),
+    );
+    expect(screen.queryByText("previous-agent")).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText("Cancel previous-agent"),
+    ).not.toBeInTheDocument();
+    const currentSource = selectAgentRosterSource(store.getState());
+    expect(currentSource.generation).toBeGreaterThan(oldSource.generation);
+    for (const source of [oldSource, currentSource]) {
+      expect(
+        store.dispatch(
+          receiveAgentRosterEvent(source, {
+            type: "background_agent_updated",
+            chat_id: chatId,
+            seq: "200",
+            agent: previous,
+          }),
+        ),
+      ).toBe(false);
+    }
+    expect(store.getState().agentsPanel.liveAgents).toEqual({});
+
+    bus.push(roster([next]));
+    await user.click(
+      await screen.findByRole("button", { name: "fresh-agent" }),
+    );
+    expect(onNavigate).toHaveBeenCalledExactlyOnceWith("fresh-child");
+    expect(screen.getByLabelText("Cancel fresh-agent")).toBeInTheDocument();
+    expect(screen.queryByText("previous-agent")).not.toBeInTheDocument();
+    expect(store.getState().agentsPanel.acceptedDisclosure).toBe(
+      currentSource.disclosure,
+    );
+    expect(bus.requests).toHaveLength(2);
+    expect(bus.controls.slice(beforeReconnect)).toHaveLength(2);
+  });
+
+  test("uses one authenticated feed and sends no recurring network requests over five minutes", async () => {
+    vi.useFakeTimers();
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const initial = panelState([]);
+    const { bus } = render(<AgentsSection chatId={chatId} />, {
+      preloadedState: {
+        ...initial,
+        config: { ...initial.config, apiKey: "roster-bus-test" },
+      },
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByText("No agents")).toBeInTheDocument();
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.requests[0].headers.get("authorization")).toBe(
+      "Bearer roster-bus-test",
+    );
+    expect(bus.controls).toHaveLength(2);
+    expect(bus.controls[0].replace).toEqual([rootsKey]);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    for (let elapsed = 0; elapsed < 300_000; elapsed += 15_000) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+        bus.send({ v: 1, topic: "_bus", type: "heartbeat", payload: {} });
+        window.dispatchEvent(new Event("focus"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+    }
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.controls).toHaveLength(2);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 
   test("renders a three-level hierarchy and aggregate usage", async () => {
@@ -722,7 +1067,7 @@ describe("AgentsSection", () => {
       preloadedState: panelState([done]),
     });
 
-    await user.click(screen.getByRole("radio", { name: /^All/ }));
+    await user.click(await screen.findByRole("radio", { name: "All (1)" }));
     expect(await screen.findByText("Finished agent")).toBeInTheDocument();
     expect(
       screen.queryByLabelText("Message Finished agent"),

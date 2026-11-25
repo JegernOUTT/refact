@@ -2,10 +2,14 @@ import { useMemo } from "react";
 import { ScrollText } from "lucide-react";
 
 import { Button, EmptyState, Surface } from "../../../../../components/ui";
-import { useAppDispatch, useAppSelector } from "../../../../../hooks";
+import { useAppDispatch } from "../../../../../hooks";
 import type { DaemonWorker } from "../../../../../services/refact/daemon";
-import { filterDaemonEvents } from "../../../Activity/activityState";
-import { navigateDashboard, selectDaemonEvents } from "../../../dashboardSlice";
+import {
+  filterDaemonEvents,
+  newestDaemonEventFirst,
+} from "../../../Activity/activityState";
+import { navigateDashboard } from "../../../dashboardSlice";
+import { useDaemonEventsStream } from "../../../../../hooks/useDaemonEventsStream";
 import styles from "../ProjectDetail.module.css";
 
 const MAX_PROJECT_EVENTS = 30;
@@ -25,12 +29,12 @@ function relativeEventTime(tsMs: number): string {
 
 export function ActivityTab({ worker }: ActivityTabProps) {
   const dispatch = useAppDispatch();
-  const events = useAppSelector(selectDaemonEvents);
+  const { data: events, isLoading, isError } = useDaemonEventsStream();
   const projectEvents = useMemo(
     () =>
-      filterDaemonEvents(events, new Set(), worker.project_id)
-        .slice(-MAX_PROJECT_EVENTS)
-        .reverse(),
+      filterDaemonEvents(events ?? [], new Set(), worker.project_id)
+        .sort(newestDaemonEventFirst)
+        .slice(0, MAX_PROJECT_EVENTS),
     [events, worker.project_id],
   );
   const openActivity = (
@@ -57,7 +61,13 @@ export function ActivityTab({ worker }: ActivityTabProps) {
           action={openActivity}
           description="Daemon events for this project will appear here."
           icon={ScrollText}
-          title="No project events yet"
+          title={
+            isError
+              ? "Project activity unavailable"
+              : isLoading
+                ? "Loading project activity"
+                : "No project events yet"
+          }
         />
       ) : (
         <Surface className={styles.section} radius="card" variant="glass">

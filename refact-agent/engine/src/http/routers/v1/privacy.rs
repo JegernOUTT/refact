@@ -112,6 +112,7 @@ impl PrivacyAudited for AuditedMessages {
     }
 }
 
+#[cfg(test)]
 pub async fn handle_v1_privacy_policy_get(
     State(app): State<AppState>,
 ) -> Result<Json<PrivacyPolicyResponse>, ScratchError> {
@@ -154,15 +155,57 @@ pub async fn handle_v1_privacy_policy_post(
     Ok(Json(build_saved_policy_response(&app).await))
 }
 
-pub async fn handle_v1_privacy_status(State(app): State<AppState>) -> Json<PrivacyStatusResponse> {
-    crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
-    let config_error = app.gcx.privacy_policy_load.read().unwrap().error.clone();
+pub(crate) fn privacy_status_projection(app: &AppState) -> PrivacyStatusResponse {
+    privacy_status_response(app, true)
+}
+
+fn privacy_status_response(app: &AppState, redact: bool) -> PrivacyStatusResponse {
+    let config_error = app
+        .gcx
+        .privacy_policy_load
+        .read()
+        .unwrap()
+        .error
+        .clone()
+        .map(|error| {
+            if redact {
+                "Privacy policy is invalid or unreadable".to_owned()
+            } else {
+                error
+            }
+        });
     let runtime = app.gcx.privacy_observation_runtime.read().unwrap().clone();
-    Json(PrivacyStatusResponse {
+    let mut observation = observation_capability(runtime);
+    if redact {
+        observation.last_error = observation
+            .last_error
+            .as_ref()
+            .map(|_| "Privacy observation unavailable".to_owned());
+    }
+    PrivacyStatusResponse {
         platform: std::env::consts::OS.to_string(),
-        observation: observation_capability(runtime),
+        observation,
         config_error,
-    })
+    }
+}
+
+pub(crate) async fn privacy_policy_projection(app: &AppState, reload: bool) -> Option<PrivacyPolicyResponse> {
+    if reload {
+        crate::privacy::reload_privacy(app.gcx.clone(), true).await;
+    }
+    let load = app.gcx.privacy_policy_load.read().unwrap().clone();
+    let effective = load.policy.as_ref().clone();
+    let policy = crate::privacy::global_only_policy(app.gcx.clone())
+        .await
+        .unwrap_or_else(|| effective.clone());
+    let gcx = app.gcx.clone();
+    let count_policy = effective.clone();
+    let counts = tokio::task::spawn_blocking(move || compute_match_counts(&gcx, &count_policy));
+    let caps = app.gcx.caps_state.read().await.caps.clone();
+    let destinations = collect_destinations_from_caps(app, &effective, caps.as_deref()).await;
+    let mut projection = policy_response(policy, effective, load, destinations, counts.await.ok()??, false);
+    projection.error = projection.error.map(|_| "Privacy policy is invalid or unreadable".to_owned());
+    Some(projection)
 }
 
 pub async fn handle_v1_privacy_inspect(
@@ -415,8 +458,9 @@ pub(crate) async fn clear_privacy_records(
                 derived.remove(&path);
             }
         }
-        session.messages = messages;
         if response.cleared > 0 {
+            session.messages = messages;
+            session.refresh_persistence_history();
             session.increment_version();
             let event = session.snapshot();
             session.emit(event);
@@ -424,16 +468,7 @@ pub(crate) async fn clear_privacy_records(
         response
     };
     if response.cleared > 0 {
-        if let Err(error) = crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session_arc,
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            tracing::warn!("privacy records cleared in memory but not persisted: {error}");
-            response.persisted = Some(false);
-        }
+        response.persisted = Some(false);
     }
     tracing::info!(
         "privacy records cleared: chat_id={} cleared={}",
@@ -507,6 +542,7 @@ async fn session_derived_zones(
     Ok(derived_zones)
 }
 
+#[cfg(test)]
 async fn build_policy_response(app: &AppState) -> Result<PrivacyPolicyResponse, ScratchError> {
     let load = app.gcx.privacy_policy_load.read().unwrap().clone();
     let effective = load.policy.as_ref().clone();
@@ -562,10 +598,18 @@ pub(crate) async fn collect_destinations(
     app: &AppState,
     policy: &PrivacyPolicy,
 ) -> Vec<Destination> {
-    let mut destinations = Vec::new();
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
         .await
         .ok();
+    collect_destinations_from_caps(app, policy, caps.as_deref()).await
+}
+
+async fn collect_destinations_from_caps(
+    app: &AppState,
+    policy: &PrivacyPolicy,
+    caps: Option<&crate::caps::CodeAssistantCaps>,
+) -> Vec<Destination> {
+    let mut destinations = Vec::new();
     if let Some(caps) = caps {
         for model in caps.chat_models.values() {
             let id = provider_id(&model.base.id);
@@ -1102,7 +1146,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(cleared, json!({"cleared": 4, "remaining": 2}));
+        assert_eq!(cleared, json!({"cleared": 4, "remaining": 2, "persisted": false}));
 
         let (status, inspected) = json_request(
             router,
@@ -1152,6 +1196,7 @@ mod tests {
             .unwrap()
             .is_empty());
 
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let loaded =
             crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "chat-clear")
                 .await

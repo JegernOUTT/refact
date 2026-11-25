@@ -34,6 +34,7 @@ pub enum EventSubkind {
     VerifierReport,
     CancellationNote,
     SystemNotice,
+    BackgroundResult,
     PlanDelta,
     GoalDelta,
     GoalPursuit,

@@ -66,6 +66,7 @@ async function nativeReachability(): Promise<void> {
     const subscriptions: Array<{ dispose(): unknown }> = [], secrets = new Map<string, string>();
     const replies: Array<string | undefined> = [], requests: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
     let installs = 0, copied = '', currentVersion = '1.0.0';
+    let observed: (() => void) | undefined;
     const vscode = {
         commands: {
             registerCommand: (id: string, callback: (...args: unknown[]) => unknown) => { callbacks.set(id, callback); return { dispose: () => callbacks.delete(id) }; },
@@ -101,6 +102,7 @@ async function nativeReachability(): Promise<void> {
             const body = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
             const endpoint = req.url!.split('/').pop()!;
             requests.push({ endpoint, body });
+            if (endpoint === 'observe') { observed?.(); }
             if (req.headers.authorization !== 'Basic ' + Buffer.from('user:password').toString('base64')) { res.writeHead(401).end(); return; }
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify(endpoint === 'artifact' ? { request: f.request, artifact_base64: f.bytes.toString('base64') } : {}));
@@ -146,8 +148,9 @@ async function nativeReachability(): Promise<void> {
         // from scratch installed bytes. No reload/install command is dispatched.
         for (const subscription of subscriptions.splice(0)) { subscription.dispose(); }
         callbacks.clear();
-        native.registerNativeHostRelease(context());
+        const projectAttached = native.registerNativeHostRelease(context());
         for (const subscription of subscriptions.splice(3)) { subscription.dispose(); }
+        assert.strictEqual(subscriptions.length, 3, 'only the three commands are registered: no startup polling timer exists');
         await callbacks.get('refactaicmd.hostReleaseReconcile')!();
         const observations = requests.filter(r => r.endpoint === 'observe');
         assert.strictEqual(observations.length, 1);
@@ -162,6 +165,19 @@ async function nativeReachability(): Promise<void> {
         assert.strictEqual(running.version, f.request.package_version);
         assert.strictEqual(JSON.stringify(requests.filter(r => r.endpoint === 'receipt').pop()!.body), immutable);
         assert.strictEqual(installs, 1);
+        // The first project attachment reconciles once, driven by the lifecycle event rather than a startup timer.
+        const before = requests.filter(r => r.endpoint === 'observe').length;
+        const reconciled = new Promise<void>(resolve => { observed = resolve; });
+        projectAttached();
+        projectAttached();
+        await reconciled;
+        for (let turn = 0; turn < 5; turn++) { await new Promise<void>(resolve => setImmediate(resolve)); }
+        assert.strictEqual(requests.filter(r => r.endpoint === 'observe').length, before + 1, 'later attachments never repeat the reconciliation');
+        global.rust_binary_blob = undefined;
+        const unattached = native.registerNativeHostRelease(context());
+        unattached();
+        for (let turn = 0; turn < 5; turn++) { await new Promise<void>(resolve => setImmediate(resolve)); }
+        assert.strictEqual(requests.filter(r => r.endpoint === 'observe').length, before + 1, 'without a project nothing is reported');
     } finally {
         for (const subscription of subscriptions) { subscription.dispose(); }
         global.rust_binary_blob = oldDaemon;

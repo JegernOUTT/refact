@@ -5,11 +5,10 @@ import { RefactIcon } from "../../images/RefactIcon";
 import { EnginesPage } from "./EnginesPage";
 import { ActiveChatsPage } from "./ActiveChatsPage";
 import { QuickTour } from "./QuickTour";
-import { useObservationPolling } from "./useObservationPolling";
-import { Badge, Button, Sheet } from "../../components/ui";
+import { Badge, Button, ErrorState, Sheet } from "../../components/ui";
 import { useAppSelector } from "../../hooks";
-import { useDaemonEventsStream } from "../../hooks/useDaemonEventsStream";
 import { useGetDaemonInfoQuery } from "../../services/refact/daemon";
+import { useBusConnection } from "../../services/refact/eventBus/store";
 import { ActivityPage } from "./Activity/ActivityPage";
 import { DashboardNav } from "./DashboardNav";
 import { DoctorPage } from "./Doctor/DoctorPage";
@@ -71,13 +70,26 @@ export function DaemonDashboardShell() {
         : navigation.page === "doctor"
           ? "Diagnostics"
           : humanizeIdentifier(navigation.page);
-  const { data, error } = useGetDaemonInfoQuery(
-    undefined,
-    useObservationPolling(),
-  );
+  const { data } = useGetDaemonInfoQuery();
   const status = data?.status;
-  useDaemonEventsStream({ daemonStartedAtMs: status?.started_at_ms });
-  const live = status !== undefined && error === undefined;
+  const { status: busStatus, error: busError } = useBusConnection();
+  const live = status !== undefined && busStatus === "connected";
+  const failed = busStatus === "failed";
+  const projectsBlocked = failed && navigation.page === "projects";
+  const authRequired = busError?.code === "unauthorized";
+  const connectionError = failed ? (
+    <ErrorState
+      title={
+        authRequired ? "Daemon authentication required" : "Daemon unavailable"
+      }
+      description={
+        authRequired
+          ? "Authenticate with the daemon, then reload the dashboard."
+          : "Check the daemon connection, then reload the dashboard."
+      }
+      variant={projectsBlocked ? "full" : "compact"}
+    />
+  ) : null;
 
   return (
     <div className={styles.shell} data-testid="daemon-dashboard-shell">
@@ -137,8 +149,9 @@ export function DaemonDashboardShell() {
             )}
           </div>
         </header>
+        {!projectsBlocked && connectionError}
         <main className={styles.content}>
-          <DashboardPageContent />
+          {projectsBlocked ? connectionError : <DashboardPageContent />}
         </main>
       </div>
     </div>

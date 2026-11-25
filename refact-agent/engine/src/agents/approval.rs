@@ -24,6 +24,7 @@ struct PendingApprovalGuard {
     question_id: String,
     execution: Option<Arc<super::execution::RunExecution>>,
     abort: Option<Arc<std::sync::atomic::AtomicBool>>,
+    abort_token: tokio_util::sync::CancellationToken,
 }
 
 impl Drop for PendingApprovalGuard {
@@ -39,6 +40,7 @@ impl Drop for PendingApprovalGuard {
         }
         if let Some(abort) = &self.abort {
             abort.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.abort_token.cancel();
         }
     }
 }
@@ -171,10 +173,11 @@ pub async fn request_with_parking(
     park: bool,
 ) -> Result<bool, String> {
     let target = super::approval_target::ApprovalTarget::from_context(app, ccx).await?;
-    let (abort, child_worktree) = {
+    let (abort, abort_token, child_worktree) = {
         let context = ccx.lock().await;
         (
             context.abort_flag.clone(),
+            context.execution_cancellation.clone(),
             context.execution_scope_worktree(),
         )
     };
@@ -295,6 +298,7 @@ pub async fn request_with_parking(
         question_id: request_id.clone(),
         execution: execution.clone(),
         abort: Some(abort.clone()),
+        abort_token: abort_token.clone(),
     };
     if !escalate {
         app.questions()
@@ -363,7 +367,7 @@ pub async fn request_with_parking(
     let waited = if parked {
         crate::questions::park_and_wait(app, &child_chat_id, &abort, decision).await
     } else {
-        wait_unparked(app, execution.as_deref(), &abort, decision).await
+        wait_unparked(app, execution.as_deref(), &abort_token, decision).await
     };
     let result = match waited {
         Ok(decision) => decision,
@@ -395,22 +399,11 @@ pub async fn request_with_parking(
         return Err("approval cancelled".into());
     }
     if let Some(execution) = execution.as_ref().filter(|_| parked) {
-        let resume = execution.resume();
-        tokio::pin!(resume);
-        loop {
-            if abort.load(std::sync::atomic::Ordering::Relaxed)
-                || app
-                    .runtime
-                    .shutdown_flag
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                execution.cancel();
-                return Err("approval cancelled".into());
-            }
-            tokio::select! {
-                result = &mut resume => { result.map_err(|e| e.to_string())?; break; },
-                _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-            }
+        tokio::select! {
+            biased;
+            _ = abort_token.cancelled() => { execution.cancel(); return Err("approval cancelled".into()); },
+            _ = app.gcx.shutdown.cancelled() => { execution.cancel(); return Err("approval cancelled".into()); },
+            result = execution.resume() => result.map_err(|error| error.to_string())?,
         }
     }
     let current = super::approval_target::ApprovalTarget::resolve(app, &agent_id).await?;
@@ -475,23 +468,22 @@ pub async fn request_with_parking(
 async fn wait_unparked<T>(
     app: &AppState,
     execution: Option<&crate::agents::execution::RunExecution>,
-    abort: &std::sync::atomic::AtomicBool,
+    abort: &tokio_util::sync::CancellationToken,
     waiting: impl std::future::Future<Output = T>,
 ) -> Result<T, String> {
-    use std::sync::atomic::Ordering;
-    let poll = refact_work_core::coordination_settings().lock_poll_interval();
-    tokio::pin!(waiting);
-    loop {
-        if abort.load(Ordering::Relaxed)
-            || app.runtime.shutdown_flag.load(Ordering::Relaxed)
-            || execution.is_some_and(|execution| execution.is_cancelled())
-        {
-            return Err("question wait cancelled".into());
+    let execution_stopped = async {
+        if let Some(execution) = execution {
+            execution.cancelled().await;
+        } else {
+            std::future::pending::<()>().await;
         }
-        tokio::select! {
-            value = &mut waiting => return Ok(value),
-            _ = tokio::time::sleep(poll) => {}
-        }
+    };
+    tokio::select! {
+        biased;
+        _ = abort.cancelled() => Err("question wait cancelled".into()),
+        _ = app.gcx.shutdown.cancelled() => Err("question wait cancelled".into()),
+        _ = execution_stopped => Err("question wait cancelled".into()),
+        value = waiting => Ok(value),
     }
 }
 
@@ -719,6 +711,7 @@ pub(crate) mod tests {
                 question_id: "request".into(),
                 execution: None,
                 abort: None,
+                abort_token: tokio_util::sync::CancellationToken::new(),
             });
             assert_eq!(
                 registry.wait_now("request", now).unwrap(),
@@ -773,10 +766,12 @@ pub(crate) mod tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(root);
-            state.last_attempted_ts = now_ms() / 1000;
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                now_ms() / 1000,
+            )
+            .await;
         }
         let app = AppState::from_gcx(gcx).await;
         let mut parent = crate::chat::types::ChatSession::new("parent".into());
@@ -851,6 +846,7 @@ pub(crate) mod tests {
                 parent_tool_call_id: None,
                 parent_subchat_tx: None,
                 abort_flag: None,
+                abort_token: None,
                 soft_abort: false,
                 background_agent_id: Some(record.agent_id.clone()),
                 subchat_depth: 1,

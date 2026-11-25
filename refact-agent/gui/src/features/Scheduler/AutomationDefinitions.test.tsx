@@ -1,3 +1,10 @@
+import { afterEach } from "vitest";
+import type { AppStore } from "../../app/store";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { screen, render, waitFor } from "../../utils/test-utils";
@@ -40,6 +47,28 @@ const catalog = {
     },
   ],
 };
+const config = {
+  host: "web" as const,
+  lspUrl: "http://127.0.0.1:8123",
+  lspPort: 8123,
+  apiKey: "test",
+  themeProps: {},
+};
+
+const stores: AppStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+});
+
+function renderDefinitions() {
+  const view = render(<AutomationDefinitions view="continuous" />, {
+    preloadedState: { config },
+  });
+  stores.push(view.store);
+  view.store.dispatch(startEventBus());
+  return view;
+}
+
 describe("Automation boundary and controls", () => {
   it("rejects malformed wire dimensions and unsafe revisions", () => {
     expect(isAutomationCatalog(catalog)).toBe(true);
@@ -184,8 +213,8 @@ describe("Automation boundary and controls", () => {
   });
   it("separates desired enablement from approval and sends exact CAS controls", async () => {
     const bodies: unknown[] = [];
+    catalogEventBus({ "scheduler.automation": catalog });
     server.use(
-      http.get("*/v1/scheduler/automation", () => HttpResponse.json(catalog)),
       http.post(
         "*/v1/scheduler/automation/:id/control",
         async ({ request }) => {
@@ -194,7 +223,7 @@ describe("Automation boundary and controls", () => {
         },
       ),
     );
-    const { user } = render(<AutomationDefinitions view="continuous" />);
+    const { user } = renderDefinitions();
     expect(await screen.findByText("Sensor collection")).toBeInTheDocument();
     expect(screen.getByText("Enabled")).toBeInTheDocument();
     expect(screen.getAllByText("Not observed")).toHaveLength(3);
@@ -217,8 +246,8 @@ describe("Automation boundary and controls", () => {
   });
   it("retains editor draft and original revisions on conflict without retrying", async () => {
     const bodies: unknown[] = [];
+    catalogEventBus({ "scheduler.automation": catalog });
     server.use(
-      http.get("*/v1/scheduler/automation", () => HttpResponse.json(catalog)),
       http.put("*/v1/scheduler/automation/:id", async ({ request }) => {
         bodies.push(await request.json());
         return HttpResponse.json(
@@ -227,7 +256,7 @@ describe("Automation boundary and controls", () => {
         );
       }),
     );
-    const { user } = render(<AutomationDefinitions view="continuous" />);
+    const { user } = renderDefinitions();
     await user.click(
       await screen.findByRole("button", { name: "Edit definition" }),
     );
@@ -248,40 +277,38 @@ describe("Automation boundary and controls", () => {
     ]);
   });
   it("shows actual source health and data age without attributing aggregate backlog to a definition", async () => {
-    server.use(
-      http.get("*/v1/scheduler/automation", () =>
-        HttpResponse.json({
-          ...catalog,
-          definitions: [
-            {
-              ...catalog.definitions[0],
-              status: {
-                authorization: "approved",
-                execution: {
-                  state: "backoff",
-                  generation: 1,
-                  sequence: 2,
-                  background: true,
-                },
-                freshness: {
-                  data_age_ms: 42000,
-                  last_data_at_ms: 1700000000000,
-                  error_class: "network",
-                },
-                delivery: null,
+    catalogEventBus({
+      "scheduler.automation": {
+        ...catalog,
+        definitions: [
+          {
+            ...catalog.definitions[0],
+            status: {
+              authorization: "approved",
+              execution: {
+                state: "backoff",
+                generation: 1,
+                sequence: 2,
+                background: true,
               },
-              project_wake: {
-                next_wake_ms: null,
-                background_active: true,
-                pending_delivery: 7,
-                recovery: 1,
+              freshness: {
+                data_age_ms: 42000,
+                last_data_at_ms: 1700000000000,
+                error_class: "network",
               },
+              delivery: null,
             },
-          ],
-        }),
-      ),
-    );
-    render(<AutomationDefinitions view="continuous" />);
+            project_wake: {
+              next_wake_ms: null,
+              background_active: true,
+              pending_delivery: 7,
+              recovery: 1,
+            },
+          },
+        ],
+      },
+    });
+    renderDefinitions();
     expect(await screen.findByText("Backoff")).toBeInTheDocument();
     expect(screen.getByText(/42000 ms/)).toHaveTextContent("Network");
     expect(screen.getByText(/Project aggregate/)).toHaveTextContent(
@@ -289,10 +316,8 @@ describe("Automation boundary and controls", () => {
     );
   });
   it("creates a file collector starter with bounded declarative fields and no secret entry", async () => {
-    server.use(
-      http.get("*/v1/scheduler/automation", () => HttpResponse.json(catalog)),
-    );
-    const { user } = render(<AutomationDefinitions view="continuous" />);
+    catalogEventBus({ "scheduler.automation": catalog });
+    const { user } = renderDefinitions();
     await user.click(
       await screen.findByRole("button", { name: "New definition" }),
     );

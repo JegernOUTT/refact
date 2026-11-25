@@ -1,87 +1,53 @@
 import React from "react";
+import { RefreshCw } from "lucide-react";
 
-import { useAppSelector } from "../../hooks/useAppSelector";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
-import { selectConfig } from "../../features/Config/configSlice";
-import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
-import type {
-  CodeGraphState,
-  CodeGraphStatus,
-  RagStatus,
-} from "../../services/refact/types";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
+import type { IndexingStatus } from "../../services/refact/clientState";
+import type { CodeGraphState } from "../../services/refact/types";
+import { IconButton } from "../ui";
 import { MiniStatusIndicator } from "./ConnectionStatusIndicator";
 import styles from "./ConnectionStatus.module.css";
-import { isRecord } from "../../utils/isRecord";
 
 type IndicatorState = React.ComponentProps<
   typeof MiniStatusIndicator
 >["status"];
 
-function stateFromAlive(value: string): IndicatorState {
-  if (value === "working") return "success";
-  if (value === "indexing") return "working";
-  if (value === "turned_off") return "idle";
-  if (value === "") return "idle";
-  return "error";
-}
+const indicators: Record<CodeGraphState, IndicatorState> = {
+  turned_off: "idle",
+  indexing: "working",
+  working: "success",
+  error: "error",
+};
 
-function codegraphIndicatorState(
-  alive: string,
-  status: CodeGraphStatus | null,
-): IndicatorState {
-  const state: CodeGraphState | null = status?.state ?? null;
-  if (state === "indexing") return "working";
-  if (state === "working") return "success";
-  if (state === "turned_off") return "idle";
-  if (state === "error") return "error";
-  return stateFromAlive(alive);
-}
-
-function formatCodegraphTooltip(status: RagStatus): string {
-  const codegraph = status.codegraph;
-  const alive = status.codegraph_alive;
-  if (!codegraph) return `CodeGraph: ${alive}`;
-  const suffix = codegraph.error ? ` · ${codegraph.error}` : "";
-  return `CodeGraph: ${alive} · ${codegraph.counts.files} files · ${codegraph.counts.nodes} nodes · ${codegraph.queued} queued${suffix}`;
-}
-
-function formatRagStatusError(error: unknown): string {
-  if (!isRecord(error)) return "latest status poll failed";
-  if (typeof error.error === "string") return error.error;
-  if (typeof error.data === "string") return error.data;
-  if (typeof error.message === "string") return error.message;
-  if ("status" in error) return `status ${String(error.status)}`;
-  return "latest status poll failed";
-}
-
-function formatCodegraphErrorTooltip(
-  status: RagStatus | undefined,
-  error: unknown,
-): string {
-  const staleStatus = status
-    ? `${formatCodegraphTooltip(status)} · stale`
-    : "CodeGraph: status unavailable";
-  return `${staleStatus} · ${formatRagStatusError(error)}`;
+function formatCodegraphTooltip({
+  state,
+  counts,
+  queued,
+}: IndexingStatus): string {
+  const details = counts
+    ? `${counts.files} files · ${counts.nodes} nodes`
+    : "counts unavailable";
+  return `CodeGraph: ${state} · ${details} · ${queued} queued`;
 }
 
 export const RagStatusIndicators: React.FC = () => {
-  const config = useAppSelector(selectConfig);
-  const visible = useIsDocumentVisible();
-  const enabled = hasUsableEngineEndpoint(config);
-  const { data, error, isError, refetch } = useGetRagStatusQuery(undefined, {
-    skip: !enabled,
-    pollingInterval: visible ? 5000 : 0,
-  });
+  const feed = useIndexingStatus();
+  if (feed.status === "inactive") return null;
 
-  if (!enabled || (!data && !isError)) return null;
-
-  const status = isError
-    ? "error"
-    : codegraphIndicatorState(data.codegraph_alive, data.codegraph);
-  const tooltip = isError
-    ? formatCodegraphErrorTooltip(data, error)
-    : formatCodegraphTooltip(data);
+  const status =
+    feed.status === "ready"
+      ? indicators[feed.data.state]
+      : feed.status === "unavailable"
+        ? "warning"
+        : "idle";
+  const tooltip =
+    feed.status === "ready"
+      ? formatCodegraphTooltip(feed.data)
+      : feed.status === "unavailable"
+        ? `CodeGraph: status unavailable${
+            feed.reason ? ` · ${feed.reason}` : ""
+          }`
+        : "CodeGraph: connecting";
 
   return (
     <div className={styles.ragStatuses} aria-label="Indexing status">
@@ -89,8 +55,18 @@ export const RagStatusIndicators: React.FC = () => {
         label="CodeGraph"
         status={status}
         tooltip={tooltip}
-        onRefresh={() => void refetch()}
       />
+      {feed.refetch && (
+        <IconButton
+          aria-label="Refresh indexing status"
+          title="Request fresh indexing status without starting a rebuild"
+          icon={RefreshCw}
+          size="sm"
+          loading={feed.isFetching}
+          onClick={feed.refetch}
+        />
+      )}
+      {feed.refreshError && <span role="status">{feed.refreshError}</span>}
     </div>
   );
 };

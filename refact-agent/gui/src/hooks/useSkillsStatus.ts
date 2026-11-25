@@ -1,33 +1,19 @@
-import { useEffect, useRef } from "react";
-import { useGetSkillsStatusQuery } from "../services/refact/skillsStatus";
-import { selectSkillsStatusRevisionById } from "../features/Chat/Thread/selectors";
-import { useAppSelector } from "./useAppSelector";
-import { useIsDocumentVisible } from "./useIsDocumentVisible";
+import { useBusProjection } from "../services/refact/eventBus/store";
+import type { SkillsStatusResponse } from "../services/refact/skillsStatus";
 
-const SKILLS_STATUS_POLLING_INTERVAL_MS = 60_000;
+const noSkills: string[] = [];
 
 export function useSkillsStatus(chatId: string) {
-  const revision = useAppSelector((state) =>
-    selectSkillsStatusRevisionById(state, chatId),
+  const query = useBusProjection<SkillsStatusResponse>(
+    chatId ? { topic: "chat.skills", chat_id: chatId } : undefined,
   );
-  const visible = useIsDocumentVisible();
-  const { data, refetch, isUninitialized } = useGetSkillsStatusQuery(chatId, {
-    pollingInterval: visible ? SKILLS_STATUS_POLLING_INTERVAL_MS : 0,
-    skip: !chatId,
-  });
-
-  const lastSeenRef = useRef({ chatId, revision });
-  useEffect(() => {
-    const last = lastSeenRef.current;
-    lastSeenRef.current = { chatId, revision };
-    if (last.chatId !== chatId || last.revision === revision) return;
-    if (!isUninitialized) void refetch();
-  }, [chatId, revision, refetch, isUninitialized]);
+  const data = query.isError ? undefined : query.data;
 
   return {
+    status: query.isError ? "unavailable" : data ? "ready" : "pending",
     skillsEnabled: data?.skills_enabled ?? false,
     skillsAvailable: data?.skills_available ?? 0,
-    skillsIncluded: data?.skills_included ?? [],
+    skillsIncluded: data?.skills_included ?? noSkills,
     activeSkill: data?.active_skill ?? null,
-  };
+  } as const;
 }

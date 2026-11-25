@@ -1,16 +1,10 @@
-import { useMemo, useRef, type ReactNode } from "react";
-import { useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
-import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
-import { useGetBuddyNativeWorkQuery } from "../../services/refact/buddyNativeWork";
-import { useGetBuddyNativeDecisionsQuery } from "../../services/refact/buddyDecisions";
+import { useMemo, type ReactNode } from "react";
+import { useBuddyNativeDecisions, useBuddyNativeWork } from "./bus/native";
 import {
   BuddyPresencePreviewContext,
   buddyWorkStateFromFacts,
 } from "./buddyPresenceMotion";
 import { useBuddyTextPresence } from "./useBuddyTextPresence";
-
-const PRESENCE_POLLING_INTERVAL_MS = 5000;
 
 export function BuddyPresenceProvider({
   children,
@@ -19,36 +13,19 @@ export function BuddyPresenceProvider({
   children: ReactNode;
   lowPower?: boolean;
 }) {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const refetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchRef.current());
   const [textOnly] = useBuddyTextPresence();
-  const options = {
-    pollingInterval: visible ? PRESENCE_POLLING_INTERVAL_MS : 0,
-    skipPollingIfUnfocused: true,
-    refetchOnFocus: true,
-    refetchOnMountOrArgChange: true,
-  };
-  const native = useGetBuddyNativeWorkQuery(
-    { endpoint_identity: identity },
-    options,
-  );
-  const questions = useGetBuddyNativeDecisionsQuery(
-    { endpoint_identity: identity },
-    options,
-  );
-  refetchRef.current = () => {
-    void native.refetch();
-    void questions.refetch();
-  };
-  const sessions = native.currentData?.sessions;
-  const pendingQuestion = questions.currentData?.questions.some(
+  const native = useBuddyNativeWork();
+  const questions = useBuddyNativeDecisions();
+  const workSnapshot = native.currentData?.body;
+  const decisionsSnapshot = questions.currentData?.body;
+  const sessions = workSnapshot?.sessions;
+  const pendingQuestion = decisionsSnapshot?.questions.some(
     (row) => row.question.status === "pending",
   );
   const sameProject =
-    native.currentData !== undefined &&
-    questions.currentData !== undefined &&
-    native.currentData.project_root === questions.currentData.project_root;
+    workSnapshot !== undefined &&
+    decisionsSnapshot !== undefined &&
+    workSnapshot.project_root === decisionsSnapshot.project_root;
   const live =
     sameProject && !native.error && !questions.error && sessions !== undefined;
   const workState = live

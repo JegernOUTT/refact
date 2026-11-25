@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import { ideRequestLogs } from "../../hooks/useEventBusForIDE";
 import { usePostMessage } from "../../hooks/usePostMessage";
@@ -45,8 +45,6 @@ export type AggregatedError = {
 
 export const LOG_TAIL_LINES = 400;
 export const MAX_AGGREGATED_ERRORS = 30;
-const LOGS_POLL_MS = 2000;
-const ERRORS_POLL_MS = 5000;
 
 const LEVEL_TOKEN = /\b(ERROR|WARN(?:ING)?|INFO|DEBUG|TRACE)\b/;
 const ENGINE_HEADER = /^\d{5,6}\.\d{1,3} (ERROR|WARN|INFO|DEBUG|TRACE)\b/;
@@ -136,30 +134,26 @@ function isIdeAvailable(host: string): boolean {
   return host === "vscode" || host === "jetbrains" || host === "ide";
 }
 
-export function useBugReportSources(
-  paused: boolean,
-  host: string,
-): {
-  sources: BugReportSource[];
-  aggregatedErrors: AggregatedError[];
-  webuiLines: string[];
-  ideLines: string[];
-} {
-  const pollingLogs = paused ? 0 : LOGS_POLL_MS;
-  const pollingErrors = paused ? 0 : ERRORS_POLL_MS;
+export function useBugReportSources(host: string) {
   const postMessage = usePostMessage();
   const ideAvailable = isIdeAvailable(host);
-  const engineLogs = useGetBugReportLogsQuery(
-    { source: "engine", tail: LOG_TAIL_LINES },
-    { pollingInterval: pollingLogs },
-  );
-  const daemonLogs = useGetBugReportLogsQuery(
-    { source: "daemon", tail: LOG_TAIL_LINES },
-    { pollingInterval: pollingLogs },
-  );
-  const backendErrors = useGetBugReportErrorsQuery(undefined, {
-    pollingInterval: pollingErrors,
+  const engineLogs = useGetBugReportLogsQuery({
+    source: "engine",
+    tail: LOG_TAIL_LINES,
   });
+  const daemonLogs = useGetBugReportLogsQuery({
+    source: "daemon",
+    tail: LOG_TAIL_LINES,
+  });
+  const backendErrors = useGetBugReportErrorsQuery(undefined);
+
+  const refreshBackend = () => {
+    void engineLogs.refetch();
+    void daemonLogs.refetch();
+    void backendErrors.refetch();
+  };
+  const isFetchingBackend =
+    engineLogs.isFetching || daemonLogs.isFetching || backendErrors.isFetching;
   const webuiEntries = useSyncExternalStore(
     subscribeWebuiLog,
     getWebuiLogEntries,
@@ -171,15 +165,15 @@ export function useBugReportSources(
     getIdeLogEntries,
   );
 
-  useEffect(() => {
-    if (!ideAvailable || paused) return undefined;
-    const requestLogs = () => {
+  const refreshIde = useCallback(() => {
+    if (ideAvailable) {
       postMessage(ideRequestLogs({ limit: LOG_TAIL_LINES }));
-    };
-    requestLogs();
-    const interval = window.setInterval(requestLogs, LOGS_POLL_MS);
-    return () => window.clearInterval(interval);
-  }, [ideAvailable, paused, postMessage]);
+    }
+  }, [ideAvailable, postMessage]);
+
+  useEffect(() => {
+    refreshIde();
+  }, [refreshIde]);
 
   const sources = useMemo<BugReportSource[]>(() => {
     const daemonLines = toLogLines(daemonLogs.data?.lines ?? []);
@@ -279,5 +273,13 @@ export function useBugReportSources(
     [ideAvailable, ideEntries],
   );
 
-  return { sources, aggregatedErrors, webuiLines, ideLines };
+  return {
+    sources,
+    aggregatedErrors,
+    webuiLines,
+    ideLines,
+    refreshBackend,
+    isFetchingBackend,
+    refreshIde,
+  };
 }

@@ -1,16 +1,19 @@
 import { Provider } from "react-redux";
 import { renderHook } from "@testing-library/react";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { setUpStore, type AppStore, type RootState } from "../app/store";
 import { createDefaultChatState } from "../utils/test-utils";
 import { useChatActions } from "./useChatActions";
+import { pendingSubmissionScope } from "../features/Chat/PendingSubmission/state";
 import type { ChatThreadRuntime } from "../features/Chat/Thread/types";
+
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
 
 const commandMocks = vi.hoisted(() => {
   vi.resetModules();
   return {
     sendChatCommand: vi.fn(() => Promise.resolve()),
-    sendUserMessage: vi.fn(() => Promise.resolve()),
     retryFromIndex: vi.fn(() => Promise.resolve()),
     regenerate: vi.fn(() => Promise.resolve()),
     updateChatParams: vi.fn(() => Promise.resolve()),
@@ -25,16 +28,44 @@ const commandMocks = vi.hoisted(() => {
   };
 });
 
-vi.mock("../services/refact/chatCommands", () => commandMocks);
+vi.mock("../services/refact/chatCommands", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/refact/chatCommands")>()),
+  ...commandMocks,
+}));
+
+const fetchMock = vi.fn<typeof fetch>();
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 beforeEach(() => {
   Object.values(commandMocks).forEach((mock) => mock.mockClear());
+  fetchMock.mockReset();
+  fetchMock.mockImplementation((_input, init) => {
+    const body = JSON.parse(String(init?.body)) as {
+      client_request_id: string;
+      settings: { revision: string };
+    };
+    return Promise.resolve(
+      Response.json(
+        {
+          status: "queued",
+          client_request_id: body.client_request_id,
+          settings_revision: body.settings.revision,
+        },
+        { status: 202 },
+      ),
+    );
+  });
+  vi.stubGlobal("fetch", fetchMock);
 });
 
 function makeRuntime(id: string): ChatThreadRuntime {
   const chat = createDefaultChatState();
   const runtime = Object.values(chat.threads)[0];
   runtime.thread.id = id;
+  runtime.settings_revision = "r0";
+  runtime.admission_window = WINDOW;
   runtime.thread.model = "model-a";
   runtime.thread.mode = "agent";
   return runtime;
@@ -95,19 +126,20 @@ describe("useChatActions", () => {
 
     await result.current.submit("hello");
 
-    expect(commandMocks.updateChatParams).toHaveBeenCalledWith(
-      "thread-B",
-      expect.any(Object),
-      expect.any(Object),
-      undefined,
+    expect(commandMocks.updateChatParams).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]?.[0])).toMatch(
+      /\/v1\/chats\/thread-B\/commands$/,
     );
-    expect(commandMocks.sendUserMessage).toHaveBeenCalledWith(
-      "thread-B",
-      expect.any(Array),
-      expect.any(Object),
-      undefined,
-      true,
-      [
+    expect(
+      JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)),
+    ).toMatchObject({
+      type: "user_message_versioned",
+      settings: { revision: "r0" },
+      priority: true,
+      suppress_auto_enrichment: true,
+      client_request_id: expect.any(String) as unknown,
+      context_files: [
         {
           file_name: "file.ts",
           file_content: "content",
@@ -116,8 +148,7 @@ describe("useChatActions", () => {
           usefulness: 1,
         },
       ],
-      true,
-    );
+    });
 
     const state = store.getState();
     expect(state.chat.threads["thread-A"]?.send_immediately).toBe(true);
@@ -128,6 +159,26 @@ describe("useChatActions", () => {
       0,
     );
   });
+
+  test.each([
+    [
+      202,
+      { status: "queued", client_request_id: "wrong", settings_revision: "r0" },
+      "unknown",
+    ],
+    [503, { code: "engine_stopping" }, "failed"],
+  ])(
+    "keeps the submitted text when the engine answers %s without a valid receipt",
+    async (status, payload, phase) => {
+      fetchMock.mockResolvedValueOnce(Response.json(payload, { status }));
+      const store = makeStore();
+      const { result } = renderUseChatActions(store);
+      await expect(result.current.submit("keep this")).rejects.toThrow();
+      expect(
+        pendingSubmissionScope(store, "thread-B").getSnapshot(),
+      ).toMatchObject([{ text: "keep this", phase }]);
+    },
+  );
 
   test("commands target the explicit thread", async () => {
     const store = makeStore();

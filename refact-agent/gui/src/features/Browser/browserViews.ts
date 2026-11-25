@@ -2,17 +2,16 @@ import {
   createAction,
   createSelector,
   createSlice,
-  isAnyOf,
   type Middleware,
   type PayloadAction,
 } from "@reduxjs/toolkit";
-import { QueryStatus } from "@reduxjs/toolkit/query";
-import type { AppDispatch, AppStore, RootState } from "../../app/store";
+import type { AppDispatch, RootState } from "../../app/store";
 import {
-  browserApi,
-  projectBrowserStatusPublishing,
+  normalizeProjectBrowserStatus,
   type ProjectBrowserStatus,
 } from "../../services/refact/browser";
+import { topicKeyId } from "../../services/refact/eventBus/protocol";
+import { busProjectionReceived } from "../../services/refact/eventBus/store";
 import { setInformation } from "../Errors/informationSlice";
 import { isValidBrowserTabId } from "../Workspace/surfaceKey";
 import {
@@ -28,11 +27,14 @@ export const openBrowserTabForChat = createAction<{
   chatId?: string;
   tabId: string;
   automatic?: boolean;
+  awaitStatus?: boolean;
 }>("browserViews/openBrowserTabForChat");
 
 const MAX_HANDLED_HINTS = 256;
 const MAX_HINT_CHATS = 64;
 const STALE_STATUS_MISSES = 2;
+const AWAITING_TAB_TIMEOUT_MS = 10_000;
+export const browserStatusInterest = { topic: "browser.status" } as const;
 
 export const BROWSER_VIEW_CAP_NOTICE =
   "The browser tab could not be shown next to this chat because the workspace has too many panes or tabs. Close some and try again.";
@@ -44,47 +46,85 @@ export const BROWSER_VIEW_NO_CHAT_NOTICE =
 export type BrowserViewsState = {
   names: Record<string, string>;
   handledHints: Partial<Record<string, string[]>>;
-  stableStatus?: ProjectBrowserStatus | null;
-  pendingStatusRequests: string[];
-  awaitingTabs: Partial<Record<string, string[]>>;
-  publishingRequest?: string | null;
-  publishedBy: Partial<Record<string, string>>;
+  stableStatus?: { key: string; status: ProjectBrowserStatus };
+  awaitingTabs: Partial<Record<string, true>>;
   showingChats: string[];
 };
 
 const initialState: BrowserViewsState = {
   names: {},
   handledHints: {},
-  pendingStatusRequests: [],
   awaitingTabs: {},
-  publishedBy: {},
   showingChats: [],
 };
 
-const isStatusMutationPending = isAnyOf(
-  browserApi.endpoints.projectBrowserStart.matchPending,
-  browserApi.endpoints.projectBrowserTab.matchPending,
-  browserApi.endpoints.projectBrowserNavigate.matchPending,
+export const selectBrowserStatusKey = (state: RootState) => {
+  const projectId = state.eventBus.identity?.project_id;
+  return projectId
+    ? topicKeyId({
+        ...browserStatusInterest,
+        scope: { kind: "project", project_id: projectId },
+      })
+    : undefined;
+};
+
+export const selectBrowserStatusProjection = (state: RootState) => {
+  const key = selectBrowserStatusKey(state);
+  return key ? state.eventBus.byKey[key] : undefined;
+};
+
+export const selectBrowserStatusFresh = (state: RootState): boolean => {
+  const projection = selectBrowserStatusProjection(state);
+  return (
+    state.eventBus.status === "connected" &&
+    projection?.ready === true &&
+    !projection.refreshing
+  );
+};
+
+const selectStatusData = createSelector(
+  [
+    (state: RootState) => selectBrowserStatusProjection(state)?.frame,
+    (state: RootState) => state.eventBus.identity?.project_id,
+  ],
+  (frame, projectId) => {
+    if (frame?.type !== "snapshot") return;
+    const status = normalizeProjectBrowserStatus(frame.payload);
+    if (
+      status &&
+      (status.project_id === null || status.project_id === projectId)
+    )
+      return status;
+  },
 );
 
-const isStatusMutationSettled = isAnyOf(
-  browserApi.endpoints.projectBrowserStart.matchFulfilled,
-  browserApi.endpoints.projectBrowserStart.matchRejected,
-  browserApi.endpoints.projectBrowserTab.matchFulfilled,
-  browserApi.endpoints.projectBrowserTab.matchRejected,
-  browserApi.endpoints.projectBrowserNavigate.matchFulfilled,
-  browserApi.endpoints.projectBrowserNavigate.matchRejected,
-);
-
-const selectStatusResult =
-  browserApi.endpoints.projectBrowserStatus.select(undefined);
-
-const selectStatusData = (state: RootState) => selectStatusResult(state).data;
+export const selectStableBrowserStatus = (state: RootState) => {
+  const stable = state.browserViews.stableStatus;
+  return stable && stable.key === selectBrowserStatusKey(state)
+    ? stable.status
+    : null;
+};
 
 export const browserViewsSlice = createSlice({
   name: "browserViews",
   initialState,
   reducers: {
+    statusObserved: (
+      state,
+      { payload }: PayloadAction<{ key: string; status: ProjectBrowserStatus }>,
+    ) => {
+      if (payload.status.busy) return;
+      state.stableStatus = payload;
+      for (const { tab_id } of payload.status.tabs) {
+        Reflect.deleteProperty(state.awaitingTabs, tab_id);
+      }
+    },
+    awaitingTabStarted: (state, { payload }: PayloadAction<string>) => {
+      state.awaitingTabs[payload] = true;
+    },
+    awaitingTabFinished: (state, { payload }: PayloadAction<string>) => {
+      Reflect.deleteProperty(state.awaitingTabs, payload);
+    },
     browserShowStarted: (state, action: PayloadAction<string>) => {
       state.showingChats.push(action.payload);
     },
@@ -98,13 +138,10 @@ export const browserViewsSlice = createSlice({
         chatId: string;
         toolCallIds: string[];
         names?: Record<string, string>;
-        hintedTabId?: string;
       }>,
     ) => {
-      const { chatId, toolCallIds, names, hintedTabId } = action.payload;
+      const { chatId, toolCallIds, names } = action.payload;
       if (names) Object.assign(state.names, names);
-      if (hintedTabId)
-        state.awaitingTabs[hintedTabId] = [...state.pendingStatusRequests];
       if (toolCallIds.length === 0) return;
       const handled = state.handledHints[chatId] ?? [];
       const known = new Set(handled);
@@ -126,64 +163,10 @@ export const browserViewsSlice = createSlice({
       );
     },
   },
-  extraReducers: (builder) => {
-    const settle = (state: BrowserViewsState, requestId: string) => {
-      state.pendingStatusRequests = state.pendingStatusRequests.filter(
-        (id) => id !== requestId,
-      );
-      const origin = state.publishedBy[requestId];
-      if (origin)
-        state.publishedBy = Object.fromEntries(
-          Object.entries(state.publishedBy).filter(([id]) => id !== requestId),
-        );
-      return origin ?? requestId;
-    };
-    builder
-      .addCase(projectBrowserStatusPublishing, (state, action) => {
-        state.publishingRequest = action.payload;
-      })
-      .addMatcher(
-        browserApi.endpoints.projectBrowserStatus.matchPending,
-        (state, action) => {
-          if (state.publishingRequest) {
-            state.publishedBy[action.meta.requestId] = state.publishingRequest;
-            state.publishingRequest = null;
-            return;
-          }
-          state.pendingStatusRequests.push(action.meta.requestId);
-        },
-      )
-      .addMatcher(isStatusMutationPending, (state, action) => {
-        state.pendingStatusRequests.push(action.meta.requestId);
-      })
-      .addMatcher(isStatusMutationSettled, (state, action) => {
-        settle(state, action.meta.requestId);
-      })
-      .addMatcher(
-        browserApi.endpoints.projectBrowserStatus.matchRejected,
-        (state, action) => {
-          settle(state, action.meta.requestId);
-        },
-      )
-      .addMatcher(
-        browserApi.endpoints.projectBrowserStatus.matchFulfilled,
-        (state, action) => {
-          const origin = settle(state, action.meta.requestId);
-          if (action.payload.busy) return;
-          state.stableStatus = action.payload;
-          state.awaitingTabs = Object.fromEntries(
-            Object.entries(state.awaitingTabs).filter(
-              ([, stale]) => stale?.includes(origin),
-            ),
-          );
-        },
-      );
-  },
   selectors: {
     selectBrowserTabHintNames: (state) => state.names,
     selectBrowserHintHandled: (state, chatId: string, toolCallId: string) =>
       state.handledHints[chatId]?.includes(toolCallId) ?? false,
-    selectStableBrowserStatus: (state) => state.stableStatus ?? null,
     selectBrowserTabAwaitingStatus: (state, tabId: string) =>
       tabId in state.awaitingTabs,
     selectBrowserShowInProgress: (state, chatId: string) =>
@@ -193,15 +176,16 @@ export const browserViewsSlice = createSlice({
 
 export const { browserHintsHandled, browserShowStarted, browserShowFinished } =
   browserViewsSlice.actions;
+export const projectBrowserStatusObserved =
+  browserViewsSlice.actions.statusObserved;
 export const {
   selectBrowserTabHintNames,
   selectBrowserHintHandled,
-  selectStableBrowserStatus,
   selectBrowserTabAwaitingStatus,
   selectBrowserShowInProgress,
 } = browserViewsSlice.selectors;
 
-export function withStableBrowserTabs(
+function withStableBrowserTabs(
   status: ProjectBrowserStatus | undefined,
   stable: ProjectBrowserStatus | null,
 ): ProjectBrowserStatus | undefined {
@@ -221,90 +205,14 @@ export const selectProjectBrowserStatus = createSelector(
   withStableBrowserTabs,
 );
 
-const BROWSER_STATUS_WAIT_MS = 10_000;
-const MAX_FRESH_STATUS_ATTEMPTS = 5;
-
-export type BrowserStatusWaiter = (
-  done: (state: RootState) => boolean,
-  timeoutMs: number,
-) => Promise<boolean>;
-
-export type FreshBrowserStatus =
-  | { fetched: true; error?: unknown }
-  | { fetched: false };
-
-const isStatusPending = (state: RootState) =>
-  selectStatusResult(state).status === QueryStatus.pending;
-
-export const storeStatusWaiter =
-  (store: AppStore): BrowserStatusWaiter =>
-  (done, timeoutMs) =>
-    new Promise((resolve) => {
-      if (done(store.getState())) {
-        resolve(true);
-        return;
-      }
-      let unsubscribe: () => void = () => undefined;
-      const timer = window.setTimeout(() => {
-        unsubscribe();
-        resolve(false);
-      }, timeoutMs);
-      unsubscribe = store.subscribe(() => {
-        if (!done(store.getState())) return;
-        window.clearTimeout(timer);
-        unsubscribe();
-        resolve(true);
-      });
-    });
-
-export async function fetchBrowserStatusAfterNow(
-  dispatch: AppDispatch,
-  getState: () => RootState,
-  waitUntil: BrowserStatusWaiter,
-): Promise<FreshBrowserStatus> {
-  const deadline = Date.now() + BROWSER_STATUS_WAIT_MS;
-  for (let attempt = 0; attempt < MAX_FRESH_STATUS_ATTEMPTS; attempt += 1) {
-    if (isStatusPending(getState())) {
-      const remaining = deadline - Date.now();
-      if (
-        remaining <= 0 ||
-        !(await waitUntil((state) => !isStatusPending(state), remaining))
-      )
-        return { fetched: false };
-    }
-    const request = dispatch(
-      browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-        forceRefetch: true,
-        subscribe: false,
-      }),
-    );
-    const settled = await new Promise<boolean>((resolve) => {
-      const timer = window.setTimeout(
-        () => resolve(false),
-        Math.max(0, deadline - Date.now()),
-      );
-      void request.then(() => {
-        window.clearTimeout(timer);
-        resolve(true);
-      });
-    });
-    if (!settled) {
-      request.abort();
-      return { fetched: false };
-    }
-    const latest = selectStatusResult(getState());
-    if (latest.requestId === request.requestId)
-      return latest.isError
-        ? { fetched: true, error: latest.error }
-        : { fetched: true };
-  }
-  return { fetched: false };
-}
-
 export const selectUsableBrowserTabIds = createSelector(
   [selectProjectBrowserStatus, selectStableBrowserStatus],
   (status, stable): ReadonlySet<string> | null => {
-    if (!status || (status.busy && !stable)) return null;
+    if (
+      !status ||
+      (status.busy && (!stable || status.runtime_id !== stable.runtime_id))
+    )
+      return null;
     return new Set(status.running ? status.tabs.map((tab) => tab.tab_id) : []);
   },
 );
@@ -339,11 +247,18 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
   const getState = () => api.getState() as RootState;
   const pending = new Map<
     string,
-    { chatId: string; tabId: string; automatic: boolean }
+    { chatId: string; tabId: string; automatic: boolean; awaitStatus: boolean }
   >();
   const misses = new Map<string, number>();
+  const waits = new Map<string, number>();
+  const { awaitingTabStarted, awaitingTabFinished } = browserViewsSlice.actions;
 
-  const show = (chatId: string, tabId: string, automatic: boolean) => {
+  const show = (
+    chatId: string,
+    tabId: string,
+    automatic: boolean,
+    awaitStatus: boolean,
+  ) => {
     if (!isValidBrowserTabId(tabId)) {
       dispatch(setInformation(BROWSER_VIEW_INVALID_TAB_NOTICE));
       return;
@@ -351,7 +266,12 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
     const state = getState();
     if (!state.chat.open_thread_ids.includes(chatId)) return;
     if (!state.chat.threads[chatId]?.snapshot_received) {
-      pending.set(`${chatId}\n${tabId}`, { chatId, tabId, automatic });
+      pending.set(`${chatId}\n${tabId}`, {
+        chatId,
+        tabId,
+        automatic,
+        awaitStatus,
+      });
       return;
     }
     if (
@@ -363,10 +283,29 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
       dispatch(setInformation(BROWSER_VIEW_CAP_NOTICE));
       return;
     }
+    if (
+      (automatic || awaitStatus) &&
+      !waits.has(tabId) &&
+      !selectProjectBrowserStatus(state)?.tabs.some(
+        (tab) => tab.tab_id === tabId,
+      )
+    ) {
+      waits.set(
+        tabId,
+        window.setTimeout(() => {
+          waits.delete(tabId);
+          dispatch(awaitingTabFinished(tabId));
+        }, AWAITING_TAB_TIMEOUT_MS),
+      );
+      dispatch(awaitingTabStarted(tabId));
+    }
     dispatch(showBrowserTabForChat({ chatId, tabId, automatic }));
   };
 
-  const pruneStale = (status: ProjectBrowserStatus) => {
+  const pruneStale = (
+    status: ProjectBrowserStatus,
+    lastLive: ProjectBrowserStatus | null,
+  ) => {
     if (!status.running || !status.connected || status.busy) return;
     const live = new Set(status.tabs.map((tab) => tab.tab_id));
     const state = getState();
@@ -380,13 +319,16 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
         keep.push(tabId);
         continue;
       }
-      if (showing.has(owner)) {
+      if (showing.has(owner) || selectBrowserTabAwaitingStatus(state, tabId)) {
         keep.push(tabId);
         continue;
       }
       const count = (misses.get(tabId) ?? 0) + 1;
       misses.set(tabId, count);
-      if (count >= STALE_STATUS_MISSES) {
+      if (
+        count >= STALE_STATUS_MISSES ||
+        lastLive?.tabs.some((tab) => tab.tab_id === tabId)
+      ) {
         misses.delete(tabId);
         stale = true;
       } else {
@@ -397,6 +339,7 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
   };
 
   return (next) => (action) => {
+    const before = getState();
     const result = next(action);
     if (openBrowserTabForChat.match(action)) {
       const state = getState();
@@ -407,12 +350,27 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
           ? state.chat.current_thread_id
           : null);
       if (chatId)
-        show(chatId, action.payload.tabId, action.payload.automatic === true);
+        show(
+          chatId,
+          action.payload.tabId,
+          action.payload.automatic === true,
+          action.payload.awaitStatus === true,
+        );
       else dispatch(setInformation(BROWSER_VIEW_NO_CHAT_NOTICE));
     } else if (
-      browserApi.endpoints.projectBrowserStatus.matchFulfilled(action)
+      busProjectionReceived.match(action) &&
+      action.payload.id === selectBrowserStatusKey(getState()) &&
+      action.payload.projection.frame?.type === "snapshot" &&
+      action.payload.projection.frame !==
+        selectBrowserStatusProjection(before)?.frame
     ) {
-      pruneStale(action.payload);
+      const status = selectStatusData(getState());
+      if (status) {
+        dispatch(
+          projectBrowserStatusObserved({ key: action.payload.id, status }),
+        );
+        pruneStale(status, selectStableBrowserStatus(before));
+      }
     } else if (browserShowFinished.match(action)) {
       for (const [tabId, owner] of Object.entries(
         selectBrowserViewOwners(getState()),
@@ -425,8 +383,24 @@ export const browserWorkspaceMiddleware: Middleware = (api) => {
         pending.delete(key);
       } else if (state.chat.threads[intent.chatId]?.snapshot_received) {
         pending.delete(key);
-        show(intent.chatId, intent.tabId, intent.automatic);
+        show(intent.chatId, intent.tabId, intent.automatic, intent.awaitStatus);
       }
+    }
+    const state = getState();
+    const owners = selectBrowserViewOwners(state);
+    for (const [tabId, timer] of waits) {
+      if (
+        selectBrowserTabAwaitingStatus(state, tabId) &&
+        (owners[tabId] || !selectBrowserViewOwners(before)[tabId])
+      )
+        continue;
+      window.clearTimeout(timer);
+      waits.delete(tabId);
+      if (selectBrowserTabAwaitingStatus(state, tabId))
+        dispatch(awaitingTabFinished(tabId));
+    }
+    for (const tabId of misses.keys()) {
+      if (!owners[tabId]) misses.delete(tabId);
     }
     return result;
   };

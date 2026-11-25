@@ -1,8 +1,17 @@
+import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import React from "react";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { screen } from "@testing-library/react";
+
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
 
 import {
   render,
@@ -32,9 +41,9 @@ import {
 const commandMocks = vi.hoisted(() => {
   vi.resetModules();
   return {
-    sendUserMessage: vi.fn<(...args: unknown[]) => Promise<void>>(() =>
-      Promise.resolve(),
-    ),
+    sendVersionedUserMessage: vi.fn<
+      (...args: unknown[]) => Promise<{ status: "queued" }>
+    >(() => Promise.resolve({ status: "queued" })),
     updateChatParams: vi.fn(() => Promise.resolve()),
   };
 });
@@ -44,7 +53,7 @@ vi.mock("../../services/refact/chatCommands", async (importOriginal) => {
     await importOriginal<typeof import("../../services/refact/chatCommands")>();
   return {
     ...original,
-    sendUserMessage: commandMocks.sendUserMessage,
+    sendVersionedUserMessage: commandMocks.sendVersionedUserMessage,
     updateChatParams: commandMocks.updateChatParams,
   };
 });
@@ -68,7 +77,6 @@ const handlers = [
   http.get("*/v1/providers/:provider/quota", () =>
     HttpResponse.json({ available: false }),
   ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
       project_hash: "test",
@@ -76,23 +84,22 @@ const handlers = [
       worktrees: [],
     }),
   ),
-  http.get("*/v1/chats/:id/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
 ];
 
 const engineConfigState = {
-  config: { host: "vscode" as const, themeProps: {}, lspPort: 8001 },
+  config: {
+    host: "web" as const,
+    themeProps: {},
+    lspPort: 8001,
+    lspUrl: "http://127.0.0.1:8001",
+  },
 };
 
 function chatState() {
   const chat = createDefaultChatState();
   const id = chat.current_thread_id;
+  chat.threads[id].settings_revision = "r0";
+  chat.threads[id].admission_window = WINDOW;
   chat.threads[id].thread = {
     ...chat.threads[id].thread,
     model: "openai/gpt-4o",
@@ -128,26 +135,47 @@ function context(patch: Partial<StagedAppContext> = {}): StagedAppContext {
 }
 
 function sentContent(call: number): string {
-  const content = commandMocks.sendUserMessage.mock.calls[call]?.[1];
+  const content = commandMocks.sendVersionedUserMessage.mock.calls[call]?.[1];
   if (typeof content !== "string") throw new Error("expected text content");
   return content;
 }
 
 function sentIds(call: number): unknown {
-  return commandMocks.sendUserMessage.mock.calls[call]?.[7];
+  return (
+    commandMocks.sendVersionedUserMessage.mock.calls[call]?.[4] as
+      | { appContextIds?: unknown }
+      | undefined
+  )?.appContextIds;
 }
+
+const stores: import("../../app/store").AppStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+});
 
 describe("ChatForm app context staging", () => {
   beforeEach(() => {
     server.use(...handlers);
-    commandMocks.sendUserMessage.mockReset();
-    commandMocks.sendUserMessage.mockResolvedValue(undefined);
+    catalogEventBus({
+      "catalog.caps": {
+        schema_version: 1,
+        sections: { caps: STUB_CAPS_RESPONSE },
+      },
+    });
+    commandMocks.sendVersionedUserMessage.mockReset();
+    commandMocks.sendVersionedUserMessage.mockResolvedValue({
+      status: "queued",
+    });
   });
 
   test("shows a chip with preview, preserves the draft, and sends a marked block", async () => {
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+    stores.push(store);
     const id = store.getState().chat.current_thread_id;
     const textarea = screen.getByTestId("chat-form-textarea");
     await user.type(textarea, "my draft");
@@ -166,7 +194,7 @@ describe("ChatForm app context staging", () => {
 
     await user.click(screen.getByLabelText("Send message"));
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(1),
     );
     const text = sentContent(0);
     expect(text.trim()).toBe("my draft");
@@ -182,10 +210,16 @@ describe("ChatForm app context staging", () => {
   });
 
   test("a failed send retains the chip and the same snapshot revision", async () => {
-    commandMocks.sendUserMessage.mockRejectedValueOnce(new Error("offline"));
+    commandMocks.sendVersionedUserMessage.mockRejectedValueOnce(
+      new Error("offline"),
+    );
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+    stores.push(store);
     const id = store.getState().chat.current_thread_id;
     act(() => {
       store.dispatch(appContextStaged({ chatId: id, context: context() }));
@@ -193,7 +227,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "try{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(store.getState().apps.stagedByChat[id]).toEqual([context()]);
     expect(
@@ -204,7 +238,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "again{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(2),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(2),
     );
     expect(sentIds(1)).toEqual([TICKET]);
     expect(sentContent(1)).not.toContain("Card body");
@@ -215,22 +249,26 @@ describe("ChatForm app context staging", () => {
 
   test("restaging a newer revision during the send keeps the new chip", async () => {
     let release: () => void = () => undefined;
-    commandMocks.sendUserMessage.mockImplementationOnce(
+    commandMocks.sendVersionedUserMessage.mockImplementationOnce(
       () =>
-        new Promise<void>((resolve) => {
-          release = resolve;
+        new Promise<{ status: "queued" }>((resolve) => {
+          release = () => resolve({ status: "queued" });
         }),
     );
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+    stores.push(store);
     const id = store.getState().chat.current_thread_id;
     act(() => {
       store.dispatch(appContextStaged({ chatId: id, context: context() }));
     });
     await user.type(screen.getByTestId("chat-form-textarea"), "go{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(1),
     );
 
     act(() => {
@@ -264,6 +302,10 @@ describe("ChatForm app context staging", () => {
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+    stores.push(store);
     const id = store.getState().chat.current_thread_id;
     act(() => {
       store.dispatch(
@@ -286,7 +328,7 @@ describe("ChatForm app context staging", () => {
 
     await user.type(screen.getByTestId("chat-form-textarea"), "plain{Enter}");
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(sentIds(0)).toBeUndefined();
     expect(store.getState().apps.stagedByChat["other-chat"]).toHaveLength(1);
@@ -299,13 +341,17 @@ describe("ChatForm app context staging", () => {
     const { user, store } = render(<Harness />, {
       preloadedState: { chat: chatState(), ...engineConfigState },
     });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+    stores.push(store);
     const id = store.getState().chat.current_thread_id;
     act(() => {
       store.dispatch(appContextStaged({ chatId: id, context: context() }));
     });
     await user.click(await screen.findByLabelText("Send message"));
     await waitFor(() =>
-      expect(commandMocks.sendUserMessage).toHaveBeenCalledTimes(1),
+      expect(commandMocks.sendVersionedUserMessage).toHaveBeenCalledTimes(1),
     );
     expect(sentContent(0).trim()).toBe("");
     expect(sentIds(0)).toEqual([TICKET]);

@@ -1,6 +1,11 @@
-import { delay, http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { http, HttpResponse } from "msw";
+import { describe, expect, it, vi } from "vitest";
 
+import {
+  daemonEventBus,
+  daemonKey,
+  projectKey,
+} from "../../../__fixtures__/daemonEventBus";
 import { setUpStore } from "../../../app/store";
 import type { DaemonWorker } from "../../../services/refact/daemon";
 import type {
@@ -94,6 +99,8 @@ function modelsResponse(names: string[]) {
       removable: false,
       user_configured: false,
     })),
+    completion_models: [],
+    embedding_model: null,
   };
 }
 
@@ -103,14 +110,50 @@ function doctorHandler(findings: unknown[] = []) {
   );
 }
 
-function workersHandler(workers: DaemonWorker[]) {
-  return http.get("https://daemon.example.test/daemon/v1/workers", () =>
-    HttpResponse.json(workers),
-  );
+function doctorBus({
+  provider = providerItem("openai"),
+  defaults = makeDefaults(`${provider.name}/gpt-4o`),
+  catalogUnavailable = false,
+} = {}) {
+  const bus = daemonEventBus();
+  bus.snapshot(daemonKey("daemon.workers"), [worker("refact", "ready")]);
+  const providers = [provider];
+  if (catalogUnavailable) {
+    bus.unavailable(projectKey("provider.catalog", "refact"), {
+      code: "unavailable",
+    });
+  } else {
+    bus.snapshot(projectKey("provider.catalog", "refact"), { providers });
+  }
+  bus.snapshot(projectKey("provider.readiness", "refact"), {
+    providers: providers.map(
+      ({ name, base_provider, enabled, has_credentials, status }) => ({
+        name,
+        base_provider,
+        enabled,
+        has_credentials,
+        status,
+      }),
+    ),
+  });
+  bus.snapshot(projectKey("settings.defaults", "refact"), defaults);
+  bus.snapshot(projectKey("catalog.models", "refact"), {
+    [provider.name]: modelsResponse(["gpt-4o"]),
+  });
+  bus.snapshot(projectKey("provider.quota", "refact"), { quotas: [] });
+  return bus;
 }
 
-function renderDoctor() {
-  return render(<DoctorPage />, { store: setUpStore({ config }) });
+function renderDoctor(bus = doctorBus()) {
+  const view = render(<DoctorPage />, { store: setUpStore({ config }) });
+  bus.start(view.store);
+  return view;
+}
+
+async function runChecks(user: ReturnType<typeof renderDoctor>["user"]) {
+  const button = screen.getByRole("button", { name: "Run checks" });
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
 }
 
 describe("Doctor client checks (pure)", () => {
@@ -291,78 +334,96 @@ describe("Doctor fix actions", () => {
 });
 
 describe("Doctor page", () => {
-  it("detects and fixes a stale default model end-to-end", async () => {
-    let chatModel: string | undefined = "refact/gone-model";
+  it("uses current scoped quota snapshots without calling the account provider", async () => {
+    const provider = providerItem("openrouter");
+    const bus = doctorBus({ provider });
+    const requested = vi.fn();
+    server.use(
+      http.get("*/providers/openrouter/account-info", () => {
+        requested();
+        return new HttpResponse(null, { status: 410 });
+      }),
+    );
+    renderDoctor(bus);
+    const quotaKey = projectKey("provider.quota", "refact");
+    await waitFor(() => expect(bus.has(quotaKey)).toBe(true));
+    bus.snapshot(quotaKey, {
+      quotas: [
+        {
+          provider_name: provider.name,
+          base_provider: provider.base_provider,
+          available: true,
+          stale: false,
+          windows: [{ remaining: 0 }],
+          facts: [],
+        },
+      ],
+    });
+    expect(
+      await screen.findByText(/Token plan exhausted for openrouter on refact/i),
+    ).toBeInTheDocument();
+    expect(requested).not.toHaveBeenCalled();
+  });
+
+  it("detects and fixes a stale default model from the project projection", async () => {
+    const defaultsKey = projectKey("settings.defaults", "refact");
+    const bus = doctorBus({ defaults: makeDefaults("refact/gone-model") });
+    bus.snapshot(
+      projectKey("settings.defaults", "other"),
+      makeDefaults("openai/gpt-4o"),
+    );
     let postedBody: unknown = null;
     server.use(
-      workersHandler([worker("refact", "ready")]),
-      doctorHandler(),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults(chatModel)),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
       http.post(
         "https://daemon.example.test/p/refact/v1/defaults",
         async ({ request }) => {
           postedBody = await request.json();
-          chatModel = (postedBody as ProviderDefaults).chat.model;
           return HttpResponse.json({ success: true });
         },
       ),
     );
 
-    const view = renderDoctor();
-
-    expect(
-      await screen.findByText(
-        "Default model 'refact/gone-model' not found on refact",
-      ),
-    ).toBeInTheDocument();
+    const view = renderDoctor(bus);
+    const staleModel = "Default model 'refact/gone-model' not found on refact";
+    expect(await screen.findByText(staleModel)).toBeInTheDocument();
 
     await view.user.click(screen.getByRole("button", { name: "Apply" }));
 
-    await waitFor(() => expect(postedBody).not.toBeNull());
-    expect(postedBody).toEqual({
-      ...makeDefaults(),
-      chat: { model: "openai/gpt-4o" },
-    });
-    expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
+    expect(await screen.findByText("Applied")).toBeInTheDocument();
+    const updated = makeDefaults("openai/gpt-4o");
+    expect(postedBody).toEqual(updated);
+    expect(screen.getByText(staleModel)).toBeInTheDocument();
+    bus.snapshot(defaultsKey, updated);
+    expect(
+      await screen.findByText("No project issues reported"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(staleModel)).not.toBeInTheDocument();
   });
 
-  it("renders server findings and routes fix actions", async () => {
+  it("renders findings only after running checks and routes fix actions", async () => {
+    const checks = vi.fn();
+    const findings = [
+      {
+        id: "worker_crash",
+        severity: "warning",
+        message: "Worker refact crashed",
+        detail: null,
+        fix_action: "restart_worker:refact",
+      },
+      {
+        id: "lan_without_auth",
+        severity: "critical",
+        message: "LAN enabled without auth",
+        detail: null,
+        fix_action: "open_settings",
+      },
+    ];
     let restartCalled = false;
     server.use(
-      workersHandler([worker("refact", "ready")]),
-      doctorHandler([
-        {
-          id: "worker_crash",
-          severity: "warning",
-          message: "Worker refact crashed",
-          detail: null,
-          fix_action: "restart_worker:refact",
-        },
-        {
-          id: "lan_without_auth",
-          severity: "critical",
-          message: "LAN enabled without auth",
-          detail: null,
-          fix_action: "open_settings",
-        },
-      ]),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openai/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
+      http.get("https://daemon.example.test/daemon/v1/doctor", () => {
+        checks();
+        return HttpResponse.json({ findings, generated_at_ms: 1 });
+      }),
       http.post(
         "https://daemon.example.test/daemon/v1/projects/refact/restart",
         () => {
@@ -379,11 +440,17 @@ describe("Doctor page", () => {
     );
 
     const view = renderDoctor();
+    expect(
+      await screen.findByText("No project issues reported"),
+    ).toBeInTheDocument();
+    expect(checks).not.toHaveBeenCalled();
+    await runChecks(view.user);
 
     expect(
       await screen.findByText("Worker refact crashed"),
     ).toBeInTheDocument();
     expect(screen.getByText("LAN enabled without auth")).toBeInTheDocument();
+    expect(checks).toHaveBeenCalledTimes(1);
 
     await view.user.click(
       screen.getByRole("button", { name: "Restart worker" }),
@@ -400,7 +467,6 @@ describe("Doctor page", () => {
 
   it("shows the healthy state when the daemon reports only info findings", async () => {
     server.use(
-      workersHandler([worker("refact", "ready")]),
       doctorHandler([
         {
           id: "cache_size",
@@ -417,18 +483,10 @@ describe("Doctor page", () => {
           fix_action: null,
         },
       ]),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openai/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
     );
 
-    renderDoctor();
+    const view = renderDoctor();
+    await runChecks(view.user);
 
     expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
     const infoSummary = screen.getByText("Informational (2)");
@@ -445,7 +503,6 @@ describe("Doctor page", () => {
 
   it("flips to the attention state when a warning finding is present", async () => {
     server.use(
-      workersHandler([worker("refact", "ready")]),
       doctorHandler([
         {
           id: "cache_size",
@@ -462,18 +519,10 @@ describe("Doctor page", () => {
           fix_action: "restart_worker:refact",
         },
       ]),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openai/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
     );
 
-    renderDoctor();
+    const view = renderDoctor();
+    await runChecks(view.user);
 
     expect(
       await screen.findByText("Worker refact crashed"),
@@ -485,57 +534,46 @@ describe("Doctor page", () => {
     expect(screen.getByText("Informational (1)")).toBeInTheDocument();
   });
 
-  it("degrades a failing client check to a collapsed info finding", async () => {
-    server.use(
-      workersHandler([worker("refact", "ready")]),
-      doctorHandler(),
-      http.get(
-        "https://daemon.example.test/p/refact/v1/providers",
-        () => new HttpResponse(null, { status: 500 }),
-      ),
-    );
-
-    renderDoctor();
+  it("degrades an unavailable provider projection to a collapsed info finding", async () => {
+    server.use(doctorHandler());
+    const view = renderDoctor(doctorBus({ catalogUnavailable: true }));
 
     expect(
       await screen.findByText("Check failed: provider list on refact"),
     ).toBeInTheDocument();
-    expect(screen.getByText("Informational (1)")).toBeInTheDocument();
-    expect(screen.getByText("All checks passed 🩺")).toBeInTheDocument();
+    expect(screen.getByText("Informational (1)").closest("details")?.open).toBe(
+      false,
+    );
+    await runChecks(view.user);
+    expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
   });
 
-  it("shows skeleton finding rows while checks are pending", async () => {
+  it("shows skeleton finding rows while explicit checks are pending", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
     server.use(
-      workersHandler([worker("refact", "ready")]),
       http.get("https://daemon.example.test/daemon/v1/doctor", async () => {
-        await delay(40);
+        await held;
         return HttpResponse.json({ findings: [], generated_at_ms: 1 });
       }),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openai/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
     );
-
-    renderDoctor();
+    const view = renderDoctor();
+    await runChecks(view.user);
 
     const skeleton = screen.getByTestId("doctor-skeleton");
     expect(skeleton).toBeInTheDocument();
     expect(skeleton).toHaveAttribute("aria-label", "Running checks");
     expect(skeleton.querySelectorAll("li").length).toBeGreaterThanOrEqual(3);
 
+    release();
     expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
     expect(screen.queryByTestId("doctor-skeleton")).toBeNull();
   });
 
   it("humanizes the disk cache finding into a byte breakdown table", async () => {
     server.use(
-      workersHandler([worker("refact", "ready")]),
       doctorHandler([
         {
           id: "disk_cache_usage",
@@ -546,18 +584,10 @@ describe("Doctor page", () => {
           fix_action: "prune_caches",
         },
       ]),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openai")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openai/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
     );
 
-    renderDoctor();
+    const view = renderDoctor();
+    await runChecks(view.user);
 
     expect(
       await screen.findByText("Refact caches use 20.0 GiB"),
@@ -571,66 +601,64 @@ describe("Doctor page", () => {
     expect(screen.queryByText(/21474836480/)).toBeNull();
   });
 
-  it("reports token plan exhaustion through the aliased account-info route", async () => {
+  it("reports token plan exhaustion through the explicit aliased account-info route", async () => {
+    const accountInfo = vi.fn();
     server.use(
-      workersHandler([worker("refact", "ready")]),
       doctorHandler(),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({
-          providers: [providerItem("openrouter_work", "openrouter")],
-        }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openrouter_work/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
       http.get(
         "https://daemon.example.test/p/refact/v1/providers/openrouter_work/health",
         () => HttpResponse.json({ ok: true }),
       ),
       http.get(
         "https://daemon.example.test/p/refact/v1/providers/openrouter_work/account-info",
-        () => HttpResponse.json({ data: { remaining: 0 } }),
+        () => {
+          accountInfo();
+          return HttpResponse.json({ data: { remaining: 0 } });
+        },
       ),
     );
 
-    renderDoctor();
+    const view = renderDoctor(
+      doctorBus({ provider: providerItem("openrouter_work", "openrouter") }),
+    );
+    expect(
+      await screen.findByText("No project issues reported"),
+    ).toBeInTheDocument();
+    expect(accountInfo).not.toHaveBeenCalled();
+    await runChecks(view.user);
 
     expect(
       await screen.findByText(
         "Token plan exhausted for openrouter_work on refact",
       ),
     ).toBeInTheDocument();
+    expect(accountInfo).toHaveBeenCalledTimes(1);
   });
 
   it("treats an account-info failure as unsupported without surfacing errors", async () => {
+    const accountInfo = vi.fn();
     server.use(
-      workersHandler([worker("refact", "ready")]),
       doctorHandler(),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({ providers: [providerItem("openrouter")] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/defaults", () =>
-        HttpResponse.json(makeDefaults("openrouter/gpt-4o")),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/models", () =>
-        HttpResponse.json(modelsResponse(["gpt-4o"])),
-      ),
       http.get(
         "https://daemon.example.test/p/refact/v1/providers/openrouter/health",
         () => HttpResponse.json({ ok: true }),
       ),
       http.get(
         "https://daemon.example.test/p/refact/v1/providers/openrouter/account-info",
-        () => new HttpResponse(null, { status: 400 }),
+        () => {
+          accountInfo();
+          return new HttpResponse(null, { status: 400 });
+        },
       ),
     );
 
-    renderDoctor();
+    const view = renderDoctor(
+      doctorBus({ provider: providerItem("openrouter") }),
+    );
+    await runChecks(view.user);
 
     expect(await screen.findByText("All checks passed 🩺")).toBeInTheDocument();
+    expect(accountInfo).toHaveBeenCalledTimes(1);
     expect(screen.queryByText(/Token plan exhausted/)).toBeNull();
     expect(screen.queryByText(/Check failed/)).toBeNull();
   });

@@ -2,25 +2,13 @@ import type {
   CreateCronRequest,
   CronTask,
 } from "../../../services/refact/schedulerApi";
-import {
-  projectApiUrl,
-  type DaemonWorker,
-} from "../../../services/refact/daemon";
-import { isReadyWorker } from "../Projects/projectRagStatus";
-
-const MAX_CONCURRENT_REQUESTS = 3;
-const LIST_REQUEST_TIMEOUT_MS = 3_000;
+import { projectApiUrl } from "../../../services/refact/daemon";
 
 export type ProjectCronGroup = {
   projectId: string;
   slug: string;
   tasks: CronTask[];
   error: boolean;
-};
-
-export type SchedulerFanoutResult = {
-  groups: ProjectCronGroup[];
-  hadErrors: boolean;
 };
 
 export function formatRelativeMs(timestampMs: number): string {
@@ -68,82 +56,6 @@ async function requestJson(
     throw new Error(await extractErrorMessage(response));
   }
   return (await response.json()) as unknown;
-}
-
-export async function fetchProjectCronTasks(
-  daemonBase: string,
-  projectId: string,
-  signal?: AbortSignal,
-): Promise<CronTask[]> {
-  const controller = new AbortController();
-  const timeout = window.setTimeout(
-    () => controller.abort(),
-    LIST_REQUEST_TIMEOUT_MS,
-  );
-  const abort = () => controller.abort();
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    const response = await fetch(
-      projectApiUrl(daemonBase, projectId, "/scheduler/cron"),
-      { credentials: "same-origin", signal: controller.signal },
-    );
-    if (!response.ok) throw new Error("Request failed");
-    const data: unknown = await response.json();
-    return Array.isArray(data) ? (data as CronTask[]) : [];
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    window.clearTimeout(timeout);
-  }
-}
-
-export async function fetchCrossProjectCron(
-  daemonBase: string,
-  workers: DaemonWorker[],
-  signal?: AbortSignal,
-): Promise<SchedulerFanoutResult> {
-  const readyWorkers = workers.filter(isReadyWorker);
-  const groups: ProjectCronGroup[] = [];
-  let hadErrors = false;
-  let nextIndex = 0;
-
-  async function runWorker() {
-    while (nextIndex < readyWorkers.length && !signal?.aborted) {
-      const worker = readyWorkers[nextIndex];
-      nextIndex += 1;
-      try {
-        const tasks = await fetchProjectCronTasks(
-          daemonBase,
-          worker.project_id,
-          signal,
-        );
-        groups.push({
-          projectId: worker.project_id,
-          slug: worker.slug,
-          tasks,
-          error: false,
-        });
-      } catch {
-        if (signal?.aborted) continue;
-        hadErrors = true;
-        groups.push({
-          projectId: worker.project_id,
-          slug: worker.slug,
-          tasks: [],
-          error: true,
-        });
-      }
-    }
-  }
-
-  await Promise.all(
-    Array.from(
-      { length: Math.min(MAX_CONCURRENT_REQUESTS, readyWorkers.length) },
-      runWorker,
-    ),
-  );
-
-  groups.sort((left, right) => left.slug.localeCompare(right.slug));
-  return { groups, hadErrors };
 }
 
 export async function createProjectCron(

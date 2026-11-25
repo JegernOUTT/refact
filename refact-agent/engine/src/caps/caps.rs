@@ -519,14 +519,37 @@ pub async fn populate_chat_models_from_providers(
     caps: &mut CodeAssistantCaps,
     gcx: Arc<GlobalContext>,
 ) {
-    let (http_client, providers_snapshot) = {
+    let (http_client, providers_snapshot, auth_epochs) = {
         let registry = gcx.providers.read().await;
-        let snapshot: Vec<Box<dyn crate::providers::traits::ProviderTrait>> =
-            registry.iter().map(|(_, p)| p.clone_box()).collect();
-        (gcx.http_client.clone(), snapshot)
+        let mut snapshot = Vec::new();
+        let mut auth_epochs = HashMap::new();
+        for (id, provider) in registry.iter() {
+            snapshot.push(provider.clone_box());
+            if matches!(
+                provider.base_provider_name(),
+                "openai_codex" | "claude_code" | "xai_oauth" | "google_antigravity"
+            ) {
+                if let Some(epoch) = registry.auth_epoch(id) {
+                    auth_epochs.insert(id.to_owned(), epoch);
+                }
+            }
+        }
+        (gcx.http_client.clone(), snapshot, auth_epochs)
     };
-    let discovered =
+    let mut discovered =
         discover_provider_models(providers_snapshot, http_client, caps.model_caps.clone()).await;
+    for provider in &mut discovered {
+        if let Some(epoch) = auth_epochs.get(provider.provider.name()) {
+            provider.runtime.extra_headers.insert(
+                crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+                epoch.to_string(),
+            );
+        }
+    }
+    add_discovered_chat_models(caps, discovered);
+}
+
+fn add_discovered_chat_models(caps: &mut CodeAssistantCaps, discovered: Vec<DiscoveredProvider>) {
     let model_caps = &*caps.model_caps;
 
     for DiscoveredProvider {
@@ -708,7 +731,6 @@ pub async fn load_caps(
     _cmdline: crate::global_context::CommandLine,
     gcx: Arc<GlobalContext>,
 ) -> Result<Arc<CodeAssistantCaps>, String> {
-    crate::providers::oauth_refresh::refresh_expiring_claude_code_tokens(&gcx).await;
     let (config_dir, cmdline_api_key, experimental) = {
         (
             gcx.config_dir.clone(),
@@ -774,66 +796,156 @@ pub async fn load_caps(
             if let Some(root) = project_root.as_deref() {
                 match ProjectModelDefaults::load(root).await {
                     Ok(project_defaults) => {
-                        user_defaults.apply_project_overrides(&project_defaults);
+                        user_defaults.apply_project_overrides(&project_defaults)
                     }
-                    Err(e) => {
-                        warn!(
-                            "Failed to load project model defaults from {}: {}",
-                            project_model_defaults_path(root).display(),
-                            e
-                        );
-                    }
+                    Err(error) => warn!(
+                        "Failed to load project model defaults from {}: {}",
+                        project_model_defaults_path(root).display(),
+                        error
+                    ),
                 }
             }
-            apply_user_default_chat_model(
-                &mut caps.defaults.chat_default_model,
-                &user_defaults.chat,
-                "chat",
-                &caps.chat_models,
-            );
-            apply_user_default_chat_model(
-                &mut caps.defaults.chat_model_2,
-                &user_defaults.chat_model_2,
-                "chat 2",
-                &caps.chat_models,
-            );
-            apply_user_default_chat_model(
-                &mut caps.defaults.task_planner_agent_model,
-                &user_defaults.task_planner_agent_model,
-                "task planner agent",
-                &caps.chat_models,
-            );
-            apply_user_default_chat_model(
-                &mut caps.defaults.chat_light_model,
-                &user_defaults.chat_light,
-                "light",
-                &caps.chat_models,
-            );
-            apply_user_default_chat_model(
-                &mut caps.defaults.chat_buddy_model,
-                &user_defaults.chat_buddy,
-                "buddy",
-                &caps.chat_models,
-            );
-            apply_user_default_chat_model(
-                &mut caps.defaults.chat_thinking_model,
-                &user_defaults.chat_thinking,
-                "thinking",
-                &caps.chat_models,
-            );
-            caps.user_defaults = user_defaults;
+            apply_model_defaults(&mut caps, user_defaults);
         }
-        Err(e) => {
-            warn!(
-                "Failed to load user defaults from providers.d/defaults.yaml: {}",
-                e
-            );
-        }
+        Err(e) => warn!(
+            "Failed to load user defaults from providers.d/defaults.yaml: {}",
+            e
+        ),
     }
 
     validate_default_models(&caps)?;
-
     Ok(Arc::new(caps))
+}
+
+fn apply_model_defaults(caps: &mut CodeAssistantCaps, user_defaults: ProviderDefaults) {
+    apply_user_default_chat_model(
+        &mut caps.defaults.chat_default_model,
+        &user_defaults.chat,
+        "chat",
+        &caps.chat_models,
+    );
+    apply_user_default_chat_model(
+        &mut caps.defaults.chat_model_2,
+        &user_defaults.chat_model_2,
+        "chat 2",
+        &caps.chat_models,
+    );
+    apply_user_default_chat_model(
+        &mut caps.defaults.task_planner_agent_model,
+        &user_defaults.task_planner_agent_model,
+        "task planner agent",
+        &caps.chat_models,
+    );
+    apply_user_default_chat_model(
+        &mut caps.defaults.chat_light_model,
+        &user_defaults.chat_light,
+        "light",
+        &caps.chat_models,
+    );
+    apply_user_default_chat_model(
+        &mut caps.defaults.chat_buddy_model,
+        &user_defaults.chat_buddy,
+        "buddy",
+        &caps.chat_models,
+    );
+    apply_user_default_chat_model(
+        &mut caps.defaults.chat_thinking_model,
+        &user_defaults.chat_thinking,
+        "thinking",
+        &caps.chat_models,
+    );
+    caps.user_defaults = user_defaults;
+}
+
+pub(crate) async fn project_local_caps(
+    gcx: Arc<GlobalContext>,
+    providers: Vec<(u64, Box<dyn crate::providers::traits::ProviderTrait>)>,
+    previous: Option<(Arc<CodeAssistantCaps>, HashMap<String, u64>)>,
+    mut defaults: ProviderDefaults,
+) -> Result<(CodeAssistantCaps, Vec<String>), String> {
+    use refact_core::provider_types::ModelSource;
+
+    let mut caps = CodeAssistantCaps::default();
+    let mut pending = Vec::new();
+    if let Some((previous, _)) = &previous {
+        caps.model_caps = previous.model_caps.clone();
+        caps.metadata = previous.metadata.clone();
+        caps.caps_version = previous.caps_version;
+    } else {
+        caps.model_caps = Arc::new(get_model_caps(gcx.clone(), false).await?);
+    }
+    let mut local = Vec::new();
+    for (revision, provider) in providers {
+        let Ok(runtime) = provider.build_runtime() else {
+            continue;
+        };
+        if !runtime.enabled {
+            continue;
+        }
+        if let Some((previous, revisions)) = &previous {
+            if revisions.get(provider.name()) == Some(&revision) {
+                if let Some(names) = previous.provider_base_names.get(&runtime.name) {
+                    caps.provider_base_names
+                        .insert(runtime.name.clone(), names.clone());
+                }
+                caps.chat_models.extend(
+                    previous
+                        .chat_models
+                        .iter()
+                        .filter(|(id, _)| {
+                            id.split_once('/')
+                                .is_some_and(|(prefix, _)| prefix == runtime.name)
+                        })
+                        .map(|(id, model)| (id.clone(), model.clone())),
+                );
+                continue;
+            }
+        }
+        if matches!(
+            provider.model_source(),
+            ModelSource::Api | ModelSource::Local
+        ) {
+            pending.push(provider.name().to_owned());
+        }
+        let models = provider.get_available_models_from_caps(&caps.model_caps);
+        let base_provider_names = vec![provider.base_provider_name().to_owned()];
+        local.push(DiscoveredProvider {
+            index: local.len(),
+            provider,
+            runtime,
+            base_provider_names,
+            models,
+        });
+    }
+    add_discovered_chat_models(&mut caps, local);
+    apply_model_caps_to_all_chat_models(&mut caps);
+    remove_legacy_refact_models_from_caps(&mut caps);
+    let project_root = crate::files_correction::get_project_dirs(gcx)
+        .await
+        .into_iter()
+        .next();
+    if let Some(root) = project_root {
+        let project_defaults = tokio::task::spawn_blocking(move || {
+            use refact_core::provider_types::{PROJECT_CONFIG_DIR, PROJECT_MODEL_DEFAULTS_FILE};
+            let mut files = crate::files_in_workspace::read_config_yaml_dir(
+                &root,
+                PROJECT_CONFIG_DIR,
+                |name| name == PROJECT_MODEL_DEFAULTS_FILE,
+            )
+            .ok()?;
+            let content = files.remove(PROJECT_MODEL_DEFAULTS_FILE)?.ok()?;
+            let mut parsed: ProjectModelDefaults = serde_yaml::from_str(&content).ok()?;
+            parsed.normalize();
+            Some(parsed)
+        })
+        .await
+        .map_err(|_| "Could not read local project model defaults")?;
+        if let Some(project_defaults) = project_defaults {
+            defaults.apply_project_overrides(&project_defaults);
+        }
+    }
+    apply_model_defaults(&mut caps, defaults);
+    Ok((caps, pending))
 }
 
 fn validate_default_models(caps: &CodeAssistantCaps) -> Result<(), String> {

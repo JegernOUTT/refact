@@ -1,115 +1,128 @@
-import React from "react";
-import { describe, expect, it } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
+import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import type { PropsWithChildren } from "react";
 import { Provider } from "react-redux";
-import { http, HttpResponse } from "msw";
-
-import { setUpStore } from "../app/store";
-import { setBackendStatus } from "../features/Connection";
+import { afterEach, describe, expect, it } from "vitest";
+import { useOpenRouterAccount } from "../services/refact/providerUsage";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { setUpStore, type AppStore } from "../app/store";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { useGetConfiguredProvidersQuery } from "../hooks/useProvidersQuery";
-import { providersApi } from "../services/refact";
-import type { Config } from "../features/Config/configSlice";
-import { server } from "../utils/mockServer";
+import { selectProviderCatalog } from "../services/refact/providers";
 
-function createWrapper(config?: Partial<Config>) {
+const act = rtlAct as typeof DomAct;
+
+const stores: AppStore[] = [];
+function createWrapper() {
   const store = setUpStore({
     config: {
-      apiKey: "test",
-      lspPort: 8001,
+      host: "web",
+      lspUrl: "https://catalog.example/refact/v1/ping?obsolete=1",
+      lspPort: 0,
       themeProps: {},
-      host: "vscode",
-      ...config,
     },
   });
-
-  const wrapper = ({ children }: { children: React.ReactNode }) => (
+  stores.push(store);
+  const wrapper = ({ children }: PropsWithChildren) => (
     <Provider store={store}>{children}</Provider>
   );
-
-  return { store, wrapper };
+  return {
+    store,
+    wrapper,
+    start: () =>
+      act(() => {
+        store.dispatch(startEventBus());
+      }),
+  };
 }
 
-describe("useGetConfiguredProvidersQuery", () => {
-  it("skips providers while backend is offline and fetches after it becomes online", async () => {
-    let providersRequests = 0;
-    server.use(
-      http.get("*/v1/providers", () => {
-        providersRequests += 1;
-        return HttpResponse.json({ providers: [] });
-      }),
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  cleanup();
+});
+
+describe("provider catalog", () => {
+  it("uses the sanitized remote bus URL and reads active providers directly from the bus state", async () => {
+    const bus = catalogEventBus();
+    const { store, wrapper, start } = createWrapper();
+    const { result } = renderHook(useGetConfiguredProvidersQuery, { wrapper });
+    expect(result.current.isLoading).toBe(true);
+    start();
+    await waitFor(() =>
+      expect(result.current.data?.providers[0].status).toBe("active"),
     );
-
-    const { store, wrapper } = createWrapper();
-    store.dispatch(setBackendStatus({ status: "offline" }));
-
-    const { result } = renderHook(() => useGetConfiguredProvidersQuery(), {
-      wrapper,
-    });
-
-    expect(result.current.isUninitialized).toBe(true);
-    expect(providersRequests).toBe(0);
-
-    store.dispatch(setBackendStatus({ status: "online" }));
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-    expect(providersRequests).toBe(1);
-
-    store.dispatch(providersApi.util.resetApiState());
-  });
-
-  it("uses relative providers URL for dev web configs", async () => {
-    const providerUrls: string[] = [];
-    server.use(
-      http.get("/v1/providers", ({ request }) => {
-        providerUrls.push(new URL(request.url).pathname);
-        return HttpResponse.json({ providers: [] });
-      }),
-    );
-
-    const { store, wrapper } = createWrapper({ host: "web", dev: true });
-    store.dispatch(setBackendStatus({ status: "online" }));
-
-    const { result } = renderHook(() => useGetConfiguredProvidersQuery(), {
-      wrapper,
-    });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
-    });
-    expect(providerUrls).toEqual(["/v1/providers"]);
-
-    store.dispatch(providersApi.util.resetApiState());
-  });
-
-  it("uses sanitized remote providers URL for standalone web configs", async () => {
-    let providerUrl = "";
-    server.use(
-      http.get(
-        "https://remote.example.test/refact/v1/providers",
-        ({ request }) => {
-          providerUrl = request.url;
-          return HttpResponse.json({ providers: [] });
-        },
+    await waitFor(() =>
+      expect(selectProviderCatalog(store.getState())).toEqual(
+        result.current.data,
       ),
     );
-
-    const { store, wrapper } = createWrapper({
-      host: "web",
-      lspUrl: "https://remote.example.test/refact/v1/ping/Refact",
+    expect(bus.opens).toEqual(["https://catalog.example/refact/v1/event-bus"]);
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("provider.catalog", { providers: [] });
     });
-    store.dispatch(setBackendStatus({ status: "online" }));
+    await waitFor(() => expect(result.current.data?.providers).toEqual([]));
+    expect(bus.controls).toHaveLength(1);
+  });
+});
 
-    const { result } = renderHook(() => useGetConfiguredProvidersQuery(), {
+describe("OpenRouter account projection", () => {
+  it("hides observations when the matching instance revision is replaced", async () => {
+    const provider = {
+      name: "openrouter_work",
+      base_provider: "openrouter",
+      display_name: "OpenRouter Work",
+      enabled: true,
+      readonly: false,
+      has_credentials: true,
+      status: "active",
+      model_count: 1,
+      revision: 1,
+    };
+    const observation = {
+      provider_name: provider.name,
+      base_provider: provider.base_provider,
+      revision: provider.revision,
+      available: true,
+      source: "openrouter",
+      stale: false,
+      observed_at: new Date().toISOString(),
+      stale_after: new Date(Date.now() + 60_000).toISOString(),
+      windows: [{ id: "credits", remaining: 42 }],
+    };
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [provider] },
+      "provider.account": { providers: [observation] },
+    });
+    const { wrapper, start } = createWrapper();
+    const { result } = renderHook(() => useOpenRouterAccount(provider.name), {
       wrapper,
     });
-
-    await waitFor(() => {
-      expect(result.current.isSuccess).toBe(true);
+    start();
+    await waitFor(() =>
+      expect(result.current?.windows?.[0].remaining).toBe(42),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("provider.catalog", {
+        providers: [{ ...provider, revision: 2 }],
+      });
     });
-    expect(providerUrl).toBe("https://remote.example.test/refact/v1/providers");
-
-    store.dispatch(providersApi.util.resetApiState());
+    await waitFor(() => expect(result.current).toBeUndefined());
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("provider.account", {
+        providers: [
+          {
+            ...observation,
+            revision: 2,
+            windows: [{ id: "credits", remaining: 1 }],
+          },
+        ],
+      });
+    });
+    await waitFor(() => expect(result.current?.windows?.[0].remaining).toBe(1));
+    expect(bus.opens).toHaveLength(1);
   });
 });

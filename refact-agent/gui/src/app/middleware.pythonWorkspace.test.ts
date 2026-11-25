@@ -1,17 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import { setUpStore } from "./store";
 import { applyChatEvent } from "../features/Chat/Thread/actions";
-import { pythonWorkspaceApi } from "../services/refact/pythonWorkspace";
 import { artifactsApi } from "../services/refact/artifacts";
 import { createChatWithId } from "../features/Chat/Thread/actions";
 import type { PythonRunUpdate } from "../services/refact/types";
 import { pythonCall } from "../__tests__/pythonFixtures";
 
-describe("Python workspace cache invalidation", () => {
+describe("Python run artifact invalidation", () => {
   it("throttles call_finished invalidations per chat to two seconds without throttling run completion", () => {
     const store = setUpStore();
-    const original = pythonWorkspaceApi.util.invalidateTags;
-    const invalidate = vi.spyOn(pythonWorkspaceApi.util, "invalidateTags");
+    const original = artifactsApi.util.invalidateTags;
+    const invalidate = vi.spyOn(artifactsApi.util, "invalidateTags");
     Object.assign(invalidate, original);
     const now = vi.spyOn(Date, "now").mockReturnValue(10000);
     let seq = 0;
@@ -46,47 +45,6 @@ describe("Python workspace cache invalidation", () => {
       now.mockRestore();
       invalidate.mockRestore();
     }
-  });
-  it.each<PythonRunUpdate>([
-    { kind: "started", background: false },
-    { kind: "finished", status: "completed" },
-  ])("invalidates for $kind", (update) => {
-    const store = setUpStore();
-    const original = pythonWorkspaceApi.util.invalidateTags;
-    const invalidate = vi.spyOn(pythonWorkspaceApi.util, "invalidateTags");
-    Object.assign(invalidate, original);
-    store.dispatch(
-      applyChatEvent({
-        type: "python_run_update",
-        chat_id: "chat-a",
-        seq: "1",
-        tool_call_id: "tool-a",
-        run_id: "run-a",
-        update,
-      }),
-    );
-    expect(invalidate).toHaveBeenCalledWith([
-      { type: "PythonWorkspace", id: "chat-a" },
-    ]);
-    invalidate.mockRestore();
-  });
-  it("does not invalidate for unrelated events", () => {
-    const store = setUpStore();
-    const original = pythonWorkspaceApi.util.invalidateTags;
-    const invalidate = vi.spyOn(pythonWorkspaceApi.util, "invalidateTags");
-    Object.assign(invalidate, original);
-    store.dispatch(
-      applyChatEvent({
-        type: "python_run_update",
-        chat_id: "chat-a",
-        seq: "1",
-        tool_call_id: "tool-a",
-        run_id: "run-a",
-        update: { kind: "stdout", text: "hello" },
-      }),
-    );
-    expect(invalidate).not.toHaveBeenCalled();
-    invalidate.mockRestore();
   });
   it.each<PythonRunUpdate>([
     { kind: "started", background: false },

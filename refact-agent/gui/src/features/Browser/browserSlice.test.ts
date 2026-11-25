@@ -1,5 +1,7 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
 import { http, HttpResponse } from "msw";
+import { waitFor } from "@testing-library/react";
+import { browserEventBus } from "../../__fixtures__/browserEventBus";
 import { describe, test, expect } from "vitest";
 import { setUpStore } from "../../app/store";
 import {
@@ -8,6 +10,11 @@ import {
   type ProjectBrowserStatus,
   type ProjectBrowserTab,
 } from "../../services/refact/browser";
+import { subscribeToBus } from "../../services/refact/eventBus/store";
+import {
+  browserStatusInterest,
+  selectBrowserStatusProjection,
+} from "./browserViews";
 import { server } from "../../utils/mockServer";
 import {
   browserSlice,
@@ -529,24 +536,35 @@ describe("browserSlice project input health", () => {
 
   function setup() {
     const store = setUpStore();
+    const bus = browserEventBus();
+    bus.start(store);
+    store.dispatch(subscribeToBus(browserStatusInterest, () => undefined));
     return {
       store,
       input: (tabId = "tab-a", runtimeId = "rt-1") =>
         selectProjectTabInput(store.getState(), runtimeId, tabId),
-      publish: (overrides: Partial<ProjectBrowserStatus>) =>
-        store.dispatch(
-          browserApi.util.upsertQueryData("projectBrowserStatus", undefined, {
-            project_id: "project-1",
-            running: true,
-            connected: true,
-            busy: false,
-            runtime_id: "rt-1",
-            active_tab: null,
-            new_tab_id: null,
-            tabs: [],
-            ...overrides,
-          }),
-        ),
+      publish: async (overrides: Partial<ProjectBrowserStatus>) => {
+        const previous = selectBrowserStatusProjection(store.getState());
+        bus.status({
+          project_id: "test-project",
+          running: true,
+          connected: true,
+          busy: false,
+          runtime_id: "rt-1",
+          active_tab: null,
+          new_tab_id: null,
+          tabs: [],
+          ...overrides,
+        });
+        await waitFor(() => {
+          expect(
+            selectBrowserStatusProjection(store.getState())?.frame,
+          ).toBeDefined();
+          expect(selectBrowserStatusProjection(store.getState())).not.toBe(
+            previous,
+          );
+        });
+      },
     };
   }
 

@@ -11,8 +11,7 @@ import {
   LlmCompressOptions,
   LlmCompressPreviewResponse,
 } from "../services/refact/trajectory";
-import { trajectoriesApi } from "../services/refact/trajectories";
-import { requestSseRefresh } from "../features/Chat/Thread/actions";
+import { requestBusTopicReset } from "../services/refact/eventBus/store";
 import { selectIsStreamingById } from "../features/Chat/Thread/selectors";
 
 export type TrajectoryTab = "compress" | "llm-compress";
@@ -111,12 +110,7 @@ export function useTrajectoryOps(
         return false;
       }
       setLlmCompressPreview(null);
-      dispatch(requestSseRefresh({ chatId }));
-      void dispatch(
-        trajectoriesApi.endpoints.listAllTrajectories.initiate(undefined, {
-          forceRefetch: true,
-        }),
-      );
+      dispatch(requestBusTopicReset({ topic: "chat.thread", chat_id: chatId }));
       return true;
     } catch {
       setLlmCompressError("Unable to apply LLM compression. Please try again.");
@@ -149,7 +143,7 @@ export function useTrajectoryOps(
     try {
       await applyTransform({ chatId, options: transformOptions }).unwrap();
       setTransformPreview(null);
-      dispatch(requestSseRefresh({ chatId }));
+      dispatch(requestBusTopicReset({ topic: "chat.thread", chat_id: chatId }));
       return true;
     } catch {
       return false;

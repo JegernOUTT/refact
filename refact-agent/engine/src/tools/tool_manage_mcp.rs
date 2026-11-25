@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -11,7 +10,7 @@ use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
 use crate::global_context::GlobalContext;
 use crate::integrations::mcp::{
     integr_mcp_common, mcp_interactions, redaction,
-    session_mcp::{MCPConnectionStatus, SessionMCP},
+    session_mcp::{MCPConnectionStatus, NativeMcpConnection, SessionMCP},
 };
 use crate::integrations::setting_up_integrations::{self as configs, IntegrationRecord};
 use crate::tools::tools_description::{
@@ -339,25 +338,40 @@ async fn wait_for_server(
     gcx: Arc<GlobalContext>,
     record: &IntegrationRecord,
     seconds: u64,
-    abort: Arc<AtomicBool>,
+    abort: tokio_util::sync::CancellationToken,
 ) -> Result<Value, String> {
-    let poll = async {
+    let watch_connection = async {
         loop {
-            if abort.load(Ordering::SeqCst) || gcx.shutdown_flag.load(Ordering::SeqCst) {
-                return Err("manage_mcp wait aborted".to_string());
+            if !record.on_your_laptop && !record.when_isolated {
+                return;
             }
-            let value = entry(gcx.clone(), record, false, None).await?;
-            let state = value["status"].as_str().unwrap_or_default();
-            if !(state == "connecting" || state.starts_with("reconnecting")) {
-                return Ok(value);
+            let session = gcx.integration_sessions.lock().await.get(&record.integr_config_path).cloned();
+            let Some(session) = session else { return; };
+            let mut watch = {
+                let mut session = session.lock().await;
+                let Some(mcp) = session.as_any_mut().downcast_mut::<SessionMCP>() else { return; };
+                if !matches!(mcp.connection_status, MCPConnectionStatus::Connecting | MCPConnectionStatus::Reconnecting { .. }) {
+                    return;
+                }
+                mcp.subscribe_native_status()
+            };
+            let Some(watch) = watch.as_mut() else {
+                return std::future::pending::<()>().await;
+            };
+            while matches!(watch.borrow_and_update().connection, NativeMcpConnection::Connecting | NativeMcpConnection::Reconnecting) {
+                if watch.changed().await.is_err() { break; }
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    match tokio::time::timeout(Duration::from_secs(seconds), poll).await {
-        Ok(result) => result,
-        Err(_) => entry(gcx, record, false, None).await,
+    tokio::select! {
+        biased;
+        _ = gcx.shutdown.cancelled() => return Err("manage_mcp wait aborted".into()),
+        _ = abort.cancelled() => return Err("manage_mcp wait aborted".into()),
+        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {},
+        _ = watch_connection => {},
     }
+    entry(gcx, record, false, None).await
+
 }
 
 async fn allowed(gcx: Arc<GlobalContext>, model: &str, path: &str) -> Result<(), String> {
@@ -428,7 +442,7 @@ async fn execute(ccx: Arc<Mutex<AtCommandsContext>>, request: Request) -> Result
             c.app.gcx.clone(),
             c.current_model.clone(),
             c.execution_scope.clone(),
-            c.abort_flag.clone(),
+            c.execution_cancellation.clone(),
         )
     };
     let records = mcp_records_for_model(gcx.clone(), &model).await;
@@ -944,7 +958,33 @@ mod manage_mcp_tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
+    async fn native_mcp_wait_is_released_by_connector_state() {
+        let (dir, gcx, _ccx) = fixture().await;
+        let path = dir.path().join(".refact/integrations.d/mcp_http_pending.yaml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "url: http://127.0.0.1:9/mcp\n").unwrap();
+        let key = path.to_string_lossy().into_owned();
+        let record = IntegrationRecord {
+            integr_name: "mcp_http_pending".into(), integr_config_path: key.clone(),
+            integr_config_exists: true, on_your_laptop: true, ..Default::default()
+        };
+        let session = Arc::new(Mutex::new(Box::new(SessionMCP::native(&key, Value::Null)) as Box<dyn crate::integrations::sessions::IntegrationSession>));
+        gcx.integration_sessions.lock().await.insert(key, session.clone());
+        let waiting = wait_for_server(gcx, &record, 60, tokio_util::sync::CancellationToken::new());
+        tokio::pin!(waiting);
+        let started = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut waiting).is_pending());
+        {
+            let mut locked = session.lock().await;
+            let mcp = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
+            assert!(mcp.set_status(mcp.lifecycle_epoch, Some(MCPConnectionStatus::Connected), None));
+        }
+        assert_eq!(waiting.await.unwrap()["status"], "connected");
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn manage_mcp_wait_returns_promptly_on_abort() {
         let (dir, gcx, _ccx) = fixture().await;
         let path = dir.path().join(".refact/integrations.d/mcp_http_slow.yaml");
@@ -964,25 +1004,17 @@ mod manage_mcp_tests {
             .lock()
             .await
             .insert(key, Arc::new(Mutex::new(Box::new(session))));
-        let abort = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let abort = abort.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                abort.store(true, Ordering::SeqCst);
-            }
-        });
-        let started = std::time::Instant::now();
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            wait_for_server(gcx.clone(), &record, 60, abort),
-        )
-        .await
-        .unwrap();
+        let abort = tokio_util::sync::CancellationToken::new();
+        let waiting = wait_for_server(gcx.clone(), &record, 60, abort.clone());
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        let started = tokio::time::Instant::now();
+        abort.cancel();
+        let result = waiting.await;
         assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(started.elapsed(), Duration::ZERO);
         let still_connecting =
-            wait_for_server(gcx, &record, 0, Arc::new(AtomicBool::new(false))).await;
+            wait_for_server(gcx, &record, 0, tokio_util::sync::CancellationToken::new()).await;
         assert_eq!(still_connecting.unwrap()["status"], "connecting");
     }
 

@@ -1,5 +1,5 @@
 import { ArrowLeft, ArrowRight, Globe, RotateCw } from "lucide-react";
-import { useEffect, useId, useLayoutEffect, useState } from "react";
+import { useId, useLayoutEffect, useState } from "react";
 import { Button, FieldText, Icon, IconButton } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import {
@@ -20,7 +20,7 @@ import {
   selectBrowserTabAwaitingStatus,
 } from "./browserViews";
 import { useBrowserTabFrame } from "./useBrowserTabFrame";
-import { useProjectBrowserStatus } from "./useProjectBrowserStatus";
+import { useProjectBrowserProjection } from "./useProjectBrowserStatus";
 import { useProjectBrowserTabActions } from "./useProjectBrowserTabActions";
 import styles from "./ProjectBrowserTabSurface.module.css";
 
@@ -33,7 +33,7 @@ const NAVIGATION_OPS = [
 export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const dispatch = useAppDispatch();
   const active = usePaneSurfaceActive();
-  const { status, error } = useProjectBrowserStatus();
+  const { status, error } = useProjectBrowserProjection();
   const awaitingStatus = useAppSelector((state) =>
     selectBrowserTabAwaitingStatus(state, tabId),
   );
@@ -92,34 +92,25 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
   const [commandError, setCommandError] = useState<string>();
   const tab = status?.tabs.find((item) => item.tab_id === tabId);
   const live = status?.connected === true && Boolean(tab) && !view.closed;
-  const disabled = busy || status?.busy === true;
+  const disabled = busy || status?.busy === true || !view.statusFresh;
   const currentUrl = view.frame?.url ?? tab?.url ?? "";
 
   const run = async (request: ProjectBrowserNavigateRequest) => {
-    if (disabled) return;
+    if (disabled || !live) return;
     setBusy(true);
     setCommandError(undefined);
     try {
       if (!(await view.invalidate())) return;
       await navigate(request).unwrap();
+      view.navigationSucceeded();
       setAddress(undefined);
     } catch (cause) {
       if (isProjectBrowserTabGone(cause)) view.markClosed();
       else setCommandError(projectBrowserErrorMessage(cause));
     } finally {
-      view.refreshStatusAndStream();
       setBusy(false);
     }
   };
-
-  useEffect(() => {
-    void dispatch(
-      browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-        forceRefetch: true,
-        subscribe: false,
-      }),
-    );
-  }, [dispatch, tabId]);
 
   const shownError = commandError ?? view.error ?? error;
   const showSpatialNotice =
@@ -136,6 +127,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
       className={styles.surface}
       aria-label="Browser tab"
       data-browser-tab-id={tabId}
+      data-spatial-input={view.frameInputEnabled && view.spatialInputEnabled}
     >
       {live && (
         <form
@@ -191,6 +183,19 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
           {shownError && !view.closed && (
             <div className={styles.error} role="alert">
               {shownError}
+              {active && view.viewportRetry && (
+                <div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="soft"
+                    disabled={view.viewportRetry.disabled}
+                    onClick={view.viewportRetry.retry}
+                  >
+                    Retry browser viewport
+                  </Button>
+                </div>
+              )}
             </div>
           )}
           {view.frame &&
@@ -278,6 +283,7 @@ export function ProjectBrowserTabSurface({ tabId }: { tabId: string }) {
             inputPaused={Boolean(view.inputStallReason)}
             inputStatusId={inputDescription || undefined}
             readSpatialEpoch={view.readSpatialEpoch}
+            onRecoverSpatialInput={view.recoverSpatialInput}
             onInput={view.sendInput}
           />
         ) : (

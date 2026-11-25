@@ -597,8 +597,6 @@ fn every_settings_key_is_classified_and_unlisted_keys_are_guarded() {
         "deadlock_detection_enabled",
         "enabled",
         "subagent_max_steps",
-        "provider_pressure_enabled",
-        "provider_breaker_failure_threshold",
         "no_progress_repeat_threshold",
         "deadlock_scan_interval_ms",
         "metrics_enabled",

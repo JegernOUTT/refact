@@ -1,6 +1,8 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import * as assert from "assert";
 import * as path from "path";
+import { test } from "node:test";
+import { runInNewContext } from "vm";
 import {
     createCurrentProjectInfo,
     resolveFilePathWithinWorkspace,
@@ -72,8 +74,8 @@ function runWebviewEndpointConfigTests() {
     assert.strictEqual(Object.prototype.hasOwnProperty.call(missingBrowserConfig, "browserUrl"), false);
 }
 
-runSidebarPathBoundaryTests();
-runWebviewEndpointConfigTests();
+void test("sidebar path boundaries", runSidebarPathBoundaryTests);
+void test("webview endpoint config", runWebviewEndpointConfigTests);
 
 async function runHostDecisionNotificationTests() {
     assert.strictEqual(sanitizeEngineBaseUrl(" HTTP://LOCALHOST:80/p/one/?token=x#fragment "), "http://localhost/p/one");
@@ -173,12 +175,8 @@ function runLegacyDecisionNotificationTests() {
     assert.strictEqual(badge, 0, "disposed host cannot bind or resurrect");
 }
 
-runLegacyDecisionNotificationTests();
-
-void runHostDecisionNotificationTests().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+void test("legacy decision notifications", runLegacyDecisionNotificationTests);
+void test("host decision notifications", runHostDecisionNotificationTests);
 
 
 async function runRuntimeVersionsPayloadTests() {
@@ -240,7 +238,113 @@ async function runRuntimeVersionsPayloadTests() {
     }
 }
 
-void runRuntimeVersionsPayloadTests().catch(error => {
-    console.error(error);
-    process.exitCode = 1;
-});
+void test("runtime versions in the sidebar payload", runRuntimeVersionsPayloadTests);
+
+async function runBusPageGenerationTests() {
+    const loader = require("module");
+    const originalLoad = loader._load;
+    const modulePath = require.resolve("./sidebar");
+    const previous = require.cache[modulePath];
+    const originalBlob = global.rust_binary_blob;
+    try {
+        loader._load = function(request: string, parent: { filename?: string }, isMain: boolean) {
+            if (parent?.filename === modulePath) {
+                if (request === "vscode") {
+                    return { commands: { registerCommand: () => undefined }, Uri: { joinPath: (...parts: string[]) => parts.join("/") } };
+                }
+                if (request.startsWith("./") && request !== "./eventBus/relay") { return {}; }
+            }
+            return originalLoad.call(this, request, parent, isMain);
+        };
+        delete require.cache[modulePath];
+        const { PanelWebview } = require("./sidebar");
+        const panel = Object.assign(Object.create(PanelWebview.prototype), {
+            chatReadyGeneration: 0, queuedWebviewMessages: [], context: { extensionUri: "/extension" },
+            bindDecisionScope: () => undefined, decisionNotifications: { reconnect: () => undefined },
+            handleEvents: () => assert.fail("bus messages must not fall through to the general handler"),
+        });
+        const relays: Array<{ post: (message: unknown) => void; received: unknown[]; stopped: boolean }> = [];
+        global.rust_binary_blob = {
+            open_bus_view: (post: (message: unknown) => void) => {
+                const relay = { post, received: [] as unknown[], stopped: false };
+                relays.push(relay);
+                return { handleMessage: (message: unknown) => relay.received.push(message), dispose: () => { relay.stopped = true; } };
+            },
+        } as unknown as typeof global.rust_binary_blob;
+        let receive!: (message: unknown) => Promise<void>;
+        let dispose!: () => void;
+        const posted: unknown[] = [];
+        const view = {
+            webview: {
+                html: "", asWebviewUri: (uri: string) => uri, postMessage: (message: unknown) => { posted.push(message); },
+                onDidReceiveMessage: (callback: typeof receive) => { receive = callback; },
+            },
+            onDidDispose: (callback: typeof dispose) => { dispose = callback; },
+            onDidChangeVisibility: () => undefined,
+        };
+        let finishInitial!: (value: unknown) => void;
+        const slowInitial = new Promise(resolve => { finishInitial = resolve; });
+        panel.createInitialState = () => slowInitial;
+        const gotoMain = panel.goto_main.bind(panel) as () => Promise<void>;
+        let pendingInitial!: Promise<void>;
+        panel.goto_main = () => { pendingInitial = gotoMain(); return pendingInitial; };
+        panel.resolveWebviewView(view, {}, {});
+        panel.goto_main = gotoMain;
+        panel.createInitialState = async () => ({ config: { page: "first" } });
+        await panel.goto_chat();
+        finishInitial({ config: { page: "stale render" } });
+        await pendingInitial;
+        assert.ok(view.webview.html.includes('"page":"first"'), "an earlier async render cannot overwrite the current HTML");
+        assert.strictEqual(relays.length, 1, "a discarded render cannot open a relay");
+
+        function bootstrap(html: string) {
+            const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(html)?.[1];
+            assert.ok(script);
+            let acquireCount = 0;
+            let listener!: (event: { data: unknown; stopImmediatePropagation(): void }) => void;
+            const window = {
+                acquireVsCodeApi: () => { acquireCount++; return { postMessage: receive }; },
+                addEventListener: (_name: string, fn: typeof listener) => { listener = fn; },
+            };
+            runInNewContext(script, { window });
+            const api = window.acquireVsCodeApi();
+            assert.strictEqual(window.acquireVsCodeApi(), api, "GUI callers share VS Code's one-shot acquisition");
+            assert.strictEqual(acquireCount, 1);
+            return {
+                send: (type: string, payload?: unknown) => api.postMessage({ type, payload }),
+                accepts: (data: unknown) => {
+                    let stopped = false;
+                    listener({ data, stopImmediatePropagation: () => { stopped = true; } });
+                    return !stopped;
+                },
+            };
+        }
+
+        const oldPage = bootstrap(view.webview.html);
+        await oldPage.send("eventBus/ready");
+        assert.strictEqual(relays[0].received.length, 1);
+        const frame = { type: "eventBus/frame", payload: { type: "hello" } };
+        relays[0].post(frame);
+        await panel.goto_main();
+        const newPage = bootstrap(view.webview.html);
+        assert.ok(relays[0].stopped, "HTML reload releases the old relay");
+        for (const type of ["eventBus/ready", "eventBus/control", "eventBus/dispose"]) { await oldPage.send(type); }
+        assert.deepStrictEqual(relays[1].received, [], "late messages from the old page do not reach its successor");
+        assert.ok(!newPage.accepts(posted[0]), "a queued old frame cannot reach the successor's GUI listener");
+        relays[1].post(frame);
+        assert.ok(newPage.accepts(posted[1]));
+        assert.strictEqual((posted[1] as typeof frame).payload, frame.payload, "page fencing does not change the GUI wire payload");
+        await newPage.send("eventBus/ready");
+        assert.strictEqual(relays[1].received.length, 1);
+        dispose();
+        assert.ok(relays[1].stopped);
+        await newPage.send("eventBus/control");
+        assert.strictEqual(relays[1].received.length, 1, "a disposed view no longer feeds interests");
+    } finally {
+        loader._load = originalLoad;
+        global.rust_binary_blob = originalBlob;
+        if (previous) { require.cache[modulePath] = previous; } else { delete require.cache[modulePath]; }
+    }
+}
+
+void test("bus relay is fenced by the active webview page", runBusPageGenerationTests);

@@ -1,8 +1,13 @@
 import { workspaceExample } from "../../../services/refact/pythonWorkspace.fixture";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { readFileSync } from "node:fs";
 
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createDefaultChatState,
@@ -14,6 +19,7 @@ import {
 import { server } from "../../../utils/mockServer";
 import { DOCK_MAX_WIDTH, setDockOpen, setDockSection } from "../workspaceSlice";
 import { updateConfig } from "../../Config/configSlice";
+import { activityTestConfig } from "../activitySse.fixture";
 import { Dock } from "./Dock";
 import sheetStyles from "../../../components/ui/Sheet/Sheet.module.css";
 import dockStyles from "./Dock.module.css";
@@ -59,26 +65,38 @@ function stubFileTree() {
 describe("Dock", () => {
   it("routes Python workspace to the focused chat", async () => {
     mockNarrow(false);
-    let requestedChatId: string | null = null;
-    server.use(
-      http.get("*/v1/python/workspace", ({ request }) => {
-        requestedChatId = new URL(request.url).searchParams.get("chat_id");
-        return HttpResponse.json({
-          ...workspaceExample,
-          chat_id: requestedChatId,
-        });
-      }),
-    );
     const chat = createDefaultChatState();
-    const view = render(<Dock />, { preloadedState: { chat } });
-    view.store.dispatch(openTab(`chat:${chat.current_thread_id}`));
-    view.store.dispatch(setDockSection("python"));
-    await screen.findByText("Session");
-    expect(requestedChatId).toBe(chat.current_thread_id);
-    expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
-      "data-section",
-      "python",
-    );
+    const chatId = chat.current_thread_id;
+    const bus = coreBusFixture([
+      {
+        topic: "python.workspace",
+        chat_id: chatId,
+        payload: { ...workspaceExample, chat_id: chatId },
+      },
+    ]);
+    server.use(...bus.handlers);
+    const view = render(<Dock />, {
+      preloadedState: { chat, config: activityTestConfig },
+    });
+    try {
+      view.store.dispatch(openTab(`chat:${chatId}`));
+      view.store.dispatch(setDockSection("python"));
+      view.store.dispatch(startEventBus());
+      await screen.findByText("Session");
+      expect(
+        bus.controls.flatMap((control) => control.replace ?? []),
+      ).toContainEqual({
+        topic: "python.workspace",
+        scope: { kind: "project", project_id: "project-test", chat_id: chatId },
+      });
+      expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
+        "data-section",
+        "python",
+      );
+    } finally {
+      view.store.dispatch(stopEventBus());
+      bus.close();
+    }
   });
   it("opens a discovered unloaded child through the actual dock handler and keeps denied links in place", async () => {
     mockNarrow(false);
@@ -112,9 +130,15 @@ describe("Dock", () => {
       releaseMetadata = resolve;
     });
     const commands = vi.fn();
-    server.use(
-      http.get("*/v1/background-agents", () =>
-        HttpResponse.json([
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.roots",
+        payload: { workspace_roots: [], project_root: null },
+      },
+      {
+        topic: "agents.status",
+        chat_id: parentId,
+        payload: [
           summary,
           {
             ...summary,
@@ -122,8 +146,11 @@ describe("Dock", () => {
             child_chat_id: deniedId,
             title: "Denied child",
           },
-        ]),
-      ),
+        ],
+      },
+    ]);
+    server.use(
+      ...bus.handlers,
       http.get(`*/v1/trajectories/${childId}`, async ({ request }) => {
         reads += 1;
         expect(new URL(request.url).search).toBe("?metadata_only=true");
@@ -157,6 +184,7 @@ describe("Dock", () => {
         },
       },
     });
+    view.store.dispatch(startEventBus());
     view.store.dispatch(openTab(`chat:${parentId}`));
     view.store.dispatch(setDockSection("agents"));
     await view.user.click(
@@ -186,12 +214,8 @@ describe("Dock", () => {
     });
     expect(reads).toBe(1);
     expect(commands).not.toHaveBeenCalled();
-  });
-
-  beforeEach(() => {
-    server.use(
-      http.get("*/v1/git/status", () => HttpResponse.json({ roots: [] })),
-    );
+    view.store.dispatch(stopEventBus());
+    bus.close();
   });
 
   afterEach(() => {
@@ -273,39 +297,55 @@ describe("Dock", () => {
   it("renders the requested section body for each dock section", async () => {
     mockNarrow(false);
     stubFileTree();
-    const view = render(<Dock />);
-
-    expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
-      "data-section",
-      "files",
-    );
-
-    view.store.dispatch(setDockSection("git"));
-    await waitFor(() => {
-      expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
-        "data-section",
-        "git",
-      );
-    });
-    expect(
-      await screen.findByText("No git repository found in this workspace."),
-    ).toBeInTheDocument();
-
-    view.store.dispatch(setDockSection("agents"));
-    await waitFor(() => {
-      expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
-        "data-section",
-        "agents",
-      );
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.roots",
+        payload: { workspace_roots: [], project_root: null },
+      },
+      { topic: "workspace.git", payload: { roots: [] } },
+    ]);
+    server.use(...bus.handlers);
+    const view = render(<Dock />, {
+      preloadedState: { config: activityTestConfig },
     });
 
-    view.store.dispatch(setDockSection("activity"));
-    await waitFor(() => {
+    view.store.dispatch(startEventBus());
+    try {
       expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
         "data-section",
-        "activity",
+        "files",
       );
-    });
+
+      view.store.dispatch(setDockSection("git"));
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
+          "data-section",
+          "git",
+        );
+      });
+      expect(
+        await screen.findByText("No git repository found in this workspace."),
+      ).toBeInTheDocument();
+
+      view.store.dispatch(setDockSection("agents"));
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
+          "data-section",
+          "agents",
+        );
+      });
+
+      view.store.dispatch(setDockSection("activity"));
+      await waitFor(() => {
+        expect(screen.getByTestId("workspace-dock-section")).toHaveAttribute(
+          "data-section",
+          "activity",
+        );
+      });
+    } finally {
+      view.store.dispatch(stopEventBus());
+      bus.close();
+    }
   });
 
   it("falls back to the first available section when the stored one is gone", async () => {

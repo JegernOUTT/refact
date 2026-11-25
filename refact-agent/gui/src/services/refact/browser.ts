@@ -1,4 +1,3 @@
-import { createAction } from "@reduxjs/toolkit";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { FetchArgs, FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import { RootState } from "../../app/store";
@@ -10,14 +9,11 @@ import {
   BROWSER_CONTEXT,
   BROWSER_CURL,
   BROWSER_ELEMENT_PICK,
-  BROWSER_ELEMENT_PICK_RESULT,
   BROWSER_ELEMENT_PICK_CANCEL,
   BROWSER_RECORD_ANIMATION,
   BROWSER_HANDOFF,
-  BROWSER_STATUS,
   BROWSER_CONTEXT_ESTIMATE,
   BROWSER_ANNOTATE_START,
-  BROWSER_ANNOTATE_RESULT,
   BROWSER_ANNOTATE_CLEAR,
 } from "./consts";
 import { buildApiUrlFromState } from "./apiUrl";
@@ -85,19 +81,9 @@ export type BrowserElementPickRequest = {
 
 export type BrowserElementPickResponse = {
   status: "picker_active";
+  token: number;
+  tab_id: string;
 };
-
-export type BrowserElementPickResultRequest = {
-  chat_id: string;
-};
-
-export type BrowserElementPickResultResponse =
-  | { status: "waiting" }
-  | {
-      selector: string;
-      innerText: string;
-      bbox: { x: number; y: number; width: number; height: number };
-    };
 
 export type BrowserElementPickCancelRequest = {
   chat_id: string;
@@ -144,13 +130,15 @@ export type BrowserAnnotation = {
   bbox: { x: number; y: number; width: number; height: number };
 };
 
-export type BrowserAnnotateResultRequest = {
-  chat_id: string;
-};
-
-export type BrowserAnnotateResultResponse = {
-  annotations: BrowserAnnotation[];
-  active: boolean;
+export type BrowserSelection = {
+  runtime_id: string | null;
+  tab_id: string | null;
+  picker: {
+    active: boolean;
+    token: number;
+    picked: Pick<BrowserAnnotation, "selector" | "innerText" | "bbox"> | null;
+  };
+  annotations: { active: boolean; items: BrowserAnnotation[] };
 };
 
 export type BrowserAnnotateClearRequest = {
@@ -175,22 +163,6 @@ export type BrowserContextEstimateRequest = {
 
 export type BrowserContextEstimateResponse = {
   estimated_bytes: number;
-};
-
-export type BrowserStatusRequest = {
-  chat_id: string;
-};
-
-export type BrowserStatusResponse = {
-  runtime_id: string | null;
-  connected: boolean;
-  active_tab?: string | null;
-  url?: string;
-  title?: string;
-  tab_urls?: string[];
-  tabs?: { tab_id: string; url: string; title: string }[];
-  idle_seconds?: number;
-  idle_timeout?: number;
 };
 
 export type BrowserLocator = {
@@ -656,15 +628,11 @@ export type BrowserActionResponse = {
   page?: BrowserPageContext | null;
 };
 
-export const BROWSER_PROJECT_STATUS = "/v1/browser/project/status";
 export const BROWSER_PROJECT_START = "/v1/browser/project/start";
 export const BROWSER_PROJECT_TAB = "/v1/browser/project/tab";
 export const BROWSER_PROJECT_NAVIGATE = "/v1/browser/project/navigate";
 export const BROWSER_PROJECT_INPUT = "/v1/browser/project/input";
 export const BROWSER_PROJECT_RESIZE = "/v1/browser/project/resize";
-export const BROWSER_PROJECT_FRAME = "/v1/browser/project/frame";
-export const BROWSER_PROJECT_FRAMES_SUBSCRIBE =
-  "/v1/browser/project/frames/subscribe";
 
 type ProjectBrowserInputState =
   | { state: "ready"; reason: null }
@@ -700,6 +668,7 @@ export type ProjectBrowserStatus = {
   connected: boolean;
   busy: boolean;
   active_tab: string | null;
+  tool_viewport_override?: boolean;
   tabs: ProjectBrowserTab[];
   new_tab_id: string | null;
 };
@@ -747,11 +716,6 @@ export type ProjectBrowserResizeRequest = ProjectBrowserViewport & {
   tab_id?: string;
 };
 
-export type ProjectBrowserFrameRequest = {
-  max_side?: number;
-  tab_id?: string;
-};
-
 export type ProjectBrowserFrame = {
   runtime_id: string;
   mime: string;
@@ -761,7 +725,9 @@ export type ProjectBrowserFrame = {
   title: string;
   width: number;
   height: number;
-  viewport: ProjectBrowserViewport;
+  viewport: ProjectBrowserViewport & { device_scale_factor: number };
+  spatial_input: boolean;
+  spatial_revision: string;
 };
 
 const PROJECT_BROWSER_FRAME_MIMES = ["image/jpeg", "image/png", "image/webp"];
@@ -921,6 +887,9 @@ export function normalizeProjectBrowserStatus(
     connected: value.connected,
     busy: value.busy === true,
     active_tab: activeTab,
+    ...(typeof value.tool_viewport_override === "boolean"
+      ? { tool_viewport_override: value.tool_viewport_override }
+      : {}),
     tabs,
     new_tab_id: newTabId,
   };
@@ -931,18 +900,24 @@ export function normalizeProjectBrowserFrame(
 ): ProjectBrowserFrame | null {
   if (!isRecord(value)) return null;
   const { runtime_id, mime, data, tab_id, url, title, width, height } = value;
-  const viewport = value.viewport;
+  const { viewport, spatial_input, spatial_revision } = value;
   if (typeof runtime_id !== "string" || runtime_id.length === 0) return null;
+  if (
+    typeof spatial_input !== "boolean" ||
+    typeof spatial_revision !== "string" ||
+    spatial_input !== spatial_revision.length > 0
+  )
+    return null;
   if (
     !isRecord(viewport) ||
     !isPositiveSize(viewport.width) ||
-    !isPositiveSize(viewport.height)
+    !isPositiveSize(viewport.height) ||
+    !isPositiveSize(viewport.device_scale_factor)
   )
     return null;
   if (typeof mime !== "string" || !PROJECT_BROWSER_FRAME_MIMES.includes(mime))
     return null;
-  if (typeof data !== "string" || !/^[A-Za-z0-9+/]+={0,2}$/.test(data))
-    return null;
+  if (typeof data !== "string" || data.length === 0) return null;
   if (typeof tab_id !== "string" || tab_id.length === 0) return null;
   if (!isPositiveSize(width) || !isPositiveSize(height)) return null;
   return {
@@ -954,7 +929,13 @@ export function normalizeProjectBrowserFrame(
     title: typeof title === "string" ? title : "",
     width,
     height,
-    viewport: { width: viewport.width, height: viewport.height },
+    viewport: {
+      width: viewport.width,
+      height: viewport.height,
+      device_scale_factor: viewport.device_scale_factor,
+    },
+    spatial_input,
+    spatial_revision,
   };
 }
 
@@ -1013,33 +994,6 @@ async function postProjectBrowser<T>(
       },
     };
   return { data };
-}
-
-export const projectBrowserStatusPublishing = createAction<string>(
-  "browserApi/projectBrowserStatusPublishing",
-);
-
-async function publishProjectBrowserStatus(
-  _args: unknown,
-  {
-    dispatch,
-    queryFulfilled,
-    requestId,
-  }: {
-    dispatch: (action: unknown) => unknown;
-    queryFulfilled: Promise<{ data: ProjectBrowserStatus }>;
-    requestId: string;
-  },
-) {
-  try {
-    const { data } = await queryFulfilled;
-    dispatch(projectBrowserStatusPublishing(requestId));
-    dispatch(
-      browserApi.util.upsertQueryData("projectBrowserStatus", undefined, data),
-    );
-  } catch {
-    return;
-  }
 }
 
 export function prepareBrowserHeaders(headers: Headers, token?: string | null) {
@@ -1152,23 +1106,6 @@ export const browserApi = createApi({
         return { data: response.data as BrowserElementPickResponse };
       },
     }),
-    browserElementPickResult: builder.mutation<
-      BrowserElementPickResultResponse,
-      BrowserElementPickResultRequest
-    >({
-      async queryFn(args, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, BROWSER_ELEMENT_PICK_RESULT);
-        const response = await baseQuery({
-          url,
-          method: "POST",
-          body: args,
-          ...extraOptions,
-        });
-        if (response.error) return { error: response.error };
-        return { data: response.data as BrowserElementPickResultResponse };
-      },
-    }),
     browserElementPickCancel: builder.mutation<
       BrowserElementPickCancelResponse,
       BrowserElementPickCancelRequest
@@ -1220,23 +1157,6 @@ export const browserApi = createApi({
         return { data: response.data as BrowserHandoffResponse };
       },
     }),
-    browserStatus: builder.mutation<
-      BrowserStatusResponse,
-      BrowserStatusRequest
-    >({
-      async queryFn(args, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, BROWSER_STATUS);
-        const response = await baseQuery({
-          url,
-          method: "POST",
-          body: args,
-          ...extraOptions,
-        });
-        if (response.error) return { error: response.error };
-        return { data: response.data as BrowserStatusResponse };
-      },
-    }),
     browserAnnotateStart: builder.mutation<
       BrowserAnnotateStartResponse,
       BrowserAnnotateStartRequest
@@ -1252,23 +1172,6 @@ export const browserApi = createApi({
         });
         if (response.error) return { error: response.error };
         return { data: response.data as BrowserAnnotateStartResponse };
-      },
-    }),
-    browserAnnotateResult: builder.mutation<
-      BrowserAnnotateResultResponse,
-      BrowserAnnotateResultRequest
-    >({
-      async queryFn(args, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, BROWSER_ANNOTATE_RESULT);
-        const response = await baseQuery({
-          url,
-          method: "POST",
-          body: args,
-          ...extraOptions,
-        });
-        if (response.error) return { error: response.error };
-        return { data: response.data as BrowserAnnotateResultResponse };
       },
     }),
     browserAnnotateClear: builder.mutation<
@@ -1322,16 +1225,6 @@ export const browserApi = createApi({
         return { data: response.data as BrowserActionResponse };
       },
     }),
-    projectBrowserStatus: builder.query<ProjectBrowserStatus, undefined>({
-      queryFn: (_args, api, _extraOptions, baseQuery) =>
-        postProjectBrowser(
-          api,
-          baseQuery,
-          BROWSER_PROJECT_STATUS,
-          {},
-          normalizeProjectBrowserStatus,
-        ),
-    }),
     projectBrowserStart: builder.mutation<ProjectBrowserStatus, undefined>({
       queryFn: (_args, api, _extraOptions, baseQuery) =>
         postProjectBrowser(
@@ -1341,7 +1234,6 @@ export const browserApi = createApi({
           {},
           normalizeProjectBrowserStatus,
         ),
-      onQueryStarted: publishProjectBrowserStatus,
     }),
     projectBrowserTab: builder.mutation<
       ProjectBrowserStatus,
@@ -1355,7 +1247,6 @@ export const browserApi = createApi({
           args,
           normalizeProjectBrowserStatus,
         ),
-      onQueryStarted: publishProjectBrowserStatus,
     }),
     projectBrowserNavigate: builder.mutation<
       ProjectBrowserStatus,
@@ -1369,7 +1260,6 @@ export const browserApi = createApi({
           args,
           normalizeProjectBrowserStatus,
         ),
-      onQueryStarted: publishProjectBrowserStatus,
     }),
     projectBrowserInput: builder.mutation<
       ProjectBrowserInputReceipt,
@@ -1430,19 +1320,6 @@ export const browserApi = createApi({
                 }
               : null,
           15000,
-        ),
-    }),
-    projectBrowserFrame: builder.mutation<
-      ProjectBrowserFrame,
-      ProjectBrowserFrameRequest
-    >({
-      queryFn: (args, api, _extraOptions, baseQuery) =>
-        postProjectBrowser(
-          api,
-          baseQuery,
-          BROWSER_PROJECT_FRAME,
-          args,
-          normalizeProjectBrowserFrame,
         ),
     }),
   }),

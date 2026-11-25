@@ -1,11 +1,17 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::fs;
+use std::future::Future;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
-use tokio::io::AsyncWriteExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio_util::sync::CancellationToken;
 
 use crate::app_state::AppState;
 use crate::ext::config_dirs::{get_ext_dirs, CommandSource, ExtDirs};
@@ -18,7 +24,6 @@ pub use crate::ext::hooks::HooksConfig;
 
 const HOOKS_CACHE_TTL: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_HOOKS: usize = 5;
-const HOOK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PRIVACY_REDACTED: &str = "[privacy-blocked]";
 
 static HOOK_SEMAPHORE: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
@@ -222,7 +227,7 @@ impl ControlHook {
         &self,
         payload: &HookPayload,
         limits: &HookLimits,
-        shutdown: Option<&Arc<AtomicBool>>,
+        shutdown: Option<&CancellationToken>,
     ) -> ControlOutcome {
         match run_single_hook(&self.config, payload, limits, shutdown).await {
             RawHookOutcome::Completed {
@@ -248,7 +253,7 @@ impl ObservationHook {
         &self,
         payload: &HookPayload,
         limits: &HookLimits,
-        shutdown: Option<&Arc<AtomicBool>>,
+        shutdown: Option<&CancellationToken>,
     ) -> ObservationOutcome {
         match run_single_hook(&self.config, payload, limits, shutdown).await {
             RawHookOutcome::Completed {
@@ -855,6 +860,15 @@ pub async fn hook_surface(app: AppState, limit: usize) -> HookSurface {
     build_hook_surface(&configs, &hooks, hook_activity().recent(limit))
 }
 
+pub(crate) async fn read_hook_registrations(app: AppState) -> Vec<HookRegistration> {
+    let hooks = app.gcx.hooks_config.clone();
+    let ext_dirs = get_ext_dirs(app).await;
+    compile_hooks(load_hooks(&ext_dirs).await)
+        .iter()
+        .map(|hook| hook_registration(&hook.config, &hooks))
+        .collect()
+}
+
 /// A rewritten tool call is re-checked against the same authority the original
 /// call is checked against, so a hook can never widen authority or reach a tool
 /// outside the ceiling. Records the outcome so a refused rewrite is visible.
@@ -1069,6 +1083,15 @@ async fn matching_hooks(
 ) -> Vec<HookConfig> {
     let ext_dirs = get_ext_dirs(app).await;
     let compiled = get_compiled_hooks_from_ext_dirs(&ext_dirs).await;
+    filter_matching_hooks(&compiled, event, tool_name, trusted_projects)
+}
+
+fn filter_matching_hooks(
+    compiled: &[CompiledHook],
+    event: &HookEvent,
+    tool_name: Option<&str>,
+    trusted_projects: &[String],
+) -> Vec<HookConfig> {
     compiled
         .iter()
         .filter(|h| hook_source_allowed(&h.config.source, trusted_projects))
@@ -1076,6 +1099,746 @@ async fn matching_hooks(
         .filter(|h| compiled_matcher_matches(h.compiled_matcher.as_ref(), tool_name))
         .map(|h| h.config.clone())
         .collect()
+}
+
+pub(crate) const STALE_PROMPT_HOOK_SCOPE: &str = "prompt hook authority changed or is unsupported";
+const CANCELLED_PROMPT_HOOK: &str = "prompt hook cancelled";
+const MAX_PINNED_HOOK_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_PROMPT_HOOK_STDIN_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PromptHookCancellation {
+    token: CancellationToken,
+    launch_gate: Arc<Mutex<()>>,
+}
+
+impl PromptHookCancellation {
+    pub(crate) fn cancel(&self) {
+        let _gate = self.launch_gate.lock().unwrap_or_else(|e| e.into_inner());
+        self.token.cancel();
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        self.token.cancelled().await;
+    }
+}
+
+pub(crate) struct PromptHookView {
+    cancellation: PromptHookCancellation,
+    shutdown: CancellationToken,
+    config: HooksConfig,
+    hooks: Vec<HookConfig>,
+    evidence: Arc<PromptHookEvidence>,
+    project: String,
+}
+
+struct PromptHookEvidence {
+    workspace: Arc<Mutex<Vec<PathBuf>>>,
+    roots: Vec<PathBuf>,
+    cwd: Option<PromptHookCwd>,
+    files: Vec<(PathBuf, Option<HookConfigFingerprint>)>,
+    registry: Option<refact_worktrees::service::RegistryRevision>,
+}
+
+struct PromptHookCwd {
+    requested: PathBuf,
+    canonical: PathBuf,
+    dir: fs::File,
+    identity: HookPathIdentity,
+}
+
+struct PromptHookMetadata {
+    files: Vec<(PathBuf, Option<HookConfigFingerprint>)>,
+    hooks: Vec<HookConfig>,
+}
+
+#[derive(Default)]
+pub(crate) struct PromptHookMetadataCache {
+    entries: Mutex<(u64, HashMap<Option<PathBuf>, Arc<PromptHookMetadata>>)>,
+    wake: tokio::sync::Notify,
+}
+
+impl PromptHookMetadataCache {
+    pub(crate) fn changed(&self) {
+        if let Ok(mut data) = self.entries.lock() {
+            data.0 = data.0.wrapping_add(1);
+            data.1.clear();
+        }
+        self.wake.notify_one();
+    }
+
+    fn get_or_load(&self, project: Option<&Path>, config: &HooksConfig, config_dir: &Path, claude: Option<PathBuf>) -> Result<Arc<PromptHookMetadata>, &'static str> {
+        let project = project.map(Path::to_path_buf);
+        let generation = {
+            let data = self.entries.lock().map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+            if let Some(snapshot) = data.1.get(&project) { return Ok(snapshot.clone()); }
+            data.0
+        };
+        let loaded = Arc::new(load_prompt_hook_metadata(project.as_deref(), config, config_dir, claude)?);
+        let mut data = self.entries.lock().map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+        if data.0 == generation && data.1.len() < 32 {
+            data.1.insert(project, loaded.clone());
+        }
+        Ok(loaded)
+    }
+}
+
+pub(crate) fn warm_prompt_hook_at_open(gcx: &crate::global_context::SharedGlobalContext, project: Option<PathBuf>) {
+    let gcx = gcx.clone();
+    tokio::task::spawn_blocking(move || {
+        if gcx.shutdown.is_cancelled() { return; }
+        let workspace = gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let roots = crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &workspace);
+        let root = match project {
+            Some(project) => dunce::canonicalize(project).ok().filter(|root| roots.contains(root)),
+            None => roots.into_iter().next(),
+        };
+        let claude = home::home_dir().map(|home| home.join(".claude"));
+        let _ = gcx.prompt_hook_metadata.get_or_load(root.as_deref(), &gcx.hooks_config, &gcx.config_dir, claude);
+    });
+}
+
+pub(crate) fn start_prompt_hook_warming(gcx: &crate::global_context::SharedGlobalContext) {
+    let weak = Arc::downgrade(gcx);
+    let cache = gcx.prompt_hook_metadata.clone();
+    let shutdown = gcx.shutdown.clone();
+    let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+    let mut worktrees = registry.changes();
+    cache.changed();
+    tokio::spawn(async move {
+        let _registry = registry;
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return,
+                changed = worktrees.changed() => {
+                    if changed.is_err() { return; }
+                    cache.changed();
+                    continue;
+                }
+                _ = cache.wake.notified() => {},
+            }
+            let Some(gcx) = weak.upgrade() else { return; };
+            let _ = tokio::task::spawn_blocking(move || {
+                let roots = gcx.documents_state.workspace_folders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let roots = crate::files_correction::project_dirs_for_unscoped_paths(&gcx.cache_dir, &roots);
+                let claude = home::home_dir().map(|home| home.join(".claude"));
+                for project in std::iter::once(None).chain(roots.iter().map(|root| Some(root.as_path()))).take(32) {
+                    let _ = gcx.prompt_hook_metadata.get_or_load(project, &gcx.hooks_config, &gcx.config_dir, claude.clone());
+                }
+            }).await;
+        }
+    });
+}
+
+fn load_prompt_hook_metadata(
+    project_root: Option<&Path>,
+    config: &HooksConfig,
+    config_dir: &Path,
+    global_claude: Option<PathBuf>,
+) -> Result<PromptHookMetadata, &'static str> {
+    let invalid = |_| STALE_PROMPT_HOOK_SCOPE;
+    let mut files = Vec::new();
+    let mut hooks = Vec::new();
+    if config.enabled {
+        let mut dirs = Vec::new();
+        if let Some(dir) = global_claude {
+            dirs.push((dir, CommandSource::GlobalClaude));
+        }
+        let source = if crate::ext::config_dirs::is_claude_dir(&config_dir) {
+            CommandSource::GlobalClaude
+        } else {
+            CommandSource::GlobalRefact
+        };
+        dirs.push((config_dir.to_path_buf(), source));
+        if let Some(path) = project_root {
+            if project_root_trusted(path, &config.trusted_projects) {
+                dirs.push((
+                    path.join(".claude"),
+                    CommandSource::ProjectClaude(path.to_path_buf()),
+                ));
+                dirs.push((
+                    path.join(".refact"),
+                    CommandSource::ProjectRefact(path.to_path_buf()),
+                ));
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (dir, source) in dirs {
+            let claude = matches!(
+                source,
+                CommandSource::GlobalClaude | CommandSource::ProjectClaude(_)
+            );
+            let names: &[&str] = if claude {
+                &["settings.json", "settings.local.json"]
+            } else {
+                &["hooks.yaml"]
+            };
+            for name in names {
+                let path = dir.join(name);
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
+                match read_hook_config_at(&path).map_err(invalid)? {
+                    None => files.push((path, None)),
+                    Some((stamp, content)) => {
+                        hooks.extend(parse_prompt_hooks(&content, claude, &source)?);
+                        files.push((path, Some(stamp)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(PromptHookMetadata { files, hooks })
+}
+
+impl PromptHookView {
+    pub(crate) async fn capture(
+        app: &AppState,
+        project: Option<PathBuf>,
+        checkout: Option<(PathBuf, PathBuf)>,
+        cancellation: PromptHookCancellation,
+    ) -> Result<Self, &'static str> {
+        let scope = app.workspace.documents_state.workspace_folders.clone();
+        let roots = scope.lock().map_err(|_| STALE_PROMPT_HOOK_SCOPE)?.clone();
+        let shutdown = app.gcx.shutdown.clone();
+        let config_dir = app.paths.config_dir.clone();
+        let cache_dir = app.paths.cache_dir.clone();
+        let global_claude = home::home_dir().map(|home| home.join(".claude"));
+        let config = app.gcx.hooks_config.clone();
+        let cache = app.gcx.prompt_hook_metadata.clone();
+        let view = tokio::select! {
+            biased;
+            _ = prompt_hook_cancelled(&cancellation, &shutdown) => return Err(CANCELLED_PROMPT_HOOK),
+            view = tokio::task::spawn_blocking({
+                let cancellation = cancellation.clone();
+                let shutdown = shutdown.clone();
+                move || {
+                    let registry = checkout.as_ref().map(|_| refact_worktrees::service::registry_revision(&cache_dir));
+                    let capture = || {
+                        let projects = crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &roots);
+                        if let Some((root, source)) = checkout {
+                            let source = dunce::canonicalize(source).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+                            let root = dunce::canonicalize(root).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+                            if project.as_ref().is_some_and(|p| !dunce::canonicalize(p).is_ok_and(|p| p == source))
+                                || !projects.contains(&source)
+                                || !crate::files_correction::registered_worktree_path_mappings_uncached(&cache_dir)
+                                    .iter().any(|entry| entry.root == root && entry.source_root == source)
+                            {
+                                return Err(STALE_PROMPT_HOOK_SCOPE);
+                            }
+                            return Ok((Some(source), Some(root)));
+                        }
+                        let project = match project {
+                            Some(project) => {
+                                let root = dunce::canonicalize(project).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+                                if !projects.contains(&root) { return Err(STALE_PROMPT_HOOK_SCOPE); }
+                                Some(root)
+                            }
+                            None => projects.into_iter().next(),
+                        };
+                        Ok((project.clone(), project))
+                    };
+                    let (project, cwd) = if config.enabled { capture()? } else { (None, None) };
+                    let mut view = Self::capture_files(cwd, project, config, config_dir, global_claude, scope, roots, cancellation, shutdown, Some(cache))?;
+                    if let Some(registry) = registry {
+                        if registry.try_read_current().is_none() { return Err(STALE_PROMPT_HOOK_SCOPE); }
+                        Arc::get_mut(&mut view.evidence).expect("new hook view has unique evidence").registry = Some(registry);
+                    }
+                    Ok(view)
+                }
+            }) => view.map_err(|_| STALE_PROMPT_HOOK_SCOPE)??,
+        };
+        Ok(view)
+    }
+
+    fn capture_files(
+        cwd: Option<PathBuf>,
+        project: Option<PathBuf>,
+        config: HooksConfig,
+        config_dir: PathBuf,
+        global_claude: Option<PathBuf>,
+        workspace: Arc<Mutex<Vec<PathBuf>>>,
+        roots: Vec<PathBuf>,
+        cancellation: PromptHookCancellation,
+        shutdown: CancellationToken,
+        cache: Option<Arc<PromptHookMetadataCache>>,
+    ) -> Result<Self, &'static str> {
+        let invalid = |_| STALE_PROMPT_HOOK_SCOPE;
+        let cwd_path = cwd.clone();
+        let global_claude_path = global_claude.clone();
+        let cwd = cwd
+            .map(|path| {
+                let canonical = dunce::canonicalize(&path).map_err(invalid)?;
+                let dir = open_hook_path(&canonical, true).map_err(invalid)?;
+                let identity = HookPathIdentity::new(&dir, true).map_err(invalid)?;
+                Ok::<_, &'static str>(PromptHookCwd {
+                    requested: path,
+                    canonical,
+                    dir,
+                    identity,
+                })
+            })
+            .transpose()?;
+        let project_root = project;
+        let project = match cwd.as_ref() {
+            Some(cwd) => cwd
+                .canonical
+                .to_str()
+                .ok_or(STALE_PROMPT_HOOK_SCOPE)?
+                .to_owned(),
+            None => String::new(),
+        };
+        let metadata = if let Some(cache) = cache.as_ref() {
+            cache.get_or_load(project_root.as_deref(), &config, &config_dir, global_claude)?
+        } else {
+            Arc::new(load_prompt_hook_metadata(project_root.as_deref(), &config, &config_dir, global_claude)?)
+        };
+        let evidence = Arc::new(PromptHookEvidence {
+            workspace,
+            roots,
+            cwd,
+            files: metadata.files.clone(),
+            registry: None,
+        });
+        if !evidence.is_current() {
+            if let Some(cache) = cache {
+                cache.changed();
+                return Self::capture_files(cwd_path, project_root, config, config_dir, global_claude_path, evidence.workspace.clone(), evidence.roots.clone(), cancellation, shutdown, None);
+            }
+            return Err(STALE_PROMPT_HOOK_SCOPE);
+        }
+        Ok(Self {
+            cancellation,
+            shutdown,
+            config,
+            hooks: metadata.hooks.clone(),
+            evidence,
+            project,
+        })
+    }
+
+    pub(crate) fn project_dir(&self) -> &str {
+        &self.project
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled() || self.shutdown.is_cancelled()
+    }
+
+    pub(crate) fn has_hooks(&self) -> bool {
+        self.config.enabled && !self.hooks.is_empty()
+    }
+
+    async fn verify<F, Fut, G>(&self, check_authority: &F) -> Result<G, PromptHookCheck>
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Result<G, PromptHookCheck>> + Send,
+        G: Send,
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        tokio::select! {
+            biased;
+            _ = prompt_hook_cancelled(&self.cancellation, &self.shutdown) => Err(PromptHookCheck::Cancelled),
+            result = async {
+                loop {
+                    let evidence = self.evidence.clone();
+                    if !tokio::task::spawn_blocking(move || evidence.is_current()).await.unwrap_or(false) {
+                        return Err(PromptHookCheck::Stale);
+                    }
+                    match check_authority().await {
+                        Err(PromptHookCheck::Busy) if tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_millis(5))).await;
+                        }
+                        result => return result,
+                    }
+                }
+            } => result,
+        }
+    }
+
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PromptHookCheck {
+    Busy,
+    Stale,
+    Settings(&'static str),
+    Cancelled,
+}
+
+impl PromptHookCheck {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Busy => "prompt hook authority is busy",
+            Self::Stale => STALE_PROMPT_HOOK_SCOPE,
+            Self::Settings(reason) => reason,
+            Self::Cancelled => CANCELLED_PROMPT_HOOK,
+        }
+    }
+}
+
+async fn prompt_hook_cancelled(cancellation: &PromptHookCancellation, shutdown: &CancellationToken) {
+    tokio::select! {
+        _ = cancellation.token.cancelled() => (),
+        _ = shutdown.cancelled() => (),
+    }
+}
+
+impl PromptHookEvidence {
+    fn is_current(&self) -> bool {
+        self.workspace
+            .lock()
+            .is_ok_and(|roots| *roots == self.roots)
+            && self
+                .registry
+                .as_ref()
+                .is_none_or(|registry| registry.try_read_current().is_some())
+            && self.files_current()
+    }
+
+    fn files_current(&self) -> bool {
+        self.cwd.as_ref().is_none_or(|cwd| {
+            dunce::canonicalize(&cwd.requested).is_ok_and(|path| path == cwd.canonical)
+                && HookPathIdentity::new(&cwd.dir, true)
+                    .is_ok_and(|identity| identity == cwd.identity)
+                && open_hook_path(&cwd.canonical, true)
+                    .and_then(|file| HookPathIdentity::new(&file, true))
+                    .is_ok_and(|identity| identity == cwd.identity)
+        }) && self.files.iter().all(|(path, expected)| {
+            read_hook_config_at(path)
+                .is_ok_and(|current| current.map(|(stamp, _)| stamp) == *expected)
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HookPathIdentity {
+    device: u64,
+    file: u64,
+    change: Option<(i64, i64)>,
+}
+
+impl HookPathIdentity {
+    fn new(file: &fs::File, directory: bool) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+            return Err(io::Error::other("not a regular hook path"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !directory && meta.nlink() != 1 {
+                return Err(io::Error::other("hook config has hard links"));
+            }
+            Ok(Self {
+                device: meta.dev(),
+                file: meta.ino(),
+                change: (!directory).then(|| (meta.ctime(), meta.ctime_nsec())),
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let (device, file, links) = windows_hook_file_identity(file)?;
+            if meta.file_attributes() & 0x400 != 0 || (!directory && links != 1) {
+                return Err(io::Error::other(
+                    "hook path is a reparse point or has hard links",
+                ));
+            }
+            Ok(Self {
+                device: device.into(),
+                file,
+                change: (!directory)
+                    .then(|| (meta.last_write_time() as i64, meta.file_size() as i64)),
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windows_hook_file_identity(file: &fs::File) -> io::Result<(u32, u64, u32)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[repr(C)]
+    struct FileInformation {
+        attributes: u32,
+        timestamps: [u32; 6],
+        volume: u32,
+        size: [u32; 2],
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileInformationByHandle(handle: RawHandle, info: *mut FileInformation) -> i32;
+    }
+    let mut info = std::mem::MaybeUninit::uninit();
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    Ok((
+        info.volume,
+        (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        info.links,
+    ))
+}
+
+fn open_hook_path(path: &Path, directory: bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory { libc::O_DIRECTORY } else { 0 },
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        options.custom_flags(OPEN_REPARSE_POINT | if directory { BACKUP_SEMANTICS } else { 0 });
+        if directory {
+            options.share_mode(0x1 | 0x2); // Keep the bound directory from being replaced while pinned.
+        }
+    }
+    options.open(path)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HookConfigFingerprint {
+    identity: HookPathIdentity,
+    digest: [u8; 32],
+}
+
+fn read_hook_config_at(path: &Path) -> io::Result<Option<(HookConfigFingerprint, String)>> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Reject special files before opening them, and do not follow any symlink in the config path.
+    if !meta.is_file()
+        || meta.len() > MAX_PINNED_HOOK_CONFIG_BYTES
+        || dunce::canonicalize(path)? != std::path::absolute(path)?
+    {
+        return Err(io::Error::other("not a canonical, bounded hook config"));
+    }
+    let file = open_hook_path(path, false)?;
+    let (stamp, content) = read_pinned_hook_config(&file)?;
+    if dunce::canonicalize(path)? != std::path::absolute(path)?
+        || HookPathIdentity::new(&open_hook_path(path, false)?, false)? != stamp.identity
+    {
+        return Err(io::Error::other("hook config changed during read"));
+    }
+    Ok(Some((stamp, content)))
+}
+
+fn read_pinned_hook_config(file: &fs::File) -> io::Result<(HookConfigFingerprint, String)> {
+    let identity = HookPathIdentity::new(file, false)?;
+    let expected_len = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    file.take(MAX_PINNED_HOOK_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PINNED_HOOK_CONFIG_BYTES
+        || bytes.len() as u64 != expected_len
+        || HookPathIdentity::new(file, false)? != identity
+    {
+        return Err(io::Error::other(
+            "hook config changed during read or exceeds size limit",
+        ));
+    }
+    let digest = Sha256::digest(&bytes).into();
+    let content = String::from_utf8(bytes).map_err(io::Error::other)?;
+    Ok((
+        HookConfigFingerprint {
+            identity,
+            digest,
+        },
+        content,
+    ))
+}
+
+fn parse_prompt_hooks(
+    content: &str,
+    claude: bool,
+    source: &CommandSource,
+) -> Result<Vec<HookConfig>, &'static str> {
+    #[derive(Deserialize)]
+    struct HookFile {
+        #[serde(default)]
+        hooks: HashMap<String, Vec<Matcher>>,
+    }
+    #[derive(Deserialize)]
+    struct Matcher {
+        matcher: Option<String>,
+        #[serde(default)]
+        hooks: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(rename = "type", default)]
+        kind: String,
+        #[serde(default)]
+        command: String,
+        timeout: Option<u64>,
+    }
+    let mut file: HookFile = if claude {
+        serde_json::from_str(content).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?
+    } else {
+        serde_yaml::from_str(content).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?
+    };
+    let event = HookEvent::UserPromptSubmit;
+    let mut result = Vec::new();
+    for matcher in file.hooks.remove(event.as_str()).into_iter().flatten() {
+        if let Some(pattern) = matcher.matcher.filter(|p| !p.is_empty()) {
+            // Prompt events have no tool name. Like ordinary matching, a named matcher cannot run here.
+            regex::Regex::new(&pattern).map_err(|_| STALE_PROMPT_HOOK_SCOPE)?;
+            continue;
+        }
+        for entry in matcher.hooks {
+            if (!entry.kind.is_empty() && entry.kind != "command")
+                || entry.command.trim().is_empty()
+                || entry.command.contains('\0')
+                || entry
+                    .timeout
+                    .is_some_and(|t| crate::ext::hooks::validate_hook_timeout_secs(t).is_err())
+            {
+                return Err(STALE_PROMPT_HOOK_SCOPE);
+            }
+            result.push(HookConfig {
+                event: event.clone(),
+                matcher: None,
+                command: entry.command,
+                timeout: entry.timeout,
+                source: source.clone(),
+            });
+        }
+    }
+    Ok(result)
+}
+
+pub(crate) async fn run_pinned_prompt_hooks<F, Fut, G>(
+    app: AppState,
+    view: PromptHookView,
+    mut payload: HookPayload,
+    on_start: impl Future<Output = ()> + Send,
+    check_authority: F,
+) -> Result<ControlVerdict, PromptHookCheck>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<G, PromptHookCheck>> + Send,
+    G: Send,
+{
+    let event = HookEvent::UserPromptSubmit;
+    if payload.hook_event_name != event.as_str() || payload.tool_name.is_some() {
+        return Err(PromptHookCheck::Stale);
+    }
+    view.verify(&check_authority).await?;
+    let limits = HookLimits::from(&view.config);
+    if view.is_cancelled() {
+        return Err(PromptHookCheck::Cancelled);
+    }
+    if !view.config.enabled {
+        return Ok(ControlVerdict::Allow);
+    }
+    use crate::ext::hooks::{
+        validate_hook_output_bytes, validate_hook_recursion_depth, validate_hook_timeout_secs,
+    };
+    if validate_hook_timeout_secs(limits.default_timeout_secs).is_err()
+        || validate_hook_output_bytes(limits.max_output_bytes).is_err()
+        || validate_hook_recursion_depth(limits.max_recursion_depth).is_err()
+    {
+        return Err(PromptHookCheck::Stale);
+    }
+    if let Err(error) = check_hook_recursion(&event, payload.depth, limits.max_recursion_depth) {
+        hook_activity().record(recursion_activity(&event, None, &error));
+        return Ok(ControlVerdict::Deny(error.to_string()));
+    }
+    if view.hooks.is_empty() {
+        return Ok(ControlVerdict::Allow);
+    }
+    payload.project_dir.clone_from(&view.project);
+    let input = tokio::select! {
+        biased;
+        _ = prompt_hook_cancelled(&view.cancellation, &view.shutdown) =>
+            return Err(PromptHookCheck::Cancelled),
+        result = async {
+            on_start.await;
+            apply_privacy_filter(&app, &mut payload).await;
+            let mut input = BoundedPromptInput(Vec::new());
+            serde_json::to_writer(&mut input, &payload).map(|_| input.0)
+        } => match result {
+            Ok(input) => input,
+            Err(_) => return Ok(ControlVerdict::Deny("invalid prompt hook input".into())),
+        },
+    };
+    let view = &view;
+    let payload = &payload;
+    let input = &input;
+    let limits = &limits;
+    let check_authority = &check_authority;
+    let outcomes = futures::future::join_all(view.hooks.iter().map(|config| async move {
+        Ok::<_, PromptHookCheck>(match run_prompt_hook(view, config, payload, input, limits, check_authority).await? {
+            RawHookOutcome::Completed {
+                code,
+                stdout,
+                stderr,
+            } => match control_outcome_from_process(code, &stdout, &stderr) {
+                ControlOutcome::Failed(reason) => ControlOutcome::Deny(reason),
+                outcome => outcome,
+            },
+            RawHookOutcome::Failed(reason) => ControlOutcome::Deny(reason),
+            RawHookOutcome::Cancelled => ControlOutcome::Deny(CANCELLED_PROMPT_HOOK.into()),
+            RawHookOutcome::Timeout => ControlOutcome::Timeout,
+        })
+    }))
+    .await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut decision = resolve_control_decision(&outcomes);
+    if let Err(reason) = view.verify(check_authority).await {
+        if matches!(reason, PromptHookCheck::Busy | PromptHookCheck::Settings(_)) {
+            return Err(reason);
+        }
+        if !matches!(decision.verdict, ControlVerdict::Deny(_)) {
+            decision = ControlDecision {
+                verdict: ControlVerdict::Deny(reason.message().into()),
+                decided_by: None,
+            };
+        }
+    }
+    hook_activity().record(control_activity(
+        &event,
+        None,
+        &view.hooks,
+        &outcomes,
+        &view.config.trusted_projects,
+        &decision,
+    ));
+    Ok(decision.verdict)
+}
+
+struct BoundedPromptInput(Vec<u8>);
+
+impl io::Write for BoundedPromptInput {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_PROMPT_HOOK_STDIN_BYTES - self.0.len() {
+            return Err(io::Error::other("prompt hook input too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Run every control hook registered for `event` and collapse the answers into
@@ -1093,6 +1856,9 @@ async fn run_control_hooks_with_decider(
     event: HookEvent,
     mut payload: HookPayload,
 ) -> (ControlVerdict, Option<String>) {
+    if event == HookEvent::UserPromptSubmit {
+        return (ControlVerdict::Deny(STALE_PROMPT_HOOK_SCOPE.into()), None);
+    }
     let config = app.gcx.hooks_config.clone();
     if !config.enabled {
         return (ControlVerdict::Allow, None);
@@ -1107,8 +1873,8 @@ async fn run_control_hooks_with_decider(
         ));
         return (ControlVerdict::Deny(error.to_string()), None);
     }
-    let shutdown = app.gcx.shutdown_flag.clone();
-    if shutdown.load(Ordering::Relaxed) {
+    let shutdown = app.gcx.shutdown.clone();
+    if shutdown.is_cancelled() {
         return (ControlVerdict::Allow, None);
     }
     let tool_name = payload.tool_name.clone();
@@ -1244,8 +2010,8 @@ pub async fn run_observation_hooks(
         ));
         return vec![ObservationOutcome::Skipped(error.to_string())];
     }
-    let shutdown = app.gcx.shutdown_flag.clone();
-    if shutdown.load(Ordering::Relaxed) {
+    let shutdown = app.gcx.shutdown.clone();
+    if shutdown.is_cancelled() {
         return vec![];
     }
     let tool_name = payload.tool_name.clone();
@@ -1292,7 +2058,6 @@ async fn run_with_permit<F: std::future::Future>(fut: F) -> F::Output {
 }
 
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
-    use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -1310,11 +2075,367 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes:
     buf
 }
 
+#[cfg(test)]
+pub(crate) mod prompt_hook_launch_fixture {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+
+    static PROBE: Mutex<Option<Arc<Probe>>> = Mutex::new(None);
+
+    pub(super) struct Probe {
+        chat_id: String,
+        pause_for: Option<&'static str>,
+        entered: Notify,
+        release: CancellationToken,
+        pub(super) launcher_entries: AtomicUsize,
+        pub(super) stdin_writes: AtomicUsize,
+        pub(super) cancelled_and_reaped: AtomicUsize,
+    }
+
+    impl Probe {
+        pub(super) async fn before_launch(&self, command: &str) {
+            if self.pause_for.is_none_or(|needle| command.contains(needle)) {
+                self.entered.notify_one();
+                self.release.cancelled().await;
+            }
+        }
+    }
+
+    pub(super) fn for_chat(chat_id: &str) -> Option<Arc<Probe>> {
+        PROBE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|probe| probe.chat_id == chat_id)
+            .cloned()
+    }
+
+    pub(crate) struct Barrier(Arc<Probe>);
+
+    impl Barrier {
+        pub(crate) fn install_matching(chat_id: &str, pause_for: Option<&'static str>) -> Self {
+            let probe = Arc::new(Probe {
+                chat_id: chat_id.into(),
+                pause_for,
+                entered: Notify::new(),
+                release: CancellationToken::new(),
+                launcher_entries: AtomicUsize::new(0),
+                stdin_writes: AtomicUsize::new(0),
+                cancelled_and_reaped: AtomicUsize::new(0),
+            });
+            let mut active = PROBE.lock().unwrap();
+            assert!(active.is_none());
+            *active = Some(probe.clone());
+            Self(probe)
+        }
+
+        pub(crate) async fn entered(&self) {
+            self.0.entered.notified().await;
+        }
+
+        pub(crate) fn release(&self) {
+            self.0.release.cancel();
+        }
+
+        pub(crate) fn counts(&self) -> (usize, usize) {
+            (
+                self.0.launcher_entries.load(Ordering::Relaxed),
+                self.0.stdin_writes.load(Ordering::Relaxed),
+            )
+        }
+
+        pub(crate) fn cancelled_and_reaped(&self) -> usize {
+            self.0.cancelled_and_reaped.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Barrier {
+        fn drop(&mut self) {
+            PROBE.lock().unwrap().take();
+            self.release();
+        }
+    }
+}
+
+async fn run_prompt_hook<F, Fut, G>(
+    view: &PromptHookView,
+    config: &HookConfig,
+    payload: &HookPayload,
+    input: &[u8],
+    limits: &HookLimits,
+    check_authority: &F,
+) -> Result<RawHookOutcome, PromptHookCheck>
+where
+    F: Fn() -> Fut + Send + Sync,
+    Fut: Future<Output = Result<G, PromptHookCheck>> + Send,
+    G: Send,
+{
+    #[cfg(test)]
+    let probe = prompt_hook_launch_fixture::for_chat(&payload.session_id);
+    let timeout = Duration::from_secs(config.timeout.unwrap_or(limits.default_timeout_secs));
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut cmd = make_hook_command(config, payload);
+    configure_prompt_command(&mut cmd, &view.evidence);
+    let prepare = async {
+        let semaphore =
+            HOOK_SEMAPHORE.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_HOOKS));
+        let permit = semaphore
+            .acquire()
+            .await
+            .expect("hook semaphore should not be closed");
+        #[cfg(test)]
+        if let Some(probe) = probe.as_ref() {
+            probe.before_launch(&config.command).await;
+        }
+        let authority = view.verify(check_authority).await?;
+        Ok::<_, PromptHookCheck>((permit, authority))
+    };
+    let (_permit, authority) = tokio::select! {
+        biased;
+        _ = prompt_hook_cancelled(&view.cancellation, &view.shutdown) => return Ok(RawHookOutcome::Cancelled),
+        _ = tokio::time::sleep_until(deadline) => return Ok(RawHookOutcome::Timeout),
+        result = prepare => match result {
+            Ok(permit_and_authority) => permit_and_authority,
+            Err(reason) => return Err(reason),
+        },
+    };
+    let mut child = {
+        let Ok(roots) = view.evidence.workspace.try_lock() else {
+            return Err(PromptHookCheck::Stale);
+        };
+        if *roots != view.evidence.roots {
+            return Err(PromptHookCheck::Stale);
+        }
+        let _registry = match &view.evidence.registry {
+            Some(registry) => match registry.try_read_current() {
+                Some(guard) => Some(guard),
+                None => return Err(PromptHookCheck::Stale),
+            },
+            None => None,
+        };
+        let _gate = view
+            .cancellation
+            .launch_gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if view.is_cancelled() {
+            return Ok(RawHookOutcome::Cancelled);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(RawHookOutcome::Timeout);
+        }
+        match PromptHookChild::spawn(cmd) {
+            Ok(child) => child,
+            Err(error) => {
+                return Ok(RawHookOutcome::Failed(format!("failed to spawn prompt hook: {error}")))
+            }
+        }
+    };
+    drop(authority);
+    #[cfg(test)]
+    if let Some(probe) = probe.as_ref() {
+        probe.launcher_entries.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut stdin = child.child.stdin.take().expect("hook stdin was piped");
+    let stdout = child.child.stdout.take().expect("hook stdout was piped");
+    let stderr = child.child.stderr.take().expect("hook stderr was piped");
+    let result = tokio::select! {
+        biased;
+        _ = prompt_hook_cancelled(&view.cancellation, &view.shutdown) => RawHookOutcome::Cancelled,
+        _ = tokio::time::sleep_until(deadline) => RawHookOutcome::Timeout,
+        result = async {
+            let write = async move {
+                match stdin.write_all(input).await {
+                    Ok(()) => {
+                        #[cfg(test)]
+                        if let Some(probe) = probe.as_ref() {
+                            probe.stdin_writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    }
+                    // Verdict-only hooks are allowed not to consume stdin.
+                    Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(e) => Err(e),
+                }
+            };
+            tokio::try_join!(
+                write,
+                read_prompt_output(stdout, limits.max_output_bytes),
+                read_prompt_output(stderr, limits.max_output_bytes),
+                child.wait(),
+            )
+        } => match result {
+            Ok(((), stdout, stderr, status)) => RawHookOutcome::Completed {
+                code: status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            },
+            Err(error) => RawHookOutcome::Failed(format!("prompt hook I/O failed: {error}")),
+        },
+    };
+    if !matches!(result, RawHookOutcome::Completed { .. }) {
+        if let Err(error) = child.kill_and_reap().await {
+            return Ok(RawHookOutcome::Failed(format!("prompt hook cleanup failed: {error}")));
+        }
+        #[cfg(test)]
+        if matches!(result, RawHookOutcome::Cancelled) {
+            if let Some(probe) = prompt_hook_launch_fixture::for_chat(&payload.session_id) {
+                probe.cancelled_and_reaped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    Ok(result)
+}
+
+async fn read_prompt_output(reader: impl AsyncRead + Unpin, cap: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // Reject rather than interpret a truncated verdict as Allow.
+    reader
+        .take((cap as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > cap {
+        return Err(io::Error::other(
+            "prompt hook output exceeded configured limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn configure_prompt_command(cmd: &mut tokio::process::Command, evidence: &PromptHookEvidence) {
+    cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let dir = evidence.cwd.as_ref().map(|cwd| cwd.dir.as_raw_fd());
+        // SAFETY: setsid and fchdir are async-signal-safe; the view owns the directory fd through spawn.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 || dir.is_some_and(|fd| libc::fchdir(fd) < 0) {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    if let Some(cwd) = &evidence.cwd {
+        cmd.current_dir(&cwd.canonical);
+    }
+}
+
+struct PromptHookChild {
+    child: tokio::process::Child,
+    #[cfg(unix)]
+    group: Option<libc::pid_t>,
+    #[cfg(unix)]
+    exits: tokio::signal::unix::Signal,
+}
+
+impl PromptHookChild {
+    fn spawn(mut cmd: tokio::process::Command) -> io::Result<Self> {
+        #[cfg(unix)]
+        let exits = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())?;
+        let child = cmd.spawn()?;
+        #[cfg(unix)]
+        let group = Some(child.id().expect("just spawned") as libc::pid_t);
+        Ok(Self {
+            child,
+            #[cfg(unix)]
+            group,
+            #[cfg(unix)]
+            exits,
+        })
+    }
+
+    async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        #[cfg(unix)]
+        if let Some(pid) = self.group {
+            loop {
+                match prompt_hook_exit_ready(pid) {
+                    Ok(true) => break,
+                    Ok(false) => {
+                        if self.exits.recv().await.is_none() {
+                            return Err(io::Error::other("prompt hook exit signal closed"));
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            self.kill_group()?;
+        }
+        self.child.wait().await
+    }
+
+    #[cfg(unix)]
+    fn kill_group(&mut self) -> io::Result<()> {
+        if let Some(pid) = self.group {
+            // Observe without reaping: do not signal a PGID if the leader is no longer ours.
+            loop {
+                match prompt_hook_exit_ready(pid) {
+                    Ok(_) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => {
+                        self.group = None;
+                        return Err(error);
+                    }
+                }
+            }
+            if unsafe { libc::kill(-pid, libc::SIGKILL) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ESRCH) {
+                    return Err(error);
+                }
+            }
+            self.group = None;
+        }
+        Ok(())
+    }
+
+    async fn kill_and_reap(&mut self) -> io::Result<()> {
+        #[cfg(unix)]
+        let group_result = self.kill_group();
+        self.child.kill().await?;
+        #[cfg(unix)]
+        group_result?;
+        Ok(())
+    }
+}
+
+impl Drop for PromptHookChild {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        let _ = self.kill_group();
+        // Tokio's kill-on-drop ensures the child is also signalled and queued for reaping.
+    }
+}
+
+#[cfg(unix)]
+fn prompt_hook_exit_ready(pid: libc::pid_t) -> io::Result<bool> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // WNOWAIT keeps the PID/PGID reserved until we've killed the group and can safely reap.
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            info.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { info.assume_init().si_pid() } != 0)
+}
+
 async fn run_single_hook(
     config: &HookConfig,
     payload: &HookPayload,
     limits: &HookLimits,
-    shutdown: Option<&Arc<AtomicBool>>,
+    shutdown: Option<&CancellationToken>,
 ) -> RawHookOutcome {
     let payload_json = match serde_json::to_string(payload) {
         Ok(j) => j,
@@ -1351,43 +2472,35 @@ async fn run_single_hook(
         .take()
         .map(|err| tokio::spawn(read_bounded(err, max_output)));
 
-    let terminal = loop {
-        if shutdown.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            tracing::info!(
-                "hooks_runner: shutdown requested, killing hook: {}",
-                config.command
-            );
+    let terminal = tokio::select! {
+        biased;
+        _ = async {
+            if let Some(shutdown) = shutdown {
+                shutdown.cancelled().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            tracing::info!("hooks_runner: shutdown requested, killing hook: {}", config.command);
             let _ = child.kill().await;
             let _ = child.wait().await;
-            break RawHookOutcome::Cancelled;
+            RawHookOutcome::Cancelled
         }
-        match tokio::time::timeout(HOOK_POLL_INTERVAL, child.wait()).await {
-            Ok(Ok(status)) => {
-                break RawHookOutcome::Completed {
-                    code: status.code().unwrap_or(-1),
-                    stdout: String::new(),
-                    stderr: String::new(),
-                }
-            }
-            Ok(Err(e)) => {
-                tracing::warn!(
-                    "hooks_runner: failed to wait for '{}': {}",
-                    config.command,
-                    e
-                );
-                break RawHookOutcome::Failed(format!("failed to wait: {}", e));
-            }
-            Err(_) => {
-                if tokio::time::Instant::now() >= deadline {
-                    tracing::warn!(
-                        "hooks_runner: hook timed out after {}s, killing process: {}",
-                        timeout_secs,
-                        config.command
-                    );
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    break RawHookOutcome::Timeout;
-                }
+        _ = tokio::time::sleep_until(deadline) => {
+            tracing::warn!("hooks_runner: hook timed out after {}s, killing process: {}", timeout_secs, config.command);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            RawHookOutcome::Timeout
+        }
+        result = child.wait() => match result {
+            Ok(status) => RawHookOutcome::Completed {
+                code: status.code().unwrap_or(-1),
+                stdout: String::new(),
+                stderr: String::new(),
+            },
+            Err(e) => {
+                tracing::warn!("hooks_runner: failed to wait for '{}': {}", config.command, e);
+                RawHookOutcome::Failed(format!("failed to wait: {}", e))
             }
         }
     };
@@ -1423,16 +2536,20 @@ async fn run_single_hook(
 }
 
 fn make_hook_command(config: &HookConfig, payload: &HookPayload) -> tokio::process::Command {
+    make_hook_std_command(config, payload).into()
+}
+
+fn make_hook_std_command(config: &HookConfig, payload: &HookPayload) -> std::process::Command {
     #[cfg(unix)]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("sh");
+        let mut c = std::process::Command::new("sh");
         c.arg("-c").arg(&config.command);
         c
     };
 
     #[cfg(windows)]
     let mut cmd = {
-        let mut c = tokio::process::Command::new("cmd");
+        let mut c = std::process::Command::new("cmd");
         c.arg("/c").arg(&config.command);
         c
     };
@@ -1452,6 +2569,488 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::path::PathBuf;
+
+    #[test]
+    fn prompt_hook_descriptor_reads_exact_bytes_and_stops_at_limit_plus_one() {
+        use std::io::{Seek, Write};
+
+        let limit = MAX_PINNED_HOOK_CONFIG_BYTES as usize;
+        for size in [limit, limit + 64] {
+            let mut fixture_file = tempfile::NamedTempFile::new().unwrap();
+            let file = fixture_file.as_file_mut();
+            let mut fixture = b"hooks: {}\n#".to_vec();
+            fixture.resize(size - 1, b'x');
+            fixture.push(b'\n');
+            file.write_all(&fixture).unwrap();
+            file.rewind().unwrap();
+            let content = read_pinned_hook_config(file);
+            if size == limit {
+                assert_eq!(content.unwrap().1.into_bytes(), fixture);
+                assert_eq!(file.stream_position().unwrap(), limit as u64);
+            } else {
+                assert!(content.is_err());
+                assert_eq!(file.stream_position().unwrap(), (limit + 1) as u64);
+            }
+        }
+    }
+
+    fn write_prompt_config(dir: &Path, commands: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        let hooks: Vec<_> = commands
+            .iter()
+            .map(|command| serde_json::json!({"type": "command", "command": command}))
+            .collect();
+        let body = serde_json::json!({"hooks": {"UserPromptSubmit": [{"hooks": hooks}]}});
+        fs::write(dir.join("hooks.yaml"), body.to_string()).unwrap();
+    }
+
+    async fn run_pinned_prompt_hooks<F, Fut, G>(
+        app: AppState,
+        view: PromptHookView,
+        payload: HookPayload,
+        on_start: impl Future<Output = ()> + Send,
+        check_authority: F,
+    ) -> ControlVerdict
+    where
+        F: Fn() -> Fut + Send + Sync,
+        Fut: Future<Output = Option<G>> + Send,
+        G: Send,
+    {
+        super::run_pinned_prompt_hooks(app, view, payload, on_start, || async {
+            check_authority().await.ok_or(PromptHookCheck::Stale)
+        })
+        .await
+        .unwrap_or_else(|reason| ControlVerdict::Deny(reason.message().into()))
+    }
+
+    fn isolated_prompt_view(
+        app: &AppState,
+        project: Option<PathBuf>,
+        cancellation: PromptHookCancellation,
+    ) -> Result<PromptHookView, &'static str> {
+        let workspace = app.workspace.documents_state.workspace_folders.clone();
+        let roots = workspace.lock().unwrap().clone();
+        PromptHookView::capture_files(
+            project.clone(),
+            project,
+            app.gcx.hooks_config.clone(),
+            app.paths.config_dir.clone(),
+            None,
+            workspace,
+            roots,
+            cancellation,
+            app.gcx.shutdown.clone(),
+            None,
+        )
+    }
+
+    #[test]
+    fn hook_metadata_caches_absence_until_an_authoritative_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dunce::canonicalize(dir.path()).unwrap();
+        let cache = PromptHookMetadataCache::default();
+        let config = HooksConfig { enabled: true, ..HooksConfig::default() };
+        let absent = cache.get_or_load(None, &config, &path, None).unwrap();
+        assert!(absent.hooks.is_empty());
+        assert_eq!(absent.files.len(), 1);
+        assert!(absent.files[0].1.is_none());
+        write_prompt_config(&path, &["echo new"]);
+        assert!(Arc::ptr_eq(&absent, &cache.get_or_load(None, &config, &path, None).unwrap()));
+        cache.changed();
+        let installed = cache.get_or_load(None, &config, &path, None).unwrap();
+        assert_eq!(installed.hooks.len(), 1);
+        assert!(installed.files[0].1.is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_config_refuses_bad_files_and_detects_replaced_or_new_config() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &root, true).await;
+        let path = config.join("hooks.yaml");
+        let capture =
+            || isolated_prompt_view(&app, Some(root.clone()), PromptHookCancellation::default());
+        assert!(capture().is_ok(), "absent config is not an invalid config");
+        for invalid in [
+            &b"hooks: [\n"[..],
+            &b"hooks: {}\n#\xff"[..],
+            &b"hooks: { UserPromptSubmit: [{hooks: [{command: echo, timeout: 0}]}]}"[..],
+            &b"hooks: { UserPromptSubmit: [{matcher: '[invalid', hooks: [{command: echo}]}]}"[..],
+            &b"hooks: { UserPromptSubmit: [{hooks: [{command: ''}]}]}"[..],
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(capture().is_err());
+        }
+        let mut content = b"hooks: {}\n#".to_vec();
+        content.resize(MAX_PINNED_HOOK_CONFIG_BYTES as usize, b'x');
+        fs::write(&path, &content).unwrap();
+        let view = capture().unwrap();
+        content.push(b'x');
+        fs::write(&path, &content).unwrap();
+        assert!(!view.evidence.is_current());
+        assert!(capture().is_err());
+        fs::remove_file(&path).unwrap();
+        let view = capture().unwrap();
+        write_prompt_config(&config, &["echo new"]);
+        assert!(!view.evidence.is_current());
+        let view = capture().unwrap();
+        write_prompt_config(&config, &["echo old"]); // same length, different exact bytes
+        assert!(!view.evidence.is_current());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_refuses_stale_authority_then_runs_exact_config_and_payload_once() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &root, true).await;
+        write_prompt_config(
+            &config,
+            &["pwd -P > actual-cwd; cat >> draft; echo blocked >&2; exit 2"],
+        );
+        let event = HookEvent::UserPromptSubmit;
+        let payload = HookPayload::new(&event, "pinned".into(), "incorrect-cwd".into())
+            .with_user_prompt("exact draft\n".into());
+        let capture = || {
+            isolated_prompt_view(&app, Some(root.clone()), PromptHookCancellation::default())
+                .unwrap()
+        };
+        assert!(matches!(
+            run_control_hooks(app.clone(), event, payload.clone()).await,
+            ControlVerdict::Deny(_)
+        ));
+        assert!(!root.join("draft").exists());
+        assert_eq!(
+            run_pinned_prompt_hooks(
+                app.clone(),
+                capture(),
+                payload.clone(),
+                std::future::ready(()),
+                || std::future::ready(None::<()>)
+            )
+            .await,
+            ControlVerdict::Deny(STALE_PROMPT_HOOK_SCOPE.into())
+        );
+        assert!(!root.join("draft").exists());
+        let view = capture();
+        let roots = &app.workspace.documents_state.workspace_folders;
+        *roots.lock().unwrap() = vec![root.join("unrelated")];
+        assert_eq!(
+            run_pinned_prompt_hooks(
+                app.clone(),
+                view,
+                payload.clone(),
+                std::future::ready(()),
+                || std::future::ready(Some(()))
+            )
+            .await,
+            ControlVerdict::Deny(STALE_PROMPT_HOOK_SCOPE.into())
+        );
+        assert!(!root.join("draft").exists());
+        *roots.lock().unwrap() = vec![root.clone()];
+        assert_eq!(
+            run_pinned_prompt_hooks(
+                app.clone(),
+                capture(),
+                payload,
+                std::future::ready(()),
+                || std::future::ready(Some(()))
+            )
+            .await,
+            ControlVerdict::Deny("blocked".into())
+        );
+        let exact: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("draft")).unwrap()).unwrap();
+        assert_eq!(exact["session_id"], "pinned");
+        assert_eq!(exact["project_dir"], root.to_str().unwrap());
+        assert_eq!(exact["user_prompt"], "exact draft\n");
+        assert_eq!(
+            fs::read_to_string(root.join("actual-cwd"))
+                .unwrap()
+                .trim_end(),
+            root.to_str().unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    async fn prompt_hook_wait_for_pid(path: &Path) -> libc::pid_t {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(value) = fs::read_to_string(path) {
+                    if let Ok(pid) = value.trim().parse() {
+                        break pid;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prompt process did not reach the ready marker")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_stop_before_launch_then_stop_after_stdin_reaps_child_and_blocks_sibling() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &root, true).await;
+        let event = HookEvent::UserPromptSubmit;
+        let payload = HookPayload::new(&event, "stopped".into(), String::new())
+            .with_user_prompt("exact draft".into());
+        write_prompt_config(
+            &config,
+            &[
+                "cat > draft; echo $$ > ready; exec sleep 30",
+                "touch sibling",
+            ],
+        );
+        for after_stdin in [false, true] {
+            let cancellation = PromptHookCancellation::default();
+            let view =
+                isolated_prompt_view(&app, Some(root.clone()), cancellation.clone()).unwrap();
+            let barrier = prompt_hook_launch_fixture::Barrier::install_matching(
+                "stopped",
+                after_stdin.then_some("touch sibling"),
+            );
+            let run = tokio::spawn(run_pinned_prompt_hooks(
+                app.clone(),
+                view,
+                payload.clone(),
+                std::future::ready(()),
+                || std::future::ready(Some(())),
+            ));
+            tokio::time::timeout(Duration::from_secs(5), barrier.entered())
+                .await
+                .unwrap();
+            let pid = if after_stdin {
+                let pid = prompt_hook_wait_for_pid(&root.join("ready")).await;
+                assert_eq!(barrier.counts(), (1, 1));
+                assert!(!prompt_hook_exit_ready(pid).unwrap());
+                Some(pid)
+            } else {
+                assert_eq!(barrier.counts(), (0, 0));
+                assert!(!root.join("draft").exists());
+                None
+            };
+            cancellation.cancel();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), run)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                ControlVerdict::Deny(CANCELLED_PROMPT_HOOK.into())
+            );
+            barrier.release();
+            assert!(!root.join("sibling").exists());
+            if let Some(pid) = pid {
+                assert_eq!(
+                    prompt_hook_exit_ready(pid).unwrap_err().raw_os_error(),
+                    Some(libc::ECHILD)
+                );
+                assert_eq!(barrier.cancelled_and_reaped(), 1);
+            } else {
+                assert_eq!(barrier.counts(), (0, 0));
+                assert!(!root.join("draft").exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_abort_drops_child_with_blocked_stdin() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &root, true).await;
+        write_prompt_config(&config, &["echo $$ > ready; exec sleep 30"]);
+        let payload = HookPayload::new(
+            &HookEvent::UserPromptSubmit,
+            "dropped".into(),
+            String::new(),
+        )
+        .with_user_prompt("x".repeat(256 * 1024));
+        let view =
+            isolated_prompt_view(&app, Some(root.clone()), PromptHookCancellation::default())
+                .unwrap();
+        let run = tokio::spawn(run_pinned_prompt_hooks(
+            app.clone(),
+            view,
+            payload,
+            std::future::ready(()),
+            || std::future::ready(Some(())),
+        ));
+        let pid = prompt_hook_wait_for_pid(&root.join("ready")).await;
+        assert!(!prompt_hook_exit_ready(pid).unwrap());
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if prompt_hook_exit_ready(pid)
+                    .is_err_and(|e| e.raw_os_error() == Some(libc::ECHILD))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropped hook was not killed and reaped");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(permission_decision_hooks)]
+    async fn prompt_hook_drains_all_pipes_and_refuses_overflow() {
+        clear_hook_cache_for_tests();
+        let workspace = tempfile::tempdir().unwrap();
+        let config = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(workspace.path()).unwrap();
+        let config = dunce::canonicalize(config.path()).unwrap();
+        let app = test_app(&config, &root, true).await;
+        // A draft larger than any pipe buffer, and output filled before the hook reads stdin.
+        let event = HookEvent::UserPromptSubmit;
+        let payload = HookPayload::new(&event, "exchange".into(), String::new())
+            .with_user_prompt("x".repeat(256 * 1024));
+        write_prompt_config(
+            &config,
+            &["head -c 131072 /dev/zero; head -c 131072 /dev/zero >&2; cat > draft"],
+        );
+        let mut view =
+            isolated_prompt_view(&app, Some(root.clone()), PromptHookCancellation::default())
+                .unwrap();
+        view.config.max_output_bytes = 256 * 1024;
+        assert_eq!(
+            run_pinned_prompt_hooks(
+                app.clone(),
+                view,
+                payload.clone(),
+                std::future::ready(()),
+                || std::future::ready(Some(()))
+            )
+            .await,
+            ControlVerdict::Allow,
+        );
+        let received: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("draft")).unwrap()).unwrap();
+        assert_eq!(
+            received["user_prompt"],
+            payload.user_prompt.as_deref().unwrap()
+        );
+        let view =
+            isolated_prompt_view(&app, Some(root.clone()), PromptHookCancellation::default())
+                .unwrap();
+        assert!(
+            matches!(run_pinned_prompt_hooks(app.clone(), view, payload, std::future::ready(()), || std::future::ready(Some(()))).await,
+            ControlVerdict::Deny(reason) if reason.contains("output exceeded"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn prompt_hook_kills_group_after_leader_exit_before_reaping() {
+        let fixture = tempfile::tempdir().unwrap();
+        let selector = format!(
+            "{}::prompt_hook_group_fixture_child",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .kill_on_drop(true)
+            .current_dir(fixture.path())
+            .args(["--ignored", "--exact", &selector, "--nocapture"]);
+        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success() && fixture.path().join("proved").exists(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn prompt_hook_exit_wakes_without_advancing_the_clock() {
+        use std::os::unix::process::CommandExt;
+
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", "read line; exit 17"])
+            .stdin(std::process::Stdio::piped());
+        command.process_group(0);
+        let mut child = PromptHookChild::spawn(command.into()).unwrap();
+        let mut release = child.child.stdin.take().unwrap();
+        let mut wait = Box::pin(child.wait());
+        let started = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut wait).is_pending());
+        release.write_all(b"finish\n").await.unwrap();
+        assert_eq!(wait.await.unwrap().code(), Some(17));
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "isolates the group oracle's process-wide subreaper flag"]
+    async fn prompt_hook_group_fixture_child() {
+        assert_eq!(
+            unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+            0
+        );
+        let workspace = Arc::new(Mutex::new(Vec::new()));
+        let evidence = PromptHookEvidence {
+            workspace,
+            roots: Vec::new(),
+            cwd: None,
+            files: Vec::new(),
+            registry: None,
+        };
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "sleep 5 & echo $! > member; exit 17"]);
+        configure_prompt_command(&mut command, &evidence);
+        let mut child = PromptHookChild::spawn(command).unwrap();
+        let leader = child.child.id().unwrap() as libc::pid_t;
+        assert_eq!(child.wait().await.unwrap().code(), Some(17));
+        assert_eq!(
+            prompt_hook_exit_ready(leader).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+        let member = prompt_hook_wait_for_pid(Path::new("member")).await;
+        let status = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let mut status = 0;
+                match unsafe { libc::waitpid(member, &mut status, libc::WNOHANG) } {
+                    0 => tokio::time::sleep(Duration::from_millis(10)).await,
+                    pid if pid == member => break status,
+                    _ => panic!(
+                        "waitpid on adopted group member failed: {}",
+                        io::Error::last_os_error()
+                    ),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(libc::WIFSIGNALED(status));
+        assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        fs::write("proved", b"ok").unwrap();
+    }
 
     fn make_payload(event: &HookEvent, tool_name: Option<&str>) -> HookPayload {
         let mut payload = HookPayload::new(event, "test-session".to_string(), "/tmp".to_string());
@@ -1885,11 +3484,11 @@ mod tests {
         let mut config = make_hook_config(HookEvent::PreToolUse, None, &cmd);
         config.timeout = Some(600);
         let payload = make_payload(&HookEvent::PreToolUse, None);
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
         let flag = shutdown.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
-            flag.store(true, Ordering::Relaxed);
+            flag.cancel();
         });
         let started = std::time::Instant::now();
         let hook = ControlHook::new(config).unwrap();

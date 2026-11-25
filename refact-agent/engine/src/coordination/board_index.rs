@@ -96,7 +96,6 @@ impl WorkBoardIndex {
     }
 
     pub(crate) fn publish(&self, task_dir: &Path, board: Option<(&TaskBoard, &BoardProvenance)>) {
-        super::catalog_cache::invalidate_sources();
         let Some(root) = project_root(task_dir) else {
             return;
         };
@@ -120,9 +119,26 @@ impl WorkBoardIndex {
         let epoch = state.epoch;
         if board.is_none() && state.initialized && !state.bootstrapping {
             state.entries.remove(task_dir);
+            super::catalog_cache::invalidate_sources();
             return;
         }
         state.insert(task_dir.to_path_buf(), rows, epoch, &settings);
+        super::catalog_cache::invalidate_sources();
+    }
+
+    pub(crate) async fn invalidate(&self, root: &Path, task_dir: Option<&Path>) {
+        let project = self.projects.lock().unwrap_or_else(|error| error.into_inner()).get(root).cloned();
+        if let Some(project) = project {
+            let _gate = project.bootstrap_gate.lock().await;
+            let mut state = project.state.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(task_dir) = task_dir {
+                state.entries.remove(task_dir);
+            } else {
+                state.entries.clear();
+            }
+            state.initialized = false;
+        }
+        super::catalog_cache::invalidate_sources();
     }
 
     pub async fn rows(&self, root: &Path) -> (Vec<WorkRow>, bool) {

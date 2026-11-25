@@ -1,0 +1,7 @@
+.refreshResult:not(:empty) {
+  max-inline-size: 24ch;
+  color: var(--rf-color-muted);
+  font: var(--rf-weight-medium) var(--rf-text-1) / var(--rf-line)
+    var(--rf-font-ui);
+  overflow-wrap: anywhere;
+}

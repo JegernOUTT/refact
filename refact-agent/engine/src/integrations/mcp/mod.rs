@@ -1,3 +1,4 @@
+pub(crate) mod event_state;
 pub mod integr_mcp_common;
 pub mod integr_mcp_http;
 pub mod integr_mcp_sse;
@@ -13,6 +14,8 @@ pub mod mcp_resources;
 pub mod mcp_sampling;
 pub mod mcp_sse_transport;
 pub mod redaction;
+#[allow(dead_code, reason = "internal prerequisite; no transport consumer yet")]
+mod selected_status;
 pub mod session_mcp;
 pub mod tool_mcp;
 

@@ -1,22 +1,24 @@
-import { skipToken } from "@reduxjs/toolkit/query";
 import { useEffect, useMemo, useState } from "react";
 
-import { useAppSelector } from "../../../hooks";
-import {
-  chatActivityIdentity,
-  useListChatActivityQuery,
+import { useAppSelector } from "../../../hooks/useAppSelector";
+import { hasUsableEngineEndpoint } from "../../../services/refact/apiUrl";
+import { useBusProjection } from "../../../services/refact/eventBus/store";
+import type {
+  ChatActivity,
+  ChatActivityResponse,
 } from "../../../services/refact/trajectories";
 import {
   selectBackendStatus,
   selectBrowserOnline,
 } from "../../Connection/connectionSlice";
 import {
-  activeChatsNeedAttention,
+  ACTIVE_CHAT_ATTENTION_MAX_AGE_MS,
   buildActiveChatEntries,
   type ActiveChatEntry,
 } from "./activeChatsModel";
 
-export const ACTIVE_CHATS_POLL_MS = 15_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const activityInterest = { topic: "chat.activity" };
 
 export type ActiveChatsStaleReason = "offline" | "refresh_failed" | null;
 
@@ -32,43 +34,80 @@ export type ActiveChatsState = {
   refetch: () => void;
 };
 
+function isActivity(value: unknown): value is ChatActivity {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Record<string, unknown>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.title === "string" &&
+    Number.isSafeInteger(row.updated_at_ms) &&
+    (row.session_state === null || typeof row.session_state === "string") &&
+    (row.recovery_state === null || typeof row.recovery_state === "string") &&
+    typeof row.schedule_count === "number" &&
+    Number.isSafeInteger(row.schedule_count) &&
+    row.schedule_count >= 0 &&
+    typeof row.paused_schedule_count === "number" &&
+    Number.isSafeInteger(row.paused_schedule_count) &&
+    row.paused_schedule_count >= 0 &&
+    row.paused_schedule_count <= row.schedule_count
+  );
+}
+
 export function useActiveChats(enabled = true): ActiveChatsState {
-  const [clock, setClock] = useState(Date.now);
   const browserOnline = useAppSelector(selectBrowserOnline);
   const backendStatus = useAppSelector(selectBackendStatus);
-  const identity = useAppSelector(chatActivityIdentity);
-  const paused = !browserOnline || backendStatus === "offline";
-  const {
-    currentData,
-    isLoading,
-    isError,
-    isFetching,
-    isUninitialized,
-    refetch,
-  } = useListChatActivityQuery(enabled ? { identity } : skipToken, {
-    pollingInterval: paused ? 0 : ACTIVE_CHATS_POLL_MS,
-    skipPollingIfUnfocused: true,
-  });
-  const entries = useMemo(
-    () =>
-      buildActiveChatEntries(currentData ?? [], Math.max(clock, Date.now())),
-    [currentData, clock],
+  const endpointAvailable = useAppSelector((state) =>
+    hasUsableEngineEndpoint(state.config),
   );
-  const hasAttention = activeChatsNeedAttention(entries);
+  const projection = useBusProjection<ChatActivityResponse>(
+    enabled ? activityInterest : undefined,
+  );
+  const chats = useMemo(() => {
+    const rows = projection.data?.chats;
+    return Array.isArray(rows) && rows.every(isActivity) ? rows : undefined;
+  }, [projection.data]);
+  const [clock, setClock] = useState(Date.now);
+  const entries = useMemo(
+    () => buildActiveChatEntries(chats ?? [], Math.max(clock, Date.now())),
+    [chats, clock],
+  );
+  const nextExpiry = entries.reduce(
+    (next, entry) =>
+      entry.reasons.includes("needs_attention")
+        ? Math.min(
+            next,
+            entry.updatedAtMs + ACTIVE_CHAT_ATTENTION_MAX_AGE_MS + 1,
+          )
+        : next,
+    Infinity,
+  );
   useEffect(() => {
-    if (!enabled || !hasAttention) return;
-    const refreshClock = () => {
-      if (!document.hidden) setClock(Date.now());
+    if (!Number.isFinite(nextExpiry)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const refresh = () => {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      const now = Date.now();
+      setClock(now);
+      if (now < nextExpiry) {
+        timer = setTimeout(refresh, Math.min(nextExpiry - now, MAX_TIMEOUT_MS));
+      }
     };
-    const timer = window.setInterval(refreshClock, ACTIVE_CHATS_POLL_MS);
-    document.addEventListener("visibilitychange", refreshClock);
+    refresh();
+    document.addEventListener("visibilitychange", refresh);
     return () => {
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshClock);
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [enabled, hasAttention]);
-  const hasData = currentData !== undefined;
+  }, [nextExpiry]);
+  const paused = !browserOnline || backendStatus === "offline";
+  const hasData = chats !== undefined;
   const isOfflineWithoutData = !hasData && paused;
+  const isError =
+    enabled &&
+    (projection.isError ||
+      !endpointAvailable ||
+      (projection.data !== undefined && !hasData));
   const staleReason: ActiveChatsStaleReason = !hasData
     ? null
     : paused
@@ -76,19 +115,16 @@ export function useActiveChats(enabled = true): ActiveChatsState {
       : isError
         ? "refresh_failed"
         : null;
+  const isFetching = enabled && !paused && !isError && projection.isFetching;
   return {
     entries,
-    isLoading:
-      !isOfflineWithoutData &&
-      (isLoading || (!hasData && (isFetching || isUninitialized))),
+    isLoading: !hasData && isFetching,
     isError,
     isStale: staleReason !== null,
     staleReason,
     isOfflineWithoutData,
     isFetching,
     paused,
-    refetch: () => {
-      void refetch();
-    },
+    refetch: projection.refetch,
   };
 }

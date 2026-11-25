@@ -49,7 +49,9 @@ cargo run -- --http-port 8001 --logs-stderr
 
 Engine builds automatically run the GUI build and embed `dist/chat` into `refact-lsp`, so a separate Vite server is not required for the standalone engine-served UI. The standalone HTML initializes `host: "web"` with `lspUrl: window.location.origin`, which keeps API and SSE calls same-origin.
 
-The toolbar polls `/v1/rag-status` when a usable engine endpoint is configured. It displays CodeGraph and AST mini status chips; CodeGraph status includes `{ counts: { nodes, edges, files, fts_docs }, queued, state, error }` with `state` equal to `turned_off`, `indexing`, `working`, or `error`.
+The toolbar, indexing settings, and daemon Project Overview consume CodeGraph status from the project’s `/v1/client-state/subscribe` event stream. The indexer publishes a cached initial view and updates as work progresses; opening a panel does not trigger a fresh index query. Counts remain unknown until measured. The status distinguishes `turned_off`, `indexing`, `working`, and `error` from an unavailable connection.
+
+Git workspace checkpoints and their Undo action are no longer available. Existing chats remain readable, and this change does not delete checkpoint repositories or historical data. Use Git or your editor’s local history for workspace rollback. Chat history and worktree operations are unchanged by the checkpoint removal.
 
 ## Scripts
 

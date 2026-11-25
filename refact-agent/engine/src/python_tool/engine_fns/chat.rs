@@ -130,7 +130,7 @@ pub fn functions() -> Vec<EngineFn> {
         },
         EngineFn {
             name: "chat.set_flags",
-            summary: "Toggle this chat's parallel tool calls, project info, checkpoints, auto-enrichment or auto-compaction. Queued: takes effect after this turn. Risky when checkpoints are turned off.",
+            summary: "Toggle this chat's parallel tool calls, project info, auto-enrichment or auto-compaction. Queued: takes effect after this turn.",
             class: EngineClass::Change,
             input: || object_schema(&["flags"], &[]),
             output: change_output,
@@ -313,7 +313,6 @@ fn get<'a>(
             t.parallel_tool_calls.map(Value::from),
         );
         flags.insert("include_project_info".into(), json!(t.include_project_info));
-        flags.insert("checkpoints_enabled".into(), json!(t.checkpoints_enabled));
         opt(
             &mut flags,
             "auto_enrichment_enabled",
@@ -713,7 +712,6 @@ pub(super) const CONTEXT_ARGS: &[&str] = &["context_tokens_cap", "auto_compressi
 pub(super) const FLAG_ARGS: &[&str] = &[
     "parallel_tool_calls",
     "include_project_info",
-    "checkpoints_enabled",
     "auto_enrichment_enabled",
     "auto_compact_enabled",
 ];
@@ -744,7 +742,6 @@ pub(super) fn param_properties(group: &str) -> Map<String, Value> {
         "flags" => json!({
             "parallel_tool_calls":{"type":["boolean","null"]},
             "include_project_info":{"type":"boolean"},
-            "checkpoints_enabled":{"type":"boolean"},
             "auto_enrichment_enabled":{"type":["boolean","null"]},
             "auto_compact_enabled":{"type":["boolean","null"]}
         }),
@@ -783,7 +780,6 @@ fn thread_value(t: &crate::chat::types::ThreadParams, key: &str) -> Value {
         "auto_compression_cap" => json!(t.auto_compression_cap),
         "parallel_tool_calls" => json!(t.parallel_tool_calls),
         "include_project_info" => json!(t.include_project_info),
-        "checkpoints_enabled" => json!(t.checkpoints_enabled),
         "auto_enrichment_enabled" => json!(t.auto_enrichment_enabled),
         "auto_compact_enabled" => json!(t.auto_compact_enabled),
         "auto_approve_editing_tools" => json!(t.auto_approve_editing_tools),
@@ -832,8 +828,6 @@ const PROVIDER_WARNING: &str =
 const SYSTEM_PROMPT_KEPT: &str =
     "kept: the chat keeps its current system prompt (a handoff starts a chat with the new mode's prompt)";
 const MODE_WARNING: &str = "The new mode lets tools run without asking you.";
-const CHECKPOINT_WARNING: &str =
-    "File changes made from now on in this chat cannot be rolled back with checkpoints.";
 const RETRY_WARNING: &str = "Failed requests will be retried more, which can increase cost.";
 
 /// Old mode names `map_legacy_mode_to_id` translates; any other name must already be an id.
@@ -1022,10 +1016,6 @@ pub(super) async fn plan_params(
     }
     for key in FLAG_ARGS {
         if let Some(value) = args.get(*key) {
-            if *key == "checkpoints_enabled" && thread.checkpoints_enabled && value == &json!(false)
-            {
-                plan.warn(CHECKPOINT_WARNING);
-            }
             plan.set(thread, key, value.clone());
         }
     }
@@ -1122,7 +1112,6 @@ async fn plan_mode(
     let d = &to.thread_defaults;
     for (key, value) in [
         ("include_project_info", d.include_project_info),
-        ("checkpoints_enabled", d.checkpoints_enabled),
         ("auto_approve_editing_tools", d.auto_approve_editing_tools),
         (
             "auto_approve_dangerous_commands",
@@ -1133,9 +1122,6 @@ async fn plan_mode(
             if value && thread_value(thread, key) == json!(false) && key.starts_with("auto_approve")
             {
                 plan.warn(MODE_WARNING);
-            }
-            if key == "checkpoints_enabled" && !value && thread.checkpoints_enabled {
-                plan.warn(CHECKPOINT_WARNING);
             }
             plan.set(thread, key, json!(value));
         }

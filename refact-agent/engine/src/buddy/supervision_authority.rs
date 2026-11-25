@@ -1,8 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
+use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{OnceLock, RwLock};
-#[cfg(test)]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::task::Poll;
 
 use chrono::{DateTime, Utc};
 use refact_buddy_core::operator_types::{
@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use super::operator_store::{OperatorStoreError, Stored};
 use super::outcome_runtime::OutcomeRuntime;
+
+mod lease;
+#[cfg(test)]
+mod scope_tests;
 
 pub const MANDATES: &str = "supervision_mandates";
 pub const MAX_MANDATES: usize = 64;
@@ -51,6 +55,7 @@ pub(crate) fn ensure_terminal_reservation(
 #[derive(Clone)]
 pub struct NativeSpawnGuard {
     authority: SupervisionCommandGuard,
+    owner: Arc<lease::MandateLease>,
     parent_chat_id: String,
     model: String,
     goal: crate::agents::spawn::SpawnGoal,
@@ -68,7 +73,15 @@ impl NativeSpawnGuard {
         parent_chat_id: String,
         goal: crate::agents::spawn::SpawnGoal,
     ) -> Result<Self, String> {
-        with_command_guard(Some(&guard(record)), &parent_chat_id, || Ok(()))?;
+        let authority = guard(record);
+        let owner = {
+            let registry = live()
+                .read()
+                .map_err(|_| "supervision authority unavailable")?;
+            live_chat_grant(&registry, &authority, &parent_chat_id)?
+                .lease
+                .clone()
+        };
         if !record
             .mandate
             .allowed_operations
@@ -82,7 +95,8 @@ impl NativeSpawnGuard {
         }
         let engineering = is_engineering(record);
         Ok(Self {
-            authority: guard(record),
+            authority,
+            owner,
             parent_chat_id,
             model: record.mandate.model_constraints[0].clone(),
             goal,
@@ -110,38 +124,52 @@ impl NativeSpawnGuard {
         &self,
         req: &crate::agents::spawn::SpawnRequest,
     ) -> Result<(), String> {
-        with_command_guard(Some(&self.authority), &self.parent_chat_id, || {
-            if req.parent_chat_id != self.parent_chat_id
-                || req.model != self.model
-                || req.model_type.is_some()
-                || req.goal.as_ref() != Some(&self.goal)
-                || req.tools.as_ref() != Some(&self.tools)
-                || req.max_steps
-                    != self
-                        .goal
-                        .budget
-                        .as_ref()
-                        .and_then(|b| b.max_turns)
-                        .unwrap_or(0) as usize
-                || req.plan.is_some()
-                || req.target_files != self.target_files
-                // An engineering worker without exact declared targets has no
-                // enforceable edit scope and must never start.
-                || (self.engineering
-                    && (self.target_files.is_empty()
-                        || !matches!(
-                            req.worktree_mode,
-                            crate::agents::spawn::SpawnWorktreeMode::Isolated { .. }
-                        )))
-                || matches!(
-                    req.worktree_mode,
-                    crate::agents::spawn::SpawnWorktreeMode::Isolated { auto_merge: true }
-                )
-            {
-                return Err("native supervised spawn scope mismatch".into());
-            }
-            Ok(())
-        })
+        let registry = live()
+            .read()
+            .map_err(|_| "supervision authority unavailable")?;
+        self.exact_live_chat_grant(&registry, &self.parent_chat_id)?;
+        if req.parent_chat_id != self.parent_chat_id
+            || req.model != self.model
+            || req.model_type.is_some()
+            || req.goal.as_ref() != Some(&self.goal)
+            || req.tools.as_ref() != Some(&self.tools)
+            || req.max_steps
+                != self
+                    .goal
+                    .budget
+                    .as_ref()
+                    .and_then(|b| b.max_turns)
+                    .unwrap_or(0) as usize
+            || req.plan.is_some()
+            || req.target_files != self.target_files
+            // An engineering worker without exact declared targets has no
+            // enforceable edit scope and must never start.
+            || (self.engineering
+                && (self.target_files.is_empty()
+                    || !matches!(
+                        req.worktree_mode,
+                        crate::agents::spawn::SpawnWorktreeMode::Isolated { .. }
+                    )))
+            || matches!(
+                req.worktree_mode,
+                crate::agents::spawn::SpawnWorktreeMode::Isolated { auto_merge: true }
+            )
+        {
+            return Err("native supervised spawn scope mismatch".into());
+        }
+        Ok(())
+    }
+
+    fn exact_live_chat_grant<'a>(
+        &self,
+        registry: &'a HashMap<String, LiveGrant>,
+        chat_id: &str,
+    ) -> Result<&'a LiveGrant, String> {
+        let grant = live_chat_grant(registry, &self.authority, chat_id)?;
+        if !Arc::ptr_eq(&self.owner, &grant.lease) {
+            return Err(STALE_CHAT_GRANT.into());
+        }
+        Ok(grant)
     }
 
     pub(crate) fn bind_child(&self, child: &str) -> Result<(), String> {
@@ -152,6 +180,7 @@ impl NativeSpawnGuard {
             .get_mut(&self.authority.mandate_id)
             .ok_or("mandate invalidated")?;
         if grant.guard != self.authority
+            || !Arc::ptr_eq(&self.owner, &grant.lease)
             || grant.expires_at <= Utc::now().timestamp()
             || grant.chat_ids != vec![self.parent_chat_id.clone()]
         {
@@ -171,12 +200,62 @@ impl NativeSpawnGuard {
         child: &str,
         worktree_root: Option<&Path>,
     ) -> Result<(), String> {
+        let (chat_ids, previous_scope) = {
+            let registry = live()
+                .read()
+                .map_err(|_| "supervision authority unavailable")?;
+            let grant = registry
+                .get(&self.authority.mandate_id)
+                .ok_or("mandate invalidated")?;
+            self.validate_edit_scope_grant(grant, child)?;
+            if !Arc::ptr_eq(&self.owner, &grant.lease) {
+                return Err("native edit scope changed before binding".into());
+            }
+            (
+                grant.chat_ids.clone(),
+                grant.edit_scope.as_ref().map(|scope| scope.binding.clone()),
+            )
+        };
+
+        let (worktree_root, target_files) = if self.engineering {
+            let root = worktree_root.ok_or("engineering worker requires an isolated worktree")?;
+            if self.target_files.is_empty() {
+                return Err("engineering worker requires exact target files".into());
+            }
+            (canonical_scope_root(root)?, self.target_files.clone())
+        } else {
+            (PathBuf::new(), vec![])
+        };
+        let new_scope = NativeEditScope {
+            binding: Arc::new(EditScopeBinding {
+                owner: self.owner.clone(),
+                authority: self.authority.clone(),
+                chat_id: child.to_string(),
+            }),
+            worktree_root,
+            target_files,
+        };
+
         let mut registry = live()
             .write()
             .map_err(|_| "supervision authority unavailable")?;
         let grant = registry
             .get_mut(&self.authority.mandate_id)
             .ok_or("mandate invalidated")?;
+        self.validate_edit_scope_grant(grant, child)?;
+        let same_scope = match (&previous_scope, &grant.edit_scope) {
+            (None, None) => true,
+            (Some(previous), Some(current)) => Arc::ptr_eq(previous, &current.binding),
+            _ => false,
+        };
+        if !Arc::ptr_eq(&self.owner, &grant.lease) || grant.chat_ids != chat_ids || !same_scope {
+            return Err("native edit scope changed before binding".into());
+        }
+        grant.edit_scope = Some(new_scope);
+        Ok(())
+    }
+
+    fn validate_edit_scope_grant(&self, grant: &LiveGrant, child: &str) -> Result<(), String> {
         if grant.guard != self.authority
             || grant.expires_at <= Utc::now().timestamp()
             || grant.chat_ids.first() != Some(&self.parent_chat_id)
@@ -187,34 +266,35 @@ impl NativeSpawnGuard {
         if grant
             .edit_scope
             .as_ref()
-            .is_some_and(|scope| scope.chat_id != child)
+            .is_some_and(|scope| scope.chat_id() != child)
         {
             return Err("native edit scope already bound to another child".into());
         }
-        let (worktree_root, target_files) = if self.engineering {
-            let root = worktree_root.ok_or("engineering worker requires an isolated worktree")?;
-            if self.target_files.is_empty() {
-                return Err("engineering worker requires exact target files".into());
-            }
-            (canonical_scope_root(root)?, self.target_files.clone())
-        } else {
-            (PathBuf::new(), vec![])
-        };
-        grant.edit_scope = Some(NativeEditScope {
-            authority: self.authority.clone(),
-            chat_id: child.to_string(),
-            worktree_root,
-            target_files,
-        });
         Ok(())
     }
 
-    /// Fence every future poll, not merely the call site. Revocation obtains the
-    /// same lock, so a suspended provider/tool future cannot resume useful work.
+    fn admit_poll<'a>(
+        &self,
+        child: &str,
+        observation: &'a lease::PollObservation,
+    ) -> Result<lease::PollPermit<'a>, String> {
+        let registry = live()
+            .read()
+            .map_err(|_| "supervision authority unavailable")?;
+        self.exact_live_chat_grant(&registry, child)?;
+        observation.try_enter().map_err(|error| match error {
+            lease::LeaseError::Closed => STALE_CHAT_GRANT.into(),
+            lease::LeaseError::Poisoned => "supervision authority unavailable".into(),
+            lease::LeaseError::AtCapacity => "supervision poll capacity exhausted".into(),
+        })
+    }
+
+    /// Admit each synchronous poll under the exact live grant, then poll off-lock.
+    /// Closing the grant prevents another admission; it does not wait for effects.
     pub(crate) async fn run<T>(
         &self,
         child: &str,
-        future: impl std::future::Future<Output = Result<T, String>>,
+        future: impl Future<Output = Result<T, String>>,
     ) -> Result<T, String> {
         let mut future = std::pin::pin!(future);
         let minutes = self
@@ -231,17 +311,26 @@ impl NativeSpawnGuard {
             tokio::time::Instant::now()
                 + std::time::Duration::from_secs((u64::from(minutes) * 60).min(remaining))
         });
+        let observation = self.owner.observe_poll();
         let fenced = std::future::poll_fn(|cx| {
             if tokio::time::Instant::now() >= deadline {
-                return std::task::Poll::Ready(
-                    Err("Aborted: supervised duration exhausted".into()),
-                );
+                return Poll::Ready(Err("Aborted: supervised duration exhausted".into()));
             }
-            match with_command_guard(Some(&self.authority), child, || {
-                Ok(future.as_mut().poll(cx))
-            }) {
-                Ok(poll) => poll,
-                Err(error) => std::task::Poll::Ready(Err(format!("Aborted: {error}"))),
+            let permit = match self.admit_poll(child, &observation) {
+                Ok(permit) => permit,
+                Err(error) => return Poll::Ready(Err(format!("Aborted: {error}"))),
+            };
+            let polled = future.as_mut().poll(cx);
+            drop(permit);
+            let Poll::Ready(result) = polled else {
+                return Poll::Pending;
+            };
+            // Permit release orders completion against first close. A late
+            // result (including its destructor) stays off the authority locks.
+            match observation.at_close() {
+                Ok(None | Some(lease::PollAtClose::AdmittedNotPolling)) => Poll::Ready(result),
+                Ok(Some(_)) => Poll::Ready(Err(format!("Aborted: {STALE_CHAT_GRANT}"))),
+                Err(_) => Poll::Ready(Err("Aborted: supervision authority unavailable".into())),
             }
         });
         let mut notifications = changes().subscribe();
@@ -252,7 +341,8 @@ impl NativeSpawnGuard {
                     result = &mut fenced => return result,
                     changed = notifications.changed() => {
                         if changed.is_err() { return Err("Aborted: authority unavailable".into()); }
-                        with_command_guard(Some(&self.authority), child, || Ok(()))
+                        let registry = live().read().map_err(|_| "Aborted: supervision authority unavailable")?;
+                        self.exact_live_chat_grant(&registry, child)
                             .map_err(|e| format!("Aborted: {e}"))?;
                     }
                 }
@@ -312,37 +402,80 @@ impl NativeJobFence {
                 }
                 future.as_mut().poll(cx)
             });
-            // Wake parked pause gates even when no invocation event is forthcoming.
-            let watched = async {
-                tokio::pin!(guarded);
-                loop {
-                    tokio::select! {
-                        result = &mut guarded => return result,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
-                    }
+            let fenced = self.guard.run(&self.child, guarded);
+            tokio::pin!(fenced);
+            // A timer tick repolls through admission, not within a held permit.
+            loop {
+                tokio::select! {
+                    result = &mut fenced => return result,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {}
                 }
-            };
-            self.guard.run(&self.child, watched).await
+            }
         })
+    }
+}
+
+struct EditScopeBinding {
+    owner: Arc<lease::MandateLease>,
+    authority: SupervisionCommandGuard,
+    chat_id: String,
+}
+
+impl std::fmt::Debug for EditScopeBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditScopeBinding")
+            .field("authority", &self.authority)
+            .field("chat_id", &self.chat_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EditScopeBinding {
+    fn validate_live(self: &Arc<Self>, chat_id: &str) -> Result<(), String> {
+        self.with_live(chat_id, || ())
+    }
+
+    fn with_live<T>(
+        self: &Arc<Self>,
+        chat_id: &str,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        let registry = live()
+            .read()
+            .map_err(|_| "supervision authority unavailable")?;
+        let grant = live_chat_grant(&registry, &self.authority, chat_id)?;
+        if chat_id != self.chat_id {
+            return Err("native edit scope is bound to another chat".into());
+        }
+        if !Arc::ptr_eq(&self.owner, &grant.lease)
+            || !grant
+                .edit_scope
+                .as_ref()
+                .is_some_and(|scope| Arc::ptr_eq(self, &scope.binding))
+        {
+            return Err(STALE_CHAT_GRANT.into());
+        }
+        let published = publish();
+        drop(registry);
+        Ok(published)
     }
 }
 
 /// Native-only edit capability of one supervised child chat. No Deserialize
 /// implementation and no public constructor: only `NativeSpawnGuard::bind_edit_scope`
 /// creates it, from mandate-authorized targets and the spawn-created isolated
-/// worktree. Every check revalidates the live authority, so a revoked or
-/// expired mandate rejects edits even while a tool call is in flight.
+/// worktree. Checks accept only if the issuing grant and exact edit binding
+/// are still live after path observation.
 #[derive(Clone, Debug)]
 pub struct NativeEditScope {
-    authority: SupervisionCommandGuard,
-    chat_id: String,
+    binding: Arc<EditScopeBinding>,
     worktree_root: PathBuf,
     target_files: Vec<String>,
 }
 
 impl NativeEditScope {
     pub fn chat_id(&self) -> &str {
-        &self.chat_id
+        &self.binding.chat_id
     }
 
     pub fn target_files(&self) -> &[String] {
@@ -353,37 +486,39 @@ impl NativeEditScope {
     /// isolated worktree, resolved through the real filesystem so symlinks,
     /// `..` segments, and dangling links cannot redirect the write.
     pub fn check_edit(&self, chat_id: &str, edit_path: &Path) -> Result<(), String> {
-        with_command_guard(Some(&self.authority), chat_id, || {
-            if chat_id != self.chat_id {
-                return Err("native edit scope is bound to another chat".into());
-            }
-            if self.target_files.is_empty() {
-                return Err(
-                    "supervised worker holds no engineering grant; file edits are rejected".into(),
-                );
-            }
-            let root = canonical_scope_root(&self.worktree_root)?;
-            let candidate = canonical_edit_candidate(edit_path)?;
-            if !candidate.starts_with(&root) {
-                return Err(format!(
-                    "Path {} is outside the supervised isolated worktree {}",
-                    candidate.display(),
-                    root.display()
-                ));
-            }
-            let allowed = self.target_files.iter().any(|target| {
-                canonical_edit_candidate(&root.join(target))
-                    .is_ok_and(|expected| expected.starts_with(&root) && expected == candidate)
-            });
-            if allowed {
-                Ok(())
-            } else {
-                Err(format!(
-                    "Path {} is not one of the exact files the supervision mandate authorized",
-                    candidate.display()
-                ))
-            }
-        })
+        self.binding.validate_live(chat_id)?;
+        if self.target_files.is_empty() {
+            return Err(
+                "supervised worker holds no engineering grant; file edits are rejected".into(),
+            );
+        }
+        let observed = self.observe_edit_path(edit_path);
+        self.binding.validate_live(chat_id)?;
+        observed
+    }
+
+    fn observe_edit_path(&self, edit_path: &Path) -> Result<(), String> {
+        let root = canonical_scope_root(&self.worktree_root)?;
+        let candidate = canonical_edit_candidate(edit_path)?;
+        if !candidate.starts_with(&root) {
+            return Err(format!(
+                "Path {} is outside the supervised isolated worktree {}",
+                candidate.display(),
+                root.display()
+            ));
+        }
+        let allowed = self.target_files.iter().any(|target| {
+            canonical_edit_candidate(&root.join(target))
+                .is_ok_and(|expected| expected.starts_with(&root) && expected == candidate)
+        });
+        if allowed {
+            Ok(())
+        } else {
+            Err(format!(
+                "Path {} is not one of the exact files the supervision mandate authorized",
+                candidate.display()
+            ))
+        }
     }
 
     /// Native read-side twin of `check_edit` for engineering source proof
@@ -393,22 +528,18 @@ impl NativeEditScope {
     /// closed for restored, expired, or revoked scopes and for read-only
     /// grants, which hold no targets and therefore never produce a proof.
     pub fn validated_snapshot_scope(&self, chat_id: &str) -> Result<NativeSnapshotScope, String> {
-        with_command_guard(Some(&self.authority), chat_id, || {
-            if chat_id != self.chat_id {
-                return Err("native edit scope is bound to another chat".into());
-            }
-            if self.target_files.is_empty() {
-                return Err(
-                    "supervised worker holds no engineering grant; no source proof is possible"
-                        .into(),
-                );
-            }
-            Ok(NativeSnapshotScope {
-                authority: self.authority.clone(),
-                chat_id: self.chat_id.clone(),
-                worktree_root: canonical_scope_root(&self.worktree_root)?,
-                target_files: self.target_files.clone(),
-            })
+        self.binding.validate_live(chat_id)?;
+        if self.target_files.is_empty() {
+            return Err(
+                "supervised worker holds no engineering grant; no source proof is possible".into(),
+            );
+        }
+        let root = canonical_scope_root(&self.worktree_root);
+        self.binding.validate_live(chat_id)?;
+        Ok(NativeSnapshotScope {
+            binding: self.binding.clone(),
+            worktree_root: root?,
+            target_files: self.target_files.clone(),
         })
     }
 }
@@ -416,22 +547,21 @@ impl NativeEditScope {
 /// Immutable, already-validated view of one live engineering scope. No
 /// Deserialize implementation and no public constructor: only
 /// `NativeEditScope::validated_snapshot_scope` creates it, so holding one
-/// proves the grant was live at observation time. It carries no capability.
+/// proves the grant was live at observation time. It grants no edit authority.
 #[derive(Clone, Debug)]
 pub struct NativeSnapshotScope {
-    authority: SupervisionCommandGuard,
-    chat_id: String,
+    binding: Arc<EditScopeBinding>,
     worktree_root: PathBuf,
     target_files: Vec<String>,
 }
 
 impl NativeSnapshotScope {
     pub fn authority(&self) -> &SupervisionCommandGuard {
-        &self.authority
+        &self.binding.authority
     }
 
     pub fn chat_id(&self) -> &str {
-        &self.chat_id
+        &self.binding.chat_id
     }
 
     /// Canonical absolute root of the spawn-created isolated worktree.
@@ -444,15 +574,24 @@ impl NativeSnapshotScope {
         &self.target_files
     }
 
-    /// Re-check after a verifier stream that the same live grant still holds
-    /// this chat and the root still resolves to the identity captured before.
+    pub(super) fn with_live_proof_binding<T>(
+        &self,
+        chat_id: &str,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        self.binding.with_live(chat_id, publish)
+    }
+
+    /// Re-check after a verifier stream that the exact edit binding is still
+    /// live and the root still resolves to the identity captured before.
     pub fn revalidate(&self) -> Result<(), String> {
-        with_command_guard(Some(&self.authority), &self.chat_id, || {
-            if canonical_scope_root(&self.worktree_root)? != self.worktree_root {
-                return Err("supervised worktree root identity changed".into());
-            }
-            Ok(())
-        })
+        self.binding.validate_live(self.chat_id())?;
+        let root = canonical_scope_root(&self.worktree_root);
+        self.binding.validate_live(self.chat_id())?;
+        if root? != self.worktree_root {
+            return Err("supervised worktree root identity changed".into());
+        }
+        Ok(())
     }
 }
 
@@ -474,30 +613,43 @@ pub(crate) fn bind_test_engineering_scope(
         owner_epoch: 1,
     };
     let root = canonical_scope_root(worktree_root)?;
-    live()
-        .write()
-        .map_err(|_| "supervision authority unavailable")?
-        .insert(
-            authority.mandate_id.clone(),
-            LiveGrant {
-                guard: authority.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![format!("parent-of-{chat_id}"), chat_id.to_string()],
-                edit_scope: Some(NativeEditScope {
-                    authority: authority.clone(),
-                    chat_id: chat_id.to_string(),
-                    worktree_root: root,
-                    target_files,
-                }),
-            },
-        );
+    let mut grant = LiveGrant::new(
+        authority.clone(),
+        Utc::now().timestamp() + 60,
+        vec![format!("parent-of-{chat_id}"), chat_id.to_string()],
+    );
+    grant.edit_scope = Some(NativeEditScope {
+        binding: Arc::new(EditScopeBinding {
+            owner: grant.lease.clone(),
+            authority: authority.clone(),
+            chat_id: chat_id.to_string(),
+        }),
+        worktree_root: root,
+        target_files,
+    });
+    insert_live_grant(grant)?;
     Ok(authority.mandate_id)
+}
+
+#[cfg(test)]
+pub(super) fn test_engineering_spawn(
+    chat_id: &str,
+    target_files: Vec<String>,
+) -> (NativeSpawnGuard, String) {
+    let (mut spawn, _) = tests::spawn_fixture();
+    spawn.bind_child(chat_id).unwrap();
+    spawn.engineering = true;
+    spawn.target_files = target_files;
+    let mandate_id = spawn.authority.mandate_id.clone();
+    (spawn, mandate_id)
 }
 
 fn canonical_scope_root(root: &Path) -> Result<PathBuf, String> {
     if !root.is_absolute() {
         return Err("supervised worktree root must be absolute".into());
     }
+    #[cfg(test)]
+    scope_tests::hold_path_observation(root);
     let canonical = dunce::canonicalize(root)
         .map(|path| dunce::simplified(&path).to_path_buf())
         .map_err(|error| format!("supervised worktree root unavailable: {error}"))?;
@@ -530,6 +682,8 @@ fn canonical_edit_candidate(path: &Path) -> Result<PathBuf, String> {
             path.display()
         ));
     }
+    #[cfg(test)]
+    scope_tests::hold_path_observation(path);
     for ancestor in path.ancestors() {
         match std::fs::symlink_metadata(ancestor) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -571,7 +725,13 @@ pub fn native_edit_scope_for_chat(chat_id: &str) -> Option<NativeEditScope> {
         grant
             .edit_scope
             .as_ref()
-            .filter(|scope| scope.chat_id == chat_id && grant.expires_at > now)
+            .filter(|scope| {
+                scope.chat_id() == chat_id
+                    && scope.binding.authority == grant.guard
+                    && grant.expires_at > now
+                    && grant.chat_ids.iter().any(|id| id == chat_id)
+                    && Arc::ptr_eq(&scope.binding.owner, &grant.lease)
+            })
             .cloned()
     })
 }
@@ -857,10 +1017,24 @@ pub struct RoutineChoice {
 }
 
 struct LiveGrant {
+    // This lease's identity distinguishes even value-identical replacements.
+    lease: Arc<lease::MandateLease>,
     guard: SupervisionCommandGuard,
     expires_at: i64,
     chat_ids: Vec<String>,
     edit_scope: Option<NativeEditScope>,
+}
+
+impl LiveGrant {
+    fn new(guard: SupervisionCommandGuard, expires_at: i64, chat_ids: Vec<String>) -> Self {
+        Self {
+            lease: lease::MandateLease::new(),
+            guard,
+            expires_at,
+            chat_ids,
+            edit_scope: None,
+        }
+    }
 }
 
 static LIVE: OnceLock<RwLock<HashMap<String, LiveGrant>>> = OnceLock::new();
@@ -872,6 +1046,45 @@ fn changes() -> &'static tokio::sync::watch::Sender<u64> {
 
 fn live() -> &'static RwLock<HashMap<String, LiveGrant>> {
     LIVE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+const STALE_CHAT_GRANT: &str = "supervision revoked, stale, or bound to another chat";
+
+fn live_chat_grant<'a>(
+    registry: &'a HashMap<String, LiveGrant>,
+    candidate: &SupervisionCommandGuard,
+    chat_id: &str,
+) -> Result<&'a LiveGrant, String> {
+    registry
+        .get(&candidate.mandate_id)
+        .filter(|current| {
+            current.guard == *candidate
+                && current.expires_at > Utc::now().timestamp()
+                && current.chat_ids.iter().any(|id| id == chat_id)
+        })
+        .ok_or_else(|| STALE_CHAT_GRANT.into())
+}
+
+fn insert_live_grant(grant: LiveGrant) -> Result<(), String> {
+    let displaced = {
+        let mut registry = live()
+            .write()
+            .map_err(|_| "supervision authority unavailable")?;
+        match registry.entry(grant.guard.mandate_id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(grant);
+                None
+            }
+            Entry::Occupied(mut entry) => {
+                entry.get().lease.close_metadata();
+                Some(entry.insert(grant))
+            }
+        }
+    };
+    if displaced.is_some() {
+        changes().send_modify(|version| *version = version.wrapping_add(1));
+    }
+    Ok(())
 }
 
 pub fn guard(record: &MandateRecord) -> SupervisionCommandGuard {
@@ -975,16 +1188,28 @@ pub fn invalidate_chat(chat_id: &str) -> Result<(), String> {
     live()
         .write()
         .map_err(|_| "supervision authority unavailable")?
-        .retain(|_, grant| !grant.chat_ids.iter().any(|id| id == chat_id));
+        .retain(|_, grant| {
+            if grant.chat_ids.iter().any(|id| id == chat_id) {
+                grant.lease.close_metadata();
+                false
+            } else {
+                true
+            }
+        });
     changes().send_modify(|version| *version = version.wrapping_add(1));
     Ok(())
 }
 
 pub fn invalidate(mandate_id: &str) -> Result<(), String> {
-    live()
-        .write()
-        .map_err(|_| "supervision authority unavailable")?
-        .remove(mandate_id);
+    {
+        let mut registry = live()
+            .write()
+            .map_err(|_| "supervision authority unavailable")?;
+        if let Entry::Occupied(entry) = registry.entry(mandate_id.to_owned()) {
+            entry.get().lease.close_metadata();
+            entry.remove();
+        }
+    }
     changes().send_modify(|version| *version = version.wrapping_add(1));
     Ok(())
 }
@@ -1167,18 +1392,7 @@ pub(crate) async fn create(
     )
     .map_err(|e| e.to_string())?
     .timestamp();
-    live()
-        .write()
-        .map_err(|_| "supervision authority unavailable")?
-        .insert(
-            stored.value.mandate.mandate_id.clone(),
-            LiveGrant {
-                guard: guard(&stored.value),
-                expires_at,
-                chat_ids: vec![],
-                edit_scope: None,
-            },
-        );
+    insert_live_grant(LiveGrant::new(guard(&stored.value), expires_at, vec![]))?;
     Ok(stored)
 }
 
@@ -1283,15 +1497,14 @@ mod tests {
             owner_epoch: 1,
         };
         let parent = uuid::Uuid::new_v4().to_string();
-        live().write().unwrap().insert(
-            authority.mandate_id.clone(),
-            LiveGrant {
-                guard: authority.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![parent.clone()],
-                edit_scope: None,
-            },
+        let grant = LiveGrant::new(
+            authority.clone(),
+            Utc::now().timestamp() + 60,
+            vec![parent.clone()],
         );
+        let owner = grant.lease.clone();
+        let expires_at = grant.expires_at;
+        insert_live_grant(grant).unwrap();
         let goal = SpawnGoal {
             content: "inspect only".into(),
             criteria: vec![refact_chat_api::GoalCriterion {
@@ -1311,6 +1524,7 @@ mod tests {
         };
         let guard = NativeSpawnGuard {
             authority,
+            owner,
             parent_chat_id: parent.clone(),
             model: "test-model".into(),
             goal: goal.clone(),
@@ -1318,7 +1532,7 @@ mod tests {
             target_files: vec![],
             engineering: false,
             owner_deadline: Default::default(),
-            expires_at: Utc::now().timestamp() + 60,
+            expires_at,
         };
         let request = SpawnRequest {
             parent_inherited_launch: None,
@@ -1352,6 +1566,172 @@ mod tests {
             notify_parent: NotifyParent::Silent,
         };
         (guard, request)
+    }
+
+    pub(super) fn replace_live_grant_for_test(mandate_id: &str) {
+        let replacement = {
+            let registry = live().read().unwrap();
+            let old = registry.get(mandate_id).unwrap();
+            let mut new = LiveGrant::new(old.guard.clone(), old.expires_at, old.chat_ids.clone());
+            new.edit_scope = old.edit_scope.clone();
+            new
+        };
+        insert_live_grant(replacement).unwrap();
+    }
+
+    #[tokio::test]
+    async fn value_identical_live_replacement_cannot_adopt_native_spawn() {
+        use refact_buddy_core::operator_types::BudgetLimit;
+
+        let (fixture, mut request) = spawn_fixture();
+        invalidate(&fixture.authority.mandate_id).unwrap();
+        let parent = request.parent_chat_id.clone();
+        let child = uuid::Uuid::new_v4().to_string();
+        let mut record = steering_record(&child);
+        // Replace the steering fixture with a parent-only grant for real spawn minting.
+        let authority = guard(&record);
+        let id = authority.mandate_id.clone();
+        let expires_at = DateTime::parse_from_rfc3339(record.mandate.expires_at.as_ref().unwrap())
+            .unwrap()
+            .timestamp();
+        record
+            .mandate
+            .allowed_operations
+            .push("spawn_worker".into());
+        record.mandate.budget_limit = Some(BudgetLimit {
+            max_tokens: Some(8192),
+            max_turns: Some(2),
+            max_cost_micros: None,
+            max_duration_seconds: Some(60),
+        });
+        insert_live_grant(LiveGrant::new(authority, expires_at, vec![parent.clone()])).unwrap();
+        let goal = request.goal.clone().unwrap();
+        let stale = NativeSpawnGuard::mint(&record, parent.clone(), goal.clone()).unwrap();
+        request.tools = Some(stale.tools.clone());
+        request.native_supervision_guard = Some(stale.clone());
+        assert!(stale.validate_request(&request).is_ok());
+
+        let never = stale.owner.observe_poll();
+        replace_live_grant_for_test(&id);
+        assert_eq!(
+            never.at_close(),
+            Ok(Some(lease::PollAtClose::NeverAdmitted))
+        );
+        assert!(stale.validate_request(&request).is_err());
+        assert!(stale.bind_child(&child).is_err());
+        let fresh = NativeSpawnGuard::mint(&record, parent, goal).unwrap();
+        request.native_supervision_guard = Some(fresh.clone());
+        fresh.validate_request(&request).unwrap();
+        fresh.bind_child(&child).unwrap();
+        assert!(stale.bind_edit_scope(&child, None).is_err());
+        let error = stale
+            .run::<()>(
+                &child,
+                std::future::poll_fn(|_| {
+                    panic!("a stale native handle polled under a value-identical grant")
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error, format!("Aborted: {STALE_CHAT_GRANT}"));
+        fresh.bind_edit_scope(&child, None).unwrap();
+        assert_eq!(fresh.run(&child, async { Ok(23) }).await, Ok(23));
+        invalidate(&id).unwrap();
+    }
+
+    #[test]
+    fn live_authority_write_finishes_during_native_poll_and_discards_late_ready() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+
+        struct LateResult(std::sync::mpsc::Sender<()>);
+        impl Drop for LateResult {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        const BOUND: Duration = Duration::from_secs(5);
+        for change in 0..3 {
+            let (guard, _) = spawn_fixture();
+            let child = uuid::Uuid::new_v4().to_string();
+            guard.bind_child(&child).unwrap();
+            let id = guard.authority.mandate_id.clone();
+            let (fence, _owner) = NativeJobFence::new_owner(guard.clone(), child.clone());
+            let (entered, entered_rx) = channel();
+            let (release, release_rx) = channel();
+            let (dropped, dropped_rx) = channel();
+            let worker = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .unwrap();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let abort = std::sync::atomic::AtomicBool::new(false);
+                let mut dropped = Some(dropped);
+                runtime.block_on(fence.run(
+                    &cancel,
+                    &abort,
+                    std::future::poll_fn(move |_| {
+                        let dropped = dropped.take().expect("the admitted poll ran twice");
+                        entered.send(()).unwrap();
+                        release_rx.recv_timeout(BOUND * 3).unwrap();
+                        Poll::Ready(Ok(LateResult(dropped)))
+                    }),
+                ))
+            });
+            entered_rx.recv_timeout(BOUND).unwrap();
+            let (written, written_rx) = channel();
+            let changed_id = id.clone();
+            let writer = std::thread::spawn(move || {
+                match change {
+                    0 => invalidate(&changed_id).unwrap(),
+                    1 => invalidate_chat(&child).unwrap(),
+                    _ => replace_live_grant_for_test(&changed_id),
+                }
+                written.send(()).unwrap();
+            });
+            let write_completed = written_rx.recv_timeout(BOUND);
+            assert!(dropped_rx.try_recv().is_err());
+            release.send(()).unwrap();
+            writer.join().unwrap();
+            let result = worker.join().unwrap();
+            write_completed.expect("authority write waited for a held native poll");
+            let Err(error) = result else {
+                panic!("result produced after close escaped the native fence");
+            };
+            assert_eq!(error, format!("Aborted: {STALE_CHAT_GRANT}"));
+            dropped_rx.recv_timeout(BOUND).unwrap();
+            invalidate(&id).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn completed_native_ready_survives_later_close_but_pending_is_not_repolled() {
+        let (guard, _) = spawn_fixture();
+        let child = uuid::Uuid::new_v4().to_string();
+        guard.bind_child(&child).unwrap();
+        let ready = guard.run(&child, async { Ok(23) }).await;
+        let previous = std::cell::Cell::new(false);
+        let mut pending = std::pin::pin!(guard.run(
+            &child,
+            std::future::poll_fn(|_| {
+                assert!(
+                    !previous.replace(true),
+                    "previously Pending work was repolled"
+                );
+                Poll::<Result<(), String>>::Pending
+            })
+        ));
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(previous.get());
+        invalidate_chat(&child).unwrap();
+        assert_eq!(ready, Ok(23));
+        assert_eq!(
+            pending.poll(&mut cx),
+            Poll::Ready(Err(format!("Aborted: {STALE_CHAT_GRANT}")))
+        );
     }
 
     #[tokio::test]
@@ -1672,7 +2052,6 @@ mod tests {
         let workspace_root = workspace.path().canonicalize().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace_root.clone()];
-        let (defaults_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         {
             let mut caps = crate::caps::CodeAssistantCaps::default();
             caps.chat_models.insert(
@@ -1687,13 +2066,15 @@ mod tests {
                     ..Default::default()
                 }),
             );
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(std::sync::Arc::new(caps));
-            state.loaded_project_root = Some(defaults_root);
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                std::sync::Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut parent = crate::chat::types::ChatSession::new(request.parent_chat_id.clone());
@@ -1787,15 +2168,12 @@ mod tests {
             worker_epoch: 1,
             owner_epoch: 1,
         };
-        live().write().unwrap().insert(
-            candidate.mandate_id.clone(),
-            LiveGrant {
-                guard: candidate.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![chat_id.clone()],
-                edit_scope: None,
-            },
-        );
+        insert_live_grant(LiveGrant::new(
+            candidate.clone(),
+            Utc::now().timestamp() + 60,
+            vec![chat_id.clone()],
+        ))
+        .unwrap();
         let session = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::chat::types::ChatSession::new(chat_id.clone()),
         ));
@@ -1870,15 +2248,12 @@ mod tests {
             worker_epoch: 1,
             owner_epoch: 1,
         };
-        live().write().unwrap().insert(
-            candidate.mandate_id.clone(),
-            LiveGrant {
-                guard: candidate.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![chat_id.clone()],
-                edit_scope: None,
-            },
-        );
+        insert_live_grant(LiveGrant::new(
+            candidate.clone(),
+            Utc::now().timestamp() + 60,
+            vec![chat_id.clone()],
+        ))
+        .unwrap();
         let session = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::chat::types::ChatSession::new(chat_id),
         ));
@@ -1959,15 +2334,12 @@ mod tests {
             worker_epoch: 1,
             owner_epoch: 1,
         };
-        live().write().unwrap().insert(
-            candidate.mandate_id.clone(),
-            LiveGrant {
-                guard: candidate.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![candidate.mandate_id.clone()],
-                edit_scope: None,
-            },
-        );
+        insert_live_grant(LiveGrant::new(
+            candidate.clone(),
+            Utc::now().timestamp() + 60,
+            vec![candidate.mandate_id.clone()],
+        ))
+        .unwrap();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let consuming = candidate.clone();
@@ -2005,15 +2377,12 @@ mod tests {
             owner_epoch: 1,
         };
         assert!(validate_command_guard(&candidate).is_err());
-        live().write().unwrap().insert(
-            candidate.mandate_id.clone(),
-            LiveGrant {
-                guard: candidate.clone(),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec![],
-                edit_scope: None,
-            },
-        );
+        insert_live_grant(LiveGrant::new(
+            candidate.clone(),
+            Utc::now().timestamp() + 60,
+            vec![],
+        ))
+        .unwrap();
         assert!(validate_command_guard(&candidate).is_ok());
         let mut stale = candidate.clone();
         stale.worker_epoch += 1;
@@ -2064,15 +2433,12 @@ mod tests {
                 revoked_at: None,
             },
         };
-        live().write().unwrap().insert(
-            record.mandate.mandate_id.clone(),
-            LiveGrant {
-                guard: guard(&record),
-                expires_at: Utc::now().timestamp() + 60,
-                chat_ids: vec!["parent".into(), child.to_string()],
-                edit_scope: None,
-            },
-        );
+        insert_live_grant(LiveGrant::new(
+            guard(&record),
+            Utc::now().timestamp() + 60,
+            vec!["parent".into(), child.to_string()],
+        ))
+        .unwrap();
         record
     }
 

@@ -11,6 +11,7 @@
     "vite.config.ts",
     "vite.node.config.ts",
     "playwright.operator.config.ts",
-    "playwright.planner.config.ts"
+    "playwright.planner.config.ts",
+    "playwright.luna-live.config.ts"
   ]
 }

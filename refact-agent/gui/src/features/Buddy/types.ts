@@ -1201,14 +1201,17 @@ export type DraftKind =
   | "hook"
   | "pulse_report";
 
-export interface BuddyDraft {
+export interface BuddyDraftMetadata {
   id: string;
   kind: DraftKind;
   title: string;
-  yaml_or_json: string;
-  explanation: string;
   created_at: string;
   expires_at: string;
+}
+
+export interface BuddyDraft extends BuddyDraftMetadata {
+  yaml_or_json: string;
+  explanation: string;
 }
 
 export interface BuddySettings {
@@ -1272,7 +1275,7 @@ export interface BuddySnapshot {
   now_playing?: BuddyRuntimeEvent | null;
   pulse?: BuddyPulse | null;
   opportunities?: BuddyOpportunity[];
-  active_drafts?: BuddyDraft[];
+  active_drafts?: BuddyDraftMetadata[];
   chat_reaction_debug?: ChatReactionDebug | null;
 }
 
@@ -1307,7 +1310,7 @@ export interface BuddyConversationMeta {
 
 export interface BuddyConversationEntry {
   id: string;
-  kind: "chat" | "setup" | "workflow" | "system";
+  kind: string;
   title: string;
   created_at: string;
   updated_at: string;
@@ -1376,7 +1379,7 @@ export interface BuddyRuntimeEvent {
   dismissed?: boolean;
 }
 
-export type BuddySSEEvent =
+export type BuddyStateEvent =
   | { event_type: "StateUpdated"; state: BuddyState }
   | { event_type: "ActivityAdded"; activity: BuddyActivityEntry }
   | { event_type: "SuggestionAdded"; suggestion: BuddySuggestion }
@@ -1385,6 +1388,7 @@ export type BuddySSEEvent =
   | { event_type: "DiagnosticAdded"; diagnostic: DiagnosticContext }
   | { event_type: "RuntimeEvent"; event: BuddyRuntimeEvent }
   | { event_type: "SpeechUpdated"; speech: BuddySpeechItem }
+  | { event_type: "SpeechDecisionsUpdated"; decisions: SpeechDecisionRecord[] }
   | { event_type: "NavigationRequest"; page: BuddyPage }
   | { event_type: "OpportunityProduced"; opportunity: BuddyOpportunity }
   | {
@@ -1393,6 +1397,6 @@ export type BuddySSEEvent =
       status: OpportunityStatus;
     }
   | { event_type: "PulseUpdated"; pulse: BuddyPulse }
-  | { event_type: "DraftCreated"; draft: BuddyDraft }
+  | { event_type: "DraftCreated"; draft: BuddyDraftMetadata }
   | { event_type: "DraftConsumed"; draft_id: string }
   | { event_type: "DraftRemoved"; draft_id: string };

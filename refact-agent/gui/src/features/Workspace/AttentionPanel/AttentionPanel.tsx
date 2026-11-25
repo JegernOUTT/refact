@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { Inbox, RefreshCw } from "lucide-react";
 import {
   Badge,
@@ -8,10 +7,7 @@ import {
   IconButton,
   LoadingState,
 } from "../../../components/ui";
-import {
-  attentionApi,
-  useGetAttentionQueueQuery,
-} from "../../../services/refact/attention";
+import { useGetAttentionQueueQuery } from "../../../services/refact/attention";
 import {
   isSaturated,
   silentDefaults,
@@ -20,7 +16,6 @@ import {
 } from "../../../services/refact/attentionTypes";
 import { humanizeIdentifier } from "../../../utils/displayNames";
 import { panelErrorDescription } from "../panelError";
-import { useAppDispatch } from "../../../hooks";
 import { usePanelScope } from "../usePanelScope";
 import styles from "./AttentionPanel.module.css";
 
@@ -103,38 +98,13 @@ export function AttentionPanel() {
 }
 
 function AttentionContents({ endpoint }: { endpoint: string }) {
-  const dispatch = useAppDispatch();
   const {
     currentData: queue,
     isFetching,
+    isLoading,
     error,
     refetch,
   } = useGetAttentionQueueQuery({ endpoint });
-  useEffect(
-    () => () => {
-      dispatch(
-        attentionApi.util.getRunningQueryThunk("getAttentionQueue", {
-          endpoint,
-        }),
-      )?.abort();
-    },
-    [dispatch, endpoint],
-  );
-  useEffect(() => {
-    if (!error) return;
-    dispatch(
-      attentionApi.util.updateQueryData(
-        "getAttentionQueue",
-        { endpoint },
-        (draft) => {
-          draft.waiting = [];
-          draft.settled = [];
-          draft.outstanding = 0;
-          draft.silent_defaults = 0;
-        },
-      ),
-    );
-  }, [error, dispatch, endpoint]);
   return (
     <section className={styles.panel} aria-label="Attention queue">
       <header className={styles.heading}>
@@ -144,7 +114,7 @@ function AttentionContents({ endpoint }: { endpoint: string }) {
           icon={RefreshCw}
           variant="ghost"
           size="sm"
-          onClick={() => void refetch()}
+          onClick={refetch}
           disabled={isFetching}
         />
       </header>
@@ -152,13 +122,13 @@ function AttentionContents({ endpoint }: { endpoint: string }) {
         What is waiting on you, ranked by the work stalled behind it. This view
         does not answer anything.
       </p>
-      {error ? (
+      {error !== undefined || (!isLoading && !queue) ? (
         <ErrorState
           title="Attention queue unavailable"
           description={panelErrorDescription(error)}
-          retry={<Button onClick={() => void refetch()}>Refresh</Button>}
+          retry={<Button onClick={refetch}>Refresh</Button>}
         />
-      ) : !queue || isFetching ? (
+      ) : !queue ? (
         <LoadingState label="Loading attention queue" />
       ) : (
         <>

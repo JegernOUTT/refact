@@ -1,10 +1,12 @@
 use std::any::Any;
 use std::collections::HashMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AMutex, MutexGuard};
 
 use refact_core::model_caps::{resolve_model_caps, ModelCapabilities};
@@ -60,7 +62,7 @@ lazy_static::lazy_static! {
     static ref XAI_OAUTH_REFRESH_GUARD: AMutex<()> = AMutex::new(());
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 pub struct XAIOAuthProvider {
     #[serde(default)]
     pub oauth_tokens: OAuthTokens,
@@ -72,11 +74,38 @@ pub struct XAIOAuthProvider {
     /// Ephemeral response metadata. This is deliberately neither serialized nor
     /// deserialized so provider configuration cannot inject or persist headers.
     #[serde(default, skip_serializing, skip_deserializing)]
-    cached_rate_limit_sample: Option<XAIRateLimitSample>,
+    cached_rate_limit_sample: Mutex<Option<XAIRateLimitSample>>,
+    #[serde(skip)]
+    quota_observed: Option<std::sync::Arc<tokio::sync::Notify>>,
+}
+
+impl Clone for XAIOAuthProvider {
+    fn clone(&self) -> Self {
+        Self {
+            oauth_tokens: self.oauth_tokens.clone(),
+            enabled: self.enabled,
+            enabled_models: self.enabled_models.clone(),
+            custom_models: self.custom_models.clone(),
+            quota_observed: None,
+            cached_rate_limit_sample: Mutex::new(
+                self.cached_rate_limit_sample.lock().unwrap().clone(),
+            ),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct XAIQuotaRequestAuth([u8; 32]);
+
+impl std::fmt::Debug for XAIQuotaRequestAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("XAIQuotaRequestAuth([redacted])")
+    }
 }
 
 #[derive(Debug, Clone)]
 struct XAIRateLimitSample {
+    auth: XAIQuotaRequestAuth,
     headers: HashMap<String, String>,
     captured_at: i64,
 }
@@ -303,20 +332,75 @@ impl XAIOAuthProvider {
         }
     }
 
-    /// Captures only known quota headers from a normal xAI proxy response.
+    fn quota_auth(&self) -> XAIQuotaRequestAuth {
+        let mut digest = Sha256::new();
+        for token in [&self.oauth_tokens.access_token, &self.oauth_tokens.refresh_token] {
+            digest.update((token.len() as u64).to_le_bytes());
+            digest.update(token.as_bytes());
+        }
+        digest.update(self.oauth_tokens.expires_at.to_le_bytes());
+        XAIQuotaRequestAuth(digest.finalize().into())
+    }
+
+    pub fn is_quota_destination(url: &reqwest::Url) -> bool {
+        url.as_str() == XAI_RESPONSES_URL
+    }
+
+    pub fn quota_request_auth(&self, request: &reqwest::Request) -> Option<XAIQuotaRequestAuth> {
+        if !self.enabled
+            || self.oauth_tokens.access_token.is_empty()
+            || request.method() != reqwest::Method::POST
+            || !Self::is_quota_destination(request.url())
+            || request.headers().contains_key(reqwest::header::HOST)
+        {
+            return None;
+        }
+        let mut headers = request
+            .headers()
+            .get_all(reqwest::header::AUTHORIZATION)
+            .into_iter();
+        let bearer = headers.next()?.to_str().ok()?.strip_prefix("Bearer ")?;
+        (headers.next().is_none() && bearer == self.oauth_tokens.access_token)
+            .then(|| self.quota_auth())
+    }
+
+    fn replace_oauth_tokens(&mut self, tokens: OAuthTokens) {
+        if self.oauth_tokens != tokens {
+            *self.cached_rate_limit_sample.get_mut().unwrap() = None;
+            self.oauth_tokens = tokens;
+        }
+    }
+
+    pub(crate) fn notify_quota_observed(&mut self, signal: std::sync::Arc<tokio::sync::Notify>) {
+        self.quota_observed = Some(signal);
+    }
+
+    /// Captures only known quota headers from a request tied to the current auth.
     ///
     /// Header names are matched case-insensitively and stored in their canonical
     /// lowercase form. In particular, authorization, cookies, and arbitrary
     /// response headers can never enter the cache. A response without recognized
     /// headers leaves the last captured sample intact.
-    pub fn capture_rate_limit_headers(&mut self, headers: &HashMap<String, String>) -> bool {
-        self.capture_rate_limit_headers_at(headers, chrono::Utc::now().timestamp_millis())
+    pub fn capture_rate_limit_headers(
+        &self,
+        auth: &XAIQuotaRequestAuth,
+        headers: &HashMap<String, String>,
+    ) -> bool {
+        if !self.enabled || self.quota_auth() != *auth {
+            return false;
+        }
+        let captured =
+            self.capture_rate_limit_headers_at(headers, chrono::Utc::now().timestamp_millis());
+        if captured {
+            if let Some(signal) = &self.quota_observed {
+                signal.notify_one();
+            }
+        }
+        captured
     }
 
-    /// Timestamp-explicit variant, useful when the caller already records the
-    /// response time (and for deterministic consumers).
-    pub fn capture_rate_limit_headers_at(
-        &mut self,
+    fn capture_rate_limit_headers_at(
+        &self,
         headers: &HashMap<String, String>,
         captured_at: i64,
     ) -> bool {
@@ -325,7 +409,8 @@ impl XAIOAuthProvider {
             return false;
         }
 
-        self.cached_rate_limit_sample = Some(XAIRateLimitSample {
+        *self.cached_rate_limit_sample.lock().unwrap() = Some(XAIRateLimitSample {
+            auth: self.quota_auth(),
             headers: allowed,
             captured_at,
         });
@@ -338,12 +423,26 @@ impl XAIOAuthProvider {
         self.captured_usage_at(chrono::Utc::now().timestamp_millis())
     }
 
+    pub fn captured_quota(&self) -> Option<(i64, XAIOAuthUsage)> {
+        self.captured_quota_at(chrono::Utc::now().timestamp_millis())
+    }
+
     fn captured_usage_at(&self, now: i64) -> Option<XAIOAuthUsage> {
-        let sample = self.cached_rate_limit_sample.as_ref()?;
-        if now.saturating_sub(sample.captured_at) >= RATE_LIMIT_SAMPLE_MAX_AGE_MS {
-            return None;
-        }
-        let headers = sample.headers.clone();
+        self.captured_quota_at(now)
+            .map(|(_, observation)| observation)
+    }
+
+    fn captured_quota_at(&self, now: i64) -> Option<(i64, XAIOAuthUsage)> {
+        let (headers, captured_at) = {
+            let sample = self.cached_rate_limit_sample.lock().unwrap();
+            let sample = sample.as_ref()?;
+            if sample.auth != self.quota_auth()
+                || now.saturating_sub(sample.captured_at) >= RATE_LIMIT_SAMPLE_MAX_AGE_MS
+            {
+                return None;
+            }
+            (sample.headers.clone(), sample.captured_at)
+        };
         let mut windows = Vec::new();
         if let Some(window) = Self::usage_window_from_headers(&headers, "requests") {
             windows.push(window);
@@ -352,8 +451,8 @@ impl XAIOAuthProvider {
             windows.push(window);
         }
 
-        let captured = format!(" at {} ms since Unix epoch", sample.captured_at);
-        Some(XAIOAuthUsage {
+        let captured = format!(" at {captured_at} ms since Unix epoch");
+        Some((captured_at, XAIOAuthUsage {
             source: "response_headers".to_string(),
             available: !windows.is_empty(),
             message: if windows.is_empty() {
@@ -363,7 +462,7 @@ impl XAIOAuthProvider {
             },
             windows,
             headers,
-        })
+        }))
     }
 
     fn usage_window_from_headers(
@@ -462,7 +561,9 @@ available:
 
     fn provider_settings_apply(&mut self, yaml: serde_yaml::Value) -> Result<(), String> {
         if let Some(oauth_tokens) = yaml.get("oauth_tokens") {
-            self.oauth_tokens = serde_yaml::from_value(oauth_tokens.clone()).unwrap_or_default();
+            self.replace_oauth_tokens(
+                serde_yaml::from_value(oauth_tokens.clone()).unwrap_or_default(),
+            );
         }
         if let Some(enabled) = yaml.get("enabled").and_then(|value| value.as_bool()) {
             self.enabled = enabled;
@@ -535,9 +636,11 @@ available:
         refresh_token: &str,
         expires_at: i64,
     ) {
-        self.oauth_tokens.access_token = access_token.to_string();
-        self.oauth_tokens.refresh_token = refresh_token.to_string();
-        self.oauth_tokens.expires_at = expires_at;
+        self.replace_oauth_tokens(OAuthTokens {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token.to_string(),
+            expires_at,
+        });
     }
 
     fn custom_model_pricing(&self, model_id: &str) -> Option<ModelPricing> {
@@ -655,14 +758,14 @@ available:
                     "xAI OAuth refresh token is invalid; clearing saved OAuth tokens: {}",
                     error
                 );
-                self.oauth_tokens = OAuthTokens::default();
+                self.replace_oauth_tokens(OAuthTokens::default());
                 self.save_oauth_tokens_config(config_dir, instance_id)
                     .await?;
                 return Ok(());
             }
             Err(error) => return Err(error),
         };
-        self.oauth_tokens = refreshed;
+        self.replace_oauth_tokens(refreshed);
         self.save_oauth_tokens_config(config_dir, instance_id).await
     }
 }
@@ -967,7 +1070,7 @@ mod tests {
 
     #[test]
     fn captured_request_and_token_headers_are_normalized() {
-        let mut provider = XAIOAuthProvider::default();
+        let provider = XAIOAuthProvider::default();
         let headers = HashMap::from([
             ("X-RateLimit-Limit-Requests".to_string(), " 60 ".to_string()),
             (
@@ -1007,7 +1110,7 @@ mod tests {
 
     #[test]
     fn malformed_headers_do_not_fabricate_numeric_quota() {
-        let mut provider = XAIOAuthProvider::default();
+        let provider = XAIOAuthProvider::default();
         let headers = HashMap::from([
             ("x-ratelimit-limit-requests".to_string(), "many".to_string()),
             (
@@ -1030,7 +1133,7 @@ mod tests {
 
     #[test]
     fn cached_headers_are_serde_defaulted_and_hidden() {
-        let mut provider: XAIOAuthProvider = serde_yaml::from_str("enabled: true\n").unwrap();
+        let provider: XAIOAuthProvider = serde_yaml::from_str("enabled: true\n").unwrap();
         assert!(provider.captured_usage().is_none());
         assert!(provider.capture_rate_limit_headers_at(
             &HashMap::from([("x-ratelimit-limit-requests".to_string(), "10".to_string(),)]),
@@ -1049,8 +1152,33 @@ mod tests {
     }
 
     #[test]
+    fn oauth_rotation_discards_a_captured_sample_without_sharing_clone_state() {
+        let mut provider = XAIOAuthProvider {
+            enabled: true,
+            ..Default::default()
+        };
+        provider.apply_oauth_refresh_tokens("same-bearer", "old-refresh", 123);
+        let prior_auth = provider.quota_auth();
+        let headers = HashMap::from([("x-ratelimit-remaining-requests".into(), "10".into())]);
+        assert!(provider.capture_rate_limit_headers(&prior_auth, &headers));
+
+        let mut snapshot = provider.clone();
+        snapshot.apply_oauth_refresh_tokens("same-bearer", "new-refresh", 123);
+        assert!(snapshot.captured_usage().is_none());
+        assert!(provider.captured_usage().is_some());
+
+        provider.apply_oauth_refresh_tokens("same-bearer", "old-refresh", 123);
+        assert!(provider.captured_usage().is_some());
+        provider.apply_oauth_refresh_tokens("same-bearer", "new-refresh", 123);
+        assert!(provider.captured_usage().is_none());
+        assert!(!provider.capture_rate_limit_headers(&prior_auth, &headers));
+        provider.apply_oauth_refresh_tokens("same-bearer", "old-refresh", 123);
+        assert!(provider.captured_usage().is_none());
+    }
+
+    #[test]
     fn captured_headers_expire_after_sixty_seconds() {
-        let mut provider = XAIOAuthProvider::default();
+        let provider = XAIOAuthProvider::default();
         assert!(provider.capture_rate_limit_headers_at(
             &HashMap::from([(
                 "x-ratelimit-remaining-requests".to_string(),

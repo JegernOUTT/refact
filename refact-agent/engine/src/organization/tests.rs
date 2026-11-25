@@ -98,14 +98,6 @@ async fn http_contract_checks_auth_limits_and_durable_revision() {
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let router = crate::http::routers::v1::make_v1_router(app.clone()).with_state(app);
-    let request = Request::builder()
-        .uri("/organization/taxonomy?kind=topics")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        router.clone().oneshot(request).await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
     let request=Request::builder().method("POST").uri("/organization/apply").header("authorization","Bearer organization-token").header("content-type","application/json").body(Body::from(r#"{"expected_revision":0,"request_id":"http","operations":[{"op":"create_topic","name":"Shipping"}]}"#)).unwrap();
     let response = router.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -114,15 +106,6 @@ async fn http_contract_checks_auth_limits_and_durable_revision() {
             .unwrap();
     assert_eq!(body["revision"], 1);
     assert!(body["results"][0]["id"].is_string());
-    let request = Request::builder()
-        .uri("/organization/taxonomy?kind=topics&limit=201")
-        .header("authorization", "Bearer organization-token")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        router.clone().oneshot(request).await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
     let request = Request::builder()
         .method("POST")
         .uri("/organization/apply")

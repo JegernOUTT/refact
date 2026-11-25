@@ -1,6 +1,12 @@
 import React from "react";
+import type { act as domAct } from "react-dom/test-utils";
 import { describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import {
+  act as testingAct,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 
 import type {
   ProviderListItem,
@@ -11,6 +17,8 @@ import {
   SnapshotRows,
 } from "./ProviderUsageIndicator";
 import { resolveSelectedProvider } from "./resolveSelectedProvider";
+
+const act = testingAct as typeof domAct;
 
 vi.mock("../LongTailPrimitives", () => {
   const Flex = React.forwardRef<
@@ -65,7 +73,7 @@ function snapshot(
     base_provider: "another-provider",
     source: "provider-api",
     available: true,
-    fetched_at: "2025-01-01T00:00:00Z",
+    fetched_at: new Date().toISOString(),
     stale: false,
     windows: [],
     facts: [],
@@ -77,7 +85,8 @@ function renderIndicator(
   quota: Partial<{
     data: { quota: ProviderQuotaSnapshot };
     isError: boolean;
-    isLoading: boolean;
+    isFetching: boolean;
+    onRefresh: () => void;
   }> = {},
 ) {
   return render(
@@ -86,7 +95,7 @@ function renderIndicator(
       providerName="account-b"
       quotaQuery={{
         isError: false,
-        isLoading: false,
+        isFetching: false,
         ...quota,
       }}
     />,
@@ -100,7 +109,7 @@ describe("ProviderUsageIndicator", () => {
       <ProviderUsageIndicatorContent
         displayName={name}
         providerName="enterprise"
-        quotaQuery={{ isError: false, isLoading: false }}
+        quotaQuery={{ isError: false, isFetching: false }}
       />,
     );
     const trigger = screen.getByRole("button", {
@@ -281,6 +290,58 @@ describe("ProviderUsageIndicator", () => {
     expect(screen.getByText("Team")).toBeInTheDocument();
   });
 
+  it("marks an aging snapshot stale without fetching and exposes an explicit refresh", () => {
+    vi.useFakeTimers();
+    try {
+      const fetchedAt = new Date().toISOString();
+      const onRefresh = vi.fn();
+      renderIndicator({
+        data: {
+          quota: snapshot({
+            stale_after: new Date(Date.now() + 60_000).toISOString(),
+            fetched_at: fetchedAt,
+          }),
+        },
+        onRefresh,
+      });
+      const trigger = screen.getByRole("button", {
+        name: "Account B: Usage unknown",
+      });
+      fireEvent.click(trigger);
+      expect(screen.getByText("Snapshot recorded")).toBeVisible();
+      expect(
+        screen.getByText(new Date(fetchedAt).toLocaleString()),
+      ).toHaveAttribute("datetime", fetchedAt);
+
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(trigger).toHaveAccessibleName("Account B: Stale quota");
+      expect(screen.getByText("Stale")).toBeVisible();
+      expect(onRefresh).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Refresh quota" }));
+      expect(onRefresh).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a cached value and shows the refresh failure alongside it", () => {
+    renderIndicator({
+      data: {
+        quota: snapshot({
+          facts: [{ id: "plan", label: "Plan", value: "Team" }],
+        }),
+      },
+      isError: true,
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Account B: Stale quota" }),
+    );
+    expect(screen.getByText("Could not load provider quota")).toBeVisible();
+    expect(screen.getByText("Team")).toBeVisible();
+  });
+
   it("keeps small LiteLLM USD amounts precise and shows an over-limit budget", () => {
     render(
       <SnapshotRows
@@ -316,14 +377,14 @@ describe("ProviderUsageIndicator", () => {
   });
 
   it("shows loading, query error, and missing snapshot states", () => {
-    const { rerender } = renderIndicator({ isLoading: true });
+    const { rerender } = renderIndicator({ isFetching: true });
     expect(screen.getByLabelText("Account B: Loading quota")).toBeVisible();
 
     rerender(
       <ProviderUsageIndicatorContent
         displayName="Account B"
         providerName="account-b"
-        quotaQuery={{ isError: true, isLoading: false }}
+        quotaQuery={{ isError: true, isFetching: false }}
       />,
     );
     expect(screen.getByLabelText("Account B: Quota error")).toBeVisible();
@@ -332,7 +393,7 @@ describe("ProviderUsageIndicator", () => {
       <ProviderUsageIndicatorContent
         displayName="Account B"
         providerName="account-b"
-        quotaQuery={{ isError: false, isLoading: false }}
+        quotaQuery={{ isError: false, isFetching: false }}
       />,
     );
     expect(screen.getByLabelText("Account B: Quota unavailable")).toBeVisible();

@@ -6,7 +6,7 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("held_provider")]
 
 
 async def abort_active(chat, held_provider):
-    await chat.command("user_message", content="Hold this local stream")
+    await chat.command("user_message_versioned", content="Hold this local stream")
     start = await chat.next("stream_started")
     assert start["message_id"]
     delta = await chat.next("stream_delta", lambda e: e["message_id"] == start["message_id"])

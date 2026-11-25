@@ -38,6 +38,7 @@ struct LspTcpClientGuard {
 impl LspTcpClientGuard {
     fn new(gcx: Arc<GlobalContext>) -> Self {
         gcx.lsp_tcp_client_count.fetch_add(1, Ordering::SeqCst);
+        crate::daemon_link::worker_activity_changed();
         Self {
             gcx,
         }
@@ -47,6 +48,7 @@ impl LspTcpClientGuard {
 impl Drop for LspTcpClientGuard {
     fn drop(&mut self) {
         self.gcx.lsp_tcp_client_count.fetch_sub(1, Ordering::SeqCst);
+        crate::daemon_link::worker_activity_changed();
     }
 }
 
@@ -305,7 +307,7 @@ impl LspBackend {
             "ACTIVE_DOC {:?}",
             crate::nicer_logs::last_n_chars(&path.to_string_lossy().to_string(), 30)
         );
-        *self.gcx.documents_state.active_file_path.lock().await = Some(path);
+        crate::files_in_workspace::set_active_file_path(&self.gcx, path).await;
         Ok(SuccessRes {
             success: true,
         })
@@ -327,25 +329,15 @@ impl LspBackend {
         }
     }
 
-    async fn ping_http_server(&self) -> Result<()> {
-        let (port, http_client) = { (self.gcx.cmdline.http_port, self.gcx.http_client.clone()) };
-
-        let url = "http://127.0.0.1:".to_string() + &port.to_string() + &"/v1/ping".to_string();
-        let mut attempts = 0;
-        while attempts < 15 {
-            let response = http_client.get(&url).send().await;
-            match response {
-                Ok(res) if res.status().is_success() => {
-                    return Ok(());
-                }
-                _ => {
-                    attempts += 1;
-                    tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
-                }
-            }
+    async fn wait_for_http_listener(&self) -> Result<()> {
+        if self.gcx.cmdline.http_port == 0 {
+            return Ok(());
         }
-        Err(internal_error("HTTP server is not ready after 15 attempts"))
+        let mut listening = self.gcx.http_listening.subscribe();
+        let became_ready = tokio::time::timeout(Duration::from_secs(3), listening.wait_for(|ready| *ready)).await.is_ok_and(|result| result.is_ok());
+        if became_ready { Ok(()) } else { Err(internal_error("HTTP listener did not become ready")) }
     }
+
 }
 
 #[tower_lsp::async_trait]
@@ -391,6 +383,7 @@ impl LanguageServer for LspBackend {
                 .collect::<Vec<_>>();
             if workspace_roots_changed(&workspace_folders, &folders) {
                 *workspace_folders = folders.clone();
+                self.gcx.client_state_refresh.workspace_changed(&self.gcx);
                 info!("LSP workspace_folders {:?}", folders);
                 (true, dropped)
             } else {
@@ -419,7 +412,7 @@ impl LanguageServer for LspBackend {
         };
 
         // wait for http server to be ready
-        self.ping_http_server().await?;
+        self.wait_for_http_listener().await?;
 
         Ok(InitializeResult {
             server_info: Some(ServerInfo {
@@ -563,7 +556,11 @@ impl LanguageServer for LspBackend {
         let added = lease_outcome.accepted;
         let changed = {
             let mut workspace_folders = self.gcx.documents_state.workspace_folders.lock().unwrap();
-            apply_workspace_root_changes(&mut workspace_folders, &added, &removed)
+            let changed = apply_workspace_root_changes(&mut workspace_folders, &added, &removed);
+            if changed {
+                self.gcx.client_state_refresh.workspace_changed(&self.gcx);
+            }
+            changed
         };
         release_workspace_leases(&self.gcx, &removed);
         if changed {
@@ -1133,6 +1130,7 @@ pub async fn spawn_lsp_task(
             }
             let listener = listener_maybe.unwrap();
             info!("LSP listening on {}", listener.local_addr().unwrap());
+            crate::daemon_link::lsp_bound(&gcx_t);
             serve_lsp_tcp(listener, gcx_t.clone()).await;
         }));
     }

@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::LazyLock;
-use std::time::Duration;
 use async_trait::async_trait;
 use refact_core::ast_types::{AstDefinition, SymbolType};
 use refact_chat_api::{
@@ -152,12 +151,12 @@ async fn compute_related_memories(
     gcx: Arc<crate::global_context::GlobalContext>,
     mut files: Vec<String>,
     symbols_str: &str,
-    abort_flag: &Arc<AtomicBool>,
+    cancellation: &tokio_util::sync::CancellationToken,
 ) -> Vec<KnowledgeCard> {
     files.sort();
     files.dedup();
     let index = gcx.knowledge_index.clone();
-    let Some(mut cards) = knowledge_index_lookup(&index, abort_flag, |index| {
+    let Some(mut cards) = knowledge_index_lookup(&index, cancellation, |index| {
         index.related_for_files(&files, RELATED_MEMORIES_LIMIT)
     })
     .await
@@ -165,7 +164,7 @@ async fn compute_related_memories(
         return Vec::new();
     };
     if cards.is_empty() {
-        let Some(found) = knowledge_index_lookup(&index, abort_flag, |index| {
+        let Some(found) = knowledge_index_lookup(&index, cancellation, |index| {
             index.related_for_related_files(&files, RELATED_MEMORIES_LIMIT)
         })
         .await
@@ -177,7 +176,7 @@ async fn compute_related_memories(
     if cards.is_empty() {
         let entities = related_memory_entities(symbols_str);
         if !entities.is_empty() {
-            let Some(found) = knowledge_index_lookup(&index, abort_flag, |index| {
+            let Some(found) = knowledge_index_lookup(&index, cancellation, |index| {
                 index.related_for_entities(&entities, RELATED_MEMORIES_LIMIT)
             })
             .await
@@ -186,7 +185,7 @@ async fn compute_related_memories(
             };
             cards = found;
             if cards.is_empty() {
-                let Some(found) = knowledge_index_lookup(&index, abort_flag, |index| {
+                let Some(found) = knowledge_index_lookup(&index, cancellation, |index| {
                     index.related_for_related_entities(&entities, RELATED_MEMORIES_LIMIT)
                 })
                 .await
@@ -202,28 +201,13 @@ async fn compute_related_memories(
 
 async fn knowledge_index_lookup<T>(
     index: &AMutex<KnowledgeIndex>,
-    abort_flag: &AtomicBool,
+    cancellation: &tokio_util::sync::CancellationToken,
     lookup: impl FnOnce(&KnowledgeIndex) -> T,
 ) -> Option<T> {
-    if abort_flag.load(Ordering::SeqCst) {
-        return None;
-    }
-    let lock = index.lock();
-    tokio::pin!(lock);
-    loop {
-        tokio::select! {
-            guard = &mut lock => {
-                if abort_flag.load(Ordering::SeqCst) {
-                    return None;
-                }
-                return Some(lookup(&guard));
-            }
-            _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                if abort_flag.load(Ordering::SeqCst) {
-                    return None;
-                }
-            }
-        }
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => None,
+        guard = index.lock() => (!cancellation.is_cancelled()).then(|| lookup(&guard)),
     }
 }
 
@@ -307,6 +291,7 @@ async fn symbol_def_via_codegraph(
     tool_call_id: &String,
     execution_scope: Option<&ExecutionScope>,
     abort_flag: Arc<AtomicBool>,
+    cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<(bool, Vec<ContextEnum>), String> {
     let mut output = SymbolDefinitionOutput::default();
     let mut corrections = false;
@@ -461,7 +446,7 @@ async fn symbol_def_via_codegraph(
     let related_memories = if abort_flag.load(Ordering::SeqCst) {
         Vec::new()
     } else {
-        compute_related_memories(gcx.clone(), files, symbols_str, &abort_flag).await
+        compute_related_memories(gcx.clone(), files, symbols_str, &cancellation).await
     };
     let related_references = if abort_flag.load(Ordering::SeqCst) {
         Vec::new()
@@ -539,12 +524,13 @@ impl Tool for ToolAstDefinition {
             return Err("No valid symbols provided".to_string());
         }
 
-        let (gcx, execution_scope, abort_flag) = {
+        let (gcx, execution_scope, abort_flag, cancellation) = {
             let cgcx = ccx.lock().await;
             (
                 cgcx.app.gcx.clone(),
                 cgcx.execution_scope.clone(),
                 cgcx.abort_flag.clone(),
+                cgcx.execution_cancellation.clone(),
             )
         };
 
@@ -559,6 +545,7 @@ impl Tool for ToolAstDefinition {
                     tool_call_id,
                     execution_scope.as_ref(),
                     abort_flag,
+                    cancellation,
                 )
                 .await
             }
@@ -657,6 +644,7 @@ mod tests {
             &"call".into(),
             None,
             no_abort(),
+            Default::default(),
         )
         .await;
         let error = result
@@ -831,6 +819,7 @@ mod tests {
             &"call".to_string(),
             Some(&scope),
             no_abort(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -890,6 +879,7 @@ mod tests {
             &"call".to_string(),
             Some(&scope),
             no_abort(),
+            Default::default(),
         )
         .await
         .unwrap();
@@ -929,6 +919,7 @@ mod tests {
             &"call".to_string(),
             Some(&scope),
             no_abort(),
+            Default::default(),
         )
         .await;
 
@@ -963,6 +954,7 @@ mod tests {
                 &"call".to_string(),
                 None,
                 abort_flag,
+                Default::default(),
             ),
         )
         .await

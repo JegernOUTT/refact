@@ -1,11 +1,10 @@
 import { http, HttpResponse } from "msw";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { setUpStore } from "../app/store";
 import { InnerApp } from "../features/App";
 import { createChatWithId, restoreChat } from "../features/Chat/Thread";
 import type { ChatHistoryItem } from "../features/History/historySlice";
-import { setBackendStatus } from "../features/Connection";
 import { render, screen, waitFor } from "../utils/test-utils";
 import { openTab, setActiveTab } from "../features/Workspace/workspaceSlice";
 import { openTask } from "../features/Tasks";
@@ -17,17 +16,12 @@ import {
   chatLinks,
   chatSessionAbort,
   chatSessionCommand,
-  chatSessionSubscribe,
-  emptyTasks,
-  goodCaps,
-  goodPing,
-  goodPrompts,
   goodTools,
   goodUser,
   noCommandPreview,
   server,
-  sidebarSubscribe,
 } from "../utils/mockServer";
+import { appBus, taskMeta } from "./appBusFixture";
 
 vi.hoisted(() => {
   vi.resetModules();
@@ -98,20 +92,15 @@ vi.mock("../features/Buddy/BuddyHome", async () => {
 });
 
 const appHandlers = [
-  goodPing,
   goodUser,
-  goodCaps,
   goodTools,
-  goodPrompts,
   chatLinks,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
-  emptyTasks,
   noCommandPreview,
-  sidebarSubscribe,
-  http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({ modes: [], errors: [] }),
+  http.get("*/v1/review-stacks/by-chat/:chatId", () => HttpResponse.json(null)),
+  http.get("*/v1/mcp/interactions", () =>
+    HttpResponse.json({ interactions: [] }),
   ),
   http.get("*/v1/setup/status", () =>
     HttpResponse.json({
@@ -124,18 +113,6 @@ const appHandlers = [
         has_trajectories: true,
       },
     }),
-  ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/chats/:chatId/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
   ),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
@@ -194,6 +171,8 @@ function chatHistoryItem({
 
 function renderChatPage(item: ChatHistoryItem) {
   server.use(...appHandlers);
+  const bus = appBus();
+  onTestFinished(bus.close);
   const store = setUpStore({
     config: baseConfig,
     current_project: {
@@ -202,18 +181,20 @@ function renderChatPage(item: ChatHistoryItem) {
     },
     pages: [{ name: "chat" }],
   });
-  store.dispatch(setBackendStatus({ status: "online" }));
   setProjectStorageNamespaceFromProjectInfo({
     workspaceRoots: ["/tmp/refact-test"],
     projectName: "refact-test",
   });
   store.dispatch(restoreChat(item));
 
+  bus.start(store);
   return render(<InnerApp />, { store });
 }
 
 function renderAppWithNavigationTabs() {
   server.use(...appHandlers);
+  const bus = appBus({ tasks: [taskMeta("task-a", "Task Alpha")] });
+  onTestFinished(bus.close);
   setProjectStorageNamespaceFromProjectInfo({
     workspaceRoots: ["/tmp/refact-test"],
     projectName: "refact-test",
@@ -227,7 +208,6 @@ function renderAppWithNavigationTabs() {
     },
     pages: [{ name: "history" }, { name: "buddy" }, { name: "chat" }],
   });
-  store.dispatch(setBackendStatus({ status: "online" }));
   store.dispatch(
     createChatWithId({ id: "navigation-chat", title: "Navigation chat" }),
   );
@@ -235,6 +215,7 @@ function renderAppWithNavigationTabs() {
   store.dispatch(openTab("buddy:home"));
   store.dispatch(setActiveTab("chat:navigation-chat"));
 
+  bus.start(store);
   return render(<InnerApp />, { store });
 }
 

@@ -6,6 +6,9 @@ import styles from "./Chat.module.css";
 import { useAppSelector } from "../../hooks/useAppSelector";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useChatActions } from "../../hooks/useChatActions";
+import { PendingSubmissionList } from "../../features/Chat/PendingSubmission";
+import { ChatPersistenceWarning } from "./ChatPersistenceWarning";
+import { TurnProgressStatus } from "../../features/Chat/TurnProgress";
 import { type Config } from "../../features/Config/configSlice";
 import {
   enableSend,
@@ -13,13 +16,12 @@ import {
   selectIsWaitingById,
   selectPreventSendById,
   selectQueuedItemsById,
+  selectTurnProgressById,
   selectIsBuddyChat,
   selectIsCompanionChat,
   useThreadId,
 } from "../../features/Chat/Thread";
 import { DropzoneProvider } from "../Dropzone";
-import { useCheckpoints } from "../../hooks/useCheckpoints";
-import { Checkpoints } from "../../features/Checkpoints";
 import { TaskProgressWidget } from "../TaskProgressWidget";
 import { BrowserContextGuard } from "../../features/Browser/BrowserContextGuard";
 import { selectBrowserContextOversize } from "../../features/Browser/browserSlice";
@@ -66,6 +68,9 @@ export const Chat: React.FC<ChatProps> = ({
   const queuedItems = useAppSelector((state) =>
     selectQueuedItemsById(state, chatId),
   );
+  const turnProgress = useAppSelector((state) =>
+    selectTurnProgressById(state, chatId),
+  );
   const isBuddyChat = useAppSelector((state) =>
     selectIsBuddyChat(state, chatId),
   );
@@ -85,9 +90,8 @@ export const Chat: React.FC<ChatProps> = ({
   );
   const showTerminalWorkbench = !isBuddyChat && workspaceAvailability.terminal;
 
-  const { submit, abort, retryFromIndex, regenerate } = useChatActions(chatId);
-
-  const { shouldCheckpointsPopupBeShown } = useCheckpoints();
+  const { submit, submitWithPending, abort, retryFromIndex, regenerate } =
+    useChatActions(chatId);
 
   useEffect(() => {
     dispatch(registerVisibleChatMount({ chatId }));
@@ -107,12 +111,16 @@ export const Chat: React.FC<ChatProps> = ({
   const handleSubmit = useCallback(
     (value: string, sendPolicy?: "immediate" | "after_flow") => {
       const priority = sendPolicy === "immediate";
-      void submit(value, priority);
+      if (isCompanionChat) {
+        void submit(value, priority);
+      } else {
+        void submitWithPending(value, priority).catch(() => undefined);
+      }
       if (isViewingRawJSON) {
         setIsViewingRawJSON(false);
       }
     },
-    [submit, isViewingRawJSON],
+    [isCompanionChat, submit, submitWithPending, isViewingRawJSON],
   );
 
   const handleAbort = useCallback(() => {
@@ -174,8 +182,6 @@ export const Chat: React.FC<ChatProps> = ({
             direction="column"
             className={styles.bottomDock}
           >
-            {!isBuddyChat && shouldCheckpointsPopupBeShown && <Checkpoints />}
-
             {browserOversizeInfo && (
               <Container>
                 <BrowserContextGuard chatId={chatId} />
@@ -212,6 +218,13 @@ export const Chat: React.FC<ChatProps> = ({
                         isBusy={isStreaming || isWaiting}
                       />
                     </div>
+                  )}
+                  <ChatPersistenceWarning key={chatId} chatId={chatId} />
+                  {!isCompanionChat && (
+                    <>
+                      <PendingSubmissionList chatId={chatId} />
+                      <TurnProgressStatus progress={turnProgress} />
+                    </>
                   )}
                   {!isCompanionChat && <TaskProgressWidget />}
                   <ChatForm

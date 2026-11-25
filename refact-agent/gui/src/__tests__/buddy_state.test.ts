@@ -1,115 +1,32 @@
-import { configureStore, type Middleware } from "@reduxjs/toolkit";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
-import { waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { act } from "react-dom/test-utils";
+import { render, waitFor } from "../utils/test-utils";
+import { createElement } from "react";
+import { setUpStore } from "../app/store";
 import { server } from "../utils/mockServer";
-import { reducer as configReducer } from "../features/Config/configSlice";
 import {
   buddySlice,
   defaultBuddyPulse,
   enqueueRuntimeEvent,
-  replaceOpportunities,
   setBuddySnapshot,
 } from "../features/Buddy/buddySlice";
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
 import { buddyApi } from "../services/refact/buddy";
-import type {
-  BuddyPulse,
-  BuddyRuntimeEvent,
-  BuddySnapshot,
-} from "../features/Buddy/types";
-import { makeSliceOpportunity as makeOpportunity } from "../features/Buddy/__tests__/buddyHomeFixtures";
+import type { BuddyPulse, BuddyRuntimeEvent } from "../features/Buddy/types";
+import {
+  makeSnapshot,
+  makeSliceOpportunity as makeOpportunity,
+} from "../features/Buddy/__tests__/buddyHomeFixtures";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../features/Buddy/__tests__/buddyStateBusFixture";
 
-function makeSnapshot(overrides?: Partial<BuddySnapshot>): BuddySnapshot {
-  return {
-    state: {
-      identity: { name: "Buddy", created_at: "", palette_index: 0 },
-      progression: {
-        stage: 0,
-        stage_name: "Egg",
-        level: 1,
-        xp: 0,
-        xp_next: 20,
-      },
-      skills: { unlocked: [], locked: [] },
-      workflow_summaries: [],
-      semantic: {
-        mood: "idle",
-        focus: "helping",
-        headline: "",
-        last_active: "",
-      },
-      recent_activities: [],
-      suggestion_state: [],
-      pet: {
-        needs: {
-          hunger: 80,
-          energy: 85,
-          hygiene: 80,
-          boredom: 15,
-          affection: 75,
-        },
-        condition: {
-          sleeping: false,
-          hungry: false,
-          sleepy: false,
-          dirty: false,
-          bored: false,
-          lonely: false,
-        },
-        evolution: {
-          care_score: 0,
-          neglect_score: 0,
-          open_seconds: 0,
-          last_evolved_at: null,
-        },
-      },
-      personality: {
-        archetype_id: "helper_sprite",
-        archetype_label: "Helper Sprite",
-        vibe: "Playful",
-        summary: "An energetic helper.",
-        prompt: "Playful",
-        traits: {
-          playfulness: 70,
-          chaos: 35,
-          sociability: 72,
-          curiosity: 78,
-          resilience: 66,
-        },
-      },
-      active_quest: null,
-      opportunities: [],
-    },
-    settings: {
-      enabled: true,
-      auto_diagnostics: true,
-      auto_issue_creation: false,
-      personality_prompt: null,
-      autonomous_chats_enabled: true,
-      proactive_enabled: true,
-      message_observation_enabled: false,
-      chat_reactions_enabled: false,
-      housekeeping_enabled: true,
-      humor_enabled: true,
-      humor_level: "light",
-      autonomy_level: "suggest",
-      quiet_mode: false,
-      daily_digest_hour: 18,
-      observers: {
-        task_health: true,
-        trajectory_clutter: true,
-        chat_pattern: false,
-        customization_drift: true,
-        memory_garden: true,
-        mcp_auth: true,
-        git_pressure: true,
-        diagnostic_cluster: true,
-        provider_health: true,
-      },
-    },
-    enabled: true,
-    ...overrides,
-  };
+function Bridge() {
+  useBuddyStateBridge(true);
+  return null;
 }
 
 function makeProvidedPulse(): BuddyPulse {
@@ -120,94 +37,176 @@ function makeProvidedPulse(): BuddyPulse {
   };
 }
 
-function makeStore(actionSpy?: (action: unknown) => void) {
-  const recorder: Middleware = () => (next) => (action) => {
-    actionSpy?.(action);
-    return next(action);
-  };
-  return configureStore({
-    reducer: {
-      buddy: buddySlice.reducer,
-      config: configReducer,
-      [buddyApi.reducerPath]: buddyApi.reducer,
-    },
-    middleware: (getDefault) =>
-      getDefault().concat(recorder, buddyApi.middleware),
-  });
+function observePassiveBuddyRequests() {
+  const reads: string[] = [];
+  server.use(
+    http.get(/\/v1\/buddy(?:\/|$)/, ({ request }) => {
+      reads.push(new URL(request.url).pathname);
+      return HttpResponse.json(null, { status: 410 });
+    }),
+  );
+  return reads;
 }
 
+function mountStateBus(snapshot = makeSnapshot(), withHeartbeat = false) {
+  const store = setUpStore({ config: withBuddyWebConfig() });
+  const bus = attachBuddyTestBus(
+    store,
+    [buddyStateFrame(snapshot)],
+    undefined,
+    withHeartbeat,
+  );
+  render(createElement(Bridge), { store });
+  return { store, bus };
+}
+
+afterEach(() => vi.useRealTimers());
+
 describe("buddy frontend state hardening", () => {
-  it("opportunities_query_unwraps_backend_envelope", async () => {
+  it("hydrates Redux opportunities from the authoritative bus envelope", async () => {
     const opportunities = [
       makeOpportunity({ id: "opp-1" }),
       makeOpportunity({ id: "opp-2" }),
     ];
-    server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities }),
-      ),
+    const { store } = mountStateBus(makeSnapshot(undefined, { opportunities }));
+    await waitFor(() =>
+      expect(store.getState().buddy.opportunities).toEqual(opportunities),
     );
-    const store = makeStore();
-
-    const result = await store.dispatch(
-      buddyApi.endpoints.getOpportunities.initiate(undefined),
-    );
-
-    expect(result.data).toEqual(opportunities);
+    expect(
+      store.getState().buddy.stateProjection?.body.opportunities.opportunities,
+    ).toEqual(opportunities);
   });
 
-  it("opportunities_query_dispatches_replaceOpportunities", async () => {
-    const actions: unknown[] = [];
-    const opportunities = [
-      makeOpportunity({ id: "opp-1" }),
-      makeOpportunity({ id: "opp-2" }),
-    ];
-    server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities }),
-      ),
-    );
-    const store = makeStore((action) => actions.push(action));
-
-    await store.dispatch(
-      buddyApi.endpoints.getOpportunities.initiate(undefined),
-    );
-
-    expect(actions).toContainEqual(replaceOpportunities(opportunities));
-    expect(store.getState().buddy.opportunities).toEqual(opportunities);
-  });
-
-  it("accept_invalidates_opportunities_tag", async () => {
-    let getCount = 0;
-    server.use(
-      http.get("*/v1/buddy/opportunities", () => {
-        getCount += 1;
-        return HttpResponse.json({
-          opportunities: [makeOpportunity({ id: `opp-${getCount}` })],
-        });
+  it("receives changed opportunities after accepting without refetching", async () => {
+    const reads = observePassiveBuddyRequests();
+    const accepted = makeOpportunity({ id: "opp-1", status: "accepted" });
+    const { store, bus } = mountStateBus(
+      makeSnapshot(undefined, {
+        opportunities: [makeOpportunity({ id: "opp-1" })],
       }),
-      http.post("*/v1/buddy/opportunities/:id/accept", () =>
-        HttpResponse.json({
+    );
+    await waitFor(() =>
+      expect(store.getState().buddy.opportunities[0]?.status).toBe("new"),
+    );
+    const writes: unknown[] = [];
+    server.use(
+      http.post("*/v1/buddy/opportunities/:id/accept", async ({ request }) => {
+        writes.push(await request.json());
+        bus.push(
+          buddyStateFrame(
+            makeSnapshot(undefined, { opportunities: [accepted] }),
+            {},
+            2,
+          ),
+        );
+        return HttpResponse.json({
           snapshot: makeSnapshot(),
           action_result: { kind: "open_page", navigate_to: { type: "buddy" } },
-        }),
-      ),
-    );
-    const store = makeStore();
-    const subscription = store.dispatch(
-      buddyApi.endpoints.getOpportunities.initiate(undefined),
-    );
-    await subscription;
-
-    await store.dispatch(
-      buddyApi.endpoints.acceptOpportunity.initiate({
-        id: "opp-1",
-        action_index: 0,
+        });
       }),
     );
+    await act(async () => {
+      await store
+        .dispatch(
+          buddyApi.endpoints.acceptOpportunity.initiate({
+            id: "opp-1",
+            action_index: 0,
+          }),
+        )
+        .unwrap();
+    });
+    await waitFor(() =>
+      expect(store.getState().buddy.opportunities).toEqual([accepted]),
+    );
+    expect(writes).toEqual([{ action_index: 0 }]);
+    expect(reads).toEqual([]);
+  });
 
-    await waitFor(() => expect(getCount).toBeGreaterThanOrEqual(2));
-    subscription.unsubscribe();
+  it("resets a gapped subscription and replaces retained state without a passive read", async () => {
+    const reads = observePassiveBuddyRequests();
+    const original = makeOpportunity({ id: "old" });
+    const replacement = makeOpportunity({ id: "replacement" });
+    const { store, bus } = mountStateBus(
+      makeSnapshot(undefined, { opportunities: [original] }),
+    );
+    await waitFor(() =>
+      expect(store.getState().buddy.opportunities).toEqual([original]),
+    );
+    bus.push({
+      topic: "buddy.state",
+      type: "delta",
+      epoch: "epoch-lost",
+      payload: {
+        schema_version: 1,
+        revision: 2,
+        event: {
+          event_type: "OpportunityProduced",
+          opportunity: makeOpportunity({ id: "orphaned" }),
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(bus.controls.flatMap(({ reset }) => reset ?? [])).toEqual([
+        {
+          topic: "buddy.state",
+          scope: { kind: "project", project_id: "project-test" },
+        },
+      ]),
+    );
+    expect(store.getState().buddy.opportunities).toEqual([original]);
+    bus.push({
+      ...buddyStateFrame(
+        makeSnapshot(undefined, { opportunities: [replacement] }),
+        {},
+        3,
+      ),
+      epoch: "epoch-lost",
+    });
+    await waitFor(() =>
+      expect(store.getState().buddy.opportunities).toEqual([replacement]),
+    );
+    expect(store.getState().buddy.stateProjection?.revision).toBe(3);
+    expect(bus.requests).toHaveLength(1);
+    expect(reads).toEqual([]);
+  });
+
+  it("stays on one bus with no passive reads across five idle minutes, focus, visibility and online changes", async () => {
+    const reads = observePassiveBuddyRequests();
+    vi.useFakeTimers();
+    const { store, bus } = mountStateBus(undefined, true);
+    await vi.waitFor(() =>
+      expect(store.getState().buddy.stateProjection?.revision).toBe(1),
+    );
+    const controls = bus.controls.length;
+    const start = Date.now();
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    try {
+      for (let i = 0; i < 20; i += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+          bus.heartbeat?.();
+          if (i === 4) {
+            visibility.mockReturnValue("hidden");
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("blur"));
+          }
+          if (i === 8) {
+            visibility.mockReturnValue("visible");
+            document.dispatchEvent(new Event("visibilitychange"));
+            window.dispatchEvent(new Event("focus"));
+            window.dispatchEvent(new Event("online"));
+          }
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+    } finally {
+      visibility.mockRestore();
+    }
+    expect(Date.now() - start).toBe(300_000);
+    expect(reads).toEqual([]);
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.controls).toHaveLength(controls);
+    expect(store.getState().buddy.stateProjection?.revision).toBe(1);
   });
 
   it("pulse_normalization_uses_default_when_missing", () => {
@@ -223,7 +222,7 @@ describe("buddy frontend state hardening", () => {
     const pulse = makeProvidedPulse();
     const state = buddySlice.reducer(
       undefined,
-      setBuddySnapshot(makeSnapshot({ pulse })),
+      setBuddySnapshot(makeSnapshot(pulse)),
     );
 
     expect(state.pulse).toEqual(pulse);

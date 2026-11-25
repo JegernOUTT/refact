@@ -245,10 +245,20 @@ fn redirect_without_daemon_token(uri: &Uri) -> String {
 }
 
 async fn picker_data(state: Arc<DaemonState>, port: u16) -> PickerData {
-    let mut entries = state.projects.read().await.list();
-    entries.sort_by(|a, b| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
+    let mut entries = {
+        let registry = state.projects.read().await;
+        registry
+            .list()
+            .into_iter()
+            .map(|entry| {
+                let log_path = registry.project_log_path(&state.daemon_dir, &entry.id);
+                (entry, log_path)
+            })
+            .collect::<Vec<_>>()
+    };
+    entries.sort_by(|(a, _), (b, _)| a.slug.cmp(&b.slug).then_with(|| a.id.cmp(&b.id)));
     let mut projects = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for (entry, log_path) in entries {
         let worker = state.supervisor.worker_info(&entry.id).await;
         let status = state.latest_worker_status(&entry.id).await;
         let activity = state.proxy_activity(&entry.id).await;
@@ -284,12 +294,9 @@ async fn picker_data(state: Arc<DaemonState>, port: u16) -> PickerData {
             live_proxy_streams: activity.live_proxy_streams,
             cron_next_fire_ms: state.cron_pending(&entry.id).await,
             last_active_ms: last_activity_ms,
-            log_path: state
-                .daemon_dir
-                .join("logs")
-                .join(format!("worker-{}.log", entry.slug))
-                .to_string_lossy()
-                .to_string(),
+            log_path: log_path
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
         });
     }
 

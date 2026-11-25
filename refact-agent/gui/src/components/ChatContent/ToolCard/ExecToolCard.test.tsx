@@ -9,6 +9,18 @@ import {
 } from "@testing-library/react";
 import { Provider } from "react-redux";
 import { configureStore } from "@reduxjs/toolkit";
+import {
+  execEventBus,
+  execRow,
+  execSnapshot,
+} from "../../../__fixtures__/execEventBus";
+import {
+  eventBusMiddleware,
+  eventBusSlice,
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import { server } from "../../../utils/mockServer";
 import { Theme } from "@radix-ui/themes";
 
 import { ExecToolCard } from "./ExecToolCard";
@@ -75,6 +87,7 @@ function makeStore(messages: ChatMessage[], options: RenderExecToolOptions) {
   return configureStore({
     reducer: {
       config: configReducer,
+      eventBus: eventBusSlice.reducer,
       chat: (
         state = {
           current_thread_id: "chat-1",
@@ -91,6 +104,10 @@ function makeStore(messages: ChatMessage[], options: RenderExecToolOptions) {
         },
       ) => state,
     },
+    middleware: (getDefaultMiddleware) =>
+      getDefaultMiddleware().concat(
+        eventBusMiddleware as unknown as import("@reduxjs/toolkit").Middleware,
+      ),
     preloadedState: {
       config,
     },
@@ -392,22 +409,27 @@ describe("ExecToolCard", () => {
     );
   });
 
-  test("web transcript reads use exact process, chat, endpoint and authorization without popups", async () => {
+  test("a web transcript opens a scoped authenticated subscription, appends live output and unsubscribes when hidden", async () => {
     const copy = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText: copy } });
-    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          chunks: [{ seq: 3, stream: "stdout", text: "retained log output\n" }],
-          next_seq: 4,
-          status: "exited",
-        }),
-        { status: 200 },
-      ),
-    );
-    vi.stubGlobal("fetch", fetchMock);
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
-    renderExecTool({
+    const process = execRow("exec-log-web", { status: "exited" });
+    const bus = execEventBus(() => ({
+      type: "snapshot",
+      payload: execSnapshot(process, "transcript", {
+        start: 3,
+        next: 4,
+        truncated: true,
+        chunks: [{ seq: 3, stream: "stdout", text: "retained log output\n" }],
+      }),
+    }));
+    const network = vi.fn();
+    const listener = ({ request }: { request: Request }) => {
+      network(request.url);
+    };
+    server.events.on("request:start", listener);
+    server.use(...bus.handlers);
+    const { store } = renderExecTool({
       config: {
         engineServed: false,
         lspUrl: "https://engine.example/api",
@@ -415,52 +437,104 @@ describe("ExecToolCard", () => {
       },
       content: "output",
       extra: {
-        process_id: "exec/log web",
+        process_id: process.process_id,
         status: "exited",
         short_description: "Read web log",
         persisted_output_path: "/tmp/refact/private.log",
       },
     });
-    fireEvent.click(screen.getByText("Read web log"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Read process transcript" }),
-    );
-    await waitFor(() =>
-      expect(screen.getByText("retained log output")).toBeInTheDocument(),
-    );
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "https://engine.example/api/v1/exec/exec%2Flog%20web/read?since_seq=0&limit=10000&chat_id=chat-1",
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: "Bearer log-token",
-        }) as unknown,
-      }),
-    );
-    expect(screen.getByText(/Not the full disk log/u)).toBeInTheDocument();
-    expect(openSpy).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Copy transcript" }));
-    expect(copy).toHaveBeenCalledWith("retained log output\n");
+    store.dispatch(startEventBus());
+    try {
+      await waitFor(() =>
+        expect(bus.opens).toEqual([
+          {
+            url: "https://engine.example/api/v1/event-bus",
+            authorization: "Bearer log-token",
+          },
+        ]),
+      );
+      fireEvent.click(screen.getByText("Read web log"));
+      expect(bus.keys()).toHaveLength(0);
+      fireEvent.click(
+        screen.getByRole("button", { name: "Read process transcript" }),
+      );
+      expect(
+        await screen.findByText("retained log output"),
+      ).toBeInTheDocument();
+      const [key] = bus.keys();
+      expect(key).toEqual({
+        topic: "exec.process",
+        scope: {
+          kind: "project",
+          project_id: "project-fixture",
+          chat_id: "chat-1",
+          resource_id: process.process_id,
+          variant: "transcript",
+        },
+      });
+      bus.publish(key, {
+        type: "delta",
+        payload: {
+          type: "output",
+          chunks: [{ seq: 4, stream: "stderr", text: "live output\n" }],
+          next: 5,
+        },
+      });
+      expect(
+        await screen.findByText(/retained log output live output/),
+      ).toBeVisible();
+      bus.publish(key, {
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Process output unavailable",
+      );
+      expect(screen.queryByText(/retained log output live output/)).toBeNull();
+      bus.publish(key, {
+        type: "snapshot",
+        payload: execSnapshot(process, "transcript", {
+          start: 3,
+          next: 5,
+          truncated: true,
+          chunks: [
+            { seq: 3, stream: "stdout", text: "retained log output\n" },
+            { seq: 4, stream: "stderr", text: "live output\n" },
+          ],
+        }),
+      });
+      expect(
+        await screen.findByText(/retained log output live output/),
+      ).toBeVisible();
+      expect(screen.getByText(/Not the full disk log/u)).toBeInTheDocument();
+      expect(openSpy).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Copy transcript" }));
+      expect(copy).toHaveBeenCalledWith("retained log output\nlive output\n");
+      fireEvent.click(
+        screen.getByRole("button", { name: "Hide process transcript" }),
+      );
+      await waitFor(() => expect(bus.keys()).toEqual([]));
+      expect(screen.queryByText(/retained log output/)).toBeNull();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Read process transcript" }),
+      );
+      await waitFor(() => expect(bus.keys()).toHaveLength(1));
+      fireEvent.click(screen.getByText("Read web log"));
+      await waitFor(() => expect(bus.keys()).toEqual([]));
+      expect(
+        network.mock.calls.every(([url]) =>
+          String(url).includes("/v1/event-bus"),
+        ),
+      ).toBe(true);
+    } finally {
+      store.dispatch(stopEventBus());
+      server.events.removeListener("request:start", listener);
+    }
   });
 
-  test("transcript read errors are visible and late output cannot cross engine endpoints", async () => {
-    let resolveRead: (response: Response) => void = () => {
-      throw new Error("read not started");
-    };
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ detail: "Process access denied" }), {
-          status: 403,
-        }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise<Response>((resolve) => {
-            resolveRead = resolve;
-          }),
-      );
-    vi.stubGlobal("fetch", fetchMock);
+  test("process-topic errors are visible and open transcript content cannot cross engine endpoints", async () => {
+    const bus = execEventBus();
+    server.use(...bus.handlers);
     const { store } = renderExecTool({
       content: "recorded output",
       extra: {
@@ -469,41 +543,36 @@ describe("ExecToolCard", () => {
         short_description: "Scoped log",
       },
     });
-    fireEvent.click(screen.getByText("Scoped log"));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Read process transcript" }),
-    );
-    await waitFor(() =>
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "Process access denied",
-      ),
-    );
-    fireEvent.click(
-      screen.getByRole("button", { name: "Read process transcript" }),
-    );
-    act(() => {
-      store.dispatch(
-        updateConfig({
-          engineServed: false,
-          lspUrl: "https://other-engine.example",
-        }),
+    store.dispatch(startEventBus());
+    try {
+      fireEvent.click(screen.getByText("Scoped log"));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Read process transcript" }),
       );
-    });
-    await act(() => {
-      resolveRead(
-        new Response(
-          JSON.stringify({
-            chunks: [{ seq: 0, stream: "stdout", text: "foreign late output" }],
-            next_seq: 1,
-            status: "exited",
+      await waitFor(() => expect(bus.keys()).toHaveLength(1));
+      const [key] = bus.keys();
+      bus.fail(key, "unauthorized");
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Process output unavailable (unauthorized)",
+      );
+      act(() => {
+        store.dispatch(
+          updateConfig({
+            engineServed: false,
+            lspUrl: "https://other-engine.example",
           }),
-        ),
-      );
-      return Promise.resolve();
-    });
-    expect(screen.queryByText("foreign late output")).toBeNull();
-    expect(screen.queryByRole("alert")).toBeNull();
-    expect(screen.getByText("recorded output")).toBeInTheDocument();
+        );
+      });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("recorded output")).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Read process transcript" }),
+      ).toHaveAttribute("aria-expanded", "false");
+      await waitFor(() => expect(bus.opens).toHaveLength(2));
+      expect(bus.keys()).toEqual([]);
+    } finally {
+      store.dispatch(stopEventBus());
+    }
   });
 
   test("Open log uses only a supported native bridge and never a web fallback", () => {

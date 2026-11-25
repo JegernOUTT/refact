@@ -8,8 +8,6 @@ import {
   setAutoCompactEnabled,
   useThreadId,
 } from "../../features/Chat/Thread";
-import { updateChatParams } from "../../services/refact/chatCommands";
-import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
 
 type AutoCompactToggleButtonProps = {
   disabled?: boolean;
@@ -23,20 +21,12 @@ export const AutoCompactToggleButton = ({
   const isEnabled = useAppSelector((state) =>
     selectAutoCompactEnabledById(state, chatId),
   );
-  const config = useAppSelector(selectConfig);
-  const apiKey = useAppSelector(selectApiKey);
 
   const handleClick = useCallback(() => {
     if (!chatId || disabled) return;
     const next = !isEnabled;
     dispatch(setAutoCompactEnabled({ chatId, value: next }));
-    void updateChatParams(
-      chatId,
-      { auto_compact_enabled: next },
-      config,
-      apiKey ?? undefined,
-    ).catch(() => undefined);
-  }, [chatId, isEnabled, disabled, config, apiKey, dispatch]);
+  }, [chatId, isEnabled, disabled, dispatch]);
 
   const actionLabel = isEnabled
     ? "Auto-compression ON — click to disable"

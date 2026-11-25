@@ -4,12 +4,7 @@ import * as fetchH2 from 'fetch-h2';
 import * as usabilityHints from "./usabilityHints";
 import * as estate from "./estate";
 import * as statusBar from "./statusBar";
-import {
-	type CapsResponse,
-    type CustomPromptsResponse,
-    type ChatMessages,
-} from "refact-chat-js/dist/events";
-
+import { type ChatMessages } from "refact-chat-js/dist/events";
 
 let globalSeq = 100;
 
@@ -442,28 +437,6 @@ export function look_for_common_errors(json: any, scope: string, url: string): b
     return false;
 }
 
-export async function get_caps(): Promise<CapsResponse> {
-  const endpoint = "/v1/caps";
-  let url = rust_url(endpoint);
-  if (!url) {
-    return Promise.reject("read_caps no rust binary working, very strange");
-  }
-
-  let resp = await fetch_project_proxy(endpoint, {
-    method: "GET",
-    redirect: "follow",
-    cache: "no-cache",
-    referrer: "no-referrer",
-  });
-  if (resp.status !== 200) {
-    console.log(["read_caps http status", resp.status]);
-    return Promise.reject("read_caps bad status");
-  }
-  let json = await resp.json();
-  console.log(["successful read_caps", json]);
-  return json as CapsResponse;
-}
-
 export async function get_json<T>(addthis: string, init: ProjectProxyRequestInit): Promise<FetchResult<T>> {
     const url = rust_url(addthis);
     if (!url) {
@@ -475,152 +448,6 @@ export async function get_json<T>(addthis: string, init: ProjectProxyRequestInit
     } catch (error) {
         return { ok: false, error: normalized_fetch_failure(0, "", url, error instanceof Error ? error.message : String(error)) };
     }
-}
-
-export async function get_prompt_customization(): Promise<CustomPromptsResponse> {
-    const endpoint = "/v1/customization";
-    const url = rust_url(endpoint);
-
-    if (!url) {
-        return Promise.reject("unable to get prompt customization");
-    }
-
-    const response = await fetch_project_proxy(endpoint, {
-		method: "GET",
-		redirect: "follow",
-		cache: "no-cache",
-		referrer: "no-referrer",
-	});
-
-    if (!response.ok) {
-        console.log(["get_prompt_customization http status", response.status]);
-        return Promise.reject("unable to get prompt customization");
-    }
-
-    const json = await response.json();
-
-    return json;
-}
-
-export type AstStatus = {
-	files_unparsed: number;
-	files_total: number;
-	ast_index_files_total: number;
-	ast_index_symbols_total: number;
-	state: "starting" | "parsing" | "indexing" | "done";
-};
-
-export type CodeGraphStatus = {
-    counts: {
-        nodes: number;
-        edges: number;
-        files: number;
-        fts_docs: number;
-    };
-    queued: number;
-    state: "turned_off" | "indexing" | "working" | "error";
-    error: string;
-};
-
-export interface RagStatus {
-    ast: {
-        files_unparsed: number;
-        files_total: number;
-        ast_index_files_total: number;
-        ast_index_symbols_total: number;
-        state: string;
-        ast_max_files_hit: boolean;
-    } | null;
-    ast_alive: string | null;
-    codegraph: CodeGraphStatus | null;
-    codegraph_alive: string | null;
-    codegraph_error: string;
-}
-
-async function fetch_rag_status(): Promise<RagStatus>
-{
-    const endpoint = "/v1/rag-status";
-    const url = rust_url(endpoint);
-    if(!url) {
-        return Promise.reject("rag-status no rust binary working, very strange");
-    }
-
-    const requestInit: ProjectProxyRequestInit = {
-        method: "GET",
-        redirect: "follow",
-        cache: "no-cache",
-        referrer: "no-referrer",
-    };
-
-    try {
-        const response = await fetch_project_proxy(endpoint, requestInit);
-        if (response.status !== 200) {
-            console.log(["rag-status http status", response.status]);
-        }
-        const json = await response.json() as RagStatus;
-        return json;
-    } catch (e) {
-        statusBar.send_network_problems_to_status_bar(
-            false,
-            "rag-status",
-            url,
-            e,
-            undefined
-        );
-    }
-    return Promise.reject("rag-status bad status");
-}
-
-let ragstat_timeout: NodeJS.Timeout | undefined;
-
-function codegraph_max_files_hit(status: CodeGraphStatus): boolean {
-    const with_limit = status as CodeGraphStatus & { codegraph_max_files_hit?: boolean };
-    return with_limit.codegraph_max_files_hit === true;
-}
-
-export function maybe_show_rag_status(statusbar: statusBar.StatusBarMenu = global.status_bar)
-{
-    if (ragstat_timeout) {
-        clearTimeout(ragstat_timeout);
-        ragstat_timeout = undefined;
-    }
-
-    fetch_rag_status()
-        .then((res: RagStatus) => {
-            if (res.ast && res.ast.ast_max_files_hit) {
-                statusbar.ast_status_limit_reached();
-                ragstat_timeout = setTimeout(() => maybe_show_rag_status(statusbar), 5000);
-                return;
-            }
-
-            if (res.codegraph && codegraph_max_files_hit(res.codegraph)) {
-                statusbar.codegraph_status_limit_reached();
-                ragstat_timeout = setTimeout(() => maybe_show_rag_status(statusbar), 5000);
-                return;
-            }
-
-            statusbar.ast_limit_hit = false;
-            statusbar.codegraph_limit_hit = false;
-            statusbar.codegraph_warning = res.codegraph_error || res.codegraph?.error || "";
-
-            if (statusbar.codegraph_warning !== '') {
-                statusbar.codegraph_error(statusbar.codegraph_warning);
-            }
-
-            if ((res.ast && ["starting", "parsing", "indexing"].includes(res.ast.state)) ||
-                (res.codegraph && ["indexing"].includes(res.codegraph.state)))
-            {
-                ragstat_timeout = setTimeout(() => maybe_show_rag_status(statusbar), 700);
-            } else {
-                statusbar.statusbar_spinner(false);
-                ragstat_timeout = setTimeout(() => maybe_show_rag_status(statusbar), 5000);
-            }
-            statusbar.update_rag_status(res);
-        })
-        .catch((err) => {
-            console.log("fetch_rag_status", err);
-            ragstat_timeout = setTimeout(() => maybe_show_rag_status(statusbar), 5000);
-        });
 }
 
 type AtParamDict = {
@@ -641,42 +468,6 @@ type AtToolCommand = {
     function: AtToolFunction;
     type: "function";
 };
-
-type AtToolResponse = AtToolCommand[];
-
-export async function get_tools(notes: boolean = false): Promise<AtToolResponse> {
-    const endpoint = "/v1/tools";
-    const url = rust_url(endpoint);
-
-    if (!url) {
-        return Promise.reject("unable to get tools url");
-    }
-	const requestInit: ProjectProxyRequestInit = {
-        method: "GET",
-        redirect: "follow",
-		cache: "no-cache",
-		referrer: "no-referrer",
-    };
-
-
-    const response = await fetch_project_proxy(endpoint, requestInit);
-
-    if (!response.ok) {
-        console.log(["tools response http status", response.status]);
-
-        // return Promise.reject("unable to get available tools");
-        return [];
-    }
-
-    const json: AtToolResponse = await response.json();
-
-    const tools = notes ?
-        json.filter((tool) => tool.function.name === "note_to_self") :
-        json.filter((tool) => tool.function.name !== "note_to_self");
-
-    return tools;
-}
-
 
 export async function lsp_set_active_document(editor: vscode.TextEditor)
 {

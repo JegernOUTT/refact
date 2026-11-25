@@ -122,10 +122,10 @@ async fn execute_in(
         .await
         .thread
         .clone();
-    tokio::time::timeout(
+    let messages = tokio::time::timeout(
         Duration::from_secs(20),
         crate::chat::tools::execute_tools(
-            app,
+            app.clone(),
             &[tool_call],
             &history,
             &thread,
@@ -139,7 +139,14 @@ async fn execute_in(
     )
     .await
     .expect("python run exceeded 20 seconds")
-    .0
+    .0;
+    for message in &messages {
+        if let Some(run_dir) = message.extra["python"]["run_dir"].as_str() {
+            let path = std::path::Path::new(run_dir).join("result.json");
+            crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+        }
+    }
+    messages
 }
 
 /// Chat model `model`; slots: light `cheap/light`, default `big/default`, thinking
@@ -164,13 +171,16 @@ async fn llm_fixture_in(chat: &str, settings: &str, fixture_tools: bool) -> Llm 
     caps.defaults.chat_light_model = "cheap/light".into();
     caps.defaults.chat_thinking_model = "deep/thinking".into();
     {
-        let mut state = app.gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600,
+        )
+        .await;
     }
     let mut session = crate::chat::types::ChatSession::new(chat.into());
     session.thread.model = "model".into();

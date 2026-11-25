@@ -193,10 +193,8 @@ pub async fn get_or_create(app: AppState, source_id: &str) -> Result<CompanionRe
         });
     }
     // Never overwrite a corrupt/unreadable existing companion.
-    if tokio::fs::symlink_metadata(dir.join(format!("{id}.json")))
-        .await
-        .is_ok()
-    {
+    let path = dir.join(format!("{id}.json"));
+    if tokio::fs::symlink_metadata(&path).await.is_ok() {
         return Err("Existing companion cannot be safely restored".into());
     }
     let thread = ThreadParams {
@@ -211,7 +209,6 @@ pub async fn get_or_create(app: AppState, source_id: &str) -> Result<CompanionRe
         auto_enrichment_enabled: Some(false),
         code_mode_enabled: Some(true),
         auto_compact_enabled: Some(false),
-        checkpoints_enabled: false,
         buddy_meta: Some(BuddyThreadMeta {
             is_buddy_chat: true,
             buddy_chat_kind: "companion".into(),

@@ -1,14 +1,19 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useState } from "react";
 import classNames from "classnames";
 import { Lock, RotateCcw, TriangleAlert } from "lucide-react";
 import type { MCPToolInfo } from "../../../services/refact/mcpServerInfo";
-import { integrationsApi } from "../../../services/refact/integrations";
+import {
+  integrationsApi,
+  type Integration,
+} from "../../../services/refact/integrations";
 import { Badge, Flex, Icon, Surface, Switch, Text } from "../../ui";
 import styles from "./MCPToolsList.module.css";
 
 type MCPToolsListProps = {
   tools: MCPToolInfo[];
   configPath?: string;
+  integrationValues?: Integration["integr_values"];
+  controlsDisabled?: boolean;
 };
 
 const normalizeToolSet = (value: unknown): Set<string> => {
@@ -62,6 +67,7 @@ const MCPToolRow: React.FC<{
   enabled: boolean;
   autoApproved: boolean;
   showControls: boolean;
+  controlsDisabled?: boolean;
   onEnabledChange: (checked: boolean) => void;
   onAutoApproveChange: (checked: boolean) => void;
 }> = ({
@@ -69,6 +75,7 @@ const MCPToolRow: React.FC<{
   enabled,
   autoApproved,
   showControls,
+  controlsDisabled,
   onEnabledChange,
   onAutoApproveChange,
 }) => {
@@ -132,13 +139,14 @@ const MCPToolRow: React.FC<{
             <Switch
               aria-label={`${tool.name} Enabled`}
               checked={enabled}
+              disabled={controlsDisabled}
               label="Enabled"
               onCheckedChange={onEnabledChange}
             />
             <Switch
               aria-label={`${tool.name} Auto-approve`}
               checked={enabled && autoApproved}
-              disabled={!enabled}
+              disabled={!enabled || controlsDisabled}
               label="Auto-approve"
               onCheckedChange={onAutoApproveChange}
               title={!enabled ? "Enable the tool first" : undefined}
@@ -153,11 +161,9 @@ const MCPToolRow: React.FC<{
 export const MCPToolsList: React.FC<MCPToolsListProps> = ({
   tools,
   configPath,
+  integrationValues: values,
+  controlsDisabled,
 }) => {
-  const { data: integrationData } =
-    integrationsApi.useGetIntegrationByPathQuery(configPath ?? "", {
-      skip: !configPath,
-    });
   const [saveIntegration] = integrationsApi.useSaveIntegrationMutation();
   const [disabledTools, setDisabledTools] = useState<Set<string>>(new Set());
   const [autoApproveTools, setAutoApproveTools] = useState<Set<string>>(
@@ -165,17 +171,11 @@ export const MCPToolsList: React.FC<MCPToolsListProps> = ({
   );
   const [error, setError] = useState<string | null>(null);
 
-  const values = useMemo(
-    () => integrationData?.integr_values ?? null,
-    [integrationData?.integr_values],
-  );
-
   useEffect(() => {
     if (!values) return;
 
-    const rawValues = values as Record<string, unknown>;
-    setDisabledTools(normalizeToolSet(rawValues.disabled_tools));
-    setAutoApproveTools(normalizeToolSet(rawValues.auto_approve_tools));
+    setDisabledTools(normalizeToolSet(values.disabled_tools));
+    setAutoApproveTools(normalizeToolSet(values.auto_approve_tools));
   }, [values]);
 
   const saveToolSet = async (
@@ -263,7 +263,8 @@ export const MCPToolsList: React.FC<MCPToolsListProps> = ({
           tool={tool}
           enabled={!disabledTools.has(tool.name)}
           autoApproved={autoApproveTools.has(tool.name)}
-          showControls={Boolean(configPath)}
+          showControls={Boolean(configPath && values)}
+          controlsDisabled={controlsDisabled}
           onEnabledChange={(checked) => handleEnabledChange(tool.name, checked)}
           onAutoApproveChange={(checked) =>
             handleAutoApproveChange(tool.name, checked)

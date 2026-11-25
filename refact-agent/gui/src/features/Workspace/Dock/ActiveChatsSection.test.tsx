@@ -1,4 +1,5 @@
 import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ChatActivity } from "../../../services/refact/trajectories";
@@ -12,13 +13,19 @@ import {
 import { setBackendStatus } from "../../Connection";
 import { setBrowserOnline } from "../../Connection/connectionSlice";
 import { setApiKey, updateConfig } from "../../Config/configSlice";
-import { setCurrentProjectInfo } from "../../Chat/currentProject";
+import { activityBusFixture, activityTestConfig } from "../activitySse.fixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import type { AppStore } from "../../../app/store";
 import { openTab, setDockOpen, setDockSection } from "../workspaceSlice";
 import { ActiveChatsSectionView } from "./ActiveChatsSection";
 import { activeChatReasons, buildActiveChatEntries } from "./activeChatsModel";
 import { Dock } from "./Dock";
 
 const originalMatchMedia = window.matchMedia;
+const dockRenderOptions = { preloadedState: { config: activityTestConfig } };
 
 function activity(overrides: Partial<ChatActivity>): ChatActivity {
   return {
@@ -51,7 +58,20 @@ function mockNarrow(narrow: boolean) {
   });
 }
 
+let busStore: AppStore | undefined;
+function start(store: AppStore) {
+  busStore = store;
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+}
+
 afterEach(() => {
+  if (busStore)
+    act(() => {
+      busStore?.dispatch(stopEventBus());
+    });
+  busStore = undefined;
   Object.defineProperty(window, "matchMedia", {
     configurable: true,
     value: originalMatchMedia,
@@ -243,97 +263,65 @@ describe("ActiveChatsSectionView", () => {
 });
 
 describe("Active chats dock section", () => {
-  it("never shows a previous project's activity after switching project, endpoint, or auth", async () => {
+  it("never shows stale activity after switching endpoint or auth", async () => {
     mockNarrow(false);
-    let releaseOld: () => void = () => undefined;
-    const oldGate = new Promise<void>((resolve) => {
-      releaseOld = resolve;
-    });
-    const seen: { auth: string | null; url: string }[] = [];
-    server.use(
-      http.get("*/v1/chats/activity", async ({ request }) => {
-        const auth = request.headers.get("authorization");
-        seen.push({ auth, url: request.url });
-        if (seen.length === 1) {
-          await oldGate;
-          return HttpResponse.json({
-            chats: [
-              activity({
-                id: "old",
-                title: "Old project chat",
-                session_state: "generating",
-              }),
-            ],
-          });
-        }
-        return HttpResponse.json({
-          chats: [
-            activity({
-              id: `new-${seen.length}`,
-              title: `New context chat ${seen.length}`,
-              schedule_count: 1,
-            }),
-          ],
-        });
-      }),
-    );
+    const bus = activityBusFixture();
+    server.use(...bus.handlers);
     const view = render(<Dock />, {
-      preloadedState: {
-        config: {
-          host: "web",
-          dev: true,
-          lspPort: 8001,
-          apiKey: "key-a",
-          themeProps: {},
-        },
-      },
+      preloadedState: { config: { ...activityTestConfig, apiKey: "key-a" } },
     });
-    view.store.dispatch(setCurrentProjectInfo({ name: "Project A" }));
     view.store.dispatch(setDockSection("activity"));
     view.store.dispatch(setDockOpen(true));
-    await waitFor(() => expect(seen).toHaveLength(1));
+    start(view.store);
+    const waitForActivityInterest = (count: number) =>
+      waitFor(() =>
+        expect(
+          bus.controls.filter(
+            (control) =>
+              control.replace?.some((key) => key.topic === "chat.activity"),
+          ),
+        ).toHaveLength(count),
+      );
+    await waitForActivityInterest(1);
+    bus.activity([
+      activity({ id: "old", title: "Old chat", schedule_count: 1 }),
+    ]);
+    await screen.findByRole("button", { name: "Old chat — Scheduled" });
+    expect(bus.requests[0].headers.get("authorization")).toBe("Bearer key-a");
 
-    view.store.dispatch(setCurrentProjectInfo({ name: "Project B" }));
+    act(() => {
+      view.store.dispatch(setApiKey("key-b"));
+    });
     expect(
-      await screen.findByRole("button", {
-        name: "New context chat 2 — Scheduled",
-      }),
-    ).toBeInTheDocument();
-    releaseOld();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(
-      screen.queryByRole("button", { name: /Old project chat/ }),
+      screen.queryByRole("button", { name: "Old chat — Scheduled" }),
     ).toBeNull();
+    await waitForActivityInterest(2);
+    expect(bus.requests[1].headers.get("authorization")).toBe("Bearer key-b");
+    bus.activity([
+      activity({ id: "new", title: "New chat", schedule_count: 1 }),
+    ]);
+    await screen.findByRole("button", { name: "New chat — Scheduled" });
 
-    view.store.dispatch(setApiKey("key-b"));
+    act(() => {
+      view.store.dispatch(
+        updateConfig({ dev: false, lspUrl: "http://127.0.0.1:8123" }),
+      );
+    });
     expect(
-      await screen.findByRole("button", {
-        name: "New context chat 3 — Scheduled",
-      }),
-    ).toBeInTheDocument();
-    expect(seen[2].auth).toBe("Bearer key-b");
-    expect(
-      screen.queryByRole("button", { name: /New context chat 2/ }),
+      screen.queryByRole("button", { name: "New chat — Scheduled" }),
     ).toBeNull();
-
-    view.store.dispatch(
-      updateConfig({ dev: false, lspUrl: "http://127.0.0.1:8123" }),
-    );
+    await waitForActivityInterest(3);
+    expect(bus.requests[2].url).toContain("127.0.0.1:8123");
     expect(
-      await screen.findByRole("button", {
-        name: "New context chat 4 — Scheduled",
-      }),
-    ).toBeInTheDocument();
-    expect(seen[3].url).toContain("127.0.0.1:8123");
-    expect(
-      screen.queryByRole("button", { name: /New context chat 3/ }),
-    ).toBeNull();
+      bus.requests.slice(0, 2).every((request) => request.signal.aborted),
+    ).toBe(true);
   });
 
   it("never claims no active chats while offline without data", async () => {
     mockNarrow(false);
-    server.use(http.get("*/v1/chats/activity", () => HttpResponse.error()));
-    const view = render(<Dock />);
+    const activityRequest = vi.fn(() => HttpResponse.error());
+    server.use(http.get("*/v1/chats/activity", activityRequest));
+    const view = render(<Dock />, dockRenderOptions);
     view.store.dispatch(setBrowserOnline(false));
     view.store.dispatch(setDockSection("activity"));
     view.store.dispatch(setDockOpen(true));
@@ -341,27 +329,21 @@ describe("Active chats dock section", () => {
     expect(await screen.findByText("Engine offline")).toBeInTheDocument();
     expect(screen.queryByText("No active chats")).toBeNull();
     expect(screen.queryByText("Active chats unavailable")).toBeNull();
+    expect(activityRequest).not.toHaveBeenCalled();
   });
 
   it("does not label offline cached activity as a failed refresh", async () => {
     mockNarrow(false);
-    server.use(
-      http.get("*/v1/chats/activity", () =>
-        HttpResponse.json({
-          chats: [
-            activity({
-              id: "s",
-              title: "Streamer",
-              session_state: "generating",
-            }),
-          ],
-        }),
-      ),
-    );
-    const view = render(<Dock />);
+    const bus = activityBusFixture([
+      activity({ id: "s", title: "Streamer", session_state: "generating" }),
+    ]);
+    server.use(...bus.handlers);
+    const view = render(<Dock />, dockRenderOptions);
     view.store.dispatch(setDockSection("activity"));
     view.store.dispatch(setDockOpen(true));
+    start(view.store);
     await screen.findByRole("button", { name: "Streamer — Streaming" });
+    expect(screen.queryByText(/Showing last known activity/)).toBeNull();
 
     view.store.dispatch(setBrowserOnline(false));
     expect(await screen.findByRole("status")).toHaveTextContent(
@@ -377,20 +359,15 @@ describe("Active chats dock section", () => {
     mockNarrow(true);
     const coldId = "cold-active-chat";
     let metadataReads = 0;
-    let activityAuth: string | null = null;
-    server.use(
-      http.get("*/v1/chats/activity", ({ request }) => {
-        activityAuth = request.headers.get("authorization");
-        return HttpResponse.json({
-          chats: [
-            activity({
-              id: coldId,
-              title: "Cold streaming chat",
-              session_state: "generating",
-            }),
-          ],
-        });
+    const bus = activityBusFixture([
+      activity({
+        id: coldId,
+        title: "Cold streaming chat",
+        session_state: "generating",
       }),
+    ]);
+    server.use(
+      ...bus.handlers,
       http.get(`*/v1/trajectories/${coldId}`, () => {
         metadataReads += 1;
         return HttpResponse.json({
@@ -407,13 +384,7 @@ describe("Active chats dock section", () => {
     const view = render(<Dock />, {
       preloadedState: {
         chat,
-        config: {
-          host: "web",
-          dev: true,
-          lspPort: 8001,
-          apiKey: "scoped-key",
-          themeProps: {},
-        },
+        config: { ...activityTestConfig, apiKey: "scoped-key" },
       },
     });
     view.store.dispatch(setBackendStatus({ status: "online" }));
@@ -421,10 +392,13 @@ describe("Active chats dock section", () => {
     view.store.dispatch(setDockSection("activity"));
     view.store.dispatch(setDockOpen(true));
 
+    start(view.store);
     const row = await screen.findByRole("button", {
       name: "Cold streaming chat — Streaming",
     });
-    expect(activityAuth).toBe("Bearer scoped-key");
+    expect(bus.requests[0].headers.get("authorization")).toBe(
+      "Bearer scoped-key",
+    );
     expect(view.store.getState().chat.threads[coldId]).toBeUndefined();
     await view.user.click(row);
 
@@ -435,32 +409,47 @@ describe("Active chats dock section", () => {
     expect(view.store.getState().workspace.dock?.open).toBe(false);
   });
 
-  it("shows an error with retry that recovers on the next fetch", async () => {
+  it("shows an unavailable projection and retries on the same bus", async () => {
     mockNarrow(false);
-    let calls = 0;
-    server.use(
-      http.get("*/v1/chats/activity", () => {
-        calls += 1;
-        if (calls === 1) {
-          return HttpResponse.json({ detail: "boom" }, { status: 500 });
-        }
-        return HttpResponse.json({
-          chats: [
-            activity({ id: "sched", title: "Nightly", schedule_count: 1 }),
-          ],
-        });
-      }),
-    );
-    const view = render(<Dock />);
+    const bus = activityBusFixture();
+    server.use(...bus.handlers);
+    const view = render(<Dock />, dockRenderOptions);
     view.store.dispatch(setDockSection("activity"));
     view.store.dispatch(setDockOpen(true));
-
+    start(view.store);
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) =>
+            control.replace?.some((key) => key.topic === "chat.activity"),
+        ),
+      ).toBe(true),
+    );
+    bus.push({
+      topic: "chat.activity",
+      type: "unavailable",
+      payload: { code: "unavailable" },
+    });
     expect(
       await screen.findByText("Active chats unavailable"),
     ).toBeInTheDocument();
     await view.user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) =>
+            control.reset?.some((key) => key.topic === "chat.activity"),
+        ),
+      ).toBe(true),
+    );
+    bus.activity([
+      activity({ id: "sched", title: "Nightly", schedule_count: 1 }),
+    ]);
     expect(
       await screen.findByRole("button", { name: "Nightly — Scheduled" }),
     ).toBeInTheDocument();
+    expect(bus.requests).toHaveLength(1);
+    expect(screen.queryByText("Active chats unavailable")).toBeNull();
+    expect(screen.queryByText(/Showing last known activity/)).toBeNull();
   });
 });

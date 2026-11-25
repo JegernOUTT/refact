@@ -7,7 +7,12 @@ import { setUpStore } from "../../app/store";
 import { AppSurface } from "./AppSurface";
 import { appsApi } from "../../services/refact/apps";
 import { isAppRecord } from "../../services/refact/apps";
-import { publishAppEvent } from "./appStream";
+import { chatSnapshot } from "../../__tests__/chatBusFixture";
+import { applyChatEvent } from "../Chat/Thread/actions";
+import { stopEventBus } from "../../services/refact/eventBus/store";
+import { encodeVariant } from "../../services/refact/eventBus/variant";
+import { AppRail } from "./AppRail";
+import { appViews, appViewsBusFixture, emptyViews } from "./appViewsBusFixture";
 import { appBindingPending } from "./appsSlice";
 import { setThemeMode } from "../Config/configSlice";
 import type { ReactNode } from "react";
@@ -29,15 +34,24 @@ const happy = (window as HappyWindow).happyDOM;
 if (happy) happy.settings.disableJavaScriptEvaluation = true;
 const stores: ReturnType<typeof setUpStore>[] = [];
 afterEach(async () => {
-  // Unmount and finish unregister requests before the shared MSW teardown.
   cleanup();
   for (const store of stores.splice(0)) {
+    store.dispatch(stopEventBus());
     await Promise.all(store.dispatch(appsApi.util.getRunningMutationsThunk()));
     store.dispatch(appsApi.util.resetApiState());
   }
+  vi.useRealTimers();
 });
-function surfaceStore() {
-  const store = setUpStore();
+function surfaceStore(ready = true) {
+  const store = setUpStore({
+    config: {
+      host: "web",
+      lspPort: 9494,
+      lspUrl: "http://127.0.0.1:9494",
+      themeProps: {},
+    },
+  });
+  if (ready) store.dispatch(applyChatEvent(chatSnapshot("owner")));
   stores.push(store);
   return store;
 }
@@ -66,31 +80,68 @@ vi.mock("./appDocument", async (importOriginal) => {
   };
 });
 
-it("keeps a ready bridge and sequential CAS revisions across document state refetch", async () => {
+const catalogApp = (active_revision = "published", appId = "board") => ({
+  slug: "board",
+  manifest: {
+    schema_version: 1,
+    app_id: appId,
+    name: "Board",
+    description: "",
+    entrypoint: "index.html",
+    actions: [],
+    permissions: [],
+    sources: [],
+  },
+  revision: "draft",
+  active_revision,
+});
+
+function surfaceBus(admitViews = true, appId = "board") {
+  let activeRevision = "published";
+  const fixture = appViewsBusFixture(
+    () => ({ apps: [catalogApp(activeRevision, appId)], diagnostics: [] }),
+    admitViews,
+  );
+  return {
+    ...fixture,
+    publish: (revision: string) => {
+      activeRevision = revision;
+      fixture.pushCatalog();
+    },
+  };
+}
+
+it("keeps a ready bridge and sequential CAS revisions across targeted state events", async () => {
+  const bus = surfaceBus();
+  const stateReads: unknown[] = [];
+  let documents = 0;
   let revision = 0;
   const expected: number[] = [];
   server.use(
-    http.get("*/v1/apps/board/document", () =>
-      HttpResponse.json({
+    http.get("*/v1/apps/board/document", () => {
+      documents++;
+      return HttpResponse.json({
         app_id: "board",
         revision: "published",
         html: "<p>Board</p>",
         sources: [],
         state: { revision, value: { revision } },
-      }),
-    ),
+      });
+    }),
     http.post("*/v1/apps/commands", async ({ request }) => {
       const command = (await request.json()) as Record<string, unknown>;
       expect(new URL(request.url).searchParams.get("chat_id")).toBe("owner");
       if (command.action === "view_register")
         return HttpResponse.json({
-          view_id: "view",
+          view_id: command.view_id,
           view_token: "secret",
           generation: "uuid",
           revision: "published",
         });
-      if (command.action === "state_get")
+      if (command.action === "state_get") {
+        stateReads.push(command);
         return HttpResponse.json({ revision, value: { card: 7 } });
+      }
       if (command.action === "state_set") {
         expected.push(Number(command.expected_revision));
         revision++;
@@ -100,6 +151,7 @@ it("keeps a ready bridge and sequential CAS revisions across document state refe
     }),
   );
   const store = surfaceStore();
+  bus.start(store);
   const view = render(
     <AppSurface appId="board" bindingId="binding" chatId="owner" />,
     { store },
@@ -155,17 +207,30 @@ it("keeps a ready bridge and sequential CAS revisions across document state refe
     }),
   );
   await send("c2", "state.set", { state: { card: 1 } });
-  await act(async () => {
-    await store
-      .dispatch(
-        appsApi.endpoints.getAppDocument.initiate(
-          { appId: "board", bindingId: "binding", chatId: "owner" },
-          { forceRefetch: true },
-        ),
-      )
-      .unwrap();
-  });
+  const stateEvent = {
+    generation: "events",
+    seq: 1,
+    kind: "state_changed",
+    data: {
+      app_id: "board",
+      scope: { type: "binding", binding_id: "binding" },
+      revision: 2,
+    },
+  };
+  revision++;
+  act(() => bus.pushViews(appViews([stateEvent]), "owner"));
+  await waitFor(() => expect(stateReads).toHaveLength(2));
+  act(() => bus.pushViews(appViews([stateEvent]), "owner"));
+  expect(documents).toBe(1);
   expect(frame.getAttribute("srcdoc")).toBe(srcdoc);
+  await waitFor(() =>
+    expect(post.mock.calls.map(([data]) => data as unknown)).toContainEqual(
+      expect.objectContaining({
+        method: "state",
+        params: { state: { card: 7 }, revision: 2 },
+      }),
+    ),
+  );
   await send("c3", "state.set", { state: { card: 2 } });
   await send("c5", "state.get", {});
   expect(
@@ -174,9 +239,11 @@ it("keeps a ready bridge and sequential CAS revisions across document state refe
       .filter((data) => isAppRecord(data) && data.method === "state"),
   ).toEqual([
     expect.objectContaining({ params: { state: { card: 1 }, revision: 1 } }),
-    expect.objectContaining({ params: { state: { card: 2 }, revision: 2 } }),
+    expect.objectContaining({ params: { state: { card: 7 }, revision: 2 } }),
+    expect.objectContaining({ params: { state: { card: 2 }, revision: 3 } }),
   ]);
-  expect(expected).toEqual([0, 1]);
+  expect(expected).toEqual([0, 2]);
+  expect(stateReads).toHaveLength(3);
   const source = {
     app_id: "board",
     source_id: "metrics",
@@ -186,48 +253,54 @@ it("keeps a ready bridge and sequential CAS revisions across document state refe
     status: "data",
     data: { load: 42 },
   };
-  act(() => {
-    publishAppEvent({
-      generation: "stream",
-      seq: 1,
-      kind: "source",
-      hostChatId: "other",
-      data: source,
-    });
-    publishAppEvent({
-      generation: "stream",
-      seq: 2,
-      kind: "source",
-      hostChatId: "owner",
-      data: source,
-    });
-    publishAppEvent({
-      generation: "stream",
-      seq: 3,
-      kind: "source",
-      hostChatId: "owner",
-      data: { ...source, seq: 1, data: { load: 0 } },
-    });
+  const first = { ...source, seq: 1, data: { load: 10 } };
+  const third = { ...source, seq: 3, data: { load: 99 } };
+  const sourceEvent = (seq: number, data: unknown) => ({
+    generation: "events",
+    seq,
+    kind: "source",
+    data,
+  });
+  await act(async () => {
+    bus.pushViews(
+      appViews([sourceEvent(2, first), sourceEvent(3, source)], [source]),
+      "owner",
+    );
+    bus.pushViews(
+      appViews([sourceEvent(3, source), sourceEvent(4, third)], [third]),
+      "owner",
+    );
+    await Promise.resolve();
   });
   const sourceNotifications = post.mock.calls
     .map((args) => args[0] as unknown)
     .filter((value) => isAppRecord(value) && value.method === "data");
-  expect(sourceNotifications).toHaveLength(1);
-  expect(sourceNotifications[0]).toMatchObject({
-    params: { name: "cpu", payload: { data: { load: 42 } } },
-  });
+  expect(sourceNotifications).toMatchObject(
+    [first, source, third].map((payload) => ({
+      params: { name: "cpu", payload },
+    })),
+  );
   view.unmount();
   post.mockRestore();
 });
 
-function mockApp(onCommand?: (command: Record<string, unknown>) => void) {
+function mockApp(
+  onCommand?: (command: Record<string, unknown>) => void,
+  admitViews = true,
+  appId = "board",
+) {
+  const bus = surfaceBus(admitViews, appId);
+  let activeRevision = "published";
+  let viewId: unknown;
+  let generation = "uuid";
+  let registrations = 0;
   let documents = 0;
   server.use(
-    http.get("*/v1/apps/board/document", () => {
+    http.get(`*/v1/apps/${appId}/document`, ({ request }) => {
       documents++;
       return HttpResponse.json({
-        app_id: "board",
-        revision: "published",
+        app_id: appId,
+        revision: new URL(request.url).searchParams.get("revision"),
         html: "<style>:root{--rf-color-accent:red}</style><p>Board</p>",
         sources: [],
         state: { revision: 0, value: { count: 3 } },
@@ -236,17 +309,54 @@ function mockApp(onCommand?: (command: Record<string, unknown>) => void) {
     http.post("*/v1/apps/commands", async ({ request }) => {
       const command = (await request.json()) as Record<string, unknown>;
       onCommand?.(command);
-      if (command.action === "view_register")
+      if (command.action === "view_register") {
+        viewId = command.view_id;
+        registrations++;
+        generation = registrations === 1 ? "uuid" : `uuid-${registrations}`;
+        const chatId =
+          new URL(request.url).searchParams.get("chat_id") ?? undefined;
+        bus.pushViews(
+          appViews(
+            [],
+            [],
+            [
+              {
+                view_id: viewId,
+                app_id: appId,
+                generation,
+                revision: activeRevision,
+              },
+            ],
+          ),
+          chatId,
+        );
         return HttpResponse.json({
-          view_id: "view",
-          view_token: "secret",
-          generation: "uuid",
-          revision: "published",
+          view_id: command.view_id,
+          view_token: `secret-${registrations}`,
+          generation,
+          revision: activeRevision,
         });
+      }
+      if (command.action === "state_get")
+        return HttpResponse.json({ revision: 1, value: { fresh: true } });
       return HttpResponse.json([]);
     }),
   );
-  return { documents: () => documents };
+  return {
+    bus,
+    documents: () => documents,
+    viewId: () => viewId,
+    publish: (revision: string) => {
+      activeRevision = revision;
+      bus.publish(revision);
+    },
+  };
+}
+
+function startSurface(bus: ReturnType<typeof surfaceBus>, ready = true) {
+  const store = surfaceStore(ready);
+  bus.start(store);
+  return store;
 }
 
 function TokenHost({ children }: { children: ReactNode }) {
@@ -296,7 +406,7 @@ async function readySurface() {
 }
 
 it("never rolls state or the next CAS back when a delayed GET loses to SET", async () => {
-  mockApp();
+  const { bus } = mockApp();
   let release: (() => void) | undefined;
   const expected: unknown[] = [];
   server.use(
@@ -304,7 +414,7 @@ it("never rolls state or the next CAS back when a delayed GET loses to SET", asy
       const command = (await request.json()) as Record<string, unknown>;
       if (command.action === "view_register")
         return HttpResponse.json({
-          view_id: "view",
+          view_id: command.view_id,
           view_token: "secret",
           generation: "uuid",
           revision: "published",
@@ -326,7 +436,7 @@ it("never rolls state or the next CAS back when a delayed GET loses to SET", asy
     }),
   );
   render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
-    store: surfaceStore(),
+    store: startSurface(bus),
   });
   const { post, send, response } = await readySurface();
   send({ id: "c2", method: "state.get", params: {} });
@@ -348,9 +458,9 @@ it("never rolls state or the next CAS back when a delayed GET loses to SET", asy
 
 it("keeps the same iframe and local draft after capture fails and reports the error", async () => {
   const commands: Record<string, unknown>[] = [];
-  mockApp((command) => commands.push(command));
+  const { bus, viewId } = mockApp((command) => commands.push(command));
   render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
-    store: surfaceStore(),
+    store: startSurface(bus),
   });
   const { frame, post, send } = await readySurface();
   const draft = frame.contentDocument?.createElement("input");
@@ -360,18 +470,22 @@ it("keeps the same iframe and local draft after capture fails and reports the er
   draft.value = "unsaved draft";
   const srcdoc = frame.srcdoc;
   act(() =>
-    publishAppEvent({
-      generation: "stream",
-      seq: 1,
-      hostChatId: "owner",
-      kind: "view_request",
-      data: {
-        view_id: "view",
-        generation: "uuid",
-        method: "capture",
-        request_id: "capture-1",
-      },
-    }),
+    bus.pushViews(
+      appViews([
+        {
+          generation: "stream",
+          seq: 1,
+          kind: "view_request",
+          data: {
+            view_id: viewId(),
+            generation: "uuid",
+            method: "capture",
+            request_id: "capture-1",
+          },
+        },
+      ]),
+      "owner",
+    ),
   );
   await waitFor(() =>
     expect(post.mock.calls.map(([data]) => data as unknown)).toContainEqual(
@@ -406,7 +520,7 @@ it("keeps the same iframe and local draft after capture fails and reports the er
 });
 
 it("routes focus and close only for the matching view generation and host scope", async () => {
-  mockApp();
+  const { bus, viewId } = mockApp();
   const onFocus = vi.fn();
   const onClose = vi.fn();
   render(
@@ -417,33 +531,43 @@ it("routes focus and close only for the matching view generation and host scope"
       onFocus={onFocus}
       onClose={onClose}
     />,
-    { store: surfaceStore() },
+    { store: startSurface(bus) },
   );
   const { frame } = await readySurface();
-  const event = (method: string, generation = "uuid", hostChatId = "owner") =>
+  const event = (
+    seq: number,
+    method: string,
+    generation = "uuid",
+    id: unknown = viewId(),
+  ) =>
     act(() =>
-      publishAppEvent({
-        generation: "stream",
-        seq: 1,
-        hostChatId,
-        kind: "view_request",
-        data: { view_id: "view", generation, method },
-      }),
+      bus.pushViews(
+        appViews([
+          {
+            generation: "stream",
+            seq,
+            kind: "view_request",
+            data: { view_id: id, generation, method },
+          },
+        ]),
+        "owner",
+      ),
     );
-  event("focus", "old");
-  event("close", "uuid", "other");
-  expect(onFocus).not.toHaveBeenCalled();
-  expect(onClose).not.toHaveBeenCalled();
-  event("focus");
-  expect(onFocus).toHaveBeenCalledOnce();
+  event(1, "focus", "old");
+  event(2, "close", "uuid", "other-view");
+  event(3, "focus");
+  await waitFor(() => expect(onFocus).toHaveBeenCalledOnce());
   expect(window.document.activeElement).toBe(frame);
-  event("close");
-  expect(onClose).toHaveBeenCalledOnce();
+  expect(onClose).not.toHaveBeenCalled();
+  event(3, "focus");
+  event(4, "close");
+  await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+  expect(onFocus).toHaveBeenCalledOnce();
 });
 
 it("fills the pane and ships tokens, base styles and the actual appearance initially", async () => {
-  mockApp();
-  const store = surfaceStore();
+  const { bus } = mockApp();
+  const store = startSurface(bus);
   store.dispatch(setThemeMode("dark"));
   render(
     <TokenHost>
@@ -470,8 +594,8 @@ it("fills the pane and ships tokens, base styles and the actual appearance initi
 });
 
 it("pushes live theme tokens without rebuilding the iframe document", async () => {
-  const { documents } = mockApp();
-  const store = surfaceStore();
+  const { bus, documents } = mockApp();
+  const store = startSurface(bus);
   store.dispatch(setThemeMode("dark"));
   render(
     <TokenHost>
@@ -547,10 +671,10 @@ it("pushes live theme tokens without rebuilding the iframe document", async () =
 
 it("waits for a pending binding before fetching or registering the view", async () => {
   const commands: string[] = [];
-  const { documents } = mockApp((command) =>
+  const { bus, documents } = mockApp((command) =>
     commands.push(String(command.action)),
   );
-  const store = surfaceStore();
+  const store = startSurface(bus);
   store.dispatch(appBindingPending({ bindingId: "binding", pending: true }));
   render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
     store,
@@ -591,9 +715,9 @@ it("action.request sends a valid uuid v4 request_id without crypto.randomUUID", 
   });
   try {
     const commands: Record<string, unknown>[] = [];
-    mockApp((command) => commands.push(command));
+    const { bus } = mockApp((command) => commands.push(command));
     render(<AppSurface appId="board" bindingId="binding" chatId="owner" />, {
-      store: surfaceStore(),
+      store: startSurface(bus),
     });
     const { send, response } = await readySurface();
     send({ id: "c10", method: "action.request", params: { name: "deploy" } });
@@ -610,5 +734,254 @@ it("action.request sends a valid uuid v4 request_id without crypto.randomUUID", 
       configurable: true,
       writable: true,
     });
+  }
+});
+
+it("waits for the host chat and the admitted, exact view snapshot before making any Apps HTTP calls", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus, documents } = mockApp(
+    (command) => commands.push(command),
+    false,
+  );
+  const store = startSurface(bus, false);
+  const view = render(<AppSurface appId="board" scopeChatId="owner" />, {
+    store,
+  });
+  await waitFor(() =>
+    expect(bus.controls.flatMap(({ replace }) => replace ?? [])).toEqual([
+      {
+        topic: "apps.catalog",
+        scope: { kind: "project", project_id: "project-test" },
+      },
+    ]),
+  );
+  expect(commands).toEqual([]);
+  expect(documents()).toBe(0);
+  act(() => {
+    store.dispatch(applyChatEvent(chatSnapshot("owner")));
+  });
+  await waitFor(() => expect(bus.viewInterest("owner")).toBeDefined());
+  expect(commands).toEqual([]);
+  expect(documents()).toBe(0);
+  act(() => bus.pushViews(emptyViews, "owner"));
+  await screen.findByTitle("board");
+  const register = commands.find(({ action }) => action === "view_register");
+  if (!register || typeof register.view_id !== "string")
+    throw new Error("view not registered");
+  expect(register.view_id).toMatch(UUID_V4_RE);
+  expect(register).not.toHaveProperty("chat_id");
+  expect(register).not.toHaveProperty("binding_id");
+  expect(bus.viewInterest("owner")?.scope).toEqual({
+    kind: "project",
+    project_id: "project-test",
+    chat_id: "owner",
+    variant: encodeVariant("view", {
+      view_id: register.view_id,
+      app_id: "board",
+    }),
+  });
+  expect(documents()).toBe(1);
+  view.unmount();
+  await waitFor(() => expect(bus.viewInterest("owner")).toBeUndefined());
+  expect(commands.map(({ action }) => action)).toEqual([
+    "view_register",
+    "view_presence",
+  ]);
+});
+
+it("uses canonical UUIDs and the exact binding selector for a bound surface", async () => {
+  const appId = "2087a133-c93d-4dfd-a39c-2f692f77fdf0";
+  const bindingId = "7482f48b-eed5-4bd9-8064-24c69961cc7a";
+  const commands: Record<string, unknown>[] = [];
+  const { bus, viewId } = mockApp(
+    (command) => commands.push(command),
+    true,
+    appId,
+  );
+  render(<AppSurface appId={appId} bindingId={bindingId} chatId="owner" />, {
+    store: startSurface(bus),
+  });
+  await screen.findByTitle(appId);
+  expect(commands[0]).toMatchObject({
+    action: "view_register",
+    app_id: appId,
+    binding_id: bindingId,
+    chat_id: "owner",
+  });
+  expect(bus.viewInterest("owner")?.scope).toEqual({
+    kind: "project",
+    project_id: "project-test",
+    chat_id: "owner",
+    variant: encodeVariant("view", {
+      view_id: viewId(),
+      app_id: appId,
+      binding_id: bindingId,
+    }),
+  });
+});
+
+it("reads a new document only for an active published revision change", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus, documents, publish } = mockApp((command) =>
+    commands.push(command),
+  );
+  render(<AppSurface appId="board" />, { store: startSurface(bus) });
+  const first = await screen.findByTitle("board");
+  await act(async () => {
+    bus.pushCatalog();
+    await Promise.resolve();
+  });
+  expect(screen.getByTitle("board")).toBe(first);
+  expect(documents()).toBe(1);
+  act(() => publish("next-publication"));
+  await waitFor(() => expect(screen.getByTitle("board")).not.toBe(first));
+  expect(documents()).toBe(2);
+  expect(
+    commands.filter(({ action }) => action === "view_register"),
+  ).toHaveLength(2);
+});
+
+it("preserves the iframe and blocks SDK commands while a lost lease is readmitted", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus, documents } = mockApp(
+    (command) => commands.push(command),
+    false,
+  );
+  const store = startSurface(bus);
+  render(<AppSurface appId="board" />, { store });
+  await waitFor(() => expect(bus.viewInterest()).toBeDefined());
+  act(() => bus.pushViews(emptyViews));
+  const { frame, send, response } = await readySurface();
+  const draft = frame.contentDocument?.createElement("input");
+  if (!draft || !frame.contentDocument) throw new Error("frame not ready");
+  draft.value = "unsaved";
+  frame.contentDocument.body.appendChild(draft);
+  const html = frame.srcdoc;
+  act(() => bus.close());
+  await waitFor(() => expect(bus.requests).toHaveLength(2));
+  await waitFor(() =>
+    expect(store.getState().eventBus.status).toBe("connected"),
+  );
+  expect(screen.getByTitle("board")).toBe(frame);
+  send({ id: "c2", method: "event.emit", params: { name: "update" } });
+  expect(await response("c2")).toMatchObject({ ok: false });
+  expect(commands.some(({ action }) => action === "event_emit")).toBe(false);
+  act(() => bus.pushViews(emptyViews));
+  await waitFor(() =>
+    expect(commands).toContainEqual(
+      expect.objectContaining({
+        action: "view_presence",
+        view_token: "secret-2",
+        ready: true,
+      }),
+    ),
+  );
+  send({ id: "c3", method: "event.emit", params: { name: "update" } });
+  expect(await response("c3")).toMatchObject({ ok: true });
+  expect(commands.filter(({ action }) => action === "event_emit")).toEqual([
+    expect.objectContaining({ view_token: "secret-2" }),
+  ]);
+  expect(screen.getByTitle("board")).toBe(frame);
+  expect(frame.contentDocument.body.contains(draft)).toBe(true);
+  expect(draft.value).toBe("unsaved");
+  expect(frame.srcdoc).toBe(html);
+  expect(commands.filter(({ action }) => action === "state_get")).toEqual([
+    expect.objectContaining({
+      view_token: "secret-2",
+      scope: { type: "standalone" },
+    }),
+  ]);
+  expect(documents()).toBe(1);
+});
+
+it("renders catalog and a ready surface without any recurring HTTP for five simulated minutes", async () => {
+  const commands: Record<string, unknown>[] = [];
+  const { bus, documents } = mockApp((command) => commands.push(command));
+  const paths: string[] = [];
+  const track = ({ request }: { request: Request }) =>
+    paths.push(new URL(request.url).pathname);
+  server.events.on("request:start", track);
+  vi.useFakeTimers({
+    toFake: [
+      "Date",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+    ],
+  });
+  try {
+    render(
+      <>
+        <AppRail />
+        <AppSurface appId="board" />
+      </>,
+      { store: startSurface(bus) },
+    );
+    const waitFake = async (assertion: () => void) => {
+      for (let tick = 0; tick < 100; tick++) {
+        await act(async () => vi.advanceTimersByTimeAsync(10));
+        try {
+          assertion();
+          return;
+        } catch {
+          continue;
+        }
+      }
+      assertion();
+    };
+    await waitFake(() =>
+      expect(screen.getByTitle("board")).toBeInTheDocument(),
+    );
+    const frame = screen.getByTitle<HTMLIFrameElement>("board");
+    const channel = /"channel":"([a-z0-9]+)"/.exec(frame.srcdoc)?.[1];
+    const target = frame.contentWindow;
+    if (!channel || !target) throw new Error("frame not ready");
+    await act(() =>
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          origin: "null",
+          source: target,
+          data: {
+            type: "refact-app",
+            v: 1,
+            channel,
+            generation: 1,
+            kind: "request",
+            id: "c1",
+            method: "ready",
+            params: {},
+          },
+        }),
+      ),
+    );
+    await waitFake(() =>
+      expect(commands).toContainEqual(
+        expect.objectContaining({ action: "view_presence", ready: true }),
+      ),
+    );
+    expect(bus.requests).toHaveLength(1);
+    expect(documents()).toBe(1);
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        "/v1/event-bus",
+        "/v1/event-bus/control",
+        "/v1/apps/board/document",
+        "/v1/apps/commands",
+      ]),
+    );
+    const before = [...paths];
+    for (let minute = 0; minute < 5; minute++) {
+      for (let quarter = 0; quarter < 4; quarter++) {
+        await act(async () => {
+          bus.heartbeat();
+          await vi.advanceTimersByTimeAsync(15_000);
+        });
+      }
+    }
+    expect(paths).toEqual(before);
+    expect(screen.getByTitle("board")).toBe(frame);
+  } finally {
+    server.events.removeListener("request:start", track);
   }
 });

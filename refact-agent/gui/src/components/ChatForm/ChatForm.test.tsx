@@ -6,11 +6,12 @@ import React from "react";
 import { beforeEach, describe, expect, onTestFinished, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
-import { fireEvent, screen } from "@testing-library/react";
+import { createEvent, fireEvent, screen } from "@testing-library/react";
 
-import { render, waitFor } from "../../utils/test-utils";
+import { waitFor } from "../../utils/test-utils";
 import * as voiceInput from "../../hooks/useVoiceInput";
 import { ChatForm, ChatFormProps } from "./ChatForm";
+import { composerRenderer } from "./composerBusFixture";
 import { QueuePanel } from "../ChatContent/QueuePanel";
 import { createDefaultChatState } from "../../utils/test-utils";
 import {
@@ -27,51 +28,39 @@ import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
 
 import {
   server,
-  goodCaps,
-  goodPrompts,
   noTools,
   noCommandPreview,
   noCompletions,
-  goodPing,
   goodUser,
-  emptyTrajectories,
   trajectorySave,
 } from "../../utils/mockServer";
 
 const modeDefaults = {
   include_project_info: true,
-  checkpoints_enabled: true,
   auto_approve_editing_tools: false,
   auto_approve_dangerous_commands: false,
 };
 
-const goodChatModes = http.get("*/v1/chat-modes", () =>
-  HttpResponse.json({
-    modes: [
-      {
-        id: "agent",
-        title: "Agent",
-        description: "Autonomous coding mode",
-        tools_count: 12,
-        thread_defaults: modeDefaults,
-        ui: { order: 1, tags: ["editing", "tools"] },
-      },
-      {
-        id: "ask",
-        title: "Ask",
-        description: "Quick answers without edits",
-        tools_count: 0,
-        thread_defaults: { ...modeDefaults, checkpoints_enabled: false },
-        ui: { order: 2, tags: ["chat"] },
-      },
-    ],
-    errors: [],
-  }),
-);
-
-const noVoiceStatus = http.get("*/v1/voice/status", () =>
-  HttpResponse.json({ available: false }),
-);
+const render = composerRenderer({
+  modes: [
+    {
+      id: "agent",
+      title: "Agent",
+      description: "Autonomous coding mode",
+      tools_count: 12,
+      thread_defaults: modeDefaults,
+      ui: { order: 1, tags: ["editing", "tools"] },
+    },
+    {
+      id: "ask",
+      title: "Ask",
+      description: "Quick answers without edits",
+      tools_count: 0,
+      thread_defaults: { ...modeDefaults, include_project_info: false },
+      ui: { order: 2, tags: ["chat"] },
+    },
+  ],
+});
 
 const noWorktrees = http.get("*/v1/worktrees", () =>
   HttpResponse.json({
@@ -85,31 +74,30 @@ const queuedChatCommand = http.post("*/v1/chats/:id/commands", () =>
   HttpResponse.json({ status: "queued" }),
 );
 
-const noSkills = http.get("*/v1/chats/:id/skills-status", () =>
-  HttpResponse.json({
-    skills_available: 0,
-    skills_included: [],
-    skills_enabled: false,
-    active_skill: null,
-  }),
-);
-
 const handlers = [
-  goodCaps,
   goodUser,
-  goodPrompts,
   noTools,
   noCommandPreview,
   noCompletions,
-  goodPing,
-  emptyTrajectories,
   trajectorySave,
-  goodChatModes,
-  noVoiceStatus,
   noWorktrees,
   queuedChatCommand,
-  noSkills,
 ];
+
+const reviewSlashCompletion = http.post("*/v1/at-command-completion", () =>
+  HttpResponse.json({
+    completions: ["/review"],
+    completion_details: {
+      "/review": {
+        description: "Review code for issues",
+        source: "global_refact",
+        kind: "skill",
+      },
+    },
+    replace: [0, 1],
+    is_cmd_executable: false,
+  }),
+);
 
 const engineConfigState = {
   config: { host: "vscode" as const, themeProps: {}, lspPort: 8001 },
@@ -208,7 +196,6 @@ function rebuiltSnapshotWithMeta(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
       ...(buddyMeta ? { buddy_meta: buddyMeta } : {}),
     },
@@ -554,6 +541,28 @@ describe("ChatForm", () => {
     expect(fakeOnSubmit).toHaveBeenCalled();
   });
 
+  test("Send clears undo history without recreating the combobox", async () => {
+    const onSubmit = vi.fn();
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+
+    const input = screen.getByTestId("chat-form-textarea");
+    expect(input.id).not.toBe("");
+    await user.type(input, "first{Enter}");
+    expect(onSubmit).toHaveBeenLastCalledWith("first\n", "after_flow");
+    const nextDraft = screen.getByTestId("chat-form-textarea");
+    expect(nextDraft.id).toBe(input.id);
+    await user.click(nextDraft);
+    await user.keyboard("{Control>}z{/Control}");
+    expect(nextDraft).toHaveValue("");
+    await user.type(nextDraft, "second{Enter}");
+    expect(onSubmit.mock.calls).toEqual([
+      ["first\n", "after_flow"],
+      ["second\n", "after_flow"],
+    ]);
+  });
+
   test("when I hold shift and push enter it should not call onSubmit", async () => {
     const fakeOnSubmit = vi.fn();
 
@@ -606,22 +615,7 @@ describe("ChatForm", () => {
 
   test("accepting a slash command pastes it without submitting, then Enter sends it", async () => {
     const fakeOnSubmit = vi.fn();
-    server.use(
-      http.post("*/v1/at-command-completion", () => {
-        return HttpResponse.json({
-          completions: ["/review"],
-          completion_details: {
-            "/review": {
-              description: "Review code for issues",
-              source: "global_refact",
-              kind: "skill",
-            },
-          },
-          replace: [0, 1],
-          is_cmd_executable: false,
-        });
-      }),
-    );
+    server.use(reviewSlashCompletion);
 
     const { user, ...app } = render(<App onSubmit={fakeOnSubmit} />, {
       preloadedState: engineConfigState,
@@ -643,6 +637,55 @@ describe("ChatForm", () => {
     await waitFor(() => {
       expect(fakeOnSubmit).toHaveBeenCalledWith("/review\n", "after_flow");
     });
+  });
+
+  test("a dismissed slash completion reappears in the next draft after Send", async () => {
+    const onSubmit = vi.fn();
+    server.use(reviewSlashCompletion);
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+
+    await user.type(screen.getByRole("combobox"), "/");
+    expect(await screen.findByText("/review")).toBeVisible();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByText("/review")).not.toBeInTheDocument();
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("/\n", "after_flow");
+
+    await user.type(screen.getByRole("combobox"), "/");
+    expect(await screen.findByText("/review")).toBeVisible();
+  });
+
+  test("a paste after Send is not treated as a duplicate from the previous draft", async () => {
+    const onSubmit = vi.fn();
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+    const pasteText = (value: string, timeStamp: number) => {
+      const input = screen.getByRole("combobox");
+      const event = createEvent.input(input, {
+        inputType: "insertFromPaste",
+        target: { value },
+      });
+      Object.defineProperty(event, "timeStamp", { value: timeStamp });
+      fireEvent(input, event);
+      return input;
+    };
+
+    const input = pasteText("first", 1000);
+    await user.click(input);
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("first\n", "after_flow");
+
+    await user.click(screen.getByRole("combobox"));
+    const nextDraft = pasteText("second", 1050);
+    expect(nextDraft).toHaveValue("second");
+    await user.keyboard("{Enter}");
+    expect(onSubmit.mock.calls).toEqual([
+      ["first\n", "after_flow"],
+      ["second\n", "after_flow"],
+    ]);
   });
 
   test("strips unfilled argument placeholders before sending", async () => {
@@ -684,6 +727,51 @@ describe("ChatForm", () => {
     await waitFor(() => {
       expect(fakeOnSubmit).toHaveBeenCalledWith("/optimize\n", "after_flow");
     });
+  });
+
+  test("a sent slash command's argument hint is not stripped from the next draft", async () => {
+    const onSubmit = vi.fn();
+    server.use(
+      http.post("*/v1/at-command-completion", async ({ request }) => {
+        const { query } = (await request.json()) as { query: string };
+        return HttpResponse.json({
+          completions: query === "/" ? ["/optimize"] : [],
+          completion_details: {
+            "/optimize": {
+              description: "Optimize code for performance",
+              argument_hint: "[file-path]",
+              source: "project_refact",
+              kind: "cmd",
+            },
+          },
+          replace: [0, 1],
+          is_cmd_executable: false,
+        });
+      }),
+    );
+    const { user } = render(<App onSubmit={onSubmit} />, {
+      preloadedState: engineConfigState,
+    });
+
+    await user.type(screen.getByTestId("chat-form-textarea"), "/");
+    expect(await screen.findByText("/optimize")).toBeVisible();
+    await user.keyboard("{Enter}");
+    const input = screen.getByTestId("chat-form-textarea");
+    expect(input).toHaveValue("/optimize [file-path]");
+    await user.keyboard("{Enter}");
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+      "/optimize\n",
+      "after_flow",
+    );
+
+    await user.type(
+      screen.getByTestId("chat-form-textarea"),
+      "keep [[file-path] literal{Enter}",
+    );
+    expect(onSubmit).toHaveBeenLastCalledWith(
+      "keep [file-path] literal\n",
+      "after_flow",
+    );
   });
 
   test("dedupes preview tile when attached file is returned with a shortened path", async () => {
@@ -778,6 +866,66 @@ describe("ChatForm", () => {
 
     await new Promise((resolve) => window.setTimeout(resolve, 600));
     expect(previewSpy).not.toHaveBeenCalled();
+  });
+
+  test("finishes the context preview for a whitespace draft with IDE context", async () => {
+    const preview = vi.fn();
+    let resolvePreview!: () => void;
+    let holdPreview = false;
+    const hold = new Promise<void>((resolve) => {
+      resolvePreview = resolve;
+    });
+    server.use(
+      http.post("*/v1/at-command-preview", async () => {
+        preview();
+        if (holdPreview) await hold;
+        return HttpResponse.json({
+          messages: [],
+          current_context: 1,
+          number_context: 10,
+        });
+      }),
+    );
+    const { user } = render(<App />, {
+      preloadedState: {
+        ...engineConfigState,
+        selected_snippet: {
+          language: "python",
+          code: "print(1)",
+          path: "/Users/refact/projects/print1.py",
+          basename: "print1.py",
+        },
+        active_file: {
+          name: "foo.txt",
+          cursor: 2,
+          path: "foo.txt",
+          line1: 1,
+          line2: 3,
+          can_paste: true,
+        },
+      },
+    });
+    const pending = "Preparing context preview…";
+    await waitFor(() => expect(preview).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(screen.queryByText(pending)).not.toBeInTheDocument(),
+    );
+    preview.mockClear();
+
+    holdPreview = true;
+    const input = screen.getByTestId("chat-form-textarea");
+    await user.type(input, " ");
+    expect(input).toHaveValue(" ");
+    try {
+      expect(await screen.findByText(pending)).toBeInTheDocument();
+      await waitFor(() => expect(preview).toHaveBeenCalled());
+    } finally {
+      resolvePreview();
+    }
+    await waitFor(() =>
+      expect(screen.queryByText(pending)).not.toBeInTheDocument(),
+    );
+    expect(preview).toHaveBeenCalled();
   });
 
   test("previews a draft without resending the existing transcript", async () => {

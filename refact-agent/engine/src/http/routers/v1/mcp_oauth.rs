@@ -1,9 +1,9 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::Query;
-use axum::http::{Response, StatusCode};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{header, HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
-use crate::integrations::mcp::mcp_auth::gateway_oauth;
+use crate::integrations::mcp::{event_state, mcp_auth::gateway_oauth};
 use crate::integrations::mcp::mcp_auth::{
     MCPOAuthSessionManager, clear_tokens_from_config, ensure_oauth2_pkce_auth_type,
     load_tokens_from_config, save_tokens_to_config,
@@ -34,7 +34,8 @@ fn json_response(
     })?;
     Response::builder()
         .status(status)
-        .header("Content-Type", "application/json")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "private, no-store")
         .body(Body::from(json))
         .map_err(|e| {
             ScratchError::new(
@@ -95,8 +96,16 @@ async fn validate_mcp_config_path(
     config_path: &str,
 ) -> Result<String, ScratchError> {
     reject_path_traversal(config_path)?;
+    if !event_state::path_is_admitted(gcx, config_path) {
+        return Err(ScratchError::new(StatusCode::NOT_FOUND, "MCP config not found".into()));
+    }
     let integration_sessions = gcx.integration_sessions.clone();
-    let exists = integration_sessions.lock().await.contains_key(config_path);
+    let session = integration_sessions.lock().await.get(config_path).cloned();
+    let exists = if let Some(session) = session {
+        session.lock().await.as_any_mut().is::<crate::integrations::mcp::session_mcp::SessionMCP>()
+    } else {
+        false
+    };
     if !exists {
         return Err(ScratchError::new(
             StatusCode::NOT_FOUND,
@@ -133,8 +142,11 @@ struct McpOAuthStartResponse {
 
 pub async fn handle_v1_mcp_oauth_start(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
     let gcx = app.gcx.clone();
     let req: McpOAuthStartRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -214,6 +226,7 @@ pub async fn handle_v1_mcp_oauth_start(
         ensure_oauth2_pkce_auth_type(&req.config_path)
             .await
             .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        event_state::oauth_login_started(&gcx, &req.config_path);
     }
 
     let effective_scopes: Vec<String> = if !req.scopes.is_empty() {
@@ -244,6 +257,10 @@ pub async fn handle_v1_mcp_oauth_start(
         )
         .await
         .map_err(|e| ScratchError::new(StatusCode::BAD_GATEWAY, e))?;
+        if !event_state::remember_oauth_flow(&gcx, &session_id, &req.config_path) {
+            gateway_oauth::cancel(&session_id).await;
+            return Err(ScratchError::new(StatusCode::TOO_MANY_REQUESTS, "Too many OAuth sessions".into()));
+        }
         return json_response(
             StatusCode::OK,
             &McpOAuthStartResponse {
@@ -263,6 +280,10 @@ pub async fn handle_v1_mcp_oauth_start(
     .await
     .map_err(|e| ScratchError::new(StatusCode::BAD_GATEWAY, e))?;
 
+    if !event_state::remember_oauth_flow(&gcx, &session_id, &req.config_path) {
+        MCPOAuthSessionManager::cancel_oauth_flow(&session_id).await;
+        return Err(ScratchError::new(StatusCode::TOO_MANY_REQUESTS, "Too many OAuth sessions".into()));
+    }
     json_response(
         StatusCode::OK,
         &McpOAuthStartResponse {
@@ -280,8 +301,11 @@ pub struct McpOAuthExchangeRequest {
 
 pub async fn handle_v1_mcp_oauth_exchange(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
     let gcx = app.gcx.clone();
     let req: McpOAuthExchangeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -290,10 +314,16 @@ pub async fn handle_v1_mcp_oauth_exchange(
         )
     })?;
 
+    let path = event_state::oauth_flow_path(&gcx, &req.session_id).ok_or_else(|| {
+        ScratchError::new(StatusCode::NOT_FOUND, "No pending OAuth session".into())
+    })?;
+    validate_mcp_config_path(&gcx, &path).await?;
     if gateway_oauth::has_session(&req.session_id).await {
-        let (_, config_path) = gateway_oauth::complete_flow(&req.session_id, &req.code)
+        event_state::forget_oauth_flow(&gcx, &req.session_id);
+        let (tokens, config_path) = gateway_oauth::complete_flow(&req.session_id, &req.code)
             .await
             .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+        event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
         reload_mcp_integration(gcx, &config_path).await;
         return json_response(StatusCode::OK, &serde_json::json!({"success": true}));
     }
@@ -302,6 +332,7 @@ pub async fn handle_v1_mcp_oauth_exchange(
         .await
         .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
 
+    event_state::forget_oauth_flow(&gcx, &req.session_id);
     save_tokens_to_config(&config_path, &tokens)
         .await
         .map_err(|e| {
@@ -311,6 +342,7 @@ pub async fn handle_v1_mcp_oauth_exchange(
             )
         })?;
 
+    event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
     reload_mcp_integration(gcx, &config_path).await;
 
     json_response(StatusCode::OK, &serde_json::json!({"success": true}))
@@ -338,6 +370,7 @@ fn sanitized_oauth_error_code(err: &str) -> &'static str {
 }
 
 async fn callback_provider_error(
+    gcx: &GlobalContext,
     state: Option<&str>,
     err: &str,
 ) -> Result<Response<Body>, ScratchError> {
@@ -347,11 +380,12 @@ async fn callback_provider_error(
         None => None,
     };
     match managed_session {
-        Some(session_id) => {
+        Some(session_id) if event_state::oauth_flow_path(gcx, &session_id).is_some() => {
+            event_state::forget_oauth_flow(gcx, &session_id);
             gateway_oauth::cancel(&session_id).await;
             warn!("Managed LiteLLM MCP OAuth sign-in failed at the authorization server ({code}); pending sign-in cancelled");
         }
-        None => warn!("MCP OAuth sign-in failed at the authorization server ({code})"),
+        _ => warn!("MCP OAuth sign-in failed at the authorization server ({code})"),
     }
     html_response(
         "Authentication Failed",
@@ -379,7 +413,7 @@ pub async fn handle_v1_mcp_oauth_callback(
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
     if let Some(err) = &query.error {
-        return callback_provider_error(query.state.as_deref(), err).await;
+        return callback_provider_error(&gcx, query.state.as_deref(), err).await;
     }
 
     let code = match &query.code {
@@ -422,13 +456,26 @@ pub async fn handle_v1_mcp_oauth_callback(
         }
     };
 
+    let path = event_state::oauth_flow_path(&gcx, &session_id);
+    if path.is_none() || validate_mcp_config_path(&gcx, path.as_deref().unwrap_or_default()).await.is_err() {
+        return html_response(
+            "Authentication Failed",
+            "✗ Authentication Failed",
+            "#ef4444",
+            "OAuth session expired or not found. Please start the OAuth flow again.",
+        );
+    }
     let exchange = if managed_session.is_some() {
+        event_state::forget_oauth_flow(&gcx, &session_id);
         gateway_oauth::complete_flow(&session_id, &code).await
     } else {
         MCPOAuthSessionManager::exchange_code(&session_id, &code).await
     };
     let (tokens, config_path) = match exchange {
-        Ok(result) => result,
+        Ok(result) => {
+            event_state::forget_oauth_flow(&gcx, &session_id);
+            result
+        },
         Err(e) => {
             warn!("MCP OAuth exchange failed: {}", e);
             return html_response(
@@ -452,6 +499,7 @@ pub async fn handle_v1_mcp_oauth_callback(
         }
     }
 
+    event_state::oauth_token_changed(&gcx, &config_path, Some(&tokens));
     reload_mcp_integration(gcx, &config_path).await;
 
     html_response(
@@ -491,14 +539,18 @@ pub(crate) async fn mcp_oauth_logout(
         })?;
     }
 
+    event_state::oauth_token_changed(&gcx, config_path, None);
     reload_mcp_integration(gcx, config_path).await;
     Ok(())
 }
 
 pub async fn handle_v1_mcp_oauth_logout(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
     let gcx = app.gcx.clone();
     let req: McpOAuthLogoutRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -518,22 +570,25 @@ pub struct McpOAuthCancelRequest {
 }
 
 pub async fn handle_v1_mcp_oauth_cancel(
+    State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
     let req: McpOAuthCancelRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             format!("Invalid JSON: {}", e),
         )
     })?;
-    let cancelled = gateway_oauth::cancel(&req.session_id).await
-        | MCPOAuthSessionManager::cancel_oauth_flow(&req.session_id).await;
+    let cancelled = if event_state::oauth_flow_path(&app.gcx, &req.session_id).is_some() {
+        event_state::forget_oauth_flow(&app.gcx, &req.session_id);
+        gateway_oauth::cancel(&req.session_id).await | MCPOAuthSessionManager::cancel_oauth_flow(&req.session_id).await
+    } else {
+        false
+    };
     json_response(StatusCode::OK, &serde_json::json!({"cancelled": cancelled}))
-}
-
-#[derive(Deserialize)]
-pub struct McpOAuthStatusQuery {
-    pub config_path: String,
 }
 
 #[derive(Serialize)]
@@ -545,14 +600,6 @@ pub(crate) struct McpOAuthStatusResponse {
     needs_login: bool,
     oauth_available: bool,
     suggested_scopes: Vec<String>,
-}
-
-pub async fn handle_v1_mcp_oauth_status(
-    State(app): State<AppState>,
-    Query(query): Query<McpOAuthStatusQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let response = mcp_oauth_status(&app.gcx, &query.config_path).await?;
-    json_response(StatusCode::OK, &response)
 }
 
 pub(crate) async fn mcp_oauth_status(
@@ -728,7 +775,10 @@ mod tests {
             .to_string();
         assert!(gateway_oauth::has_session(&session_id).await);
 
-        let response = callback_provider_error(Some(&state), "<script>evil-code</script>")
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        event_state::admit_test_mcp_paths(&gcx, &["/tmp/managed-callback-error.yaml"]);
+        assert!(event_state::remember_oauth_flow(&gcx, &session_id, "/tmp/managed-callback-error.yaml"));
+        let response = callback_provider_error(&gcx, Some(&state), "<script>evil-code</script>")
             .await
             .unwrap();
         let body = body_text(response).await;
@@ -740,15 +790,16 @@ mod tests {
 
     #[tokio::test]
     async fn test_generic_callback_error_shows_only_known_codes() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
         let body = body_text(
-            callback_provider_error(Some("unknown-state"), "access_denied")
+            callback_provider_error(&gcx, Some("unknown-state"), "access_denied")
                 .await
                 .unwrap(),
         )
         .await;
         assert!(body.contains("(access_denied)"));
         let body = body_text(
-            callback_provider_error(None, "token=leaked-secret")
+            callback_provider_error(&gcx, None, "token=leaked-secret")
                 .await
                 .unwrap(),
         )

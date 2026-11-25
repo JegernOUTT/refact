@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 import argparse
+import hashlib
 import json
+import queue
+import uuid
 import os
 import signal
 import socketserver
@@ -9,20 +12,12 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib import request
-from urllib.parse import parse_qs, urlparse
 
 
 class WorkerHandler(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/v1/ping":
-            if time.time() < self.server.ready_at:
-                self.send_response(503)
-                self.end_headers()
-                return
-            self.send_response(200)
-            self.send_header("content-type", "text/plain")
-            self.end_headers()
-            self.wfile.write((self.server.ping_message + "\n").encode())
+        if self.path == "/v1/event-bus":
+            self.send_event_bus()
             return
         if self.path.startswith("/v1/echo"):
             self.send_echo(b"")
@@ -30,30 +25,17 @@ class WorkerHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/sse":
             self.send_sse()
             return
-        if self.path.startswith("/v1/chats/subscribe"):
-            self.send_chat_sse()
-            return
         if self.path == "/v1/slow":
             time.sleep(2)
             self.send_json({"ok": True})
-            return
-        if self.path == "/v1/build_info":
-            self.send_json({"version": "fake-worker"})
-            return
-        if self.path == "/v1/scheduler/cron":
-            self.send_json([{
-                "id": "job-1",
-                "enabled": True,
-                "human_schedule": "every minute",
-                "next_fire_at_ms": 0,
-                "description": "fake job",
-                "path": self.path,
-            }])
             return
         self.send_response(404)
         self.end_headers()
 
     def do_POST(self):
+        if self.path == "/v1/event-bus/control":
+            self.control_event_bus()
+            return
         if self.path == "/v1/graceful-shutdown":
             graceful_delay = float(os.environ.get("FAKE_WORKER_GRACEFUL_DELAY", "0") or "0")
             self.send_response(200)
@@ -137,21 +119,104 @@ class WorkerHandler(BaseHTTPRequestHandler):
         with self.server.chat_cond:
             self.server.commands.append(command)
             self.server.chat_cond.notify_all()
-        self.send_json({"status": "accepted"})
+        if command.get("type") == "open_chat":
+            self.send_json({"status": "created", "client_request_id": command.get("client_request_id"), "settings_revision": "00000000000000000000000000000001:0", "admission_window": "00000000000000000000000000000002", "incarnation": "00000000000000000000000000000001"})
+        else:
+            self.send_json({"status": "accepted"})
 
-    def send_chat_sse(self):
-        parsed = urlparse(self.path)
-        chat_id = parse_qs(parsed.query).get("chat_id", ["chat"])[0]
+    def send_event_bus(self):
+        if (expected := os.environ.get("REFACT_DAEMON_BROKER_SECRET")) and self.headers.get("authorization") != "Bearer " + expected:
+            self.send_error(403)
+            return
+        time.sleep(max(0, self.server.ready_at - time.time()))
+        connection_id = str(uuid.uuid4())
+        out = queue.Queue(maxsize=256)
+        with self.server.chat_cond:
+            self.server.bus_connections[connection_id] = (out, 0, set())
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")
-        self.send_header("cache-control", "no-cache")
+        self.send_header("cache-control", "private, no-store, no-transform")
         self.end_headers()
+        try:
+            self.send_bus_frame({"v": 1, "topic": "_bus", "type": "hello", "payload": {
+                "connection_id": connection_id,
+                "identity": {"kind": "worker", "instance_id": self.server.instance_id, "project_id": self.server.project_id},
+                "heartbeat_interval_ms": 15000, "heartbeat_deadline_ms": 45000,
+            }})
+            while True:
+                try:
+                    value = out.get(timeout=15)
+                except queue.Empty:
+                    value = {"v": 1, "topic": "_bus", "type": "heartbeat", "payload": {}}
+                self.send_bus_frame(value)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with self.server.chat_cond:
+                self.server.bus_connections.pop(connection_id, None)
 
+    def send_bus_frame(self, value):
+        self.wfile.write(("data: " + json.dumps(value, separators=(",", ":")) + "\n\n").encode())
+        self.wfile.flush()
+
+    def control_event_bus(self):
+        if (expected := os.environ.get("REFACT_DAEMON_BROKER_SECRET")) and self.headers.get("authorization") != "Bearer " + expected:
+            self.send_error(403)
+            return
+        data = json.loads(self.rfile.read(int(self.headers.get("content-length", "0"))))
+        connection_id = data["connection_id"]
+        request_id = data["request_id"]
+        with self.server.chat_cond:
+            if connection_id not in self.server.bus_connections:
+                self.send_error(404)
+                return
+            out, revision, prior = self.server.bus_connections[connection_id]
+            revision += 1
+            interests = data.get("replace", data.get("reset", []))
+            keys = {(row["topic"], row["scope"].get("chat_id")) for row in interests}
+            self.server.bus_connections[connection_id] = (out, revision, keys)
+            ack = {"request_id": request_id, "subscription_revision": revision}
+            out.put_nowait({"v": 1, "topic": "_bus", "type": "subscription_ack", "payload": ack})
+        self.send_json(ack)
+        for interest in interests:
+            topic, scope = interest["topic"], interest["scope"]
+            if topic == "chat.thread":
+                chat_id = scope["chat_id"]
+                with self.server.chat_cond:
+                    rows = self.server.chat_events.get(chat_id)
+                    if rows is None:
+                        rows = []
+                        self.server.chat_events[chat_id] = rows
+                        threading.Thread(target=self.chat_fixture, args=(chat_id, scope), daemon=True).start()
+                    else:
+                        for row in rows:
+                            out.put_nowait(dict(row, subscription_revision=revision))
+            else:
+                payload = {
+                    "worker.health": {"state": "ready", "instance_id": self.server.instance_id},
+                    "engine.identity": {"kind": "worker", "instance_id": self.server.instance_id, "project_id": self.server.project_id, "version": "fake-worker"},
+                    "catalog.caps": {"schema_version": 1, "sections": {"caps": {"chat_models": {}}}},
+                    "scheduler.cron": [{
+                        "id": "job-1",
+                        "enabled": True,
+                        "human_schedule": "every minute",
+                        "next_fire_at_ms": 0,
+                        "description": "fake job",
+                    }],
+                    "chat.activity": {"chats": []},
+                }.get(topic)
+                if payload is not None:
+                    out.put_nowait({"v": 1, "topic": topic, "scope": scope, "type": "snapshot", "payload": payload, "seq": "0", "epoch": self.server.instance_id, "subscription_revision": revision})
+
+    def chat_fixture(self, chat_id, scope):
         def emit(seq, payload):
-            event = {"chat_id": chat_id, "seq": str(seq)}
-            event.update(payload)
-            self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
-            self.wfile.flush()
+            event = {"chat_id": chat_id, "seq": str(seq), **payload}
+            frame = {"v": 1, "topic": "chat.thread", "scope": scope, "type": "snapshot" if seq == 0 else "delta", "payload": event, "seq": str(seq), "epoch": self.server.instance_id}
+            with self.server.chat_cond:
+                self.server.chat_events[chat_id].append(frame)
+                for out, revision, keys in self.server.bus_connections.values():
+                    if ("chat.thread", chat_id) in keys:
+                        out.put_nowait(dict(frame, subscription_revision=revision))
 
         emit(0, {
             "type": "snapshot",
@@ -160,7 +225,7 @@ class WorkerHandler(BaseHTTPRequestHandler):
             "messages": [],
             "background_agents": [],
         })
-        if not self.wait_for_command("user_message", 10):
+        if not self.wait_for_command("user_message_versioned", 10):
             return
         script = os.environ.get("FAKE_WORKER_CHAT_SCRIPT", "ok")
         if script == "pause":
@@ -246,9 +311,12 @@ class WorkerServer(ThreadingHTTPServer):
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = self.server_address[:2]
 
-    def __init__(self, server_address, handler, ping_message):
+    def __init__(self, server_address, handler, ping_message, project_id):
         super().__init__(server_address, handler)
-        self.ping_message = ping_message
+        self.project_id = project_id or "local"
+        self.instance_id = hashlib.sha256(ping_message.encode()).hexdigest()
+        self.bus_connections = {}
+        self.chat_events = {}
         self.ready_at = time.time() + float(os.environ.get("FAKE_WORKER_DELAY_READY", "0") or "0")
         self.commands = []
         self.chat_cond = threading.Condition()
@@ -276,29 +344,22 @@ def worker_status_payload(project_id, instance_token):
     }
 
 
-def start_status_pusher(args):
+def announce_worker_ready(args, server):
     endpoint = (args.daemon_endpoint or "").rstrip("/")
-    project_id = args.project_id or ""
-    instance_token = args.ping_message or ""
-    if not endpoint or not project_id:
-        return
-    url = endpoint + "/daemon/v1/worker-status"
-    token = os.environ.get("REFACT_DAEMON_TOKEN")
-    if os.environ.get("FAKE_WORKER_PUSH_STATUS") != "1" and token is None:
+    if not endpoint or not args.project_id or (args.lsp_port and server.lsp_server is None):
         return
 
     def run():
-        while True:
-            body = json.dumps(worker_status_payload(project_id, instance_token)).encode("utf-8")
-            headers = {"content-type": "application/json"}
-            if token:
-                headers["Authorization"] = "Bearer " + token
-            req = request.Request(url, data=body, headers=headers, method="POST")
-            try:
-                request.urlopen(req, timeout=0.5).read()
-            except Exception:
-                pass
-            time.sleep(0.5)
+        time.sleep(max(0, server.ready_at - time.time()))
+        headers = {"content-type": "application/json"}
+        if token := os.environ.get("REFACT_DAEMON_TOKEN"):
+            headers["Authorization"] = "Bearer " + token
+        body = json.dumps(worker_status_payload(args.project_id, args.ping_message)).encode()
+        url = endpoint + "/daemon/v1/internal/worker-ready"
+        request.urlopen(request.Request(url, data=body, headers=headers, method="POST"), timeout=2).read()
+        if os.environ.get("FAKE_WORKER_PUSH_STATUS") == "1":
+            status = endpoint + "/daemon/v1/worker-status"
+            request.urlopen(request.Request(status, data=body, headers=headers, method="POST"), timeout=2).read()
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -339,9 +400,9 @@ def main():
         sys.exit(1)
 
     lsp_server = start_lsp_server(args.lsp_port)
-    server = WorkerServer(("127.0.0.1", args.http_port), WorkerHandler, args.ping_message)
+    server = WorkerServer(("127.0.0.1", args.http_port), WorkerHandler, args.ping_message, args.project_id)
     server.lsp_server = lsp_server
-    start_status_pusher(args)
+    announce_worker_ready(args, server)
 
     def stop(_signum, _frame):
         if server.lsp_server:

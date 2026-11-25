@@ -16,12 +16,17 @@ import styles from "./ProviderForm.module.css";
 type Props = {
   providerName: string;
   readonly: boolean;
+  editorStale?: boolean;
+  savedRevision?: number | null;
   savedProfile?: string;
   savedRegion?: string;
   settingsRevision?: string;
   recoverySettingsRevision?: string;
   recovery?: React.ReactNode;
-  onSaveRecovery: (profile: string, region: string) => Promise<void>;
+  onSaveRecovery: (
+    profile: string,
+    region: string,
+  ) => Promise<void> | Promise<{ revision?: number | null }>;
 };
 
 function errorMessage(error: unknown): string {
@@ -40,6 +45,8 @@ function errorMessage(error: unknown): string {
 export const BedrockSetup: React.FC<Props> = ({
   providerName,
   readonly,
+  editorStale = false,
+  savedRevision,
   savedProfile,
   savedRegion,
   settingsRevision,
@@ -65,7 +72,10 @@ export const BedrockSetup: React.FC<Props> = ({
   const [message, setMessage] = React.useState<string>();
   const [finished, setFinished] = React.useState(false);
   const [savingRecovery, setSavingRecovery] = React.useState(false);
-  const [recoveryReady, setRecoveryReady] = React.useState<string>();
+  const [recoveryReady, setRecoveryReady] = React.useState<{
+    pair: string;
+    revision?: number | null;
+  }>();
   const recoveryGeneration = React.useRef(0);
   const pendingRecovery = React.useRef<string>();
   const mounted = React.useRef(false);
@@ -89,7 +99,14 @@ export const BedrockSetup: React.FC<Props> = ({
     setTested(undefined);
     setSelected([]);
     setContext1m(false);
-  }, [settingsRevision, readonly, providerName, savedProfile, savedRegion]);
+  }, [
+    settingsRevision,
+    readonly,
+    editorStale,
+    providerName,
+    savedProfile,
+    savedRegion,
+  ]);
   const activeRegion =
     region ??
     (savedRegion?.trim() ? savedRegion.trim() : undefined) ??
@@ -120,7 +137,7 @@ export const BedrockSetup: React.FC<Props> = ({
     probeState.isLoading ||
     applyState.isLoading ||
     savingRecovery;
-  const disabled = readonly || busy;
+  const disabled = readonly || editorStale || busy;
   const reset = () => {
     generation.current += 1;
     setVerified(undefined);
@@ -167,9 +184,12 @@ export const BedrockSetup: React.FC<Props> = ({
     setRegion(activeRegion.trim());
     setSavingRecovery(true);
     try {
-      await onSaveRecovery(activeProfile.trim(), activeRegion.trim());
+      const saved = await onSaveRecovery(
+        activeProfile.trim(),
+        activeRegion.trim(),
+      );
       if (recoveryGeneration.current === requestGeneration)
-        setRecoveryReady(selectedPair);
+        setRecoveryReady({ pair: selectedPair, revision: saved?.revision });
     } catch {
       if (recoveryGeneration.current === requestGeneration)
         setMessage(
@@ -498,8 +518,10 @@ export const BedrockSetup: React.FC<Props> = ({
                   Save selected profile for SSO recovery
                 </Button>
                 {!readonly &&
-                recoveryReady === selectedPair &&
-                recoveryReady === savedPair
+                !editorStale &&
+                recoveryReady?.pair === selectedPair &&
+                recoveryReady.pair === savedPair &&
+                recoveryReady.revision === savedRevision
                   ? recovery
                   : null}
               </div>

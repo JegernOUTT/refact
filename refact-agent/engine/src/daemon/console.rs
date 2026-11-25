@@ -1,4 +1,9 @@
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use axum::{
     extract::{ConnectInfo, Path, State},
@@ -7,31 +12,71 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use futures::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{RwLock, Semaphore};
-
-use super::{
-    state::{now_ms, DaemonState},
-    supervisor::WorkerState,
+use tokio::{
+    sync::{broadcast, RwLock},
+    task::JoinHandle,
+    time::{sleep, timeout},
 };
-use crate::http::routers::v1::engine_observation::{EngineIdentity, LiveChat, LiveSnapshot};
+use tokio_util::sync::CancellationToken;
+
+use super::chat_client::{unpack, SubscriptionEvent, SubscriptionFence};
+use super::event_bus::{read_ack, SseRecords};
+use super::{state::DaemonState, supervisor::WorkerState};
+use refact_runtime_api::event_bus::{
+    ControlEnvelope, ControlRecord, ControlRequest, Cursor, DataType, Identity, Interest, Scope,
+    Topic, WireRecord, HEARTBEAT_DEADLINE_MS,
+};
+use refact_runtime_api::event_bus::payload::{ChatActivityPayload, ChatActivityRow};
+
+const OBSERVATION_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) struct Console {
     attachments: RwLock<HashMap<String, Attachment>>,
     client: reqwest::Client,
-    permits: Semaphore,
+    admission: tokio::sync::Mutex<()>,
 }
 
-#[derive(Clone)]
 struct Attachment {
     id: String,
     host: String,
     port: u16,
     label: String,
+    cancel: CancellationToken,
+    follower: JoinHandle<()>,
+    observation: Arc<parking_lot::RwLock<Observation>>,
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl Attachment {
+    fn stop(&self) {
+        self.cancel.cancel();
+        self.follower.abort();
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WorkerIdentity {
     instance_id: String,
-    cancel: tokio_util::sync::CancellationToken,
+    scope: Scope,
+}
+
+struct Observation {
+    identity: WorkerIdentity,
+    online: bool,
+    checkpoint: Option<(Cursor, Vec<ActivityChat>)>,
+}
+
+struct ObservationSession {
+    identity: WorkerIdentity,
+    feed: SseRecords,
+    fence: SubscriptionFence,
 }
 
 impl Console {
@@ -42,10 +87,9 @@ impl Console {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(3))
                 .build()
                 .expect("observation client"),
-            permits: Semaphore::new(8),
+            admission: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -74,7 +118,7 @@ pub struct ChatObservation {
     coverage: &'static str,
     observed_at_ms: Option<u64>,
     error: Option<String>,
-    chats: Vec<LiveChat>,
+    chats: Vec<ActivityChat>,
 }
 
 #[derive(Deserialize)]
@@ -191,134 +235,227 @@ pub async fn guard<B: Send + 'static>(
     next.run(req).await
 }
 
-async fn fetch<T: serde::de::DeserializeOwned>(
-    state: &DaemonState,
-    base: &str,
-    path: &str,
-    token: Option<&str>,
-) -> Result<T, String> {
-    let _permit = tokio::time::timeout(Duration::from_secs(4), state.console.permits.acquire())
-        .await
-        .map_err(|_| "observation capacity timed out")?
-        .map_err(|_| "observation capacity closed")?;
-    let mut shutdown = state.shutdown_receiver();
-    if state.is_shutting_down() {
-        return Err("daemon shutting down".into());
-    }
-    let work = async {
-        let mut request = state.console.client.get(format!("{base}{path}"));
-        if let Some(token) = token {
-            request = request.header("x-refact-observation-token", token);
-        }
-        let mut response = request
-            .send()
-            .await
-            .map_err(|_| "engine observation connection failed")?;
-        match response.status() {
-            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED => {
-                return Err("unsupported engine observation API".into())
-            }
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
-                return Err("authenticated external engines are not supported".into())
-            }
-            status if !status.is_success() => return Err("engine observation refused".into()),
-            _ => {}
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "engine observation body failed")?
-        {
-            if body.len() + chunk.len() > 1024 * 1024 {
-                return Err("engine observation exceeds body limit".into());
-            }
-            body.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&body).map_err(|_| "invalid engine observation response".into())
-    };
-    tokio::select! { result = tokio::time::timeout(Duration::from_secs(4), work) => result.map_err(|_| "engine observation timed out".to_string())?, _ = shutdown.recv() => Err("daemon shutting down".into()) }
-}
+pub(super) type ActivityChat = ChatActivityRow;
 
-async fn observe(
-    state: &DaemonState,
-    base: &str,
-    token: Option<&str>,
-    expected: Option<&str>,
-    managed: Option<&super::buddy_reconciliation::ObservedIdentity>,
-    include_chats: bool,
-) -> Result<(EngineIdentity, LiveSnapshot), String> {
-    let capability = token.zip(managed).map(|(secret, instance)| {
-        crate::http::routers::v1::engine_observation::observation_capability(
-            secret,
-            &instance.instance_digest,
-        )
-    });
-    let token = capability.as_deref();
-    let identity: EngineIdentity = fetch(state, base, "/v1/engine/identity", token).await?;
-    if identity.schema_version != 1 || uuid::Uuid::parse_str(&identity.instance_id).is_err() {
-        return Err("unsupported engine identity".into());
-    }
-    if expected.is_some_and(|expected| expected != identity.instance_id) {
-        return Err("engine identity changed; detach and reattach".into());
-    }
-    if managed.is_some_and(|m| {
-        m.pid != identity.pid
-            || Some(&m.instance_digest) != identity.managed_instance_digest.as_ref()
-    }) {
-        return Err("managed engine identity mismatch".into());
-    }
-    if !include_chats {
-        let snapshot = LiveSnapshot {
-            schema_version: 1,
-            instance_id: identity.instance_id.clone(),
-            coverage: "loaded_sessions".into(),
-            observed_at_ms: now_ms(),
-            chats: vec![],
-        };
-        return Ok((identity, snapshot));
-    }
-    let snapshot: LiveSnapshot = fetch(state, base, "/v1/chats/live", token).await?;
-    if snapshot.schema_version != 1 || snapshot.coverage != "loaded_sessions" {
-        return Err("unsupported engine live session coverage".into());
-    }
-    let now = now_ms();
-    if now.saturating_sub(snapshot.observed_at_ms) > 30_000
-        || snapshot.observed_at_ms > now.saturating_add(5_000)
-    {
-        return Err("engine observation is stale or future-dated".into());
-    }
-    if snapshot.instance_id != identity.instance_id {
-        return Err("engine identity changed during observation".into());
-    }
-    if snapshot.chats.len() > 500
-        || snapshot.chats.iter().any(|c| {
-            c.id.len() > 1024
-                || c.title.len() > 2048
-                || c.mode.len() > 256
-                || c.session_state.len() > 64
-                || c.project_root.as_ref().is_some_and(|p| p.len() > 16384)
-                || !matches!(c.kind.as_str(), "chat" | "subagent" | "buddy" | "internal")
+pub(super) fn activity_chats(value: &serde_json::Value) -> Option<Vec<ActivityChat>> {
+    let mut rows = serde_json::from_value::<ChatActivityPayload>(value.clone())
+        .ok()?
+        .chats;
+    rows.retain(|row| row.session_state.is_some());
+    if rows.len() > 500
+        || rows.iter().any(|row| {
+            row.id.len() > 1024
+                || row.title.len() > 2048
+                || row
+                    .session_state
+                    .as_ref()
+                    .is_some_and(|value| value.len() > 64)
         })
     {
-        return Err("engine observation exceeds session limits".into());
+        return None;
     }
-    let mut ids = std::collections::HashSet::new();
-    if snapshot.chats.iter().any(|c| !ids.insert(&c.id)) {
-        return Err("duplicate engine session identity".into());
-    }
-    Ok((identity, snapshot))
+    Some(rows)
 }
 
-fn attached_row(a: &Attachment) -> EngineRow {
+async fn open_observation(
+    client: &reqwest::Client,
+    base: &str,
+    resume: Option<&parking_lot::RwLock<Observation>>,
+) -> Result<ObservationSession, String> {
+    let url = format!("{base}/v1/event-bus");
+    let response = client
+        .get(&url)
+        .header("x-refact-observation", "1")
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .map_err(|_| "engine observation connection failed")?;
+    let mut feed = SseRecords::from_response(response)
+        .map_err(|_| "unsupported or unauthorized engine observation")?;
+    let WireRecord::Control(ControlEnvelope {
+        record: ControlRecord::Hello(hello),
+        ..
+    }) = feed.next().await.map_err(|_| "invalid engine hello")?
+    else {
+        return Err("invalid engine hello".into());
+    };
+    let Identity::Worker {
+        instance_id,
+        project_id,
+    } = hello.identity
+    else {
+        return Err("unsupported engine identity".into());
+    };
+    if !crate::event_bus::hub::wire_id(&instance_id, 128)
+        || !crate::event_bus::hub::wire_id(&project_id, 128)
+        || hello.heartbeat_deadline_ms != HEARTBEAT_DEADLINE_MS
+    {
+        return Err("unsupported engine identity".into());
+    }
+    let identity = WorkerIdentity {
+        instance_id,
+        scope: Scope::project(project_id),
+    };
+    let cursor = resume.and_then(|resume| {
+        let mut observation = resume.write();
+        if observation.identity != identity {
+            observation.checkpoint = None;
+        }
+        observation
+            .checkpoint
+            .as_ref()
+            .map(|(cursor, _)| cursor.clone())
+    });
+    let request = ControlRequest {
+        connection_id: hello.connection_id,
+        request_id: 1,
+        replace: Some(vec![Interest {
+            topic: Topic::ChatActivity,
+            scope: identity.scope.clone(),
+            cursor,
+        }]),
+        reset: None,
+    };
+    let response = client
+        .post(format!("{url}/control"))
+        .header("x-refact-observation", "1")
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| "engine subscription failed")?
+        .error_for_status()
+        .map_err(|_| "engine subscription refused")?;
+    let ack = read_ack(response)
+        .await
+        .map_err(|_| "invalid engine subscription acknowledgement")?;
+    let mut fence = SubscriptionFence::new(ack, request.request_id)
+        .map_err(|_| "invalid engine subscription acknowledgement")?;
+    loop {
+        let record = feed
+            .next()
+            .await
+            .map_err(|_| "engine subscription ended before acknowledgement")?;
+        if matches!(
+            fence
+                .accept(record)
+                .map_err(|_| "engine subscription refused")?,
+            Some(SubscriptionEvent::Acknowledged)
+        ) {
+            return Ok(ObservationSession {
+                identity,
+                feed,
+                fence,
+            });
+        }
+    }
+}
+
+async fn follow_observation(
+    state: Weak<DaemonState>,
+    client: reqwest::Client,
+    base: String,
+    cancel: CancellationToken,
+    mut shutdown: broadcast::Receiver<String>,
+    observation: Arc<parking_lot::RwLock<Observation>>,
+    mut session: ObservationSession,
+) {
+    let changed = || {
+        if let Some(state) = state.upgrade() {
+            state.event_bus.changed();
+        }
+    };
+    'follow: loop {
+        let mut chunks = None;
+        loop {
+            let record = tokio::select! {
+                biased;
+                _ = shutdown.recv() => break 'follow,
+                _ = cancel.cancelled() => break 'follow,
+                result = timeout(Duration::from_millis(HEARTBEAT_DEADLINE_MS), session.feed.next()) => match result {
+                    Ok(Ok(record)) => record,
+                    _ => break,
+                },
+            };
+            let record = match session.fence.accept(record) {
+                Ok(Some(SubscriptionEvent::Data(record))) => record,
+                Ok(_) => continue,
+                Err(_) => break,
+            };
+            if record.scope != session.identity.scope
+                || record.topic != Topic::ChatActivity
+                || record.data_type == DataType::Delta
+            {
+                continue;
+            }
+            let data_type = record.data_type;
+            let cursor = Cursor {
+                epoch: record.epoch.clone(),
+                seq: record.seq,
+            };
+            if !crate::event_bus::hub::wire_id(&cursor.epoch, 128) {
+                observation.write().checkpoint = None;
+                break;
+            }
+            let checkpoint = match unpack(&mut chunks, record) {
+                Ok(Some(payload)) => activity_chats(&payload).map(|chats| (cursor, chats)),
+                Ok(None) if matches!(data_type, DataType::Gap | DataType::Unavailable) => None,
+                Ok(None) => continue,
+                Err(_) => {
+                    observation.write().checkpoint = None;
+                    break;
+                }
+            };
+            observation.write().checkpoint = checkpoint;
+            changed();
+        }
+        drop(chunks);
+        drop(session);
+        observation.write().online = false;
+        changed();
+
+        let mut attempt = 0u32;
+        session = loop {
+            let delay_ms = 150u64 * (1u64 << attempt.min(5));
+            let jitter_ms = u64::from(rand::random::<u8>()) * delay_ms / 1024;
+            let result = tokio::select! {
+                biased;
+                _ = shutdown.recv() => return,
+                _ = cancel.cancelled() => return,
+                result = async {
+                    sleep(Duration::from_millis(delay_ms + jitter_ms)).await;
+                    timeout(OBSERVATION_CONNECT_TIMEOUT, open_observation(&client, &base, Some(&observation))).await
+                } => result,
+            };
+            if let Ok(Ok(session)) = result {
+                break session;
+            }
+            attempt = attempt.saturating_add(1);
+        };
+        {
+            let mut observation = observation.write();
+            observation.identity = session.identity.clone();
+            observation.online = true;
+        }
+        changed();
+    }
+    observation.write().online = false;
+    changed();
+}
+
+fn attached_row(a: &Attachment, observation: &Observation) -> EngineRow {
     EngineRow {
         id: a.id.clone(),
         kind: "attached".into(),
         label: a.label.clone(),
         project_id: None,
         root: None,
-        state: "attached".into(),
-        instance_id: Some(a.instance_id.clone()),
+        state: if observation.online {
+            "attached"
+        } else {
+            "offline"
+        }
+        .into(),
+        instance_id: Some(observation.identity.instance_id.clone()),
         http_port: Some(a.port),
         observe_only: true,
         log_stream: false,
@@ -342,36 +479,58 @@ pub async fn attach(
         if label.len() > 256 || label.chars().any(char::is_control) {
             return Err("label must contain at most 256 bytes without control characters".into());
         }
-        let (identity, _) = tokio::time::timeout(
-            Duration::from_secs(10),
-            observe(&state, &base, None, None, None, true),
-        )
-        .await
-        .map_err(|_| "attachment observation timed out".to_string())??;
-        let mut attachments = state.console.attachments.write().await;
-        if let Some(existing) = attachments
-            .values()
-            .find(|a| a.host == request.host && a.port == request.port)
+        let _admission = state.console.admission.lock().await;
+        let mut shutdown = state.shutdown_receiver();
+        if state.is_shutting_down() {
+            return Err("daemon is shutting down".into());
+        }
         {
-            if existing.instance_id != identity.instance_id {
-                return Err("engine identity changed; detach first".into());
+            let attachments = state.console.attachments.read().await;
+            if let Some(existing) = attachments
+                .values()
+                .find(|a| a.host == request.host && a.port == request.port)
+            {
+                return Ok(attached_row(existing, &existing.observation.read()));
             }
-            return Ok(attached_row(existing));
+            if attachments.len() >= 32 {
+                return Err("attachment limit reached".into());
+            }
         }
-        if attachments.len() >= 32 {
-            return Err("attachment limit reached".into());
-        }
-        let a = Attachment {
+        let session = tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Err("daemon is shutting down".into()),
+            result = timeout(OBSERVATION_CONNECT_TIMEOUT, open_observation(&state.console.client, &base, None)) => {
+                result.map_err(|_| "attachment observation timed out".to_string())??
+            }
+        };
+        let mut attachments = state.console.attachments.write().await;
+        let observation = Arc::new(parking_lot::RwLock::new(Observation {
+            identity: session.identity.clone(),
+            online: true,
+            checkpoint: None,
+        }));
+        let cancel = CancellationToken::new();
+        let follower = tokio::spawn(follow_observation(
+            Arc::downgrade(&state),
+            state.console.client.clone(),
+            base,
+            cancel.clone(),
+            shutdown,
+            observation.clone(),
+            session,
+        ));
+        let attachment = Attachment {
             id: format!("attached:{}", uuid::Uuid::new_v4()),
             host: request.host,
             port: request.port,
             label,
-            instance_id: identity.instance_id,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
+            follower,
+            observation,
         };
-        let mut row = attached_row(&a);
-        row.observed_at_ms = Some(now_ms());
-        attachments.insert(a.id.clone(), a);
+        let row = attached_row(&attachment, &attachment.observation.read());
+        attachments.insert(attachment.id.clone(), attachment);
+        state.event_bus.changed();
         Ok(row)
     };
     run.await
@@ -386,168 +545,101 @@ pub async fn detach(
     if !id.starts_with("attached:") {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let removed = state.console.attachments.write().await.remove(&id);
-    if let Some(a) = &removed {
-        a.cancel.cancel();
+    let mut attachments = state.console.attachments.write().await;
+    let mut removed = attachments.remove(&id);
+    if let Some(a) = &mut removed {
+        a.stop();
+        state.event_bus.changed();
+        let _ = (&mut a.follower).await;
     }
     Ok(Json(json!({"detached":removed.is_some()})))
 }
 
-async fn collect(
-    state: &Arc<DaemonState>,
-    include_chats: bool,
-) -> Vec<(EngineRow, ChatObservation)> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let mut targets = Vec::new();
+async fn collect(state: &DaemonState) -> Vec<(EngineRow, ChatObservation)> {
+    let mut rows = Vec::new();
     let projects = state.projects.read().await.list();
     for entry in projects {
         let info = state.supervisor.worker_info(&entry.id).await;
-        let running = info.as_ref().is_some_and(|i| i.state == WorkerState::Ready);
+        let active = state.supervisor.bus_live(&entry.id).await;
+        let identity = if active {
+            state.supervisor.observed_worker_identity(&entry.id).await
+        } else {
+            None
+        };
+        let state_label = match info.as_ref().map(|i| &i.state) {
+            Some(WorkerState::Starting) => "starting",
+            Some(WorkerState::Ready) if active => "ready",
+            Some(WorkerState::Ready) => "offline",
+            Some(WorkerState::Stopping) => "stopping",
+            Some(WorkerState::Crashed) => "crashed",
+            Some(WorkerState::Failed {
+                ..
+            }) => "failed",
+            _ => "stopped",
+        };
+        let chats = state.event_bus.managed_chats.read().get(&entry.id).cloned();
         let row = EngineRow {
             id: format!("managed:{}", entry.id),
             kind: "managed".into(),
-            label: entry.slug.clone(),
-            project_id: Some(entry.id.clone()),
+            label: entry.slug,
+            project_id: Some(entry.id),
             root: Some(entry.root.to_string_lossy().into()),
-            state: info
-                .as_ref()
-                .map(|i| {
-                    match i.state {
-                        WorkerState::Stopped => "stopped",
-                        WorkerState::Starting => "starting",
-                        WorkerState::Ready => "ready",
-                        WorkerState::Stopping => "stopping",
-                        WorkerState::Crashed => "crashed",
-                        WorkerState::Failed {
-                            ..
-                        } => "failed",
-                    }
-                    .to_string()
-                })
-                .unwrap_or("stopped".into()),
-            instance_id: None,
-            http_port: info.as_ref().map(|i| i.http_port),
+            state: state_label.into(),
+            instance_id: identity.map(|id| id.instance_digest),
+            http_port: info.as_ref().map(|i| i.http_port).filter(|port| *port > 0),
             observe_only: false,
-            log_stream: true,
-            logs_unavailable_reason: None,
+            log_stream: false,
+            logs_unavailable_reason: Some("explicit download only".into()),
             observed_at_ms: None,
             error: None,
         };
-        let base =
-            running.then(|| format!("http://127.0.0.1:{}", info.as_ref().unwrap().http_port));
-        targets.push((row, base, None, None));
+        let observation = observation_row(&row, chats);
+        rows.push((row, observation));
     }
-    for a in state.console.attachments.read().await.values() {
-        targets.push((
-            attached_row(a),
-            endpoint(&a.host, a.port).ok(),
-            Some(a.instance_id.clone()),
-            Some(a.cancel.clone()),
-        ));
+    for attachment in state.console.attachments.read().await.values() {
+        let observation = attachment.observation.read();
+        let row = attached_row(attachment, &observation);
+        let chats = if observation.online {
+            observation
+                .checkpoint
+                .as_ref()
+                .map(|(_, chats)| chats.clone())
+        } else {
+            None
+        };
+        rows.push((row.clone(), observation_row(&row, chats)));
     }
-    let mut rows: Vec<_> = stream::iter(targets)
-        .map(|(mut row, base, expected, cancel)| async move {
-            let mut chats = ChatObservation {
-                engine_id: row.id.clone(),
-                status: "stopped".into(),
-                coverage: "loaded_sessions",
-                observed_at_ms: None,
-                error: if row.project_id.is_some() && row.state != "stopped" { Some(format!("managed engine {}",row.state)) } else { None },
-                chats: Vec::new(),
-            };
-            if base.is_none() && chats.error.is_some() { chats.status = "unavailable".into(); }
-            if let Some(base) = base {
-                let before = if let Some(id) = &row.project_id {
-                    state.supervisor.observed_worker_identity(id).await
-                } else {
-                    None
-                };
-                let token = if row.project_id.is_some() {
-                    state.auth_token.as_deref().or_else(|| {
-                        state
-                            .config
-                            .hooks
-                            .enabled
-                            .then_some(state.config.hooks.token.as_deref())
-                            .flatten()
-                    })
-                } else {
-                    None
-                };
-                let result = if row.project_id.is_some() && before.is_none() {
-                    Err("managed engine identity unavailable".into())
-                } else {
-                    let observation = async {
-                        tokio::time::timeout_at(deadline, observe(state, &base, token, expected.as_deref(), before.as_ref(), include_chats))
-                            .await.map_err(|_| "console observation deadline exceeded".to_string())?
-                    };
-                    if let Some(cancel) = &cancel {
-                        tokio::select! { result = observation => result, _ = cancel.cancelled() => Err("attachment detached".into()) }
-                    } else { observation.await }
-                };
-                let after = if let Some(id) = &row.project_id {
-                    state.supervisor.observed_worker_identity(id).await
-                } else {
-                    None
-                };
-                let result = if before != after {
-                    Err("managed engine changed during observation".into())
-                } else {
-                    result
-                };
-                match result {
-                    Ok((identity, snapshot)) => {
-                        row.instance_id = Some(identity.instance_id);
-                        row.observed_at_ms = Some(snapshot.observed_at_ms);
-                        chats.observed_at_ms = Some(snapshot.observed_at_ms);
-                        chats.status = "available".into();
-                        chats.error = None;
-                        chats.chats = snapshot.chats;
-                    }
-                    Err(error) => {
-                        chats.status = if error.starts_with("unsupported") {
-                            "unsupported"
-                        } else {
-                            "unavailable"
-                        }
-                        .into();
-                        row.error = Some(error.clone());
-                        chats.error = Some(error);
-                    }
-                }
-            }
-            (row, chats)
-        })
-        .buffer_unordered(8)
-        .collect()
-        .await;
     rows.sort_by(|a, b| a.0.id.cmp(&b.0.id));
     rows
 }
 
-pub async fn engines(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
-    let rows = collect(&state, false)
-        .await
-        .into_iter()
-        .map(|r| r.0)
-        .collect::<Vec<_>>();
-    Json(json!({"schema_version":1,"observed_at_ms":now_ms(),"engines":rows}))
+fn observation_row(row: &EngineRow, chats: Option<Vec<ActivityChat>>) -> ChatObservation {
+    ChatObservation {
+        engine_id: row.id.clone(),
+        coverage: "loaded_sessions",
+        observed_at_ms: None,
+        status: if chats.is_some() {
+            "available"
+        } else if row.state == "stopped" {
+            "stopped"
+        } else {
+            "unavailable"
+        }
+        .into(),
+        error: None,
+        chats: chats.unwrap_or_default(),
+    }
 }
-pub async fn chats(State(state): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
-    let rows = collect(&state, true)
-        .await
-        .into_iter()
-        .map(|r| r.1)
-        .collect::<Vec<_>>();
-    Json(json!({"schema_version":1,"observed_at_ms":now_ms(),"engines":rows}))
+
+pub(super) async fn bus_observations(state: &DaemonState) -> serde_json::Value {
+    let (engines, observations): (Vec<_>, Vec<_>) = collect(state).await.into_iter().unzip();
+    json!({"schema_version": 1, "engines": engines, "observations": observations})
 }
 
 pub fn routes(state: Arc<DaemonState>) -> axum::Router<(Arc<DaemonState>, u16)> {
     axum::Router::new()
-        .route("/daemon/v1/engines", axum::routing::get(engines))
         .route("/daemon/v1/engines/attach", axum::routing::post(attach))
         .route("/daemon/v1/engines/:id", axum::routing::delete(detach))
-        .route("/daemon/v1/chats/live", axum::routing::get(chats))
         .layer(axum::extract::DefaultBodyLimit::max(4096))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard))
         .with_state(state)
@@ -556,17 +648,31 @@ pub fn routes(state: Arc<DaemonState>) -> axum::Router<(Arc<DaemonState>, u16)> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::sse::{Event, Sse};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use refact_runtime_api::event_bus::{
+        DataEnvelope, Hello, Seq, SnapshotBegin, SnapshotChunk, SnapshotEncoding, SnapshotEnd,
+        SubscriptionAck, HEARTBEAT_INTERVAL_MS, MAX_RECORD_BYTES, VERSION,
+    };
+    use std::convert::Infallible;
+    use tokio::sync::{mpsc, oneshot};
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
     fn fixture_state(dir: &std::path::Path) -> Arc<DaemonState> {
+        let mut config = super::super::config::DaemonConfig::default();
+        config.auth.enabled = true;
+        config.auth.token = Some("fixture-daemon-secret".into());
         DaemonState::new_with_daemon_dir(
-            super::super::config::DaemonConfig::default(),
+            config,
             super::super::events::EventBus::new(dir.join("events.jsonl")),
-            None,
+            Some("fixture-daemon-secret".into()),
             dir.to_path_buf(),
             0,
         )
     }
 
-    async fn fixture_server(app: axum::Router) -> (u16, tokio::task::JoinHandle<()>) {
+    async fn fixture_server(app: axum::Router) -> (u16, JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -579,140 +685,275 @@ mod tests {
         (port, task)
     }
 
-    fn fixture_app(identity: Arc<RwLock<String>>) -> axum::Router {
-        let id = identity.clone();
-        axum::Router::new().route("/v1/engine/identity", axum::routing::get(move |headers: HeaderMap| { let id = id.clone(); async move {
-            assert!(!headers.contains_key(header::AUTHORIZATION));
-            Json(json!({"schema_version":1,"instance_id":id.read().await.clone(),"pid":999,"managed_instance_digest":null}))
-        }})).route("/v1/chats/live",axum::routing::get(move || { let id = identity.clone(); async move {
-            Json(json!({"schema_version":1,"instance_id":id.read().await.clone(),"coverage":"loaded_sessions","observed_at_ms":now_ms(),"chats":[{"id":"same-chat","title":"<script>secret</script>","mode":"agent","session_state":"paused","paused":true,"project_root":null,"updated_at_ms":100,"kind":"chat"}]}))
-        }}))
+    struct FixtureSubscription {
+        interest: Interest,
+        frames: mpsc::UnboundedSender<WireRecord>,
+        closed: oneshot::Receiver<()>,
     }
 
-    #[tokio::test]
-    async fn reused_managed_port_never_receives_an_installation_credential() {
-        use tower::ServiceExt;
-        let dir = tempfile::tempdir().unwrap();
-        let state = fixture_state(dir.path());
-        let (sent, received) = tokio::sync::oneshot::channel();
-        let sender = Arc::new(std::sync::Mutex::new(Some(sent)));
-        let app = axum::Router::new().route("/v1/engine/identity", axum::routing::get(move |headers: HeaderMap| {
-            let sender = sender.clone();
-            async move {
-                sender.lock().unwrap().take().unwrap().send(headers).unwrap();
-                Json(json!({"schema_version":1,"instance_id":uuid::Uuid::new_v4().to_string(),"pid":999,"managed_instance_digest":null}))
-            }
-        }));
-        let (port, task) = fixture_server(app).await;
-        let identity = super::super::buddy_reconciliation::ObservedIdentity {
-            pid: 123,
-            generation: 1,
-            instance_digest: "a".repeat(64),
-        };
-        let secret = "daemon-installation-secret";
-        let result = observe(
-            &state,
-            &endpoint("127.0.0.1", port).unwrap(),
-            Some(secret),
-            None,
-            Some(&identity),
-            true,
-        )
-        .await;
-        assert_eq!(result.err().unwrap(), "managed engine identity mismatch");
-        let headers = received.await.unwrap();
-        assert!(!headers.contains_key(header::AUTHORIZATION));
-        assert!(!headers
-            .iter()
-            .any(|(_, v)| v.to_str().unwrap_or_default().contains(secret)));
-        let capability = headers["x-refact-observation-token"].to_str().unwrap();
-        assert_eq!(
-            capability,
-            crate::http::routers::v1::engine_observation::observation_capability(
-                secret,
-                &identity.instance_digest
-            )
-        );
-        let mut config = super::super::config::DaemonConfig::default();
-        config.auth.enabled = true;
-        config.auth.token = Some(secret.into());
-        let protected = DaemonState::new_with_daemon_dir(
-            config,
-            super::super::events::EventBus::new(dir.path().join("protected-events")),
-            Some(secret.into()),
-            dir.path().to_path_buf(),
-            0,
-        );
-        let router = super::super::server::make_router(protected, 8488);
-        for supplied in [None, Some(capability)] {
-            let mut request = Request::builder()
-                .uri("/daemon/v1/engines")
-                .header(header::HOST, "svakhreev-work.local:8488")
-                .header("x-refact-observation-token", capability);
-            if let Some(token) = supplied {
-                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-            }
-            let mut request = request.body(axum::body::Body::empty()).unwrap();
-            request
-                .extensions_mut()
-                .insert(ConnectInfo("192.0.2.5:1234".parse::<SocketAddr>().unwrap()));
-            assert_eq!(
-                router.clone().oneshot(request).await.unwrap().status(),
-                StatusCode::UNAUTHORIZED
-            );
+    impl FixtureSubscription {
+        fn send(&self, record: WireRecord) {
+            self.frames.send(record).unwrap();
         }
-        task.abort();
-        let _ = task.await;
+
+        fn ack(&self) {
+            self.send(ack_record(1, 1));
+        }
+
+        fn data(
+            &self,
+            seq: u64,
+            revision: u64,
+            data_type: DataType,
+            payload: serde_json::Value,
+        ) -> WireRecord {
+            WireRecord::Data(DataEnvelope {
+                v: VERSION,
+                topic: Topic::ChatActivity,
+                scope: self.interest.scope.clone(),
+                epoch: "fixture-epoch".into(),
+                seq: Seq(seq),
+                subscription_revision: revision,
+                data_type,
+                payload,
+            })
+        }
+
+        fn snapshot(&self, seq: u64, title: &str) {
+            self.send(self.data(
+                seq,
+                1,
+                DataType::Snapshot,
+                json!({"chats": [chat("same-chat", title)]}),
+            ));
+        }
+    }
+
+    fn chat(id: &str, title: &str) -> ChatActivityRow {
+        ChatActivityRow {
+            id: id.into(),
+            title: title.into(),
+            session_state: Some("paused".into()),
+            recovery_state: None,
+            updated_at_ms: 100,
+            schedule_count: 2,
+            paused_schedule_count: 1,
+        }
+    }
+
+    fn ack_record(request_id: u64, subscription_revision: u64) -> WireRecord {
+        WireRecord::Control(ControlEnvelope::new(ControlRecord::SubscriptionAck(
+            SubscriptionAck {
+                request_id,
+                subscription_revision,
+            },
+        )))
+    }
+
+    fn fixture_headers(headers: &HeaderMap) {
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert!(!headers.contains_key(header::COOKIE));
+        assert_eq!(headers["x-refact-observation"], "1");
+    }
+
+    fn fixture_app(
+        identities: Vec<(&'static str, &'static str)>,
+    ) -> (axum::Router, mpsc::UnboundedReceiver<FixtureSubscription>) {
+        let identities = Arc::new(parking_lot::Mutex::new(identities.into_iter().enumerate()));
+        let pending = Arc::new(parking_lot::Mutex::new(HashMap::new()));
+        let get_pending = pending.clone();
+        let (subscribed, subscriptions) = mpsc::unbounded_channel();
+        let app = axum::Router::new()
+            .route(
+                "/v1/event-bus",
+                axum::routing::get(move |headers: HeaderMap| {
+                    fixture_headers(&headers);
+                    let identity = identities.lock().next();
+                    let pending = get_pending.clone();
+                    async move {
+                        let (n, (instance_id, project_id)) =
+                            identity.expect("unexpected second feed or reconnect");
+                        let connection_id = format!("fixture-{n}");
+                        let hello = WireRecord::Control(ControlEnvelope::new(
+                            ControlRecord::Hello(Hello {
+                                connection_id: connection_id.clone(),
+                                identity: Identity::Worker {
+                                    instance_id: instance_id.into(),
+                                    project_id: project_id.into(),
+                                },
+                                heartbeat_interval_ms: HEARTBEAT_INTERVAL_MS,
+                                heartbeat_deadline_ms: HEARTBEAT_DEADLINE_MS,
+                            }),
+                        ));
+                        let (frames, mut incoming) = mpsc::unbounded_channel();
+                        let (on_drop, closed) = oneshot::channel();
+                        pending
+                            .lock()
+                            .insert(connection_id, (frames, closed, project_id));
+                        let sse = |record: WireRecord| {
+                            let data = serde_json::to_string(&record).unwrap();
+                            assert!(data.len() <= MAX_RECORD_BYTES);
+                            Ok::<_, Infallible>(Event::default().data(data))
+                        };
+                        Sse::new(async_stream::stream! {
+                            let _on_drop = on_drop;
+                            yield sse(hello);
+                            while let Some(record) = incoming.recv().await {
+                                yield sse(record);
+                            }
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/v1/event-bus/control",
+                axum::routing::post(
+                    move |headers: HeaderMap, Json(request): Json<ControlRequest>| {
+                        fixture_headers(&headers);
+                        let (frames, closed, project_id) = pending
+                            .lock()
+                            .remove(&request.connection_id)
+                            .expect("unknown subscription connection");
+                        let [interest]: [Interest; 1] =
+                            request.replace.unwrap().try_into().unwrap();
+                        assert_eq!(request.request_id, 1);
+                        assert!(request.reset.is_none());
+                        assert_eq!(interest.topic, Topic::ChatActivity);
+                        assert_eq!(interest.scope, Scope::project(project_id));
+                        assert!(subscribed
+                            .send(FixtureSubscription {
+                                interest,
+                                frames,
+                                closed
+                            })
+                            .is_ok());
+                        async {
+                            Json(SubscriptionAck {
+                                request_id: 1,
+                                subscription_revision: 1,
+                            })
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/fixture-alive",
+                axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+            );
+        (app, subscriptions)
+    }
+
+    async fn next_subscription(
+        subscriptions: &mut mpsc::UnboundedReceiver<FixtureSubscription>,
+    ) -> FixtureSubscription {
+        timeout(TEST_TIMEOUT, subscriptions.recv())
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn attach_request(port: u16) -> Json<AttachRequest> {
+        Json(AttachRequest {
+            host: "127.0.0.1".into(),
+            port,
+            label: Some("local".into()),
+        })
+    }
+
+    fn start_attach(state: &Arc<DaemonState>, port: u16) -> JoinHandle<EngineRow> {
+        let state = state.clone();
+        tokio::spawn(async move { attach(State(state), attach_request(port)).await.unwrap().0 })
+    }
+
+    async fn observed(
+        state: &DaemonState,
+        ready: impl Fn(&EngineRow, &ChatObservation) -> bool,
+    ) -> (EngineRow, ChatObservation) {
+        timeout(TEST_TIMEOUT, async {
+            loop {
+                let mut rows = collect(state).await;
+                assert_eq!(rows.len(), 1);
+                let (engine, observation) = rows.pop().unwrap();
+                if ready(&engine, &observation) {
+                    return (engine, observation);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
     async fn attached_observation_is_isolated_fenced_and_detach_never_manages_process() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture_state(dir.path());
-        let identity = Arc::new(RwLock::new(uuid::Uuid::new_v4().to_string()));
-        let (port, task) = fixture_server(fixture_app(identity.clone())).await;
-        let a = attach(
-            State(state.clone()),
-            Json(AttachRequest {
-                host: "127.0.0.1".into(),
-                port,
-                label: Some("local".into()),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
+        let (app, mut subscriptions) = fixture_app(vec![("instance", "local"); 2]);
+        let (port, task) = fixture_server(app).await;
+        let attached = start_attach(&state, port);
+        let first = next_subscription(&mut subscriptions).await;
+        assert_eq!(first.interest.cursor, None);
+        first.ack();
+        let a = attached.await.unwrap();
         assert!(!a.log_stream);
         assert!(a.observe_only);
-        let rows = collect(&state, true).await;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].1.status, "available");
-        assert_eq!(rows[0].1.chats[0].id, "same-chat");
-        assert_eq!(rows[0].1.chats[0].title, "<script>secret</script>");
+        first.snapshot(1, "<script>secret</script>");
+        let (_, before) = observed(&state, |_, obs| obs.status == "available").await;
+        assert_eq!(
+            before.chats,
+            vec![chat("same-chat", "<script>secret</script>")]
+        );
         assert!(state.supervisor.worker_infos().await.is_empty());
         assert!(state.proxy_activity.read().is_empty());
-        *identity.write().await = uuid::Uuid::new_v4().to_string();
-        let changed = collect(&state, true).await;
-        assert_eq!(changed[0].1.status, "unavailable");
-        assert!(changed[0].1.chats.is_empty());
+        let duplicate = attach(State(state.clone()), attach_request(port))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(duplicate.id, a.id);
+        assert_eq!(duplicate.state, "attached");
+        assert!(subscriptions.try_recv().is_err());
+
+        drop(first);
+        let resumed = next_subscription(&mut subscriptions).await;
+        assert_eq!(
+            resumed.interest.cursor,
+            Some(Cursor {
+                epoch: "fixture-epoch".into(),
+                seq: Seq(1)
+            })
+        );
+        let duplicate = attach(State(state.clone()), attach_request(port))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(duplicate.id, a.id);
+        assert_eq!(duplicate.state, "offline");
+        let (_, offline) = observed(&state, |engine, _| engine.state == "offline").await;
+        assert_eq!(offline.status, "unavailable");
+        assert!(offline.chats.is_empty());
+        resumed.ack();
+        let (_, after) = observed(&state, |engine, _| engine.state == "attached").await;
+        assert_eq!(after.status, "available");
+        assert_eq!(after.chats, before.chats);
+
+        let follower = state.console.attachments.read().await[&a.id]
+            .follower
+            .abort_handle();
         assert_eq!(
             detach(State(state.clone()), Path(a.id)).await.unwrap().0["detached"],
             true
         );
-        assert!(collect(&state, true).await.is_empty());
-        let response = state
-            .console
-            .client
-            .get(format!("http://127.0.0.1:{port}/v1/engine/identity"))
-            .send()
+        assert!(follower.is_finished());
+        assert!(collect(&state).await.is_empty());
+        assert!(timeout(TEST_TIMEOUT, resumed.closed)
             .await
-            .unwrap();
-        assert!(response.status().is_success());
-        state.request_shutdown("fixture".into());
+            .unwrap()
+            .is_err());
+        assert!(subscriptions.try_recv().is_err());
         assert!(state
             .console
             .client
-            .get(format!("http://127.0.0.1:{port}/v1/engine/identity"))
+            .get(format!("http://127.0.0.1:{port}/fixture-alive"))
             .send()
             .await
             .unwrap()
@@ -723,49 +964,260 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn attached_observation_ignores_data_until_exact_ack_and_only_current_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture_state(dir.path());
+        let (app, mut subscriptions) = fixture_app(vec![("instance", "local"); 3]);
+        let (port, task) = fixture_server(app).await;
+        let untethered = {
+            let state = state.clone();
+            tokio::spawn(async move { attach(State(state), attach_request(port)).await })
+        };
+        let no_ack = next_subscription(&mut subscriptions).await;
+        no_ack.send(ack_record(2, 1));
+        no_ack.snapshot(1, "wrong request id");
+        no_ack.send(ack_record(1, 2));
+        no_ack.snapshot(2, "wrong revision ack");
+        drop(no_ack);
+        assert!(untethered.await.unwrap().is_err());
+        assert!(collect(&state).await.is_empty());
+
+        let attached = start_attach(&state, port);
+        let first = next_subscription(&mut subscriptions).await;
+        first.send(ack_record(2, 1));
+        first.snapshot(1, "pre-ACK");
+        first.ack();
+        let a = attached.await.unwrap();
+        first.send(first.data(
+            2,
+            2,
+            DataType::Snapshot,
+            json!({"chats": [chat("wrong", "wrong revision")]}),
+        ));
+        drop(first);
+        let resumed = next_subscription(&mut subscriptions).await;
+        assert_eq!(
+            resumed.interest.cursor, None,
+            "rejected frame must not become the resume cursor"
+        );
+        let stopped = state.console.attachments.read().await[&a.id]
+            .follower
+            .abort_handle();
+        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        assert!(stopped.is_finished());
+        assert!(timeout(TEST_TIMEOUT, resumed.closed)
+            .await
+            .unwrap()
+            .is_err());
+        assert!(collect(&state).await.is_empty());
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn attached_observation_resets_cursor_for_different_worker_or_project_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture_state(dir.path());
+        let (app, mut subscriptions) = fixture_app(vec![
+            ("old-instance", "local"),
+            ("new-instance", "local"),
+            ("new-instance", "new-scope"),
+        ]);
+        let (port, task) = fixture_server(app).await;
+        let attached = start_attach(&state, port);
+        let old = next_subscription(&mut subscriptions).await;
+        old.ack();
+        let a = attached.await.unwrap();
+        assert_eq!(a.instance_id.as_deref(), Some("old-instance"));
+        old.snapshot(1, "old worker");
+        observed(&state, |_, obs| obs.status == "available").await;
+        drop(old);
+
+        let new = next_subscription(&mut subscriptions).await;
+        assert_eq!(new.interest.cursor, None);
+        new.ack();
+        let (engine, empty) = observed(&state, |engine, _| engine.state == "attached").await;
+        assert_eq!(engine.id, a.id);
+        assert_eq!(engine.instance_id.as_deref(), Some("new-instance"));
+        assert_eq!(empty.status, "unavailable");
+        assert!(empty.chats.is_empty());
+        new.snapshot(1, "new worker");
+        let (_, projection) = observed(&state, |_, obs| obs.status == "available").await;
+        assert_eq!(projection.chats[0].title, "new worker");
+        drop(new);
+
+        let scope_changed = next_subscription(&mut subscriptions).await;
+        assert_eq!(scope_changed.interest.cursor, None);
+        assert_eq!(scope_changed.interest.scope, Scope::project("new-scope"));
+        scope_changed.ack();
+        let (_, empty) = observed(&state, |engine, _| engine.state == "attached").await;
+        assert_eq!(empty.status, "unavailable");
+        assert!(empty.chats.is_empty());
+        scope_changed.snapshot(1, "new project");
+        let (_, projection) = observed(&state, |_, obs| obs.status == "available").await;
+        assert_eq!(projection.chats[0].title, "new project");
+        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    fn chunked_projection(
+        subscription: &FixtureSubscription,
+        seq: u64,
+        title: &str,
+    ) -> (Vec<ActivityChat>, Vec<WireRecord>) {
+        let chats = (0..150)
+            .map(|n| chat(&format!("chat-{n}"), title))
+            .collect::<Vec<_>>();
+        let bytes = serde_json::to_vec(&json!({"chats": &chats})).unwrap();
+        assert!(bytes.len() > MAX_RECORD_BYTES);
+        let chunks = bytes.chunks(180 * 1024);
+        let chunk_count = chunks.len();
+        let mut records = vec![subscription.data(
+            seq,
+            1,
+            DataType::SnapshotBegin,
+            json!(SnapshotBegin {
+                encoding: SnapshotEncoding::Base64Json,
+                byte_length: bytes.len(),
+                chunk_count,
+            }),
+        )];
+        for (index, bytes) in chunks.enumerate() {
+            records.push(subscription.data(
+                seq,
+                1,
+                DataType::SnapshotChunk,
+                json!(SnapshotChunk {
+                    index,
+                    data: STANDARD.encode(bytes),
+                }),
+            ));
+        }
+        records.push(subscription.data(
+            seq,
+            1,
+            DataType::SnapshotEnd,
+            json!(SnapshotEnd {
+                chunk_count
+            }),
+        ));
+        (chats, records)
+    }
+
+    #[tokio::test]
+    async fn attached_observation_commits_only_complete_valid_chunked_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = fixture_state(dir.path());
+        let (app, mut subscriptions) = fixture_app(vec![("instance", "local"); 4]);
+        let (port, task) = fixture_server(app).await;
+        let attached = start_attach(&state, port);
+        let first = next_subscription(&mut subscriptions).await;
+        first.ack();
+        let a = attached.await.unwrap();
+        first.snapshot(1, "previous complete projection");
+        observed(&state, |_, obs| obs.status == "available").await;
+        let title = "long title".repeat(200);
+        let (_, partial) = chunked_projection(&first, 2, &title);
+        for record in partial.into_iter().take(2) {
+            first.send(record);
+        }
+        drop(first);
+
+        let recovered = next_subscription(&mut subscriptions).await;
+        assert_eq!(
+            recovered.interest.cursor.as_ref().map(|c| c.seq),
+            Some(Seq(1))
+        );
+        recovered.ack();
+        let (expected, complete) = chunked_projection(&recovered, 2, &title);
+        for record in complete {
+            recovered.send(record);
+        }
+        let (_, projection) = observed(&state, |_, obs| obs.chats.len() == 150).await;
+        assert_eq!(projection.chats, expected);
+        drop(recovered);
+
+        let resumed = next_subscription(&mut subscriptions).await;
+        assert_eq!(
+            resumed.interest.cursor.as_ref().map(|c| c.seq),
+            Some(Seq(2))
+        );
+        resumed.ack();
+        observed(&state, |_, obs| obs.status == "available").await;
+        let (_, invalid) = chunked_projection(&resumed, 3, &"x".repeat(2049));
+        for record in invalid {
+            resumed.send(record);
+        }
+        let (_, projection) = observed(&state, |engine, obs| {
+            engine.state == "attached" && obs.status == "unavailable"
+        })
+        .await;
+        assert!(projection.chats.is_empty());
+        drop(resumed);
+        let fresh = next_subscription(&mut subscriptions).await;
+        assert_eq!(fresh.interest.cursor, None);
+        fresh.ack();
+        fresh.snapshot(4, "fresh projection");
+        let (_, projection) = observed(&state, |_, obs| obs.status == "available").await;
+        assert_eq!(
+            projection.chats,
+            vec![chat("same-chat", "fresh projection")]
+        );
+        detach(State(state.clone()), Path(a.id)).await.unwrap();
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
     async fn unsupported_auth_redirect_and_body_limits_fail_explicitly() {
         let dir = tempfile::tempdir().unwrap();
         let state = fixture_state(dir.path());
-        for (status, expected) in [
-            (StatusCode::NOT_FOUND, "unsupported"),
-            (StatusCode::UNAUTHORIZED, "authenticated external"),
-            (StatusCode::FOUND, "refused"),
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FOUND,
         ] {
             let app = axum::Router::new().route(
-                "/v1/engine/identity",
+                "/v1/event-bus",
                 axum::routing::get(move || async move {
                     (status, [(header::LOCATION, "http://192.0.2.1/")], "")
                 }),
             );
             let (port, task) = fixture_server(app).await;
-            let error = observe(
-                &state,
+            let result = open_observation(
+                &state.console.client,
                 &endpoint("127.0.0.1", port).unwrap(),
                 None,
-                None,
-                None,
-                true,
             )
-            .await
-            .err()
-            .unwrap();
-            assert!(error.contains(expected), "{error}");
+            .await;
+            assert_eq!(
+                result.err().as_deref(),
+                Some("unsupported or unauthorized engine observation")
+            );
             task.abort();
             let _ = task.await;
         }
         let app = axum::Router::new().route(
-            "/oversized",
-            axum::routing::get(|| async { "x".repeat(1024 * 1024 + 1) }),
+            "/v1/event-bus",
+            axum::routing::get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    format!(
+                        "data: {}\n\n",
+                        "x".repeat(refact_runtime_api::event_bus::MAX_RECORD_BYTES + 64)
+                    ),
+                )
+            }),
         );
         let (port, task) = fixture_server(app).await;
-        let result = fetch::<serde_json::Value>(
-            &state,
+        let result = open_observation(
+            &state.console.client,
             &endpoint("127.0.0.1", port).unwrap(),
-            "/oversized",
             None,
         )
         .await;
-        assert_eq!(result.unwrap_err(), "engine observation exceeds body limit");
+        assert_eq!(result.err().as_deref(), Some("invalid engine hello"));
         task.abort();
         let _ = task.await;
     }
@@ -777,7 +1229,7 @@ mod tests {
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
         let project = state.projects.write().await.open(root).await.unwrap();
-        let rows = collect(&state, true).await;
+        let rows = collect(&state).await;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].0.id, format!("managed:{}", project.id));
         assert_eq!(rows[0].1.status, "stopped");
@@ -820,7 +1272,8 @@ mod tests {
             (true, "http://evil.example", StatusCode::FORBIDDEN),
         ] {
             let mut req = Request::builder()
-                .uri("/daemon/v1/engines")
+                .method("DELETE")
+                .uri("/daemon/v1/engines/attached:missing")
                 .header(header::HOST, "svakhreev-work.local:8488")
                 .header(header::ORIGIN, origin);
             if token {
@@ -832,7 +1285,8 @@ mod tests {
             assert_eq!(app.clone().oneshot(req).await.unwrap().status(), expected);
         }
         let mut local = Request::builder()
-            .uri("/daemon/v1/engines")
+            .method("DELETE")
+            .uri("/daemon/v1/engines/attached:missing")
             .header(header::HOST, "127.0.0.1:8488")
             .body(axum::body::Body::empty())
             .unwrap();
@@ -844,7 +1298,8 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         let mut local = Request::builder()
-            .uri("/daemon/v1/engines")
+            .method("DELETE")
+            .uri("/daemon/v1/engines/attached:missing")
             .header(header::HOST, "127.0.0.1:8488")
             .header(header::COOKIE, "refact_daemon_auth=daemon-secret")
             .body(axum::body::Body::empty())

@@ -2,7 +2,12 @@
 
 package com.smallcloud.refactai.lsp
 
+import com.smallcloud.refactai.eventbus.Fixtures
+import com.smallcloud.refactai.eventbus.busRecord
+import com.smallcloud.refactai.eventbus.json
 import mockwebserver3.MockResponse
+import mockwebserver3.MockResponseBody
+import okio.BufferedSink
 import mockwebserver3.MockWebServer
 import mockwebserver3.Dispatcher
 import mockwebserver3.RecordedRequest
@@ -20,6 +25,9 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.Comparator
 import java.util.concurrent.Callable
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -679,19 +687,16 @@ class RefactDaemonClientTest {
     fun ensureDaemonAcceptsDaemonMatchingResolvedEngineVersionOlderThanPlugin() {
         val root = Files.createTempDirectory("refact-daemon-required-version")
         val originalHome = System.getProperty("user.home")
+        val originalDaemonDir = System.getProperty(REFACT_DAEMON_DIR_PROPERTY)
         val server = MockWebServer()
         try {
             server.start()
             System.setProperty("user.home", root.toString())
+            System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
             val binPath = root.resolve("refact")
             Files.writeString(binPath, "fallback-engine")
-            server.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":55,\"version\":\"8.1.0\",\"port\":${server.port},\"workers\":1}")
-                    .build()
-            )
+            writeDaemonJson(root, server.port, "required-token", pid = 55)
+            server.enqueueDaemonBus("8.1.0")
 
             val client = HttpRefactDaemonClient(
                 portProvider = { server.port },
@@ -702,11 +707,12 @@ class RefactDaemonClientTest {
 
             assertEquals(55, status.pid)
             assertEquals("8.1.0", status.version)
-            assertEquals("/daemon/v1/status", server.takeRequest().path)
+            server.assertDaemonBus("required-token")
             assertEquals(null, server.takeRequest(100, TimeUnit.MILLISECONDS))
         } finally {
             server.shutdown()
             System.setProperty("user.home", originalHome)
+            restoreDaemonDirProperty(originalDaemonDir)
             root.deleteRecursively()
         }
     }
@@ -722,13 +728,7 @@ class RefactDaemonClientTest {
             System.setProperty("user.home", root.toString())
             System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
             writeDaemonJson(root, server.port, "secret-token")
-            server.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":77,\"version\":\"8.1.0\",\"port\":${server.port},\"workers\":2}")
-                    .build()
-            )
+            server.enqueueDaemonBus("8.1.0")
             server.enqueue(
                 MockResponse.Builder()
                     .code(200)
@@ -743,12 +743,11 @@ class RefactDaemonClientTest {
 
             assertEquals("secret-token", status.authToken)
             assertEquals("project-token", project.projectId)
-            val statusRequest = server.takeRequest()
-            assertEquals("/daemon/v1/status", statusRequest.path)
-            assertEquals("Bearer secret-token", statusRequest.headers["Authorization"])
+            server.assertDaemonBus("secret-token")
             val openRequest = server.takeRequest()
             assertEquals("/daemon/v1/projects/open", openRequest.path)
             assertEquals("Bearer secret-token", openRequest.headers["Authorization"])
+            assertEquals(3, server.requestCount)
             assertNotNull(openRequest.body.readUtf8())
         } finally {
             server.shutdown()
@@ -759,7 +758,7 @@ class RefactDaemonClientTest {
     }
 
     @Test
-    fun daemonStatusFallsBackToEndpointPortWhenReportedPortIsZero() {
+    fun daemonStatusUsesTheProbedPortWhenThereIsNoDiskRecord() {
         val root = Files.createTempDirectory("refact-daemon-zero-port")
         val originalHome = System.getProperty("user.home")
         val originalDaemonDir = System.getProperty(REFACT_DAEMON_DIR_PROPERTY)
@@ -768,14 +767,7 @@ class RefactDaemonClientTest {
             server.start()
             System.setProperty("user.home", root.toString())
             System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
-            writeDaemonJson(root, server.port, "zero-token")
-            server.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":88,\"version\":\"8.1.0\",\"port\":0,\"workers\":3}")
-                    .build()
-            )
+            server.enqueueDaemonBus("8.1.0")
             server.enqueue(
                 MockResponse.Builder()
                     .code(200)
@@ -788,18 +780,17 @@ class RefactDaemonClientTest {
             val status = client.status()
             val project = client.openProject(root.toString(), LSPConfig(), status)
 
-            assertEquals(88, status.pid)
+            assertEquals(0, status.pid)
             assertEquals(server.port, status.port)
-            assertEquals("zero-token", status.authToken)
+            assertNull(status.authToken)
             assertEquals("project-zero", project.projectId)
             assertEquals(server.port, project.daemon.port)
             assertEquals("http://127.0.0.1:${server.port}/p/project-zero/", project.baseUrl.toString())
-            val statusRequest = server.takeRequest()
-            assertEquals("/daemon/v1/status", statusRequest.path)
-            assertEquals("Bearer zero-token", statusRequest.headers["Authorization"])
+            server.assertDaemonBus(null)
             val openRequest = server.takeRequest()
             assertEquals("/daemon/v1/projects/open", openRequest.path)
-            assertEquals("Bearer zero-token", openRequest.headers["Authorization"])
+            assertNull(openRequest.headers["Authorization"])
+            assertEquals(3, server.requestCount)
         } finally {
             server.shutdown()
             System.setProperty("user.home", originalHome)
@@ -820,21 +811,9 @@ class RefactDaemonClientTest {
             diskServer.start()
             System.setProperty("user.home", root.toString())
             System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
-            writeDaemonJson(root, diskServer.port, "disk-token")
-            preferredServer.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":11,\"version\":\"8.1.0\",\"port\":${preferredServer.port},\"workers\":1}")
-                    .build()
-            )
-            diskServer.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":22,\"version\":\"8.2.0\",\"port\":${diskServer.port},\"workers\":2}")
-                    .build()
-            )
+            writeDaemonJson(root, diskServer.port, "disk-token", version = "8.2.0", pid = 22)
+            preferredServer.enqueueDaemonBus("8.1.0")
+            diskServer.enqueueDaemonBus("8.2.0")
 
             val client = HttpRefactDaemonClient(portProvider = { preferredServer.port }, pluginVersionProvider = { "8.2.0" })
             val status = client.status()
@@ -843,12 +822,10 @@ class RefactDaemonClientTest {
             assertEquals("8.2.0", status.version)
             assertEquals(diskServer.port, status.port)
             assertEquals("disk-token", status.authToken)
-            val preferredRequest = preferredServer.takeRequest()
-            assertEquals("/daemon/v1/status", preferredRequest.path)
-            assertEquals(null, preferredRequest.headers["Authorization"])
-            val diskRequest = diskServer.takeRequest()
-            assertEquals("/daemon/v1/status", diskRequest.path)
-            assertEquals("Bearer disk-token", diskRequest.headers["Authorization"])
+            preferredServer.assertDaemonBus(null)
+            diskServer.assertDaemonBus("disk-token")
+            assertEquals(2, preferredServer.requestCount)
+            assertEquals(2, diskServer.requestCount)
         } finally {
             preferredServer.shutdown()
             diskServer.shutdown()
@@ -929,14 +906,8 @@ class RefactDaemonClientTest {
             staleServer.start()
             System.setProperty("user.home", root.toString())
             System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
-            writeDaemonJson(root, staleServer.port, "stale-token")
-            staleServer.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":11,\"version\":\"8.2.0\",\"port\":${staleServer.port},\"workers\":1}")
-                    .build()
-            )
+            writeDaemonJson(root, staleServer.port, "stale-token", version = "8.2.0")
+            staleServer.enqueueDaemonBus("8.2.0")
             staleServer.enqueue(
                 MockResponse.Builder()
                     .code(200)
@@ -965,9 +936,8 @@ class RefactDaemonClientTest {
             val openRequest = selectedServer.takeRequest()
             assertEquals("/daemon/v1/projects/open", openRequest.path)
             assertEquals("Bearer selected-token", openRequest.headers["Authorization"])
-            val rediscoveredRequest = staleServer.takeRequest()
-            assertEquals("/daemon/v1/status", rediscoveredRequest.path)
-            assertEquals("Bearer stale-token", rediscoveredRequest.headers["Authorization"])
+            staleServer.assertDaemonBus("stale-token")
+            assertEquals(1, selectedServer.requestCount)
             assertEquals(null, staleServer.takeRequest(100, TimeUnit.MILLISECONDS))
         } finally {
             selectedServer.shutdown()
@@ -1016,7 +986,7 @@ class RefactDaemonClientTest {
     }
 
     @Test
-    fun staleTokenAfterPublicStatusRereadsDaemonJsonAndRetriesOnce() {
+    fun staleTokenDuringProjectOpenRereadsDaemonJsonAndRetriesOnce() {
         val root = Files.createTempDirectory("refact-daemon-stale-token")
         val originalHome = System.getProperty("user.home")
         val originalDaemonDir = System.getProperty(REFACT_DAEMON_DIR_PROPERTY)
@@ -1032,14 +1002,6 @@ class RefactDaemonClientTest {
                 override fun dispatch(request: RecordedRequest): MockResponse {
                     authHeaders.add(request.headers["Authorization"])
                     return when (request.path) {
-                        "/daemon/v1/status" -> {
-                            writeDaemonJson(root, server.port, "fresh-token")
-                            MockResponse.Builder()
-                                .code(200)
-                                .addHeader("Content-Type", "application/json")
-                                .body("{\"pid\":100,\"version\":\"8.1.0\",\"port\":${server.port},\"workers\":1}")
-                                .build()
-                        }
                         "/daemon/v1/projects/open" -> {
                             openCalls += 1
                             if (request.headers["Authorization"] == "Bearer fresh-token") {
@@ -1082,28 +1044,232 @@ class RefactDaemonClientTest {
     fun daemonStatusMissingVersionIsRejected() {
         val root = Files.createTempDirectory("refact-daemon-missing-version")
         val originalHome = System.getProperty("user.home")
+        val originalDaemonDir = System.getProperty(REFACT_DAEMON_DIR_PROPERTY)
         val server = MockWebServer()
         try {
             server.start()
             System.setProperty("user.home", root.toString())
-            server.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":77,\"port\":${server.port},\"workers\":1}")
-                    .build()
-            )
+            System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
+            server.enqueueDaemonBus(version = null)
 
             val client = HttpRefactDaemonClient(portProvider = { server.port }, pluginVersionProvider = { "8.1.0" })
             val error = runCatching { client.status() }.exceptionOrNull()
 
             assertTrue(error is IOException)
-            assertEquals("daemon status response missing version", error?.cause?.message)
+            server.assertDaemonBus(null)
+            assertEquals(2, server.requestCount)
         } finally {
             server.shutdown()
             System.setProperty("user.home", originalHome)
+            restoreDaemonDirProperty(originalDaemonDir)
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun daemonDiscoveryRejectsHelloSnapshotIdentityMismatch() {
+        withIsolatedDaemon { _, server ->
+            val client = HttpRefactDaemonClient(portProvider = { server.port }, pluginVersionProvider = { "8.1.0" })
+            server.enqueueDaemonBus("8.1.0", snapshotInstance = "other-instance")
+            assertTrue(runCatching { client.status() }.exceptionOrNull() is IOException)
+            server.assertDaemonBus(null)
+            server.enqueueDaemonBus("8.1.0", helloNonce = "hello-nonce", snapshotNonce = "other-nonce")
+            assertTrue(runCatching { client.status() }.exceptionOrNull() is IOException)
+            server.assertDaemonBus(null)
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
+    fun daemonDiscoveryBindsTheBusIdentityToTheDiskInstanceWhenPresent() {
+        withIsolatedDaemon { root, server ->
+            val client = HttpRefactDaemonClient(portProvider = { server.port }, pluginVersionProvider = { "8.1.0" })
+            writeDaemonJson(root, server.port, "token", instanceId = "different-instance")
+            server.enqueueDaemonBus("8.1.0")
+            assertTrue(runCatching { client.status() }.exceptionOrNull() is IOException)
+            server.assertDaemonBus("token")
+
+            writeDaemonJson(root, server.port, "token", instanceId = "daemon-fixture")
+            server.enqueueDaemonBus("8.1.0")
+            assertEquals(server.port, client.status().port)
+            server.assertDaemonBus("token")
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test
+    fun unsupportedBusCannotSatisfyDiscoveryOrMakeEnsureDaemonReuseDiskStatus() {
+        withIsolatedDaemon { root, server ->
+            writeDaemonJson(root, server.port, "token", instanceId = "daemon-fixture")
+            val launchAttempt = IOException("fixture has no daemon binary")
+            val client = HttpRefactDaemonClient(
+                portProvider = { server.port },
+                pluginVersionProvider = { "8.1.0" },
+                launchProcess = { _, _ -> throw launchAttempt },
+            )
+            repeat(2) { server.enqueue(MockResponse.Builder().code(404).build()) }
+            val discovery = runCatching { client.status() }.exceptionOrNull()
+            val startup = runCatching { client.ensureDaemon("/no-daemon-binary") }.exceptionOrNull()
+
+            assertTrue(discovery is IOException)
+            assertTrue(startup is IOException && startup.cause === launchAttempt)
+            assertEquals(2, server.requestCount)
+            repeat(2) { assertEquals("/daemon/v1/event-bus", server.takeRequest().path) }
+        }
+    }
+
+    @Test
+    fun daemonDiscoveryRequiresDiskAndBusNoncesToAgreeIncludingPresence() {
+        withIsolatedDaemon { root, server ->
+            val client = HttpRefactDaemonClient(portProvider = { server.port }, pluginVersionProvider = { "8.1.0" })
+            for ((diskNonce, busNonce) in listOf("disk-nonce" to "other-nonce", "disk-nonce" to null, null to "bus-nonce")) {
+                writeDaemonJson(root, server.port, "token", nonce = diskNonce)
+                server.enqueueDaemonBus("8.1.0", helloNonce = busNonce)
+                assertTrue("disk=$diskNonce bus=$busNonce", runCatching { client.status() }.exceptionOrNull() is IOException)
+                server.assertDaemonBus("token")
+            }
+            writeDaemonJson(root, server.port, "token", nonce = "matching-nonce")
+            server.enqueueDaemonBus("8.1.0", helloNonce = "matching-nonce")
+            assertEquals("matching-nonce", client.status().launchNonce)
+            server.assertDaemonBus("token")
+            assertEquals(8, server.requestCount)
+        }
+    }
+
+    @Test
+    fun startupRejectsWrongAndMissingLaunchNonceWhileTheChildLivesAndAcceptsItsOwn() {
+        withIsolatedDaemon { root, server ->
+            val signals = ManualDaemonSignals()
+            val launched = LinkedBlockingQueue<String>()
+            val child = FakeDaemonProcess()
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                server.enqueue(MockResponse.Builder().code(503).build())
+                writeDaemonJson(root, server.port, "token", nonce = "not-this-launch")
+                server.enqueueDaemonBus("8.1.0", helloNonce = "not-this-launch")
+                val client = HttpRefactDaemonClient(
+                    portProvider = { server.port }, pluginVersionProvider = { "8.1.0" }, signals = signals,
+                    launchProcess = { _, nonce -> child.also { launched.add(nonce) } },
+                )
+                val pending = executor.submit(Callable { client.ensureDaemon(root.resolve("fake-refact").toString()) })
+                val actualNonce = requireNotNull(launched.poll(3, TimeUnit.SECONDS))
+                assertTrue(actualNonce.isNotBlank() && actualNonce != "not-this-launch")
+                assertEquals("/daemon/v1/event-bus", requireNotNull(server.takeRequest(3, TimeUnit.SECONDS)).path)
+                server.assertDaemonBus("token")
+                assertNull("the wrong nonce must not trigger timed rediscovery", server.takeRequest(350, TimeUnit.MILLISECONDS))
+                assertFalse("an unrelated live daemon is not this launch", pending.isDone)
+
+                writeDaemonJson(root, server.port, "token")
+                server.enqueueDaemonBus("8.1.0")
+                signals.signal()
+                server.assertDaemonBus("token")
+                assertNull("no polling after a response without a launch nonce", server.takeRequest(350, TimeUnit.MILLISECONDS))
+                assertFalse("a missing nonce must not be mistaken for the child's identity", pending.isDone)
+
+                writeDaemonJson(root, server.port, "token", nonce = actualNonce)
+                server.enqueueDaemonBus("8.1.0", helloNonce = actualNonce)
+                signals.signal()
+                assertEquals(actualNonce, pending.get(3, TimeUnit.SECONDS).launchNonce)
+                server.assertDaemonBus("token")
+                assertEquals(7, server.requestCount)
+                assertNull("no additional launch was attempted", launched.poll())
+                assertTrue(signals.closed.await(1, TimeUnit.SECONDS))
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun startupAdoptsADifferentCompatibleDaemonWhenTheChildExitsNonzero() {
+        withIsolatedDaemon { root, server ->
+            val signals = ManualDaemonSignals()
+            val launched = LinkedBlockingQueue<String>()
+            val child = FakeDaemonProcess()
+            val executor = Executors.newSingleThreadExecutor()
+            try {
+                repeat(2) { server.enqueue(MockResponse.Builder().code(503).build()) }
+                val client = HttpRefactDaemonClient(
+                    portProvider = { server.port }, pluginVersionProvider = { "8.1.0" }, signals = signals,
+                    launchProcess = { _, nonce -> child.also { launched.add(nonce) } },
+                )
+                val pending = executor.submit(Callable { client.ensureDaemon(root.resolve("fake-refact").toString()) })
+                val ownNonce = requireNotNull(launched.poll(3, TimeUnit.SECONDS))
+                repeat(2) {
+                    assertEquals("/daemon/v1/event-bus", requireNotNull(server.takeRequest(3, TimeUnit.SECONDS)).path)
+                }
+                assertNull("without file or exit signals there is no status retry", server.takeRequest(350, TimeUnit.MILLISECONDS))
+                assertFalse(pending.isDone)
+                val winnerNonce = "other-winner"
+                assertFalse(ownNonce == winnerNonce)
+                writeDaemonJson(root, server.port, "winner-token", nonce = winnerNonce)
+                server.enqueueDaemonBus("8.1.0", helloNonce = winnerNonce)
+                child.finish(1)
+                // The exit signal alone, not an explicit directory signal, discovers the winner.
+                assertEquals(winnerNonce, pending.get(3, TimeUnit.SECONDS).launchNonce)
+                server.assertDaemonBus("winner-token")
+                assertEquals(4, server.requestCount)
+                assertNull("the winning daemon is adopted before any fallback spawn", launched.poll())
+                assertTrue(signals.closed.await(1, TimeUnit.SECONDS))
+            } finally {
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun awaitDaemonEventChecksOnlyAfterAFileSignalOrProcessExit() {
+        val signals = ManualDaemonSignals()
+        val checks = LinkedBlockingQueue<Int>()
+        val attempts = AtomicInteger()
+        val executor = Executors.newSingleThreadExecutor()
+        val processExit = CompletableFuture<Unit>()
+        try {
+            val pending = executor.submit(Callable {
+                awaitDaemonEvent(
+                    check = {
+                        val attempt = attempts.incrementAndGet()
+                        checks.add(attempt)
+                        "ready".takeIf { processExit.isDone }
+                    },
+                    signals = signals,
+                    dir = java.io.File("unused"),
+                    timeoutMs = 5_000,
+                    timeoutError = { IOException("unexpected deadline") },
+                    watchProcesses = listOf(processExit),
+                )
+            })
+            assertEquals(1, checks.poll(2, TimeUnit.SECONDS))
+            assertNull("no polling while the daemon directory is quiet", checks.poll(350, TimeUnit.MILLISECONDS))
+            signals.signal()
+            assertEquals(2, checks.poll(2, TimeUnit.SECONDS))
+            assertNull("one check per signal", checks.poll(350, TimeUnit.MILLISECONDS))
+            processExit.complete(Unit)
+            assertEquals("ready", pending.get(2, TimeUnit.SECONDS))
+            assertEquals(3, attempts.get())
+            assertTrue(signals.closed.await(2, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun awaitDaemonEventUsesOneDeadlineWithoutPolling() {
+        val attempts = AtomicInteger()
+        val signals = ManualDaemonSignals()
+        val deadline = IOException("one deadline")
+        val outcome = runCatching {
+            awaitDaemonEvent<String>(
+                check = { attempts.incrementAndGet(); null },
+                signals = signals,
+                dir = java.io.File("unused"),
+                timeoutMs = 450,
+                timeoutError = { deadline },
+            )
+        }
+        org.junit.Assert.assertSame(deadline, outcome.exceptionOrNull())
+        assertEquals("check on entry and once at the deadline", 2, attempts.get())
+        assertTrue(signals.closed.await(1, TimeUnit.SECONDS))
     }
 
     @Test
@@ -1123,12 +1289,15 @@ class RefactDaemonClientTest {
             )
 
             val client = HttpRefactDaemonClient(portProvider = { server.port }, pluginVersionProvider = { "8.1.0" })
-            val error = runCatching { client.status() }.exceptionOrNull()
+            val daemon = DaemonStatus(version = "8.1.0", port = server.port)
+            val error = runCatching { client.openProject(root.toString(), LSPConfig(), daemon) }.exceptionOrNull()
 
             assertTrue(error is DaemonHttpStatusException)
             val httpError = error as DaemonHttpStatusException
             assertEquals(503, httpError.statusCode)
             assertEquals("warming", httpError.responseBody)
+            assertEquals("/daemon/v1/projects/open", requireNotNull(server.takeRequest(5, TimeUnit.SECONDS)).path)
+            assertEquals(1, server.requestCount)
             assertTrue(isRecoverableHttpStatus(httpError))
             assertTrue(isRecoverableHttpStatus(IOException("wrapped", httpError)))
             assertFalse(isRecoverableHttpStatus(DaemonHttpStatusException(401, "auth", URI("http://127.0.0.1/"), "GET")))
@@ -1228,13 +1397,7 @@ class RefactDaemonClientTest {
             server.start()
             System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
             writeDaemonJson(root, server.port, "isolated-token")
-            server.enqueue(
-                MockResponse.Builder()
-                    .code(200)
-                    .addHeader("Content-Type", "application/json")
-                    .body("{\"pid\":31,\"version\":\"8.1.0\",\"port\":${server.port},\"workers\":1}")
-                    .build()
-            )
+            server.enqueueDaemonBus("8.1.0")
             server.enqueue(
                 MockResponse.Builder()
                     .code(200)
@@ -1251,18 +1414,116 @@ class RefactDaemonClientTest {
             assertEquals(server.port, status.port)
             assertEquals("isolated-token", status.authToken)
             assertEquals("isolated-project", project.projectId)
-            val statusRequest = server.takeRequest()
-            assertEquals("/daemon/v1/status", statusRequest.path)
-            assertEquals("Bearer isolated-token", statusRequest.headers["Authorization"])
+            server.assertDaemonBus("isolated-token")
             val openRequest = server.takeRequest()
             assertEquals("/daemon/v1/projects/open", openRequest.path)
             assertEquals("Bearer isolated-token", openRequest.headers["Authorization"])
+            assertEquals(3, server.requestCount)
         } finally {
             server.shutdown()
             restoreDaemonDirProperty(originalDaemonDir)
             root.deleteRecursively()
         }
     }
+}
+
+private class FakeDaemonProcess : Process() {
+    private val exit = CompletableFuture<Int>()
+    private val finished = exit.thenApply<Process> { this }
+    override fun getOutputStream() = java.io.OutputStream.nullOutputStream()
+    override fun getInputStream() = java.io.InputStream.nullInputStream()
+    override fun getErrorStream() = java.io.InputStream.nullInputStream()
+    override fun waitFor(): Int = exit.get()
+    override fun exitValue(): Int = exit.getNow(null) ?: throw IllegalThreadStateException("test child still running")
+    override fun onExit(): CompletableFuture<Process> = finished
+    override fun destroy() { finish(143) }
+    fun finish(code: Int) { exit.complete(code) }
+}
+
+private class ManualDaemonSignals : DaemonSignals {
+    val closed = CountDownLatch(1)
+    private val callback = java.util.concurrent.atomic.AtomicReference<() -> Unit>()
+
+    override fun watch(dir: java.io.File, onSignal: () -> Unit): AutoCloseable {
+        check(callback.compareAndSet(null, onSignal))
+        return AutoCloseable { closed.countDown() }
+    }
+
+    fun signal() = requireNotNull(callback.get()).invoke()
+}
+
+private fun withIsolatedDaemon(block: (Path, MockWebServer) -> Unit) {
+    val root = Files.createTempDirectory("refact-daemon-bus")
+    val originalDaemonDir = System.getProperty(REFACT_DAEMON_DIR_PROPERTY)
+    try {
+        System.setProperty(REFACT_DAEMON_DIR_PROPERTY, daemonHomeFor(root).toString())
+        MockWebServer().use { server ->
+            server.start()
+            block(root, server)
+        }
+    } finally {
+        restoreDaemonDirProperty(originalDaemonDir)
+        root.deleteRecursively()
+    }
+}
+
+private fun MockWebServer.enqueueDaemonBus(
+    version: String?,
+    helloNonce: String? = null,
+    snapshotNonce: String? = helloNonce,
+    snapshotInstance: String = "daemon-fixture",
+) {
+    val identitySubscribed = CountDownLatch(1)
+    val hello = Fixtures.corpus.getAsJsonArray("records").map { it.asJsonObject }.first {
+        it.get("type").asString == "hello" && it.getAsJsonObject("payload").getAsJsonObject("identity").get("kind").asString == "daemon"
+    }.deepCopy().apply {
+        getAsJsonObject("payload").getAsJsonObject("identity").apply {
+            remove("project_id")
+            remove("launch_nonce")
+            helloNonce?.let { addProperty("launch_nonce", it) }
+        }
+    }
+    val identity = Fixtures.record("daemon.identity", "snapshot").apply {
+        addProperty("subscription_revision", 1)
+        getAsJsonObject("payload").apply {
+            addProperty("instance_id", snapshotInstance)
+            remove("version")
+            version?.let { addProperty("version", it) }
+            remove("launch_nonce")
+            snapshotNonce?.let { addProperty("launch_nonce", it) }
+        }
+    }
+    val ack = json("""{"request_id":1,"subscription_revision":1}""")
+    val head = "data: $hello\n\n"
+    val tail = "data: ${busRecord("subscription_ack", ack)}\n\ndata: $identity\n\n"
+    enqueue(MockResponse.Builder().addHeader("Content-Type", "text/event-stream").body(object : MockResponseBody {
+        override val contentLength = (head + tail).toByteArray(Charsets.UTF_8).size.toLong()
+        override fun writeTo(sink: BufferedSink) {
+            sink.writeUtf8(head).flush()
+            if (identitySubscribed.await(5, TimeUnit.SECONDS)) sink.writeUtf8(tail).flush()
+        }
+    }).build())
+    val reply = ack.toString()
+    enqueue(MockResponse.Builder().addHeader("Content-Type", "application/json").body(object : MockResponseBody {
+        override val contentLength = reply.toByteArray(Charsets.UTF_8).size.toLong()
+        override fun writeTo(sink: BufferedSink) {
+            sink.writeUtf8(reply).flush()
+            identitySubscribed.countDown()
+        }
+    }).build())
+}
+
+private fun MockWebServer.assertDaemonBus(token: String?) {
+    val get = requireNotNull(takeRequest(5, TimeUnit.SECONDS))
+    val control = requireNotNull(takeRequest(5, TimeUnit.SECONDS))
+    assertEquals("GET", get.method)
+    assertEquals("/daemon/v1/event-bus", get.path)
+    assertEquals("POST", control.method)
+    assertEquals("/daemon/v1/event-bus/control", control.path)
+    assertEquals(token?.let { "Bearer $it" }, get.headers["Authorization"])
+    assertEquals(token?.let { "Bearer $it" }, control.headers["Authorization"])
+    assertEquals(json("""{"topic":"daemon.identity","scope":{"kind":"daemon"}}"""),
+        json(control.body.readUtf8()).getAsJsonArray("replace").single())
 }
 
 private fun daemonHomeFor(root: Path): Path = root.resolve(".cache").resolve("refact").resolve("daemon")
@@ -1275,10 +1536,13 @@ private fun restoreDaemonDirProperty(original: String?) {
     }
 }
 
-private fun writeDaemonJson(root: Path, port: Int, authToken: String) {
+private fun writeDaemonJson(root: Path, port: Int, authToken: String, version: String = "8.1.0", pid: Int = 77, nonce: String? = null, instanceId: String? = null) {
     val daemonDir = daemonHomeFor(root)
     Files.createDirectories(daemonDir)
-    Files.writeString(daemonDir.resolve("daemon.json"), "{\"port\":$port,\"auth_token\":\"$authToken\"}")
+    val metadata = json("""{"port":$port,"auth_token":"$authToken","version":"$version","pid":$pid}""")
+    nonce?.let { metadata.addProperty("launch_nonce", it) }
+    instanceId?.let { metadata.addProperty("instance_id", it) }
+    Files.writeString(daemonDir.resolve("daemon.json"), metadata.toString())
 }
 
 private fun Path.deleteRecursively() {

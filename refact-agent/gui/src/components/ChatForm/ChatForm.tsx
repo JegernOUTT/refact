@@ -191,6 +191,13 @@ export const ChatForm: React.FC<ChatFormProps> = ({
   const isCompanionChat = useAppSelector((state) =>
     selectIsCompanionChat(state, chatId),
   );
+  const discoveryIncomplete =
+    !isCompanionChat && caps.currentModelDiscoveryPending;
+  const { preselectModel, setCapModel } = caps;
+  const modelSelectionRequired = !isBuddyChat && caps.modelSelectionRequired;
+  useEffect(() => {
+    if (!isBuddyChat && preselectModel) setCapModel(preselectModel);
+  }, [isBuddyChat, preselectModel, setCapModel]);
   const information = useAppSelector(getInformationMessage);
   const pauseReasonsWithPause = useAppSelector((state) =>
     selectThreadConfirmationById(state, chatId),
@@ -399,16 +406,19 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [dispatch],
   );
 
-  const { previewFiles, commands, requestCompletion } =
+  const { previewFiles, previewStatus, commands, requestCompletion } =
     useCommandCompletionAndPreviewFiles(
+      displayedInputValue,
       checkboxes,
       attachedFiles.addFilesToInput,
+      !isCompanionChat && !pauseReasonsWithPause.pause,
     );
 
   const ignoreCompletion = useDebounceCallback(() => undefined, 500);
 
   const handleSubmit = useCallback(
     (sendPolicy: SendPolicy = "after_flow", inputValue = value) => {
+      if (discoveryIncomplete || modelSelectionRequired) return;
       const trimmedValue = stripUnfilledPlaceholders(
         inputValue,
         argumentPlaceholdersRef.current,
@@ -455,6 +465,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
     [
       value,
       chatId,
+      discoveryIncomplete,
+      modelSelectionRequired,
       contextRebuildRequired,
       isCompanionChat,
       allDisabled,
@@ -786,6 +798,17 @@ export const ChatForm: React.FC<ChatFormProps> = ({
           Oops, seems that connection was lost... Check your internet connection
         </Callout>
       )}
+      {discoveryIncomplete && (
+        <Callout type="warning" role="status" preventClose>
+          Model discovery is incomplete for {caps.currentModel}. Choose an
+          available model to send.
+        </Callout>
+      )}
+      {modelSelectionRequired && !caps.loading && (
+        <Callout type="warning" role="status" preventClose>
+          Choose a model to send.
+        </Callout>
+      )}
       {contextRebuildRequired && (
         <Flex
           role="status"
@@ -853,6 +876,14 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         }
                         onOpenFile={queryPathThenOpenFile}
                       />
+                      {(previewStatus === "pending" ||
+                        previewStatus === "failed") && (
+                        <Text as="span" size="1" color="gray" role="status">
+                          {previewStatus === "pending"
+                            ? "Preparing context preview…"
+                            : "Couldn’t load the context preview."}
+                        </Text>
+                      )}
                       <AppContextTray
                         staged={stagedAppContexts}
                         onRemove={(id) =>
@@ -868,7 +899,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                       }
                     >
                       <ComboBox
-                        key={inputResetKey}
+                        resetVersion={inputResetKey}
                         onHelpClick={handleHelpCommand}
                         commands={commands}
                         requestCommandsCompletion={
@@ -885,6 +916,7 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                         placeholder={placeholder}
                         render={(props) => (
                           <TextAreaWithChips
+                            key={inputResetKey}
                             data-testid="chat-form-textarea"
                             required={true}
                             {...props}
@@ -1156,6 +1188,8 @@ export const ChatForm: React.FC<ChatFormProps> = ({
                           isVoiceActive ||
                           !isOnline ||
                           (!isCompanionChat && allDisabled) ||
+                          discoveryIncomplete ||
+                          modelSelectionRequired ||
                           contextRebuildRequired
                         }
                         isStreaming={isStreaming || isWaiting || recoveryActive}

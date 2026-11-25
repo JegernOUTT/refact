@@ -1,24 +1,24 @@
 import { render, waitFor } from "../../utils/test-utils";
-import { describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { http, HttpResponse } from "msw";
 import {
   server,
-  goodUser,
-  goodPing,
   chatLinks,
-  goodCaps,
   trajectorySave,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
-  emptyTasks,
 } from "../../utils/mockServer";
 import { InnerApp } from "../../features/App";
+import { deleteChatById } from "../../features/History/historySlice";
+import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
+import { activeProvider } from "../../__fixtures__/providers";
 import {
-  deleteChatById,
-  HistoryState,
-} from "../../features/History/historySlice";
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import type { TrajectoryMeta } from "../../services/refact/trajectories";
+import { coreBusFixture } from "../coreBusFixture";
 
 const now = new Date().toISOString();
 const trajectory: TrajectoryMeta = {
@@ -36,168 +36,82 @@ const trajectory: TrajectoryMeta = {
   tasks_failed: 0,
 };
 
-const history: HistoryState = {
-  chats: {
-    abc123: {
-      title: "Test title",
-      isTitleGenerated: false,
-      messages: [],
-      id: "abc123",
-      model: "foo",
-      tool_use: "quick",
-      new_chat_suggested: { wasSuggested: false },
-      createdAt: now,
-      updatedAt: now,
-    },
-  },
-  isLoading: false,
-  loadError: null,
-  pagination: {
-    cursor: null,
-    hasMore: false,
-    totalCount: null,
-    generation: 0,
-  },
-};
-
-function setup(options: { deleteStatus?: number; emitDeleted?: boolean } = {}) {
+function setup(options: { deleteStatus?: number } = {}) {
   let deleteRequests = 0;
-  const events = [
+  localStorage.setItem("refact-trajectories-migrated", "true");
+  const bus = coreBusFixture([
     {
-      protocol_version: 2,
-      seq: 0,
-      subscription_id: "test-sidebar",
-      event: {
-        type: "section_snapshot",
-        section: "workspace",
-        status: "ready",
-        snapshot: { workspace_roots: ["/tmp/refact-test"] },
+      topic: "workspace.roots",
+      payload: {
+        workspace_roots: ["/tmp/refact-test"],
+        project_root: "/tmp/refact-test",
       },
     },
     {
-      protocol_version: 2,
-      seq: 1,
-      subscription_id: "test-sidebar",
-      event: {
-        type: "section_snapshot",
-        section: "chats",
-        status: "ready",
-        snapshot: { trajectories: [trajectory] },
+      topic: "history.list",
+      payload: {
+        trajectories: [trajectory],
+        pagination: { next_cursor: null, has_more: false, total_count: 1 },
       },
+    },
+    { topic: "tasks.list", payload: { type: "snapshot", seq: 0, tasks: [] } },
+    {
+      topic: "worker.health",
+      payload: { state: "ready", instance_id: "worker-test" },
+    },
+    { topic: "provider.catalog", payload: { providers: [activeProvider] } },
+    { topic: "provider.readiness", payload: { providers: [activeProvider] } },
+    {
+      topic: "catalog.caps",
+      payload: { schema_version: 1, sections: { caps: STUB_CAPS_RESPONSE } },
     },
     {
-      protocol_version: 2,
-      seq: 2,
-      subscription_id: "test-sidebar",
-      event: {
-        type: "section_snapshot",
-        section: "tasks",
-        status: "ready",
-        snapshot: { tasks: [] },
-      },
+      topic: "catalog.modes",
+      payload: { schema_version: 1, sections: { modes: { modes: [] } } },
     },
-    {
-      protocol_version: 2,
-      seq: 3,
-      subscription_id: "test-sidebar",
-      event: {
-        type: "section_snapshot",
-        section: "buddy",
-        status: "ready",
-        snapshot: { buddy: null },
-      },
-    },
-    ...(options.emitDeleted
-      ? [
-          {
-            protocol_version: 2,
-            seq: 4,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_update",
-              section: "chats",
-              update: { type: "deleted", id: trajectory.id },
-            },
-          },
-        ]
-      : []),
-  ];
+    { topic: "chat.activity", payload: { chats: [] } },
+  ]);
 
   server.use(
-    goodUser,
-    goodPing,
+    ...bus.handlers,
+    http.get("*/v1/buddy", () => HttpResponse.json({ enabled: false })),
     chatLinks,
-    goodCaps,
-    http.get("http://127.0.0.1:8001/v1/trajectories", () =>
-      HttpResponse.json({
-        items: [trajectory],
-        next_cursor: null,
-        has_more: false,
-      }),
-    ),
     trajectorySave,
-    http.delete("http://127.0.0.1:8001/v1/trajectories/:id", () => {
+    http.delete("*/v1/trajectories/:id", () => {
       deleteRequests += 1;
       const status = options.deleteStatus ?? 200;
       return status === 200
         ? HttpResponse.json({ success: true })
         : HttpResponse.json({ detail: "delete failed" }, { status });
     }),
-    chatSessionSubscribe,
     chatSessionCommand,
     chatSessionAbort,
-    http.get("http://127.0.0.1:8001/v1/chat-modes", () =>
-      HttpResponse.json({ modes: [], errors: [] }),
-    ),
-    http.get("http://127.0.0.1:8001/v1/setup/status", () =>
-      HttpResponse.json({
-        configured: true,
-        reasons: [],
-        detail: {
-          project_root: "/tmp/refact-test",
-          has_agents_md: true,
-          has_knowledge: false,
-          has_trajectories: true,
-        },
-      }),
-    ),
-    http.get("http://127.0.0.1:8001/v1/sidebar/subscribe", () => {
-      const encoder = new TextEncoder();
-      const stream = new ReadableStream({
-        start(controller) {
-          for (const event of events) {
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-            );
-          }
-        },
-      });
-      return new HttpResponse(stream, {
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        },
-      });
-    }),
-    emptyTasks,
   );
 
   const rendered = render(<InnerApp />, {
     preloadedState: {
-      history,
       pages: [{ name: "history" }],
       config: {
         apiKey: "test",
         lspPort: 8001,
         themeProps: {},
-        host: "vscode",
+        host: "web",
+        engineServed: true,
         currentWorkspaceName: "refact-test",
       },
     },
   });
 
-  return { ...rendered, getDeleteRequests: () => deleteRequests };
+  act(() => {
+    rendered.store.dispatch(startEventBus());
+  });
+  onTestFinished(() => {
+    rendered.store.dispatch(stopEventBus());
+    bus.close();
+    localStorage.removeItem("refact-trajectories-migrated");
+  });
+
+  return { ...rendered, bus, getDeleteRequests: () => deleteRequests };
 }
 
 async function deleteChat(app: ReturnType<typeof setup>) {
@@ -217,7 +131,13 @@ describe("Delete a Chat form history", () => {
   });
 
   it("removes a server-deleted chat locally without another DELETE", async () => {
-    const app = setup({ emitDeleted: true });
+    const app = setup();
+    await app.findAllByText(trajectory.title);
+    app.bus.push({
+      topic: "history.list",
+      type: "delta",
+      payload: { type: "deleted", id: trajectory.id },
+    });
     await waitFor(() => {
       expect(app.store.getState().history.chats).toEqual({});
       expect(app.getDeleteRequests()).toBe(0);

@@ -5,6 +5,7 @@ import {
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
 } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
 
 export type ToolJobStatus =
   | "accepted"
@@ -22,15 +23,22 @@ export type ToolJobReceipt = {
   model: string;
   turn_id: string;
   status: ToolJobStatus;
-  result_url: string;
-  cancel_url: string;
+  result_url?: string;
+  cancel_url?: string;
   revision?: number;
   result_available?: boolean;
   terminal?: boolean;
 };
-export type ToolJobSnapshot = {
-  receipt: ToolJobReceipt;
-  status: ToolJobStatus;
+type ToolJobSnapshot = Pick<
+  ToolJobReceipt,
+  | "job_id"
+  | "chat_id"
+  | "tool_call_id"
+  | "tool_name"
+  | "turn_id"
+  | "model"
+  | "status"
+> & {
   revision: number;
 };
 export type ToolJobQuery = { chatId: string; jobId: string; endpoint: string };
@@ -54,10 +62,15 @@ export function parseToolJobReceipt(value: unknown): ToolJobReceipt | null {
     "tool_name",
     "tool_call_id",
     "turn_id",
-    "result_url",
-    "cancel_url",
   ] as const) {
     if (typeof value[key] !== "string" || !value[key]) return null;
+  }
+  for (const key of ["result_url", "cancel_url"] as const) {
+    if (
+      value[key] !== undefined &&
+      (typeof value[key] !== "string" || !value[key])
+    )
+      return null;
   }
   if (
     typeof value.model !== "string" ||
@@ -92,31 +105,57 @@ export function parseToolJobReceipt(value: unknown): ToolJobReceipt | null {
     model: value.model,
     turn_id: value.turn_id as string,
     status: value.status as ToolJobStatus,
-    result_url: value.result_url as string,
-    cancel_url: value.cancel_url as string,
+    ...(typeof value.result_url === "string" && {
+      result_url: value.result_url,
+    }),
+    ...(typeof value.cancel_url === "string" && {
+      cancel_url: value.cancel_url,
+    }),
   };
 }
 export function parseToolJobSnapshot(
   value: unknown,
-  args: ToolJobQuery,
+  receipt: ToolJobReceipt,
 ): ToolJobSnapshot | null {
   if (!record(value)) return null;
-  const receipt = parseToolJobReceipt(value.receipt);
   if (
-    !receipt ||
-    receipt.chat_id !== args.chatId ||
-    receipt.job_id !== args.jobId ||
+    value.job_id !== receipt.job_id ||
+    value.chat_id !== receipt.chat_id ||
+    value.tool_call_id !== receipt.tool_call_id ||
+    value.tool_name !== receipt.tool_name ||
+    value.turn_id !== receipt.turn_id ||
+    value.model !== receipt.model ||
     typeof value.status !== "string" ||
     !statuses.includes(value.status) ||
+    typeof value.revision !== "number" ||
     !Number.isSafeInteger(value.revision) ||
-    (value.revision as number) < 0
+    value.revision < (receipt.revision ?? 0)
   )
     return null;
-  // Deliberately discard result data: delivery and privacy filtering belong to the backend.
   return {
-    receipt,
+    job_id: receipt.job_id,
+    chat_id: receipt.chat_id,
+    tool_call_id: receipt.tool_call_id,
+    tool_name: receipt.tool_name,
+    turn_id: receipt.turn_id,
+    model: receipt.model,
     status: value.status as ToolJobStatus,
-    revision: value.revision as number,
+    revision: value.revision,
+  };
+}
+export function useToolJobStatus(receipt: ToolJobReceipt | undefined) {
+  const { data, isError, isFetching } = useBusProjection<unknown>(
+    receipt && {
+      topic: "jobs.status",
+      chat_id: receipt.chat_id,
+      resource_id: receipt.job_id,
+    },
+  );
+  const snapshot = receipt ? parseToolJobSnapshot(data, receipt) : null;
+  return {
+    status: snapshot?.status,
+    isError: isError || (data !== undefined && snapshot === null),
+    isFetching,
   };
 }
 export function isTerminalToolJob(status: ToolJobStatus): boolean {
@@ -140,25 +179,6 @@ const path = ({ chatId, jobId }: ToolJobQuery) =>
 
 export const toolJobsApi = buddyApi.injectEndpoints({
   endpoints: (builder) => ({
-    getToolJob: builder.query<ToolJobSnapshot, ToolJobQuery>({
-      async queryFn(args, api, _options, baseQuery) {
-        const state = api.getState() as RootState;
-        if (!current(state, args.endpoint)) return error("Connection changed");
-        const key = state.config.apiKey;
-        const response = await baseQuery({
-          url: buildApiUrlFromState(state, path(args)),
-        });
-        const after = api.getState() as RootState;
-        if (!current(after, args.endpoint) || after.config.apiKey !== key)
-          return error("Connection changed");
-        if (response.error) return { error: response.error };
-        const data = parseToolJobSnapshot(response.data, args);
-        return data ? { data } : error("Invalid job status");
-      },
-      merge(currentCache, incoming) {
-        if (incoming.revision > currentCache.revision) return incoming;
-      },
-    }),
     cancelToolJob: builder.mutation<
       { job_id: string; status: ToolJobStatus },
       ToolJobQuery
@@ -190,4 +210,4 @@ export const toolJobsApi = buddyApi.injectEndpoints({
     }),
   }),
 });
-export const { useGetToolJobQuery, useCancelToolJobMutation } = toolJobsApi;
+export const { useCancelToolJobMutation } = toolJobsApi;

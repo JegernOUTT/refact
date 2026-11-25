@@ -3,6 +3,7 @@ pub mod artifact_store;
 pub mod artifacts;
 pub mod assertions;
 pub mod cdp;
+pub mod changes;
 pub mod clock;
 pub mod context_state;
 pub mod coverage;
@@ -116,7 +117,8 @@ pub use us_keyboard_layout::{
 };
 pub use world::{
     BINDING_NAME, BindingCall, BindingCallback, HandleReleaser, INJECTED_INSTANCE_NAME,
-    ScopedHandle, TabHandleReleaser, TabScopedHandle, UTILITY_WORLD_NAME, WorldManager,
+    OverlayAnnotationKind, OverlayBox, OverlaySelection, ScopedHandle, TabHandleReleaser,
+    TabScopedHandle, UTILITY_WORLD_NAME, WorldManager,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::DefaultHasher};
@@ -495,23 +497,38 @@ impl PaneSizes {
     }
 
     pub fn remember(&mut self, tab_id: Option<&str>, size: PaneMetrics) {
+        let before = self.clone();
         self.size = Some(size);
         if let Some(tab_id) = tab_id {
             self.tab_sizes.insert(tab_id.to_string(), size);
+        }
+        if *self != before {
+            changes::notify(changes::BrowserChange::Tabs);
         }
     }
 
     /// A tab shown at the default size keeps it when the default later changes.
     pub fn keep_tab_size(&mut self, tab_id: &str, size: PaneMetrics) {
-        self.tab_sizes.entry(tab_id.to_string()).or_insert(size);
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            self.tab_sizes.entry(tab_id.to_string())
+        {
+            entry.insert(size);
+            changes::notify(changes::BrowserChange::Tabs);
+        }
     }
 
     pub fn forget_tab(&mut self, tab_id: &str) {
-        self.tab_sizes.remove(tab_id);
+        if self.tab_sizes.remove(tab_id).is_some() {
+            changes::notify(changes::BrowserChange::Tabs);
+        }
     }
 
     pub fn retain_tabs(&mut self, live: &BTreeSet<String>) {
+        let before = self.tab_sizes.len();
         self.tab_sizes.retain(|id, _| live.contains(id));
+        if self.tab_sizes.len() != before {
+            changes::notify(changes::BrowserChange::Tabs);
+        }
     }
 }
 
@@ -549,6 +566,21 @@ pub fn choose_chat_tab(
 /// Records one chat call: tabs it opened become its own unless already owned, and the tab
 /// it ended on becomes its most recently used tab, named when `tab_name` is given.
 pub fn record_chat_tab_use(
+    tab_meta: &mut HashMap<String, TabMeta>,
+    chat_id: &str,
+    new_tab_ids: &[String],
+    tab_id: Option<&str>,
+    tab_name: Option<&str>,
+    now_ms: u64,
+) {
+    let before = tab_meta.clone();
+    record_tab_meta(tab_meta, chat_id, new_tab_ids, tab_id, tab_name, now_ms);
+    if *tab_meta != before {
+        changes::notify(changes::BrowserChange::Tabs);
+    }
+}
+
+fn record_tab_meta(
     tab_meta: &mut HashMap<String, TabMeta>,
     chat_id: &str,
     new_tab_ids: &[String],
@@ -628,9 +660,10 @@ pub struct BrowserRuntime {
 pub struct RuntimeOwnership {
     runtime_id: String,
     browser: Browser,
-    connection: Mutex<Browser>,
+    connection: RuntimeConnection<Browser>,
     endpoint: String,
-    connection_epoch: std::sync::atomic::AtomicU64,
+    owner_epoch: std::sync::atomic::AtomicU64,
+    closed_tabs: Mutex<BTreeSet<String>>,
     profile_dir: PathBuf,
     launch_options: BrowserLaunchOptions,
     state: Mutex<RuntimeOwnershipState>,
@@ -655,6 +688,74 @@ pub struct RuntimeOwnershipState {
     pub unresponsive_probes: u32,
 }
 
+struct RuntimeConnection<T> {
+    transport: Mutex<Option<T>>,
+    // Lock-free fence for callers that already hold gate/visibility state. Only
+    // publish writes it, under the same mutex used by transport snapshots.
+    epoch: std::sync::atomic::AtomicU64,
+}
+
+impl<T: Clone> RuntimeConnection<T> {
+    fn new(transport: T) -> Self {
+        Self {
+            transport: Mutex::new(Some(transport)),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn snapshot(&self, expected_epoch: Option<u64>) -> Option<(u64, T)> {
+        let transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let epoch = self.epoch();
+        if expected_epoch.is_some_and(|expected| expected != epoch) {
+            return None;
+        }
+        Some((epoch, transport.as_ref()?.clone()))
+    }
+
+    fn retire(&self) {
+        let retired = self
+            .transport
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        drop(retired);
+    }
+
+    fn publish(&self, replacement: T) -> u64 {
+        let mut transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = transport.replace(replacement);
+        let epoch = self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        drop(transport);
+        drop(retired);
+        epoch
+    }
+
+    fn apply_probe(
+        &self,
+        epoch: u64,
+        state: &mut RuntimeOwnershipState,
+        connected: bool,
+    ) -> Option<bool> {
+        let transport = self.transport.lock().unwrap_or_else(|e| e.into_inner());
+        (transport.is_some() && self.epoch() == epoch).then(|| state.set_connected(connected))
+    }
+}
+
+impl RuntimeOwnershipState {
+    fn set_connected(&mut self, connected: bool) -> bool {
+        let changed = self.connected != connected;
+        self.connected = connected;
+        if connected {
+            self.unresponsive_probes = 0;
+        }
+        changed
+    }
+}
+
 impl RuntimeOwnership {
     fn new(
         runtime_id: &str,
@@ -665,8 +766,9 @@ impl RuntimeOwnership {
         Arc::new(Self {
             runtime_id: runtime_id.to_string(),
             endpoint: browser.get_ws_url(),
-            connection: Mutex::new(browser.clone()),
-            connection_epoch: std::sync::atomic::AtomicU64::new(0),
+            connection: RuntimeConnection::new(browser.clone()),
+            owner_epoch: std::sync::atomic::AtomicU64::new(1),
+            closed_tabs: Mutex::new(BTreeSet::new()),
             browser,
             profile_dir,
             launch_options,
@@ -682,10 +784,17 @@ impl RuntimeOwnership {
     }
 
     pub fn invalidate(&self) {
-        self.invalidated
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(visibility) = self.visibility.get() {
-            visibility.stop();
+        let retired = {
+            let _owner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            !self
+                .invalidated
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        };
+        if retired {
+            if let Some(visibility) = self.visibility.get() {
+                visibility.stop();
+            }
+            changes::notify(changes::BrowserChange::Runtime);
         }
     }
 
@@ -725,10 +834,19 @@ impl RuntimeOwnership {
     }
 
     fn set_attached(&self, chat_id: Option<String>) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .attached_chat_id = chat_id;
+        let changed = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let changed = state.attached_chat_id != chat_id;
+            if changed {
+                self.owner_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                state.attached_chat_id = chat_id;
+            }
+            changed
+        };
+        if changed {
+            changes::notify(changes::BrowserChange::Runtime);
+        }
     }
 
     /// Adopts the runtime for `chat_id` only while it is still unowned (or already owned by
@@ -737,7 +855,11 @@ impl RuntimeOwnership {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         match state.attached_chat_id.as_deref() {
             None | Some("") => {
+                self.owner_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 state.attached_chat_id = Some(chat_id.to_string());
+                drop(state);
+                changes::notify(changes::BrowserChange::Runtime);
                 true
             }
             Some(owner) => owner == chat_id,
@@ -750,10 +872,13 @@ impl RuntimeOwnership {
     }
 
     pub fn set_connected(&self, connected: bool) {
-        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.connected = connected;
-        if connected {
-            state.unresponsive_probes = 0;
+        let changed = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_connected(connected);
+        if changed {
+            changes::notify(changes::BrowserChange::Runtime);
         }
     }
 
@@ -767,22 +892,29 @@ impl RuntimeOwnership {
         {
             return None;
         }
-        let epoch = self.connection_epoch();
-        let browser = self
-            .connection
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let result = self.probe_current_connection();
+        self.probe_in_flight
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        result
+    }
+
+    fn probe_current_connection(&self) -> Option<bool> {
+        self.is_current_generation().then_some(())?;
+        let (epoch, browser) = self.connection.snapshot(None)?;
         let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(
             Instant::now() + Duration::from_secs(5),
         );
         let connected = browser.get_version().is_ok();
-        self.probe_in_flight
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        if self.connection_epoch() != epoch {
-            return None;
+        let changed = {
+            // Runtime invalidation also takes state. Connection retirement and
+            // publication take only the connection mutex, never state or a gate.
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.is_current_generation().then_some(())?;
+            self.connection.apply_probe(epoch, &mut state, connected)?
+        };
+        if changed {
+            changes::notify(changes::BrowserChange::Runtime);
         }
-        self.set_connected(connected);
         Some(connected)
     }
 
@@ -799,8 +931,7 @@ impl RuntimeOwnership {
     }
 
     pub fn connection_epoch(&self) -> u64 {
-        self.connection_epoch
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.connection.epoch()
     }
 
     pub fn is_connection_epoch(&self, epoch: u64) -> bool {
@@ -812,8 +943,10 @@ impl RuntimeOwnership {
     }
 
     fn visibility_connection(&self, epoch: u64) -> Option<Browser> {
-        let connection = self.connection.lock().unwrap_or_else(|e| e.into_inner());
-        self.is_connection_epoch(epoch).then(|| connection.clone())
+        self.is_current_generation().then_some(())?;
+        self.connection
+            .snapshot(Some(epoch))
+            .map(|(_, browser)| browser)
     }
 
     pub fn next_visibility_tick(&self) -> Option<Instant> {
@@ -838,22 +971,57 @@ impl RuntimeOwnership {
             return Ok(None);
         };
         let unavailable = || "browser visibility unavailable; action was not dispatched".to_owned();
-        if !self.is_connection_epoch(epoch) || !self.has_stream_tab(tab) {
+        let current = || {
+            self.is_connection_epoch(epoch)
+                && self.has_stream_tab(tab)
+                && self.is_connection_epoch(epoch)
+                && self
+                    .closed_tabs
+                    .lock()
+                    .is_ok_and(|tabs| !tabs.contains(tab.get_target_id().as_str()))
+        };
+        if !current() {
             return Err(unavailable());
         }
         let deadline = deadline.min(Instant::now() + visibility::ADMISSION_BUDGET);
         let lease = visibility.acquire(self, epoch, tab.get_target_id(), kind, deadline)?;
-        if !self.is_connection_epoch(epoch) || !self.has_stream_tab(tab) {
+        if !current() {
             return Err(unavailable());
         }
         Ok(Some(lease))
     }
 
-    pub(crate) fn has_stream_tab(&self, expected: &Arc<headless_chrome::Tab>) -> bool {
-        let browser = self
-            .connection
+    pub fn owner_epoch(&self) -> u64 {
+        self.owner_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn with_chat_owner<T>(&self, chat_id: &str, f: impl FnOnce(u64) -> T) -> Option<T> {
+        let state = self.state.lock().ok()?;
+        (self.is_current_generation() && state.attached_chat_id.as_deref() == Some(chat_id))
+            .then(|| f(self.owner_epoch()))
+    }
+
+    pub fn has_tab(&self, target_id: &str) -> bool {
+        if self
+            .closed_tabs
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
+            .is_ok_and(|tabs| tabs.contains(target_id))
+        {
+            return false;
+        }
+        let Some((_, browser)) = self.connection.snapshot(None) else {
+            return false;
+        };
+        browser
+            .get_tabs()
+            .lock()
+            .is_ok_and(|tabs| tabs.iter().any(|tab| tab.get_target_id() == target_id))
+    }
+
+    pub(crate) fn has_stream_tab(&self, expected: &Arc<headless_chrome::Tab>) -> bool {
+        let Some((_, browser)) = self.connection.snapshot(None) else {
+            return false;
+        };
         browser
             .get_tabs()
             .lock()
@@ -1010,6 +1178,7 @@ impl BrowserRuntime {
             self.launch_options.transport_read_timeout(),
         )
         .map_err(|e| format!("Reconnect failed (owned process retained): {e}"))?;
+        changes::watch_targets(&connection);
         connection
             .set_default_command_timeout(Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
@@ -1093,6 +1262,7 @@ impl BrowserRuntime {
         if let Some(visibility) = self.ownership.visibility.get() {
             visibility.before_reconnect();
         }
+        self.ownership.connection.retire();
         self.browser.disconnect_transport();
         self.websocket_registry.prepare_reconnect();
         for (_, gate) in self.tab_gates.drain() {
@@ -1100,22 +1270,7 @@ impl BrowserRuntime {
         }
         self.tab_devices.clear();
         self.browser = connection;
-        {
-            let mut published = self
-                .ownership
-                .connection
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let epoch = self
-                .ownership
-                .connection_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
-                + 1;
-            *published = self.browser.clone();
-            if let Some(visibility) = self.ownership.visibility.get() {
-                visibility.reconnect(epoch);
-            }
-        }
+        let epoch = self.ownership.connection.publish(self.browser.clone());
         let refs = self.world_manager.refs.clone();
         for target in &self.adopted_tab_target_ids {
             refs.top_level_navigation(target);
@@ -1144,6 +1299,7 @@ impl BrowserRuntime {
             for tab in reconnect_tabs {
                 // Session listeners only: no startup cleanup, user-script execution or navigation.
                 self.world_manager.ensure_utility_world(&tab)?;
+                self.observe_project_tab(tab.get_target_id());
                 self.dialog_manager.install(&tab)?;
                 setup_file_chooser_capture(&tab, self.file_chooser_manager.clone())?;
                 setup_console_capture(&tab, self.buffers.raw_console_entries.clone())?;
@@ -1196,6 +1352,9 @@ impl BrowserRuntime {
         }
         self.is_connected = true;
         self.ownership.set_connected(true);
+        if let Some(visibility) = self.ownership.visibility.get() {
+            visibility.reconnect(epoch);
+        }
         Ok(ReconnectOutcome {
             runtime_id: self.runtime_id.clone(),
             connection_epoch: self.ownership.connection_epoch(),
@@ -1284,9 +1443,13 @@ impl BrowserRuntime {
         wake_scheduler: fn(),
     ) {
         if self.launch_options.headless && self.ownership.owns_browser_process() {
-            self.ownership
-                .visibility
-                .get_or_init(|| Arc::new(visibility::Visibility::new(shutdown, wake_scheduler)));
+            let epoch = self.ownership.connection_epoch();
+            let visibility = self.ownership.visibility.get_or_init(|| {
+                Arc::new(visibility::Visibility::new(epoch, shutdown, wake_scheduler))
+            });
+            if !self.ownership.is_current_generation() {
+                visibility.stop();
+            }
         }
     }
 
@@ -1305,6 +1468,7 @@ impl BrowserRuntime {
             chrome_launch_options(&options, &profile_dir, &args, &ignored_default_args);
 
         let browser = Browser::new(launch_options).map_err(|e| e.to_string())?;
+        changes::watch_targets(&browser);
         let runtime_id = Uuid::new_v4().to_string();
         let ownership = RuntimeOwnership::new(
             &runtime_id,
@@ -1393,6 +1557,7 @@ impl BrowserRuntime {
         let browser =
             Browser::connect_with_timeout(ws_url.clone(), options.transport_read_timeout())
                 .map_err(|e| format!("Failed to connect to browser at {}: {}", ws_url, e))?;
+        changes::watch_targets(&browser);
         let runtime_id = Uuid::new_v4().to_string();
         let ownership = RuntimeOwnership::new(
             &runtime_id,
@@ -1623,13 +1788,15 @@ impl BrowserRuntime {
         Ok(())
     }
 
-    pub fn set_block_service_workers_for_tabs(
-        &mut self,
-        block: bool,
-        tabs: &[Arc<headless_chrome::Tab>],
-    ) -> Result<(), String> {
+    pub fn set_block_service_workers(&mut self, block: bool) -> Result<(), String> {
+        let tabs = self
+            .browser
+            .get_tabs()
+            .lock()
+            .map_err(|error| format!("Failed to list tabs: {error}"))?
+            .clone();
         for tab in tabs {
-            if let Err(error) = context_state::apply_block_service_workers(tab, block) {
+            if let Err(error) = context_state::apply_block_service_workers(&tab, block) {
                 self.context_state_dirty = true;
                 return Err(error);
             }
@@ -1643,6 +1810,8 @@ impl BrowserRuntime {
         username: String,
         password: String,
     ) -> Result<(), String> {
+        let mut candidate = self.context_state.clone();
+        candidate.http_credentials = Some((username, password));
         let tabs = self
             .browser
             .get_tabs()
@@ -1650,19 +1819,16 @@ impl BrowserRuntime {
             .map_err(|error| format!("Failed to list tabs: {error}"))?
             .clone();
         for tab in tabs {
-            if let Err(error) = tab.authenticate(Some(username.clone()), Some(password.clone())) {
+            if let Err(error) = candidate.apply_to_tab(&tab) {
                 self.context_state_dirty = true;
-                return Err(format!("Failed to set HTTP credentials: {error}"));
+                return Err(error);
             }
         }
         // Interception needs the prospective credentials. Failure retains known-good config,
         // but cannot undo live authentication already applied to earlier tabs.
-        let previous = self
-            .context_state
-            .http_credentials
-            .replace((username, password));
+        let previous = std::mem::replace(&mut self.context_state, candidate);
         if let Err(error) = self.reconcile_route_interception() {
-            self.context_state.http_credentials = previous;
+            self.context_state = previous;
             self.context_state_dirty = true;
             return Err(error);
         }
@@ -1745,7 +1911,11 @@ impl BrowserRuntime {
     }
 
     pub fn set_active_tab_target_id(&mut self, target_id: impl Into<String>) {
-        self.active_tab_target_id = Some(target_id.into());
+        let target_id = Some(target_id.into());
+        if self.active_tab_target_id != target_id {
+            self.active_tab_target_id = target_id;
+            changes::notify(changes::BrowserChange::Tabs);
+        }
     }
 
     pub fn active_tab_target_id(&self) -> Option<&str> {
@@ -1857,6 +2027,7 @@ impl BrowserRuntime {
             visibility.close(target_id);
         }
         screencast::retire_project_screencast(target_id);
+        changes::notify(changes::BrowserChange::Tabs);
         self.adopted_tab_target_ids
             .retain(|adopted| adopted != target_id);
         self.tab_openers.remove(target_id);
@@ -1877,6 +2048,20 @@ impl BrowserRuntime {
             .clone()
     }
 
+    fn observe_project_tab(&mut self, target_id: &str) -> Arc<tab_gate::TabGate> {
+        let gate = self.tab_gate(target_id);
+        let spatial_gate = Arc::downgrade(&gate);
+        self.world_manager.observe_project_page(
+            target_id,
+            Arc::new(move |received| {
+                if let Some(gate) = spatial_gate.upgrade() {
+                    gate.invalidate_spatial_at(received);
+                }
+            }),
+        );
+        gate
+    }
+
     /// The gates of every open tab, in target id order.
     pub fn open_tab_gates(&mut self) -> Vec<(String, Arc<tab_gate::TabGate>)> {
         self.known_tab_ids()
@@ -1890,6 +2075,11 @@ impl BrowserRuntime {
 
     pub fn select_tab_after_close(&mut self, closed_target_id: &str) -> Option<String> {
         let fallback = tab_fallback_after_close(&mut self.adopted_tab_target_ids, closed_target_id);
+        self.ownership
+            .closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(closed_target_id.to_string());
         self.remove_tab_metadata(closed_target_id);
         self.closed_tab_target_ids
             .insert(closed_target_id.to_string());
@@ -1903,8 +2093,31 @@ impl BrowserRuntime {
     }
 
     pub fn reconcile_tabs(&mut self) {
+        let before = (
+            self.adopted_tab_target_ids.clone(),
+            self.active_tab_target_id.clone(),
+            self.tab_meta.len(),
+        );
+        self.reconcile_tab_state();
+        if before
+            != (
+                self.adopted_tab_target_ids.clone(),
+                self.active_tab_target_id.clone(),
+                self.tab_meta.len(),
+            )
+        {
+            changes::notify(changes::BrowserChange::Tabs);
+        }
+    }
+
+    fn reconcile_tab_state(&mut self) {
         let listed = self.browser_tab_ids();
         self.closed_tab_target_ids.retain(|id| listed.contains(id));
+        self.ownership
+            .closed_tabs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| listed.contains(id));
         let present = self.known_tab_ids();
         self.adopted_tab_target_ids
             .retain(|target_id| present.contains(target_id));
@@ -2430,6 +2643,7 @@ pub fn setup_recording_for_tab(
         .configure_context(browser_context_id.as_deref())?;
     setup_file_chooser_capture(&tab, runtime.file_chooser_manager.clone())?;
     runtime.world_manager.ensure_utility_world(&tab)?;
+    let gate = runtime.observe_project_tab(tab.get_target_id());
     setup_console_capture(&tab, runtime.buffers.raw_console_entries.clone())?;
     setup_network_capture(
         tab.clone(),
@@ -2441,10 +2655,6 @@ pub fn setup_recording_for_tab(
     if runtime.websocket_registry.route_count() > 0 {
         install_websocket_router(&tab, runtime.websocket_registry.clone())?;
     }
-    let gate = runtime.tab_gate(tab.get_target_id());
-    runtime
-        .world_manager
-        .observe_project_page(tab.get_target_id(), &gate);
     let viewport = runtime.context_state.viewport.as_ref();
     if viewport.is_some() {
         gate.set_effective_emulation(tab_gate::EffectiveEmulation::Unknown);
@@ -2463,7 +2673,9 @@ pub fn setup_recording_for_tab(
             .enable_for_tab(&tab, runtime.context_state.http_credentials.is_some())?;
     }
     let target_id = tab.get_target_id().to_string();
-    register_adopted_tab(&mut runtime.adopted_tab_target_ids, target_id.clone());
+    if register_adopted_tab(&mut runtime.adopted_tab_target_ids, target_id.clone()) {
+        changes::notify(changes::BrowserChange::Tabs);
+    }
     if runtime.recording_tab_target_id.is_none() {
         runtime.recording_tab_target_id = Some(target_id.clone());
     }
@@ -2646,6 +2858,54 @@ pub fn setup_recording_for_runtime(runtime: &mut BrowserRuntime) -> Result<(), S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_publishes_transport_with_its_epoch_and_fences_old_probes() {
+        let connection = RuntimeConnection::new("old-transport");
+        let (old_epoch, old_transport) = connection.snapshot(None).unwrap();
+        assert_eq!(
+            connection.snapshot(Some(old_epoch)),
+            Some((old_epoch, old_transport))
+        );
+        let mut health = RuntimeOwnershipState {
+            connected: true,
+            unresponsive_probes: 2,
+            ..Default::default()
+        };
+
+        connection.retire();
+        assert_eq!(connection.snapshot(None), None);
+        assert_eq!(connection.snapshot(Some(old_epoch)), None);
+        assert_eq!(connection.apply_probe(old_epoch, &mut health, false), None);
+        assert!(health.connected);
+        assert_eq!(health.unresponsive_probes, 2);
+
+        let new_epoch = connection.publish("replacement-transport");
+        assert_ne!(old_epoch, new_epoch);
+        assert_eq!(
+            connection.snapshot(None),
+            Some((new_epoch, "replacement-transport"))
+        );
+        assert_eq!(
+            connection.snapshot(Some(new_epoch)),
+            Some((new_epoch, "replacement-transport"))
+        );
+        assert_eq!(connection.snapshot(Some(old_epoch)), None);
+        assert_eq!(connection.apply_probe(old_epoch, &mut health, false), None);
+        assert!(health.connected);
+        assert_eq!(health.unresponsive_probes, 2);
+        assert_eq!(
+            connection.apply_probe(new_epoch, &mut health, false),
+            Some(true)
+        );
+        assert!(!health.connected);
+        assert_eq!(
+            connection.apply_probe(new_epoch, &mut health, true),
+            Some(true)
+        );
+        assert!(health.connected);
+        assert_eq!(health.unresponsive_probes, 0);
+    }
 
     fn meta(opened_by: Option<&str>, last: Option<&str>, used: Option<u64>) -> TabMeta {
         TabMeta {

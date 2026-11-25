@@ -20,6 +20,9 @@ import {
 } from "../../utils/test-utils";
 import { CodeModeToggleButton } from "./CodeModeToggleButton";
 
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
+
 function LegacyChatComposer() {
   const { submit } = useChatActions();
   return (
@@ -32,14 +35,51 @@ function LegacyChatComposer() {
   );
 }
 
+const version = "00000000000040008000000000000001.0000000000000000";
+
+function withSettingsRevision(chat: Chat): Chat {
+  const id = chat.current_thread_id;
+  const runtime = chat.threads[id];
+  if (!runtime) throw new Error("Expected chat runtime");
+  return {
+    ...chat,
+    threads: {
+      ...chat.threads,
+      [id]: { ...runtime, settings_revision: version },
+    },
+  };
+}
+
 describe("CodeModeToggleButton", () => {
   it("opens a legacy chat OFF and never writes Code mode when submitting", async () => {
     const chatId = "legacy-linked-chat";
     const requests: unknown[] = [];
     server.use(
       http.post(`*/v1/chats/${chatId}/commands`, async ({ request }) => {
-        requests.push(await request.json());
-        return HttpResponse.json({ accepted: true });
+        const command = (await request.json()) as {
+          type: string;
+          client_request_id: string;
+        };
+        requests.push(command);
+        const incarnation = "00000000000040008000000000000001";
+        const settings_revision = version;
+        if (command.type === "open_chat") {
+          return HttpResponse.json({
+            status: "existing",
+            client_request_id: command.client_request_id,
+            incarnation,
+            admission_window: WINDOW,
+            settings_revision,
+          });
+        }
+        return HttpResponse.json(
+          {
+            status: "queued",
+            client_request_id: command.client_request_id,
+            settings_revision,
+          },
+          { status: 202 },
+        );
       }),
     );
     const { store } = render(<LegacyChatComposer />, {
@@ -68,7 +108,6 @@ describe("CodeModeToggleButton", () => {
             boost_reasoning: false,
             context_tokens_cap: null,
             include_project_info: true,
-            checkpoints_enabled: true,
             is_title_generated: false,
           },
           runtime: {
@@ -90,15 +129,20 @@ describe("CodeModeToggleButton", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await waitFor(() =>
       expect(requests).toEqual([
-        expect.objectContaining({ type: "set_params" }),
-        expect.objectContaining({ type: "user_message", content: "Hello" }),
+        expect.objectContaining({ type: "open_chat" }),
+        expect.objectContaining({
+          type: "user_message_versioned",
+          content: "Hello",
+          settings: { revision: version },
+        }),
       ]),
     );
-    expect(requests[0]).not.toHaveProperty("patch.code_mode_enabled");
+    expect(requests[0]).not.toHaveProperty("seed.code_mode_enabled");
+    expect(requests[1]).not.toHaveProperty("settings.pending_patch");
   });
 
-  it("rolls back an optimistic change when the engine rejects set_params", async () => {
-    const initial = createDefaultChatState();
+  it("rolls back an optimistic change when the engine rejects a versioned update", async () => {
+    const initial = withSettingsRevision(createDefaultChatState());
     const chatId = initial.current_thread_id;
     const chat = chatReducer(
       initial,
@@ -146,14 +190,25 @@ describe("CodeModeToggleButton", () => {
   });
 
   it("sends each OFF click even after another client turns Code mode back on", async () => {
-    const chat = createDefaultChatState();
+    const chat = withSettingsRevision(createDefaultChatState());
     const requests: unknown[] = [];
     server.use(
       http.post(
         `*/v1/chats/${chat.current_thread_id}/commands`,
         async ({ request }) => {
-          requests.push(await request.json());
-          return HttpResponse.json({ accepted: true });
+          const command = (await request.json()) as {
+            mutation: { mutation_id: string };
+          };
+          requests.push(command);
+          return HttpResponse.json({
+            status: "applied",
+            settings: {
+              status: "applied",
+              mutation_id: command.mutation.mutation_id,
+              result_revision: version,
+              current_revision: version,
+            },
+          });
         },
       ),
     );
@@ -174,8 +229,11 @@ describe("CodeModeToggleButton", () => {
     await waitFor(() =>
       expect(requests).toEqual([
         expect.objectContaining({
-          type: "set_params",
-          patch: { code_mode_enabled: false },
+          type: "set_params_versioned",
+          mutation: expect.objectContaining({
+            expected_revision: version,
+            patch: { code_mode_enabled: false },
+          }) as unknown,
         }),
       ]),
     );
@@ -197,8 +255,11 @@ describe("CodeModeToggleButton", () => {
     fireEvent.click(screen.getByRole("button", { name: /^Code mode ON/ }));
     await waitFor(() => expect(requests).toHaveLength(2));
     expect(requests[1]).toMatchObject({
-      type: "set_params",
-      patch: { code_mode_enabled: false },
+      type: "set_params_versioned",
+      mutation: {
+        expected_revision: version,
+        patch: { code_mode_enabled: false },
+      },
     });
   });
 

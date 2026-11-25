@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": "ready",
+  "project_root": "/fixture",
+  "coverage": "loaded_native_sessions_and_registered_running_agents",
+  "truncated": false,
+  "engine_identity": "fixture-engine",
+  "partial": true,
+  "busy_chat_ids": [],
+  "rows": []
+}

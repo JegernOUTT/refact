@@ -198,7 +198,6 @@ pub enum Repair {
     FrozenSystemPrompt,
     ToolMetadataDropped { position: usize },
     UsageRemoved { tokens: usize, usd: f64 },
-    CheckpointsRemoved { count: usize },
     DeliveryIdsRemoved { count: usize },
 }
 
@@ -1644,7 +1643,7 @@ fn card_items(
 }
 
 /// The rows the card of a removal of `removed` (positions of `stored`, in order) shows besides the
-/// removed text: the recorded usage and cost, and the file checkpoints that go with it (V16).
+/// removed text: the recorded usage and cost.
 pub fn removal_rows(stored: &[ChatMessage], removed: &[usize]) -> Vec<PatchItem> {
     let mut rows = Vec::new();
     let (tokens, usd) = usage_of(stored, removed);
@@ -1652,34 +1651,6 @@ pub fn removal_rows(stored: &[ChatMessage], removed: &[usize]) -> Vec<PatchItem>
         rows.push(PatchItem {
             label: "recorded usage removed".into(),
             old: Some(Value::String(format!("{tokens} tokens, ${usd:.4}"))),
-            new: None,
-        });
-    }
-    let with_checkpoints = || {
-        removed
-            .iter()
-            .filter(|index| !stored[**index].checkpoints.is_empty())
-    };
-    if with_checkpoints().next().is_some() {
-        let lines = with_checkpoints().map(|index| {
-            let hashes: Vec<&str> = stored[*index]
-                .checkpoints
-                .iter()
-                .map(|checkpoint| {
-                    checkpoint
-                        .commit_hash
-                        .get(..12)
-                        .unwrap_or(&checkpoint.commit_hash)
-                })
-                .collect();
-            Cow::Owned(format!("#{index}: {}", hashes.join(", ")))
-        });
-        rows.push(PatchItem {
-            label: "file checkpoints removed".into(),
-            old: Some(Value::String(bounded(
-                separated(lines, "; "),
-                OLD_TEXT_BYTES,
-            ))),
             new: None,
         });
     }
@@ -2167,15 +2138,6 @@ fn assemble(
             usd,
         });
     }
-    let checkpoints: usize = removed
-        .iter()
-        .map(|index| stored[*index].checkpoints.len())
-        .sum();
-    if checkpoints > 0 {
-        repairs.push(Repair::CheckpointsRemoved {
-            count: checkpoints,
-        });
-    }
     if !removed_delivery_ids.is_empty() {
         repairs.push(Repair::DeliveryIdsRemoved {
             count: removed_delivery_ids.len(),
@@ -2229,7 +2191,7 @@ mod tests {
         remove_invalid_tool_calls_and_tool_calls_results, validate_chat_history,
     };
     use refact_core::active_context::{make_reconstruction_report, ReconstructionMetadata};
-    use refact_core::chat_types::{ChatUsage, Checkpoint, ContextFile, MeteringUsd, MultimodalElement};
+    use refact_core::chat_types::{ChatUsage, ContextFile, MeteringUsd, MultimodalElement};
 
     const SOURCE: &str = "engine.chats.patch";
     const NOW: u64 = 1_800_000_000_000;
@@ -3611,10 +3573,6 @@ mod tests {
         stored[3]
             .extra
             .insert("tool_output".into(), json!({"k": "v"}));
-        stored[1].checkpoints = vec![Checkpoint {
-            workspace_folder: "/w".into(),
-            commit_hash: "abc".into(),
-        }];
         stored[4].extra.insert(
             "_anthropic_text_blocks".into(),
             json!([{"index": 0, "text": "x"}]),
@@ -3925,7 +3883,7 @@ mod tests {
     }
 
     #[test]
-    fn removal_cards_show_usage_and_checkpoints_and_keep_delivery_ids() {
+    fn removal_cards_show_usage_and_keep_delivery_ids() {
         let mut stored = chat();
         stored[2].usage = Some(ChatUsage {
             total_tokens: 1200,
@@ -3939,10 +3897,6 @@ mod tests {
             total_tokens: 300,
             ..Default::default()
         });
-        stored[5].checkpoints = vec![Checkpoint {
-            workspace_folder: "/w".into(),
-            commit_hash: "0123456789abcdef".into(),
-        }];
         stored[5].extra.insert(
             "delivery".into(),
             json!({"id": "d-7", "source": "scheduler", "push": "append", "at_ms": 1}),
@@ -3960,11 +3914,6 @@ mod tests {
             old: Some(json!("1500 tokens, $0.2500")),
             new: None,
         }));
-        assert!(plan.items.contains(&PatchItem {
-            label: "file checkpoints removed".into(),
-            old: Some(json!("#5: 0123456789ab")),
-            new: None,
-        }));
         assert_eq!(plan.removed_delivery_ids, ["d-7"]);
         assert_eq!(
             plan.summary.repairs,
@@ -3972,9 +3921,6 @@ mod tests {
                 Repair::UsageRemoved {
                     tokens: 1500,
                     usd: 0.25
-                },
-                Repair::CheckpointsRemoved {
-                    count: 1
                 },
                 Repair::DeliveryIdsRemoved {
                     count: 1

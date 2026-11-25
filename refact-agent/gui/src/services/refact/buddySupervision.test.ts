@@ -1,3 +1,4 @@
+import { parseBuddySnapshotEnvelope } from "../../features/Buddy/bus/envelope";
 import { describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../utils/mockServer";
@@ -15,6 +16,7 @@ import {
 
 import {
   parseSupervisionContext,
+  parseBuddySupervisionBody,
   parseSupervisionStatus,
 } from "./buddySupervision";
 const project = { project_id: "p", canonical_root: "/fixture" };
@@ -507,7 +509,7 @@ describe("supervision transport binding", () => {
     ]);
     store.dispatch(buddySupervisionApi.util.resetApiState());
   });
-  it("sends all four identity headers for status and every supported mutation", async () => {
+  it("sends all four identity headers for every supported mutation and guards projected status", async () => {
     const store = setUpStore({
       config: { host: "vscode", lspPort: 8001, themeProps: {} },
     });
@@ -545,23 +547,6 @@ describe("supervision transport binding", () => {
           return HttpResponse.json({ ...link, worker: args.worker });
         },
       ),
-      http.get(
-        "*/v1/buddy/supervision/mandates/m/status",
-        ({ request: incoming }) => {
-          check(incoming);
-          return HttpResponse.json({
-            project,
-            link,
-            worker: args.worker,
-            native_goal: null,
-            native_worker: null,
-            native_worker_goal: null,
-            coverage: "native only",
-            host_wake_supported: false,
-            daemon_wake_supported: false,
-          });
-        },
-      ),
     );
     await store
       .dispatch(
@@ -591,14 +576,62 @@ describe("supervision transport binding", () => {
         )
         .unwrap();
     }
-    const status = store.dispatch(
-      buddySupervisionApi.endpoints.getBuddySupervisionStatus.initiate(
-        identityArgs,
+    expect(requests).toHaveLength(5);
+    const status = {
+      project,
+      link,
+      worker: args.worker,
+      native_goal: null,
+      native_worker: null,
+      native_worker_goal: null,
+      coverage: "native only",
+      host_wake_supported: false,
+      daemon_wake_supported: false,
+    };
+    const snapshot = {
+      schema_version: 1,
+      revision: 2,
+      privileged: true,
+      context,
+      mandates: [{ mandate_id: "m", status }],
+      truncated: false,
+    };
+    expect(
+      parseBuddySnapshotEnvelope(snapshot, parseBuddySupervisionBody).body
+        .mandates[0].status?.coverage,
+    ).toBe("native only");
+    for (const worker of [
+      { ...args.worker, worker_id: "foreign" },
+      { ...args.worker, engine_instance_id: "foreign" },
+      { ...args.worker, epoch: 2 },
+    ]) {
+      expect(() =>
+        parseBuddySnapshotEnvelope(
+          {
+            ...snapshot,
+            mandates: [{ mandate_id: "m", status: { ...status, worker } }],
+          },
+          parseBuddySupervisionBody,
+        ),
+      ).toThrow(/worker changed/);
+    }
+    expect(() =>
+      parseBuddySnapshotEnvelope(
+        {
+          ...snapshot,
+          mandates: [
+            {
+              mandate_id: "m",
+              status: {
+                ...status,
+                project: { ...project, project_id: "foreign" },
+              },
+            },
+          ],
+        },
+        parseBuddySupervisionBody,
       ),
-    );
-    await status.unwrap();
-    status.unsubscribe();
-    expect(requests).toHaveLength(6);
+    ).toThrow(/project changed/);
     store.dispatch(buddySupervisionApi.util.resetApiState());
   });
   it("rejects a mandate acknowledgement from another worker", async () => {
@@ -814,35 +847,23 @@ describe("explicit supervision grant", () => {
     ])
       expect(() => buildGoalIntake(content, criteria)).toThrow();
   });
-  it.each([
-    "create",
-    "intake",
-    "spawn",
-    "reconcile",
-    "revoke",
-    "status",
-  ] as const)("sends all four identity headers for %s", async (operation) => {
-    const store = setUpStore({
-      config: { host: "vscode", lspPort: 8001, themeProps: {} },
-    });
-    const bound = {
-      ...args,
-      endpoint_identity: buddyOperatorIdentity(store.getState()),
-    };
-    let headers: Headers | undefined;
-    server.use(
-      http.all("*/v1/buddy/supervision/mandates*", ({ request }) => {
-        headers = request.headers;
-        return HttpResponse.json({}, { status: 409 });
-      }),
-    );
-    if (operation === "status") {
-      const request = store.dispatch(
-        buddySupervisionApi.endpoints.getBuddySupervisionStatus.initiate(bound),
+  it.each(["create", "intake", "spawn", "reconcile", "revoke"] as const)(
+    "sends all four identity headers for %s",
+    async (operation) => {
+      const store = setUpStore({
+        config: { host: "vscode", lspPort: 8001, themeProps: {} },
+      });
+      const bound = {
+        ...args,
+        endpoint_identity: buddyOperatorIdentity(store.getState()),
+      };
+      let headers: Headers | undefined;
+      server.use(
+        http.all("*/v1/buddy/supervision/mandates*", ({ request }) => {
+          headers = request.headers;
+          return HttpResponse.json({}, { status: 409 });
+        }),
       );
-      await request;
-      request.unsubscribe();
-    } else {
       await store.dispatch(
         buddySupervisionApi.endpoints.changeBuddySupervision.initiate(
           operation === "create"
@@ -856,11 +877,49 @@ describe("explicit supervision grant", () => {
               : { ...bound, operation },
         ),
       );
-    }
-    expect(headers?.get("X-Refact-Project-Id")).toBe("p");
-    expect(headers?.get("X-Refact-Worker-Id")).toBe("w");
-    expect(headers?.get("X-Refact-Engine-Instance")).toBe("e");
-    expect(headers?.get("X-Refact-Worker-Epoch")).toBe("1");
-    store.dispatch(buddySupervisionApi.util.resetApiState());
+      expect(headers?.get("X-Refact-Project-Id")).toBe("p");
+      expect(headers?.get("X-Refact-Worker-Id")).toBe("w");
+      expect(headers?.get("X-Refact-Engine-Instance")).toBe("e");
+      expect(headers?.get("X-Refact-Worker-Epoch")).toBe("1");
+      store.dispatch(buddySupervisionApi.util.resetApiState());
+    },
+  );
+});
+
+describe("Buddy supervision projection envelope", () => {
+  const frame = {
+    schema_version: 1,
+    revision: 2,
+    privileged: true,
+    context,
+    mandates: [{ mandate_id: "m", status: null }],
+    truncated: false,
+  };
+  it("preserves explicitly unreported native status", () => {
+    expect(
+      parseBuddySnapshotEnvelope(frame, parseBuddySupervisionBody).body,
+    ).toEqual({
+      privileged: true,
+      context,
+      mandates: frame.mandates,
+      truncated: false,
+    });
+  });
+  it.each([
+    { schema_version: 2 },
+    { revision: undefined },
+    { mandates: {} },
+    { mandates: [{ mandate_id: "m" }] },
+    { mandates: [{ mandate_id: 15, status: null }] },
+    { truncated: "false" },
+    { privileged: "true" },
+    { context: { ...context, worker: false } },
+  ])("rejects an invalid supervision frame %j", (overrides) => {
+    expect(() =>
+      parseBuddySnapshotEnvelope(
+        { ...frame, ...overrides },
+        parseBuddySupervisionBody,
+      ),
+    ).toThrow();
   });
 });

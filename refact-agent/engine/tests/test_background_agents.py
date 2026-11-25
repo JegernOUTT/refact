@@ -1,11 +1,13 @@
 import asyncio
+
 import json
 import os
 import uuid
 
+import aiohttp
 import pytest
 
-httpx = pytest.importorskip("httpx")
+from event_bus_test_client import chat_events, fixture_command
 
 pytestmark = pytest.mark.integration
 
@@ -17,48 +19,13 @@ def _base_url() -> str:
     return f"http://127.0.0.1:{port}"
 
 
-async def _post_command(client: httpx.AsyncClient, base_url: str, chat_id: str, payload: dict) -> None:
-    response = await client.post(
-        f"{base_url}/v1/chats/{chat_id}/commands",
-        json={"client_request_id": str(uuid.uuid4()), **payload},
-    )
-    assert response.status_code == 202, response.text
-
-
-async def _read_sse_event(lines) -> dict:
-    async for line in lines:
-        if line.startswith("data: "):
-            return json.loads(line[6:])
-    raise AssertionError("SSE stream ended before an event arrived")
-
-
-async def _collect_until(
-    base_url: str,
-    chat_id: str,
-    predicate,
-    timeout: float = 30.0,
-    existing_events: list[dict] | None = None,
-) -> list[dict]:
-    events: list[dict] = list(existing_events or [])
-    if predicate(events):
-        return events
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream(
-            "GET",
-            f"{base_url}/v1/chats/subscribe",
-            params={"chat_id": chat_id},
-        ) as response:
-            assert response.status_code == 200, response.text
-            lines = response.aiter_lines()
-            deadline = asyncio.get_running_loop().time() + timeout
-            while True:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise AssertionError(f"timed out waiting for events; saw {events!r}")
-                event = await asyncio.wait_for(_read_sse_event(lines), timeout=remaining)
-                events.append(event)
-                if predicate(events):
-                    return events
+async def _collect_until(feed, predicate, *, timeout=30, events=None):
+    if events is None:
+        events = []
+    async with asyncio.timeout(timeout):
+        while not predicate(events):
+            events.append(await anext(feed))
+    return events
 
 
 def _events_have_stream_cycle(events: list[dict]) -> bool:
@@ -98,41 +65,40 @@ async def test_subagent_background_default():
     base_url = _base_url()
     chat_id = f"test-bg-subagent-{uuid.uuid4().hex[:8]}"
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await _post_command(
+    async with aiohttp.ClientSession() as client, chat_events(client, base_url, chat_id, timeout=100) as feed:
+        assert (await anext(feed))["type"] == "snapshot"
+        await fixture_command(
             client,
             base_url,
             chat_id,
-            {"type": "set_params", "patch": {"mode": "agent"}},
+            {"type": "set_params_versioned", "patch": {"mode": "agent"}},
         )
-        await _post_command(
+        await fixture_command(
             client,
             base_url,
             chat_id,
             {
-                "type": "user_message",
+                "type": "user_message_versioned",
                 "content": "Call subagent(task='inspect README', expected_result='summary') once and continue.",
             },
         )
 
-    events = await _collect_until(
-        base_url,
-        chat_id,
-        lambda seen: _events_have_stream_cycle(seen)
-        and "background_agent_id" in _tool_result_text(seen)
-        and bool(_background_updates(seen)),
-    )
-    assert "background_agent_id" in _tool_result_text(events)
-    assert _background_updates(events)
+        events = await _collect_until(
+            feed,
+            lambda seen: _events_have_stream_cycle(seen)
+            and "background_agent_id" in _tool_result_text(seen)
+            and bool(_background_updates(seen)),
+        )
+        assert "background_agent_id" in _tool_result_text(events)
+        assert _background_updates(events)
 
-    followup = await _collect_until(
-        base_url,
-        chat_id,
-        lambda seen: _has_background_finished_queue_message(seen, "subagent"),
-        timeout=60.0,
-        existing_events=events,
-    )
-    assert _has_background_finished_queue_message(followup, "subagent")
+        followup = await _collect_until(
+            feed,
+            lambda seen: _has_background_finished_queue_message(seen, "subagent"),
+            timeout=60.0,
+            events=events,
+        )
+        assert _has_background_finished_queue_message(followup, "subagent")
 
 
 @pytest.mark.asyncio
@@ -141,14 +107,15 @@ async def test_delegate_background_with_target_files():
     chat_id = f"test-bg-delegate-{uuid.uuid4().hex[:8]}"
     target_files = ["tests/emergency_frog_situation/frog.py"]
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"mode": "agent"}})
-        await _post_command(
+    async with aiohttp.ClientSession() as client, chat_events(client, base_url, chat_id, timeout=100) as feed:
+        assert (await anext(feed))["type"] == "snapshot"
+        await fixture_command(client, base_url, chat_id, {"type": "set_params_versioned", "patch": {"mode": "agent"}})
+        await fixture_command(
             client,
             base_url,
             chat_id,
             {
-                "type": "user_message",
+                "type": "user_message_versioned",
                 "content": (
                     "Call delegate(description='touch frog', prompt='inspect only', "
                     "expected_result='report', target_files=['tests/emergency_frog_situation/frog.py']) once."
@@ -156,20 +123,19 @@ async def test_delegate_background_with_target_files():
             },
         )
 
-    events = await _collect_until(
-        base_url,
-        chat_id,
-        lambda seen: any(
+        events = await _collect_until(
+            feed,
+            lambda seen: any(
+                update.get("agent", {}).get("targetFiles") == target_files
+                or update.get("agent", {}).get("target_files") == target_files
+                for update in _background_updates(seen)
+            ),
+        )
+        assert any(
             update.get("agent", {}).get("targetFiles") == target_files
             or update.get("agent", {}).get("target_files") == target_files
-            for update in _background_updates(seen)
-        ),
-    )
-    assert any(
-        update.get("agent", {}).get("targetFiles") == target_files
-        or update.get("agent", {}).get("target_files") == target_files
-        for update in _background_updates(events)
-    )
+            for update in _background_updates(events)
+        )
 
 
 @pytest.mark.asyncio
@@ -177,14 +143,15 @@ async def test_concurrent_delegates_overlap_warning():
     base_url = _base_url()
     chat_id = f"test-bg-overlap-{uuid.uuid4().hex[:8]}"
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"mode": "agent"}})
-        await _post_command(
+    async with aiohttp.ClientSession() as client, chat_events(client, base_url, chat_id, timeout=100) as feed:
+        assert (await anext(feed))["type"] == "snapshot"
+        await fixture_command(client, base_url, chat_id, {"type": "set_params_versioned", "patch": {"mode": "agent"}})
+        await fixture_command(
             client,
             base_url,
             chat_id,
             {
-                "type": "user_message",
+                "type": "user_message_versioned",
                 "content": (
                     "Start two delegate calls in parallel with the same "
                     "target_files=['tests/emergency_frog_situation/frog.py'] and report the warning."
@@ -192,13 +159,12 @@ async def test_concurrent_delegates_overlap_warning():
             },
         )
 
-    events = await _collect_until(
-        base_url,
-        chat_id,
-        lambda seen: "overlap" in _tool_result_text(seen).lower()
-        or any("overlap" in json.dumps(update).lower() for update in _background_updates(seen)),
-    )
-    assert "overlap" in (json.dumps(events).lower())
+        events = await _collect_until(
+            feed,
+            lambda seen: "overlap" in _tool_result_text(seen).lower()
+            or any("overlap" in json.dumps(update).lower() for update in _background_updates(seen)),
+        )
+        assert "overlap" in (json.dumps(events).lower())
 
 
 @pytest.mark.asyncio
@@ -206,14 +172,15 @@ async def test_agent_wait_and_cancel():
     base_url = _base_url()
     chat_id = f"test-bg-cancel-{uuid.uuid4().hex[:8]}"
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"mode": "agent"}})
-        await _post_command(
+    async with aiohttp.ClientSession() as client, chat_events(client, base_url, chat_id, timeout=100) as feed:
+        assert (await anext(feed))["type"] == "snapshot"
+        await fixture_command(client, base_url, chat_id, {"type": "set_params_versioned", "patch": {"mode": "agent"}})
+        await fixture_command(
             client,
             base_url,
             chat_id,
             {
-                "type": "user_message",
+                "type": "user_message_versioned",
                 "content": (
                     "Start a delegate with target_files=['tests/emergency_frog_situation/frog.py'], "
                     "then call agent_wait(agent_id, timeout_ms=10), then agent_cancel(agent_id)."
@@ -221,13 +188,12 @@ async def test_agent_wait_and_cancel():
             },
         )
 
-    events = await _collect_until(
-        base_url,
-        chat_id,
-        lambda seen: "agent_wait" in _tool_result_text(seen)
-        and ("cancelled" in _tool_result_text(seen).lower() or "canceled" in _tool_result_text(seen).lower()),
-        timeout=60.0,
-    )
-    text = _tool_result_text(events).lower()
-    assert "agent_wait" in text
-    assert "cancelled" in text or "canceled" in text
+        events = await _collect_until(
+            feed,
+            lambda seen: "agent_wait" in _tool_result_text(seen)
+            and ("cancelled" in _tool_result_text(seen).lower() or "canceled" in _tool_result_text(seen).lower()),
+            timeout=60.0,
+        )
+        text = _tool_result_text(events).lower()
+        assert "agent_wait" in text
+        assert "cancelled" in text or "canceled" in text

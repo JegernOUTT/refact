@@ -1,9 +1,10 @@
-import { QueryStatus } from "@reduxjs/toolkit/query";
-import { organizationApi } from "../../../../services/refact/organization";
-import { http, HttpResponse } from "msw";
-import { server } from "../../../../utils/mockServer";
-import { organizationTestHandlers } from "../../organizationTestHandlers";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { organizationFixture } from "../../organizationTestHandlers";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../../services/refact/eventBus/store";
+import { encodeVariant } from "../../../../services/refact/eventBus/variant";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { act } from "react-dom/test-utils";
 import {
   fireEvent,
@@ -77,40 +78,38 @@ describe("FilterBar controls", () => {
   });
 
   it("automatically reveals only available taxonomy controls after empty and error responses", async () => {
-    let mode = "empty";
-    server.use(
-      http.get("*/v1/organization/taxonomy", ({ request }) => {
-        const kind = new URL(request.url).searchParams.get("kind");
-        if (mode === "error" || (mode === "partial" && kind === "tags"))
-          return new HttpResponse(null, { status: 503 });
-        return HttpResponse.json({
-          revision: 1,
-          items:
-            mode === "empty"
-              ? []
-              : [
-                  {
-                    id: kind,
-                    name: kind === "topics" ? "Interface" : "Review",
-                    archived: false,
-                  },
-                ],
-          next_cursor: null,
-        });
-      }),
-    );
+    const bus = organizationFixture();
     const { store } = render(
       <FilterBar
         filter={{ ...ALL_FILTER, query: "existing" }}
         onFilterChange={vi.fn()}
       />,
+      {
+        preloadedState: {
+          config: {
+            host: "web",
+            engineServed: true,
+            lspPort: 8001,
+            themeProps: {},
+          },
+        },
+      },
     );
+    store.dispatch(startEventBus());
+    onTestFinished(() => {
+      store.dispatch(stopEventBus());
+    });
+    const topic = "workspace.organization";
+    const topics = encodeVariant("org-taxonomy", { kind: "topics" });
+    const tags = encodeVariant("org-taxonomy", { kind: "tags" });
     await waitFor(() =>
       expect(
-        Object.values(store.getState().organizationApi.queries).some(
-          (query) => query?.status === QueryStatus.fulfilled,
+        Object.values(store.getState().eventBus.byKey).filter(
+          (projection) =>
+            projection?.frame?.scope.kind === "project" &&
+            projection.frame.scope.variant?.startsWith("org-taxonomy-"),
         ),
-      ).toBe(true),
+      ).toHaveLength(2),
     );
     expect(
       screen.queryByRole("combobox", { name: "Topics" }),
@@ -118,39 +117,57 @@ describe("FilterBar controls", () => {
     expect(
       screen.queryByRole("button", { name: "Tags" }),
     ).not.toBeInTheDocument();
-    mode = "error";
-    act(() => {
-      store.dispatch(organizationApi.util.invalidateTags(["Organization"]));
+    await act(async () => {
+      bus.push({
+        topic,
+        variant: topics,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      bus.push({
+        topic,
+        variant: tags,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await Promise.resolve();
     });
-    await waitFor(() =>
-      expect(
-        Object.values(store.getState().organizationApi.queries).some(
-          (query) => query?.status === QueryStatus.rejected,
-        ),
-      ).toBe(true),
-    );
     expect(
       screen.queryByRole("combobox", { name: "Topics" }),
     ).not.toBeInTheDocument();
-    mode = "partial";
-    act(() => {
-      store.dispatch(organizationApi.util.invalidateTags(["Organization"]));
+    await act(async () => {
+      bus.push({
+        topic,
+        variant: topics,
+        payload: {
+          revision: 2,
+          items: [{ id: "topic", name: "Interface", archived: false }],
+          next_cursor: null,
+        },
+      });
+      await Promise.resolve();
     });
-    await waitFor(() =>
-      expect(
-        screen.getByRole("combobox", { name: "Topics" }),
-      ).toBeInTheDocument(),
-    );
+    expect(
+      await screen.findByRole("combobox", { name: "Topics" }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Tags" }),
     ).not.toBeInTheDocument();
-    mode = "ready";
-    act(() => {
-      store.dispatch(organizationApi.util.invalidateTags(["Organization"]));
+    await act(async () => {
+      bus.push({
+        topic,
+        variant: tags,
+        payload: {
+          revision: 2,
+          items: [{ id: "tag", name: "Review", archived: false }],
+          next_cursor: null,
+        },
+      });
+      await Promise.resolve();
     });
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Tags" })).toBeInTheDocument(),
-    );
+    expect(
+      await screen.findByRole("button", { name: "Tags" }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("searchbox")).toHaveValue("existing");
     expect(screen.getByRole("combobox", { name: "Type" })).toBeEnabled();
   });
@@ -219,8 +236,6 @@ describe("FilterBar controls", () => {
     }
   });
 });
-
-beforeEach(() => server.use(...organizationTestHandlers));
 
 beforeEach(() => {
   Element.prototype.hasPointerCapture = () => false;

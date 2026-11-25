@@ -8,9 +8,9 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.startup.ProjectActivity
 import com.smallcloud.refactai.code_lens.CodeLensInlayService
-import com.smallcloud.refactai.io.NotificationSSEClient
 import com.smallcloud.refactai.lsp.LSPActiveDocNotifierService
 import com.smallcloud.refactai.lsp.LSPProcessHolder.Companion.initialize
+import com.smallcloud.refactai.notifications.BusNotificationClient
 import com.smallcloud.refactai.notifications.emitInfoWithDocLink
 import com.smallcloud.refactai.notifications.notificationStartup
 import com.smallcloud.refactai.panes.sharedchat.ChatPaneInvokeAction
@@ -51,7 +51,7 @@ class Initializer : ProjectActivity, Disposable {
         project.getService(CodeLensInlayService::class.java).refreshAllEditors()
         project.getService(LSPActiveDocNotifierService::class.java)
         getLSPProcessHolder(project).ensureStartedIfNeeded("active-doc-notifier")
-        project.getService(NotificationSSEClient::class.java).start()
+        project.getService(BusNotificationClient::class.java).start()
     }
 
     private fun preWarmResources() {

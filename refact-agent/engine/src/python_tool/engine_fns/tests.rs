@@ -30,9 +30,7 @@ pub(super) async fn fixture() -> (
 /// Latches the origin `command` (with request id `request_id`) gives the test chat's turn, the
 /// way the queue does when it takes the command.
 pub(super) async fn latch(app: &AppState, request_id: &str, command: Value) {
-    let mut request = command;
-    request["client_request_id"] = json!(request_id);
-    let request: refact_chat_api::CommandRequest = serde_json::from_value(request).unwrap();
+    let request = crate::chat::test_command_request(request_id, command);
     crate::chat::queue::latch_turn_origin(&mut *session(app).await.lock().await, &request);
 }
 
@@ -63,6 +61,7 @@ pub(super) async fn run_ccx(
     ccx: Arc<tokio::sync::Mutex<crate::at_commands::at_commands::AtCommandsContext>>,
     code: &str,
 ) -> ChatMessage {
+    let mut changes = ccx.lock().await.app.python_tool.registry.workspace_changes().0.subscribe();
     let (_, messages) = tokio::time::timeout(
         BUDGET,
         crate::tools::tool_python::ToolPython::default().tool_execute(
@@ -74,10 +73,23 @@ pub(super) async fn run_ccx(
     .await
     .expect("python run exceeded its budget")
     .unwrap();
-    match messages.into_iter().next().unwrap() {
+    let message = match messages.into_iter().next().unwrap() {
         ContextEnum::ChatMessage(m) => m,
         _ => panic!("expected a message"),
-    }
+    };
+    let run_dir = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap());
+    let marker = run_dir.join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
+    tokio::time::timeout(BUDGET, async {
+        while marker.exists() {
+            match changes.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
+                Err(error) => panic!("workspace publication closed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("run output publication exceeded its budget");
+    message
 }
 
 pub(super) fn result(m: &ChatMessage) -> Value {

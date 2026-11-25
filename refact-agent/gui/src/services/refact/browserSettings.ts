@@ -1,7 +1,5 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-
-import type { RootState } from "../../app/store";
-import { buildApiUrlFromState } from "./apiUrl";
+import { isObjectLike } from "../../utils/isObjectLike";
+import { useBusProjection } from "./eventBus/store";
 
 export type BrowserGpuMode = "disabled" | "software" | "hardware";
 
@@ -62,44 +60,126 @@ export interface BrowserSettings {
   capture: BrowserCaptureSettings;
 }
 
-export const browserSettingsApi = createApi({
-  reducerPath: "browserSettingsApi",
-  baseQuery: fetchBaseQuery({
-    prepareHeaders: (headers, { getState }) => {
-      const token = (getState() as RootState).config.apiKey;
-      if (token) headers.set("Authorization", `Bearer ${token}`);
-      return headers;
-    },
-  }),
-  tagTypes: ["BrowserSettings"],
-  endpoints: (builder) => ({
-    getBrowserSettings: builder.query<BrowserSettings, undefined>({
-      queryFn: async (_argument, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/browser-settings"),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as BrowserSettings };
-      },
-      providesTags: [{ type: "BrowserSettings", id: "settings" }],
-    }),
-    saveBrowserSettings: builder.mutation<BrowserSettings, BrowserSettings>({
-      queryFn: async (settings, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/browser-settings"),
-          method: "POST",
-          body: settings,
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as BrowserSettings };
-      },
-      invalidatesTags: [{ type: "BrowserSettings", id: "settings" }],
-    }),
-  }),
-  refetchOnMountOrArgChange: true,
-});
+export type ProtectedBrowserLaunch = Pick<
+  BrowserLaunchSettings,
+  "extra_args" | "proxy_server" | "proxy_bypass"
+>;
+export type PublicBrowserLaunch = Omit<
+  BrowserLaunchSettings,
+  keyof ProtectedBrowserLaunch
+>;
 
-export const { useGetBrowserSettingsQuery, useSaveBrowserSettingsMutation } =
-  browserSettingsApi;
+export type BrowserSettingsPatch = {
+  launch?: Partial<BrowserLaunchSettings>;
+  lifecycle?: Partial<BrowserLifecycleSettings>;
+  viewport?: {
+    [K in keyof BrowserViewportGroup]?: Partial<BrowserViewportSettings>;
+  };
+  timing?: Partial<BrowserTimingSettings>;
+  capture?: Partial<BrowserCaptureSettings>;
+  protected_launch_revision?: string;
+};
+
+type ProtectedLaunchRead = { revision: string; launch: ProtectedBrowserLaunch };
+export type BrowserSettingsSnapshot = BrowserSettings & {
+  protected_launch_revision: string;
+};
+
+export const browserSettingsInterest = { topic: "settings.browser" } as const;
+
+export function useBrowserSettings() {
+  return useBusProjection<BrowserSettingsSnapshot>(browserSettingsInterest);
+}
+
+export class BrowserSettingsError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+export function browserSettingsRequests(
+  engineBaseUrl: string,
+  apiKey?: string | null,
+) {
+  async function post(suffix: string, signal: AbortSignal, body?: object) {
+    const daemonPrefix: unknown = Reflect.get(
+      window,
+      "__REFACT_DAEMON_PROJECT_API_PREFIX__",
+    );
+    const prefix =
+      !engineBaseUrl &&
+      typeof daemonPrefix === "string" &&
+      /^\/p\/[A-Za-z0-9_-]+$/.test(daemonPrefix)
+        ? daemonPrefix
+        : engineBaseUrl;
+    const url = new URL(
+      `${prefix}/v1/browser-settings${suffix}`,
+      window.location.origin,
+    );
+    const projectProxy =
+      url.origin === window.location.origin &&
+      /^\/p\/[A-Za-z0-9_-]+\/v1\//.test(url.pathname);
+    const headers = new Headers({ "Content-Type": "application/json" });
+    if (apiKey && !projectProxy) {
+      headers.set("Authorization", `Bearer ${apiKey}`);
+    }
+    const response = await fetch(url, {
+      method: "POST",
+      signal,
+      credentials: "same-origin",
+      cache: "no-store",
+      redirect: "error",
+      headers,
+      body: JSON.stringify(body ?? {}),
+    });
+    if (!response.ok) {
+      let message = `Request failed (HTTP ${response.status}).`;
+      if (response.status === 400) {
+        const error: unknown = await response.json().catch(() => null);
+        if (isObjectLike(error) && typeof error.detail === "string") {
+          message = error.detail;
+        }
+      } else if (response.status === 409) {
+        message = "Private launch settings changed. Reveal them again to edit.";
+      } else if (response.status === 503) {
+        message = "Browser settings are temporarily unavailable. Try again.";
+      }
+      throw new BrowserSettingsError(response.status, message);
+    }
+    return response;
+  }
+
+  return {
+    async revealLaunch(signal: AbortSignal): Promise<ProtectedLaunchRead> {
+      const response = await post("/reveal-launch", signal);
+      const value: unknown = await response.json();
+      if (!isObjectLike(value) || typeof value.revision !== "string") {
+        throw new Error("Invalid private launch settings response.");
+      }
+      const { revision, launch } = value;
+      if (
+        !isObjectLike(launch) ||
+        !Array.isArray(launch.extra_args) ||
+        !launch.extra_args.every((arg: unknown) => typeof arg === "string") ||
+        typeof launch.proxy_server !== "string" ||
+        typeof launch.proxy_bypass !== "string"
+      ) {
+        throw new Error("Invalid private launch settings response.");
+      }
+      return {
+        revision,
+        launch: {
+          extra_args: launch.extra_args,
+          proxy_server: launch.proxy_server,
+          proxy_bypass: launch.proxy_bypass,
+        },
+      };
+    },
+    async save(settings: BrowserSettingsPatch, signal: AbortSignal) {
+      await post("", signal, settings);
+    },
+  };
+}

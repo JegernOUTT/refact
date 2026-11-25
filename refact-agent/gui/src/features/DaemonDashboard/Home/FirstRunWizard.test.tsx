@@ -1,8 +1,10 @@
-import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 
+import {
+  daemonEventBus,
+  projectKey,
+} from "../../../__fixtures__/daemonEventBus";
 import type { DaemonWorker } from "../../../services/refact/daemon";
-import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor } from "../../../utils/test-utils";
 import { FirstRunWizard } from "./FirstRunWizard";
 
@@ -31,20 +33,21 @@ function worker(state: string): DaemonWorker {
 describe("FirstRunWizard", () => {
   it("calls onDone exactly once when setup finishes", async () => {
     const onDone = vi.fn();
-    server.use(
-      http.get("http://daemon.test/p/refact/v1/providers", () =>
-        HttpResponse.json({
-          providers: [
-            {
-              status: "active",
-            },
-          ],
-        }),
-      ),
-    );
+    const bus = daemonEventBus();
+    const provider = {
+      name: "openai",
+      base_provider: "openai",
+      enabled: true,
+      has_credentials: true,
+      status: "active",
+    };
+    const selectedKey = projectKey("provider.readiness", "refact");
+    const otherKey = projectKey("provider.readiness", "other");
+    bus.snapshot(otherKey, {
+      providers: [provider],
+    });
     const view = render(
       <FirstRunWizard
-        daemonBase="http://daemon.test"
         hasChats={false}
         onDone={onDone}
         onProjectOpened={vi.fn()}
@@ -52,6 +55,19 @@ describe("FirstRunWizard", () => {
         workers={[worker("ready")]}
       />,
     );
+    bus.start(view.store);
+
+    await waitFor(() => expect(bus.has(selectedKey)).toBe(true));
+    expect(bus.has(otherKey)).toBe(false);
+    expect(
+      screen.getByRole("heading", { name: "Checking your model connection" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("link", { name: "Start first chat" }),
+    ).not.toBeInTheDocument();
+    bus.snapshot(selectedKey, {
+      providers: [provider],
+    });
 
     await view.user.click(
       await screen.findByRole("link", { name: "Start first chat" }),
@@ -64,7 +80,6 @@ describe("FirstRunWizard", () => {
     const onDone = vi.fn();
     const view = render(
       <FirstRunWizard
-        daemonBase="http://daemon.test"
         hasChats={false}
         onDone={onDone}
         onProjectOpened={vi.fn()}

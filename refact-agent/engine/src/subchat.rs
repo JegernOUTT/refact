@@ -28,9 +28,10 @@ use crate::chat::retry_policy::{classify_llm_error_for_retry, sleep_or_abort};
 use refact_chat_api::diagnostics::{append_error_message_deduped, is_never_model_visible};
 use refact_chat_api::internal_roles::ERROR_ROLE;
 use crate::chat::tools::{execute_tools, resolve_tool_call_aliases, ExecuteToolsOptions};
-use crate::chat::types::{TaskMeta, ThreadParams, TrajectoryCommitIntent};
+use crate::chat::types::{TaskMeta, ThreadParams};
 use crate::worktrees::types::WorktreeMeta;
-use crate::chat::trajectories::save_trajectory_as_with_intent;
+#[cfg(test)]
+use crate::chat::trajectories::save_trajectory_as;
 use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
 use crate::stats::event::{canonicalize_mode_for_stats, split_model_provider, LlmCallEvent};
 use crate::worktrees::service::WorktreeService;
@@ -47,7 +48,7 @@ const PARENT_COMPACTION_DIAGNOSTIC_MAX_CHARS: usize = 2_000;
 const PARENT_COMPACTION_DIAGNOSTIC_REDACTION_LOOKAHEAD_CHARS: usize = 512;
 const PARENT_COMPACTION_DIAGNOSTIC_TRUNCATED: &str = "\n...[truncated]";
 const PARTIAL_OUTPUT_STREAM_ERROR: &str =
-    "Stream interrupted after partial output and all retry attempts failed.";
+    "Stream interrupted after partial output. Review it, then retry or continue manually.";
 pub(crate) const GUARDED_REPORT_INSTRUCTION: &str = "Guarded file contents may be used to complete the task, but do not quote or reproduce them verbatim in the final report.";
 
 fn partial_output_stream_error_message(original: &str) -> String {
@@ -63,7 +64,8 @@ fn should_compact_context_limit_error(
     attempts: usize,
     abort_flag: &Option<Arc<AtomicBool>>,
 ) -> bool {
-    classify_llm_error_for_retry(error).is_context_limit()
+    !error.starts_with(PARTIAL_OUTPUT_STREAM_ERROR)
+        && classify_llm_error_for_retry(error).is_context_limit()
         && attempts < MAX_CONTEXT_LIMIT_COMPACT_ATTEMPTS
         && !is_aborted(abort_flag)
 }
@@ -465,6 +467,7 @@ async fn apply_subchat_reactive_compaction(
             model_override: Some(config.model.clone()),
             chat_model: None,
             abort_flag: config.abort_flag.clone(),
+            abort_token: config.abort_token.clone(),
             hints: None,
             target_budget_symbols: Some(
                 config
@@ -672,6 +675,8 @@ pub struct SubchatConfig {
     pub parent_subchat_tx: Option<Arc<AMutex<mpsc::UnboundedSender<Value>>>>,
     #[serde(skip)]
     pub abort_flag: Option<Arc<AtomicBool>>,
+    #[serde(skip)]
+    pub(crate) abort_token: Option<tokio_util::sync::CancellationToken>,
     pub soft_abort: bool,
     pub activity_stamp: Option<Arc<AtomicU64>>,
     pub background_agent_id: Option<String>,
@@ -1595,6 +1600,7 @@ pub async fn resolve_subchat_config_with_parent(
         parent_tool_call_id,
         parent_subchat_tx,
         abort_flag,
+        abort_token: None,
         soft_abort: false,
         activity_stamp: None,
         background_agent_id: None,
@@ -1730,6 +1736,7 @@ pub async fn resolve_subchat_config_with_explicit_params(
         parent_tool_call_id,
         parent_subchat_tx,
         abort_flag,
+        abort_token: None,
         soft_abort: false,
         activity_stamp: None,
         background_agent_id: None,
@@ -1838,7 +1845,6 @@ fn stateful_thread_from_config(chat_id: &str, config: &SubchatConfig) -> ThreadP
         thread.context_tokens_cap = inherited.context_tokens_cap.clone();
         thread.recovery_policy = inherited.recovery_policy.clone();
         thread.include_project_info = inherited.include_project_info.clone();
-        thread.checkpoints_enabled = inherited.checkpoints_enabled.clone();
         thread.auto_enrichment_enabled = inherited.auto_enrichment_enabled.clone();
         thread.code_mode_enabled = inherited.code_mode_enabled;
         thread.auto_compact_enabled = inherited.auto_compact_enabled.clone();
@@ -1895,29 +1901,91 @@ fn should_persist_subchat_trajectory(config: &SubchatConfig) -> bool {
     config.stateful || config.tool_name != "mode_transition"
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SubchatTrajectoryCommitPhase {
-    Seed,
-    Progress,
-    Failed,
-    Final,
+type SubchatProgressMessages = Arc<SubchatProgressState>;
+
+struct SubchatProgressState {
+    messages: StdMutex<Vec<ChatMessage>>,
+    trace: StdMutex<Option<TracePublication>>,
 }
 
-fn subchat_trajectory_commit_intent(phase: SubchatTrajectoryCommitPhase) -> TrajectoryCommitIntent {
-    match phase {
-        SubchatTrajectoryCommitPhase::Seed | SubchatTrajectoryCommitPhase::Progress => {
-            TrajectoryCommitIntent::Checkpoint
-        }
-        SubchatTrajectoryCommitPhase::Failed | SubchatTrajectoryCommitPhase::Final => {
-            TrajectoryCommitIntent::Required
-        }
-    }
+struct TracePublication {
+    latest: tokio::sync::watch::Sender<Option<(u64, Vec<ChatMessage>)>>,
+    #[cfg(test)]
+    status: tokio::sync::watch::Receiver<refact_runtime_api::event_bus::payload::ChatPersistencePayload>,
 }
 
-type SubchatProgressMessages = Arc<StdMutex<Vec<ChatMessage>>>;
+fn new_subchat_progress(messages: Vec<ChatMessage>) -> SubchatProgressMessages {
+    Arc::new(SubchatProgressState { messages: StdMutex::new(messages), trace: StdMutex::default() })
+}
+
+fn publish_subchat_trace(app: &AppState, thread: &ThreadParams, progress: &SubchatProgressState, messages: &[ChatMessage]) {
+    use refact_runtime_api::event_bus::{Topic, payload::{ChatPersistenceFailure, ChatPersistencePayload, ChatPersistenceState}};
+    use crate::event_bus::{chat_key, hub::Partition};
+    let mut slot = progress.trace.lock().unwrap();
+    let publication = slot.get_or_insert_with(|| {
+        let (latest, mut snapshots) = tokio::sync::watch::channel::<Option<(u64, Vec<ChatMessage>)>>(None);
+        let mut payload = ChatPersistencePayload {
+            incarnation: Uuid::new_v4().simple().to_string(), live_version: 0,
+            saved_version: None, pending_since: None, state: ChatPersistenceState::Pending,
+        };
+        #[cfg(test)]
+        let (status_tx, status) = tokio::sync::watch::channel(payload.clone());
+        let gcx = app.gcx.clone();
+        let thread = thread.clone();
+        let authority = crate::tasks::storage::TaskPublicationScope::capture();
+        let worker: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+            let key = chat_key(&gcx, Topic::ChatPersistence, &thread.id);
+            while snapshots.changed().await.is_ok() {
+                let Some((version, messages)) = snapshots.borrow_and_update().clone() else { continue };
+                payload.live_version = version;
+                payload.pending_since.get_or_insert(chrono::Utc::now().timestamp_millis().max(0) as u64);
+                payload.state = ChatPersistenceState::Pending;
+                #[cfg(test)]
+                status_tx.send_replace(payload.clone());
+                let _ = gcx.event_bus.publish(Partition::Project, key.clone(), &payload, Some(&payload));
+                let export = Box::pin(crate::chat::trajectories::save_trajectory_as_checked(gcx.clone(), &thread, &messages));
+                match authority.run(export).await {
+                    Ok(()) => {
+                        payload.saved_version = Some(version);
+                        payload.pending_since = None;
+                        payload.state = ChatPersistenceState::Saved;
+                    }
+                    Err(error) => {
+                        warn!(%error, chat_id = %thread.id, "Subchat trace was not saved");
+                        payload.state = ChatPersistenceState::Failed { reason: ChatPersistenceFailure::StorageUnavailable };
+                    }
+                }
+                #[cfg(test)]
+                status_tx.send_replace(payload.clone());
+                let _ = gcx.event_bus.publish(Partition::Project, key.clone(), &payload, Some(&payload));
+            }
+        });
+        tokio::spawn(worker);
+        TracePublication { latest, #[cfg(test)] status }
+    });
+    let version = publication.latest.borrow().as_ref().map_or(1, |(version, _)| version + 1);
+    publication.latest.send_replace(Some((version, messages.to_vec())));
+}
+
+#[cfg(test)]
+async fn wait_subchat_trace(progress: &SubchatProgressState, saved: bool) {
+    let (mut status, target) = {
+        let trace = progress.trace.lock().unwrap();
+        let trace = trace.as_ref().unwrap();
+        let target = trace.latest.borrow().as_ref().unwrap().0;
+        (trace.status.clone(), target)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), status.wait_for(|status| {
+        status.live_version >= target && if saved {
+            status.saved_version.is_some_and(|version| version >= target)
+        } else {
+            matches!(status.state, refact_runtime_api::event_bus::payload::ChatPersistenceState::Failed { .. })
+        }
+    })).await.unwrap().unwrap();
+}
 
 fn record_subchat_progress(progress: &SubchatProgressMessages, messages: &[ChatMessage]) {
-    let mut slot = match progress.lock() {
+    let mut slot = match progress.messages.lock() {
         Ok(slot) => slot,
         Err(poisoned) => poisoned.into_inner(),
     };
@@ -1996,10 +2064,9 @@ async fn save_through_runner_session(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
-    intent: TrajectoryCommitIntent,
 ) -> Option<Result<(), String>> {
     for attempt in 0..6 {
-        let result = save_through_runner_session_once(app, config, thread, messages, intent).await;
+        let result = save_through_runner_session_once(app, config, thread, messages).await;
         let busy = matches!(&result, Some(Err(error)) if matches!(error.as_str(),
             "Runner session registry busy; retain progress" | "Runner session busy; retain progress" | "Parent checkout transition in progress; retain source and retry"));
         if !busy || attempt == 5 || app.runtime.shutdown_flag.load(Ordering::Acquire) {
@@ -2020,7 +2087,6 @@ async fn save_through_runner_session_once(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
-    intent: TrajectoryCommitIntent,
 ) -> Option<Result<(), String>> {
     if !config.stateful {
         return None;
@@ -2126,17 +2192,8 @@ async fn save_through_runner_session_once(
         session.mirror_runner_messages(messages.to_vec());
         session.increment_version();
     }
-    Some(
-        crate::chat::trajectories::try_save_trajectory_with_intent(app.clone(), session, intent)
-            .await
-            .and_then(|saved| {
-                if saved || !intent.requires_durability() {
-                    Ok(())
-                } else {
-                    Err("child trajectory changed before its save completed".into())
-                }
-            }),
-    )
+    crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session);
+    Some(Ok(()))
 }
 
 async fn save_subchat_trajectory(
@@ -2144,20 +2201,10 @@ async fn save_subchat_trajectory(
     config: &SubchatConfig,
     thread: &ThreadParams,
     messages: &[ChatMessage],
-    intent: TrajectoryCommitIntent,
 ) -> Result<(), String> {
-    match save_through_runner_session(app, config, thread, messages, intent).await {
-        Some(result) => result,
-        None => {
-            crate::chat::trajectories::save_trajectory_as_with_intent_checked(
-                app.gcx.clone(),
-                thread,
-                messages,
-                intent,
-            )
-            .await
-        }
-    }
+    save_through_runner_session(app, config, thread, messages)
+        .await
+        .expect("stateful runner snapshot requires a live owner")
 }
 
 async fn refresh_live_context_window(ccx: &Arc<AMutex<AtCommandsContext>>, config: &SubchatConfig) {
@@ -2262,14 +2309,15 @@ async fn persist_subchat_progress(
     } else {
         Vec::new()
     };
-    // A checkpoint may merely schedule a write. A delivery may only be removed
-    // from the durable registry after a required trajectory commit has completed.
-    let intent = if acknowledgements.is_empty() {
-        subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Progress)
+    if !config.stateful {
+        publish_subchat_trace(&app, &thread, progress, messages);
+    }
+    let accepted = if config.stateful {
+        save_subchat_trajectory(&app, config, &thread, messages).await
     } else {
-        TrajectoryCommitIntent::Required
+        Ok(())
     };
-    match save_subchat_trajectory(&app, config, &thread, messages, intent).await {
+    match accepted {
         Ok(()) => {
             if let Some(agent_id) = config.background_agent_id.as_deref() {
                 for id in acknowledgements {
@@ -2313,7 +2361,7 @@ pub(crate) async fn mirror_subchat_messages_into_session(
 }
 
 fn take_subchat_progress(progress: &SubchatProgressMessages) -> Vec<ChatMessage> {
-    match progress.lock() {
+    match progress.messages.lock() {
         Ok(slot) => slot.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     }
@@ -2351,12 +2399,15 @@ async fn save_failed_subchat_trajectory(
 
     let thread = trace_thread_from_config(chat_id, config);
     let app = AppState::from_gcx(gcx).await;
+    if !config.stateful {
+        publish_subchat_trace(&app, &thread, progress, &messages);
+        return;
+    }
     if let Err(error) = save_subchat_trajectory(
         &app,
         config,
         &thread,
         &messages,
-        subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Failed),
     )
     .await
     {
@@ -2439,6 +2490,7 @@ pub(crate) mod test_support {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             background_agent_id: None,
             subchat_depth: 1,
@@ -2590,33 +2642,12 @@ async fn run_subchat_with_lease_scoped(
                 .is_some());
     let messages = prepare_subchat_run_history(messages, &config, resuming);
     let mut messages = prepare_subchat_messages(&gcx, messages, &config.model)?;
+    let app = AppState::from_gcx(gcx.clone()).await;
+    let progress_messages = new_subchat_progress(messages.clone());
     if should_persist_subchat_trajectory(&config) && !resuming && !config.stateful {
         let thread = trace_thread_from_config(&chat_id, &config);
-        if messages.iter().any(|message| {
-            message.role == "system"
-                && message
-                    .content
-                    .content_text_only()
-                    .contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER)
-        }) {
-            crate::chat::trajectories::save_trajectory_as_with_intent_checked(
-                gcx.clone(),
-                &thread,
-                &messages,
-                TrajectoryCommitIntent::Required,
-            )
-            .await?;
-        } else {
-            save_trajectory_as_with_intent(
-                gcx.clone(),
-                &thread,
-                &messages,
-                subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Seed),
-            )
-            .await;
-        }
+        publish_subchat_trace(&app, &thread, &progress_messages, &messages);
     }
-    let app = AppState::from_gcx(gcx.clone()).await;
     if config.stateful {
         let source = config
             .background_agent_id
@@ -2640,31 +2671,14 @@ async fn run_subchat_with_lease_scoped(
                 &config,
                 &thread,
                 &messages,
-                subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Seed),
             )
             .await?;
         }
     }
     if !config.stateful {
-        let had_marker = messages.iter().any(|message| {
-            message.role == "system"
-                && message
-                    .content
-                    .content_text_only()
-                    .contains(crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER)
-        });
         expand_subchat_artifacts(&app, &chat_id, &config, &mut messages).await;
-        if had_marker && should_persist_subchat_trajectory(&config) && !resuming {
-            let thread = trace_thread_from_config(&chat_id, &config);
-            save_trajectory_as_with_intent(
-                gcx.clone(),
-                &thread,
-                &messages,
-                subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Seed),
-            )
-            .await;
-        }
     }
+    record_subchat_progress(&progress_messages, &messages);
     let ccx = Arc::new(AMutex::new(
         AtCommandsContext::new_with_abort(
             app.clone(),
@@ -2682,6 +2696,9 @@ async fn run_subchat_with_lease_scoped(
         .await,
     ));
 
+    if let Some(token) = config.abort_token.clone() {
+        ccx.lock().await.execution_cancellation = token;
+    }
     ccx.lock().await.subchat_depth = config.subchat_depth;
     ccx.lock().await.background_agent_id = config.background_agent_id.clone();
     ccx.lock().await.activity_stamp = config.activity_stamp.clone();
@@ -2694,10 +2711,8 @@ async fn run_subchat_with_lease_scoped(
 
     let mut _usage = ChatUsage::default();
 
-    let progress_messages: SubchatProgressMessages = Arc::new(StdMutex::new(messages.clone()));
-
-    let current_messages_result: Result<(Vec<ChatMessage>, bool), String> = SUBCHAT_ERROR_CONTEXT
-        .scope(
+    let trace = (!config.stateful).then(|| trace_thread_from_config(&chat_id, &config));
+    let run = SUBCHAT_ERROR_CONTEXT.scope(
             (config.clone(), progress_messages.clone(), chat_id.clone()),
             async {
                 let mut messages = messages;
@@ -2751,8 +2766,8 @@ async fn run_subchat_with_lease_scoped(
                     messages = completed;
                 }
             },
-        )
-        .await;
+        );
+    let current_messages_result: Result<(Vec<ChatMessage>, bool), String> = crate::chat::trajectories::SUBCHAT_TRACE_THREAD.scope(trace, run).await;
     let (mut current_messages, aborted) = match current_messages_result {
         Ok((messages, aborted)) => (messages, aborted),
         Err(e) => {
@@ -2787,7 +2802,6 @@ async fn run_subchat_with_lease_scoped(
             &config,
             &thread,
             &current_messages,
-            subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Final),
         )
         .await
         {
@@ -2797,13 +2811,7 @@ async fn run_subchat_with_lease_scoped(
         }
     } else if should_persist_subchat_trajectory(&config) {
         let thread = trace_thread_from_config(&chat_id, &config);
-        save_trajectory_as_with_intent(
-            gcx.clone(),
-            &thread,
-            &current_messages,
-            subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Final),
-        )
-        .await;
+        publish_subchat_trace(&app, &thread, &progress_messages, &current_messages);
     }
 
     let metering = aggregate_metering_from_messages(&current_messages);
@@ -2914,9 +2922,11 @@ pub(crate) async fn expand_subchat_artifacts(
             )
             .await
         } else {
-            let trace =
-                crate::chat::trajectories::find_trajectory_or_buddy_path(app.gcx.clone(), chat_id)
-                    .await;
+            let thread = trace_thread_from_config(chat_id, config);
+            let trace = crate::chat::trajectories::snapshot_target_path(
+                app.gcx.clone(), chat_id, thread.task_meta.as_ref(), thread.buddy_meta.is_some(),
+                thread.root_chat_id.as_deref(), thread.link_type.as_deref(),
+            ).await.ok();
             let workspace = trace.map(|path| {
                 crate::python_tool::workspace::PythonWorkspace::from_trajectory(
                     &path,
@@ -3310,7 +3320,7 @@ tokio::task_local! {
 
 fn merge_retained_subchat_errors(messages: &mut Vec<ChatMessage>) {
     let _ = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| {
-        let retained = match progress.lock() {
+        let retained = match progress.messages.lock() {
             Ok(slot) => slot,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -3370,7 +3380,7 @@ async fn runner_model_turn(
         }
         refresh_context_window_for_thread(&ccx, config, live_thread.as_ref()).await;
         let _ = SUBCHAT_ERROR_CONTEXT.try_with(|(_, progress, _)| {
-            let mut retained = match progress.lock() {
+            let mut retained = match progress.messages.lock() {
                 Ok(slot) => slot,
                 Err(poisoned) => poisoned.into_inner(),
             };
@@ -4691,18 +4701,15 @@ async fn wait_for_subchat_readiness(
     chat_id: &str,
     receipt: &crate::tool_jobs::JobReceipt,
     turn_nonce: &str,
-    abort_flag: &AtomicBool,
+    cancellation: &tokio_util::sync::CancellationToken,
+    deadline: tokio::time::Instant,
 ) -> Result<(), String> {
-    let wait = crate::review::readiness::wait_for_readiness(app, chat_id, receipt, turn_nonce);
-    tokio::pin!(wait);
-    loop {
-        if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
-            return Err("Aborted".into());
-        }
-        tokio::select! {
-            result = &mut wait => return result,
-            _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-        }
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err("Aborted".into()),
+        _ = app.gcx.shutdown.cancelled() => Err("Aborted".into()),
+        result = crate::review::readiness::wait_for_readiness(app, chat_id, receipt, turn_nonce) => result,
+        _ = tokio::time::sleep_until(deadline) => Err("Review readiness wait timed out".into()),
     }
 }
 
@@ -4727,15 +4734,17 @@ mod readiness_consumer_tests {
             result_url: String::new(),
             cancel_url: String::new(),
         };
-        let abort = AtomicBool::new(true);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+        let abort = tokio_util::sync::CancellationToken::new();
+        abort.cancel();
         assert_eq!(
-            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort).await,
+            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort, deadline).await,
             Err("Aborted".into())
         );
-        abort.store(false, Ordering::Release);
-        app.runtime.shutdown_flag.store(true, Ordering::Release);
+        let abort = tokio_util::sync::CancellationToken::new();
+        app.gcx.shutdown.cancel();
         assert_eq!(
-            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort).await,
+            wait_for_subchat_readiness(&app, "child", &receipt, "original-attempt", &abort, deadline).await,
             Err("Aborted".into())
         );
     }
@@ -4848,6 +4857,7 @@ async fn subchat_stream_for_thread(
         gcx,
         effective_n_ctx,
         abort_flag,
+        abort_token,
         activity_stamp,
         task_meta,
         worktree,
@@ -4861,6 +4871,7 @@ async fn subchat_stream_for_thread(
             cgcx.global_context.clone(),
             cgcx.n_ctx,
             cgcx.abort_flag.clone(),
+            cgcx.execution_cancellation.clone(),
             cgcx.activity_stamp.clone(),
             cgcx.task_meta.clone(),
             cgcx.execution_scope_worktree(),
@@ -5088,6 +5099,7 @@ async fn subchat_stream_for_thread(
     // Ready. A bound child waits in its own worker, then retries this exact attempt;
     // a new nonce would resubmit preflight forever instead of consuming its batch.
     let execution = app.agent_executions.get(&meta.chat_id);
+    let readiness_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     let (prepared, _operation) = loop {
         if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
             return Err("Aborted".into());
@@ -5123,7 +5135,7 @@ async fn subchat_stream_for_thread(
                 turn_nonce,
             } => {
                 drop(operation);
-                wait_for_subchat_readiness(&app, &meta.chat_id, &receipt, &turn_nonce, &abort_flag)
+                wait_for_subchat_readiness(&app, &meta.chat_id, &receipt, &turn_nonce, &abort_token, readiness_deadline)
                     .await?;
             }
         }
@@ -5182,12 +5194,11 @@ async fn subchat_stream_for_thread(
             chat_id: Some(stats_chat_id.clone()),
             allow_websocket: true,
             abort_flag: Some(abort_flag.clone()),
-            abort_notify: None,
+            abort_token: Some(abort_token.clone()),
             supports_tools: model_rec.supports_tools,
             supports_reasoning: model_rec.has_reasoning_support(),
             reasoning_type: model_rec.reasoning_type_string(),
             supports_temperature: model_rec.supports_temperature,
-            priority: refact_providers::pressure::RequestPriority::Background,
             recovery_budget: Some(recovery_budget.clone()),
         };
 
@@ -5228,8 +5239,6 @@ async fn subchat_stream_for_thread(
                     Err(crate::chat::stream_core::LlmStreamError {
                         message: "subchat generation paused by cache guard; retry".to_string(),
                         partial_output_emitted: false,
-                        pressure_failure: None,
-                        admission_refusal: None,
                     })
                 }
             })
@@ -5291,15 +5300,11 @@ async fn subchat_stream_for_thread(
                     .is_retryable_transient()
                     .then(|| retry_decision.reason().to_string());
                 let should_retry = can_retry
+                    && error.permits_automatic_retry()
                     && retry_decision.is_retryable_transient()
-                    && (error.is_cooldown() || recovery_budget.sends_used() > sends_before_attempt)
+                    && recovery_budget.sends_used() > sends_before_attempt
                     && !abort_flag.load(Ordering::SeqCst);
-                let will_retry = should_retry;
-                if error.partial_output_emitted
-                    && !will_retry
-                    && !retry_decision.is_context_limit()
-                    && !abort_flag.load(Ordering::SeqCst)
-                {
+                if error.partial_output_emitted && !abort_flag.load(Ordering::SeqCst) {
                     let original = error.message.clone();
                     let safe_error = partial_output_stream_error_message(&original);
                     warn!("{}", safe_error);
@@ -5347,12 +5352,12 @@ async fn subchat_stream_for_thread(
                     record_subchat_attempt_error(&ccx, &mut messages, &error.message).await?;
                 }
                 if should_retry {
-                    let provider_wait = error
-                        .retry_not_before_ms()
-                        .unwrap_or(0)
-                        .saturating_sub(crate::chat::recovery::now_ms());
                     let delay = std::time::Duration::from_millis(
-                        recovery_budget.policy().delay_ms.max(provider_wait),
+                        crate::chat::recovery::automatic_retry_delay_ms(
+                            recovery_budget.policy(),
+                            recovery_budget.retries_used(),
+                            &error,
+                        ),
                     )
                     .min(recovery_budget.deadline_remaining());
                     let retry_reason_for_log = retry_reason.as_deref().unwrap_or("retryable_error");
@@ -5364,7 +5369,12 @@ async fn subchat_stream_for_thread(
                         recovery_budget.policy().max_retries + 1,
                         retry_reason_for_log,
                     );
-                    if sleep_or_abort(delay, abort_flag.clone()).await {
+                    let cancelled = tokio::select! {
+                        biased;
+                        _ = gcx.shutdown.cancelled() => true,
+                        cancelled = sleep_or_abort(delay, &abort_token) => cancelled,
+                    };
+                    if cancelled {
                         break Err(LlmStreamError::from("aborted".to_string()));
                     }
                     if let Err(reason) = recovery_budget.check() {
@@ -5772,15 +5782,15 @@ mod subchat_tests {
                 ..Default::default()
             }),
         );
-        {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(Some(root.path().into()));
-            state.last_attempted_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_secs();
-        }
+                .as_secs(),
+        )
+        .await;
         let id = "restricted-code-mode-child";
         let session =
             crate::chat::get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, id)
@@ -5951,9 +5961,10 @@ mod subchat_tests {
         resolve_subchat_model, resolve_subchat_params, resolve_subchat_worktree,
         safe_context_limit_error_for_log, stable_stream_chat_id, stable_subchat_chat_id,
         should_compact_context_limit_error, should_persist_subchat_trajectory,
-        stateful_thread_from_config, subchat_retries_allowed, subchat_trajectory_commit_intent,
-        trace_thread_from_config, save_failed_subchat_trajectory, SubchatConfig, SubchatProgress,
-        SubchatProgressCollector, SubchatTrajectoryCommitPhase, ToolsPolicy, TraceParent,
+        stateful_thread_from_config, subchat_retries_allowed,
+        trace_thread_from_config, save_failed_subchat_trajectory, new_subchat_progress,
+        wait_subchat_trace, SubchatConfig, SubchatProgress,
+        SubchatProgressCollector, ToolsPolicy, TraceParent,
         GUARDED_REPORT_INSTRUCTION, PARENT_COMPACTION_DIAGNOSTIC_MAX_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_REDACTION_LOOKAHEAD_CHARS,
         PARENT_COMPACTION_DIAGNOSTIC_TRUNCATED, PARTIAL_OUTPUT_STREAM_ERROR,
@@ -5965,11 +5976,12 @@ mod subchat_tests {
     };
 
     use crate::chat::trajectory_ops::sanitize_messages_for_new_thread;
-    use crate::chat::trajectories::save_trajectory_as_with_intent;
+    #[cfg(test)]
+use crate::chat::trajectories::save_trajectory_as;
     use crate::call_validation::{
         ChatContent, ChatMessage, ChatModelType, ReasoningEffort, SubchatParameters,
     };
-    use crate::chat::types::{TaskMeta, ThreadParams, TrajectoryCommitIntent};
+    use crate::chat::types::{TaskMeta, ThreadParams};
     use crate::caps::{BaseModelRecord, ChatModelRecord, CodeAssistantCaps};
     use crate::global_context::tests::make_test_gcx;
     use crate::llm::params::CacheControl;
@@ -6087,7 +6099,7 @@ mod subchat_tests {
         let mut config = test_subchat_config();
         config.stateful = true;
         config.background_agent_id = Some(agent.agent_id.clone());
-        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let gcx = ccx.lock().await.global_context.clone();
         assert_eq!(
             crate::chat::trajectories::get_trajectories_dir(gcx.clone())
@@ -6101,7 +6113,7 @@ mod subchat_tests {
         assert!(error
             .starts_with("Runner progress save refused; retained progress and delivery payloads:"));
         assert_eq!(
-            serde_json::to_value(&*progress.lock().unwrap()).unwrap(),
+            serde_json::to_value(&*progress.messages.lock().unwrap()).unwrap(),
             serde_json::to_value(&messages).unwrap()
         );
         assert_eq!(
@@ -6133,13 +6145,15 @@ mod subchat_tests {
         assert_eq!(
             pending.len(),
             1,
-            "required trajectory commit acknowledges A/B only"
+            "accepted live progress acknowledges A/B only"
         );
         assert_eq!(pending[0].push, refact_chat_api::PushMode::WhenIdle);
         let (gcx, chat_id) = {
             let context = ccx.lock().await;
             (context.global_context.clone(), context.chat_id.clone())
         };
+        let session = app.chat.sessions.read().await[&chat_id].clone();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, &chat_id)
             .await
             .unwrap();
@@ -6398,7 +6412,7 @@ mod subchat_tests {
         let gcx = ccx.lock().await.global_context.clone();
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         for (index, message) in messages.iter_mut().enumerate() {
             if message.message_id.is_empty() {
                 message.message_id = format!("runner-sleep-message-{index}");
@@ -6450,6 +6464,7 @@ mod subchat_tests {
             .await
             .is_empty());
         let gcx = ccx.lock().await.global_context.clone();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, &chat_id)
             .await
             .unwrap();
@@ -6577,6 +6592,7 @@ mod subchat_tests {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: None,
@@ -6672,7 +6688,6 @@ mod subchat_tests {
         assert!(resumed[0].server_content_blocks.is_empty());
         assert!(resumed[0].usage.is_none());
         assert!(resumed[0].finish_reason.is_none());
-        assert!(resumed[0].checkpoints.is_empty());
         assert!(!resumed[0].extra.contains_key("provider_state"));
         assert_eq!(
             serde_json::to_value(&resumed[1]).unwrap(),
@@ -6687,6 +6702,9 @@ mod subchat_tests {
             let c = ccx.lock().await;
             (c.app.clone(), c.global_context.clone(), c.chat_id.clone())
         };
+        let workspace = tempfile::tempdir().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
@@ -6702,12 +6720,15 @@ mod subchat_tests {
             }),
         );
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let (agent, _, _) = app
             .agents
@@ -6731,15 +6752,12 @@ mod subchat_tests {
             .unwrap();
         ccx.lock().await.background_agent_id = Some(agent.agent_id.clone());
         let mut config = test_subchat_config();
-        let workspace = tempfile::tempdir().unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
         config.chat_id = Some(chat_id.clone());
         config.background_agent_id = Some(agent.agent_id.clone());
-        let progress = Arc::new(StdMutex::new(vec![ChatMessage::new(
+        let progress = new_subchat_progress(vec![ChatMessage::new(
             "user".into(),
             "work".into(),
-        )]));
+        )]);
         let gate = Arc::new(tokio::sync::Semaphore::new(1));
         super::install_model_fixture_replies(
             &chat_id,
@@ -6833,7 +6851,7 @@ mod subchat_tests {
         config.chat_id = Some("parent-runner".into());
         config.stateful = true;
         let original = vec![ChatMessage::new("user".into(), "parent work".into())];
-        let progress = Arc::new(StdMutex::new(original.clone()));
+        let progress = new_subchat_progress(original.clone());
         let mut helper_messages = vec![];
         super::SUBCHAT_ERROR_CONTEXT
             .scope(
@@ -6866,7 +6884,7 @@ mod subchat_tests {
         let mut config = test_subchat_config();
         config.chat_id = Some(ccx.lock().await.chat_id.clone());
         config.stateful = true;
-        let progress = Arc::new(StdMutex::new(vec![]));
+        let progress = new_subchat_progress(vec![]);
         let mut messages = vec![];
         super::SUBCHAT_ERROR_CONTEXT
             .scope(
@@ -6898,16 +6916,43 @@ mod subchat_tests {
     }
 
     #[tokio::test]
+    async fn detached_trace_uses_the_accepted_task_source_after_workspace_reorder() {
+        let (gcx, _root, source) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let (_foreign_gcx, _foreign_root, foreign) = crate::tools::tool_spawn_ab::tests::setup_repo_task().await;
+        let binding = crate::tasks::storage::TaskDirectoryBinding::capture(gcx.clone(), &source, "task-1")
+            .await.unwrap();
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let chat = format!("detached-task-trace-{}", uuid::Uuid::new_v4().simple());
+        let mut config = test_subchat_config();
+        config.task_meta = Some(crate::chat::types::TaskMeta {
+            task_id: "task-1".into(), role: "subchats".into(), agent_id: None,
+            card_id: None, planner_chat_id: None,
+        });
+        let thread = trace_thread_from_config(&chat, &config);
+        let progress = new_subchat_progress(Vec::new());
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![foreign.clone(), source.clone()];
+        binding.scope(async {
+            super::publish_subchat_trace(&app, &thread, &progress, &[
+                ChatMessage::new("user".into(), "scoped trace".into()),
+            ]);
+        }).await;
+        wait_subchat_trace(&progress, true).await;
+        let relative = std::path::Path::new(".refact/tasks/task-1/trajectories/subchats").join(format!("{chat}.json"));
+        assert!(source.join(&relative).is_file());
+        assert!(!foreign.join(&relative).exists());
+    }
+
+    #[tokio::test]
     async fn failed_trajectory_abort_does_not_create_error_message() {
         let ccx = abort_test_ccx().await;
         let gcx = ccx.lock().await.global_context.clone();
         let workspace = tempfile::tempdir().unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![workspace.path().to_path_buf()];
-        let progress = Arc::new(StdMutex::new(vec![ChatMessage::new(
+        let progress = new_subchat_progress(vec![ChatMessage::new(
             "user".into(),
             "work".into(),
-        )]));
+        )]);
         let config = test_subchat_config();
         super::save_failed_subchat_trajectory(
             gcx.clone(),
@@ -6917,6 +6962,7 @@ mod subchat_tests {
             "Aborted",
         )
         .await;
+        wait_subchat_trace(&progress, true).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, "aborted-no-error")
             .await
             .unwrap();
@@ -6983,12 +7029,15 @@ mod subchat_tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut config = test_subchat_config();
         config.stateful = true;
@@ -7029,7 +7078,7 @@ mod subchat_tests {
         }
         super::insert_model_fixture(chat_id, fixture);
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_loop(
             ccx,
             &config,
@@ -7304,7 +7353,7 @@ mod subchat_tests {
         config.stateful = false;
         config.chat_id = Some(chat_id.clone());
         let original = vec![ChatMessage::new("user".into(), "work".into())];
-        let progress = Arc::new(StdMutex::new(original.clone()));
+        let progress = new_subchat_progress(original.clone());
         let mut messages = original;
         super::SUBCHAT_ERROR_CONTEXT
             .scope(
@@ -7331,6 +7380,7 @@ mod subchat_tests {
             .await;
         save_failed_subchat_trajectory(gcx.clone(), &chat_id, &config, &progress, "final failure")
             .await;
+        wait_subchat_trace(&progress, true).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, &chat_id)
             .await
             .unwrap();
@@ -7361,12 +7411,15 @@ mod subchat_tests {
             }),
         );
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         super::install_model_fixture(
             &chat_id,
@@ -7483,12 +7536,15 @@ mod subchat_tests {
             }),
         );
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut config = test_subchat_config();
         config.max_steps = 3;
@@ -7516,7 +7572,7 @@ mod subchat_tests {
         }
         super::insert_model_fixture(&chat_id, fixture);
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_loop(
             ccx,
             &config,
@@ -7528,6 +7584,7 @@ mod subchat_tests {
         .await;
         let fixture = super::take_model_fixture(&chat_id).expect("fixture installed");
         let (messages, aborted) = result.unwrap();
+        wait_subchat_trace(&progress, false).await;
         assert!(!aborted);
         assert_eq!(messages.last().unwrap().content.content_text_only(), "done");
         let errors = messages
@@ -7599,7 +7656,7 @@ mod subchat_tests {
         let config = aborted_config(true);
         let messages = vec![ChatMessage::new("user".to_string(), "hi".to_string())];
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_loop(
             ccx,
             &config,
@@ -7622,7 +7679,7 @@ mod subchat_tests {
         let config = aborted_config(false);
         let messages = vec![ChatMessage::new("user".to_string(), "hi".to_string())];
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_loop(
             ccx,
             &config,
@@ -7646,7 +7703,7 @@ mod subchat_tests {
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hi".to_string())];
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_with_wrap_up(
             ccx,
             &config,
@@ -7674,7 +7731,7 @@ mod subchat_tests {
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hi".to_string())];
         let mut usage = crate::call_validation::ChatUsage::default();
-        let progress = Arc::new(StdMutex::new(Vec::new()));
+        let progress = new_subchat_progress(Vec::new());
         let result = super::run_subchat_with_wrap_up(
             ccx,
             &config,
@@ -7747,7 +7804,7 @@ mod subchat_tests {
         }));
         let task = tokio::spawn(async move {
             let mut usage = crate::call_validation::ChatUsage::default();
-            let progress = Arc::new(StdMutex::new(Vec::new()));
+            let progress = new_subchat_progress(Vec::new());
             super::run_subchat_loop(
                 ccx,
                 &config,
@@ -7857,31 +7914,6 @@ mod subchat_tests {
         assert!(should_persist_subchat_trajectory(&config));
     }
 
-    #[test]
-    fn subchat_trajectory_commit_phases_have_explicit_intents() {
-        let cases = [
-            (
-                SubchatTrajectoryCommitPhase::Seed,
-                TrajectoryCommitIntent::Checkpoint,
-            ),
-            (
-                SubchatTrajectoryCommitPhase::Progress,
-                TrajectoryCommitIntent::Checkpoint,
-            ),
-            (
-                SubchatTrajectoryCommitPhase::Failed,
-                TrajectoryCommitIntent::Required,
-            ),
-            (
-                SubchatTrajectoryCommitPhase::Final,
-                TrajectoryCommitIntent::Required,
-            ),
-        ];
-
-        for (phase, expected) in cases {
-            assert_eq!(subchat_trajectory_commit_intent(phase), expected);
-        }
-    }
 
     #[tokio::test]
     async fn final_and_failed_subchat_snapshots_use_required_durable_commits() {
@@ -7897,11 +7929,10 @@ mod subchat_tests {
             "final".to_string(),
         )];
 
-        save_trajectory_as_with_intent(
+        save_trajectory_as(
             gcx.clone(),
             &thread,
             &final_messages,
-            subchat_trajectory_commit_intent(SubchatTrajectoryCommitPhase::Final),
         )
         .await;
         let final_saved = crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), chat_id)
@@ -7909,8 +7940,9 @@ mod subchat_tests {
             .expect("final subchat snapshot should be durable");
         assert_eq!(final_saved.messages[0].content.content_text_only(), "final");
 
-        let progress = Arc::new(StdMutex::new(final_messages));
+        let progress = new_subchat_progress(final_messages);
         save_failed_subchat_trajectory(gcx.clone(), chat_id, &config, &progress, "failed").await;
+        wait_subchat_trace(&progress, true).await;
         let failed_saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, chat_id)
             .await
             .expect("failed subchat snapshot should be durable");
@@ -7981,10 +8013,7 @@ mod subchat_tests {
             .unwrap()
             .as_secs()
             .saturating_add(60);
-        let caps_state = gcx.caps_state.clone();
-        let mut caps_state = caps_state.write().await;
-        caps_state.caps = Some(Arc::new(caps));
-        caps_state.last_attempted_ts = now;
+        crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now).await;
     }
 
     fn privacy_record(path: &str, zone: &str) -> FileRecord {
@@ -8294,14 +8323,23 @@ mod subchat_tests {
     }
 
     #[test]
-    fn subchat_context_limit_compaction_gate_allows_wrapped_partial_output_error() {
+    fn subchat_context_limit_compaction_gate_rejects_wrapped_partial_output_error() {
         let abort = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let error = format!(
             "{} Original error: context_length_exceeded",
             PARTIAL_OUTPUT_STREAM_ERROR,
         );
 
-        assert!(should_compact_context_limit_error(&error, 0, &Some(abort)));
+        assert!(!should_compact_context_limit_error(
+            &error,
+            0,
+            &Some(abort.clone())
+        ));
+        assert!(should_compact_context_limit_error(
+            "maximum context length exceeded",
+            0,
+            &Some(abort)
+        ));
     }
 
     #[test]
@@ -8697,7 +8735,6 @@ mod subchat_tests {
             auto_compression_cap: Some(3333),
             auto_compression_cap_pending: true,
             include_project_info: false,
-            checkpoints_enabled: false,
             auto_enrichment_enabled: Some(false),
             code_mode_enabled: Some(false),
             auto_compact_enabled: Some(false),
@@ -8721,7 +8758,6 @@ mod subchat_tests {
             "auto_compression_cap",
             "auto_compression_cap_pending",
             "include_project_info",
-            "checkpoints_enabled",
             "auto_enrichment_enabled",
             "code_mode_enabled",
             "auto_compact_enabled",
@@ -8748,11 +8784,10 @@ mod subchat_tests {
             crate::chat::prompts::ARTIFACTS_INSTRUCTIONS_MARKER.into(),
         )];
         let thread = trace_thread_from_config(child, &config);
-        crate::chat::trajectories::save_trajectory_as_with_intent_checked(
+        crate::chat::trajectories::save_trajectory_as_checked(
             gcx,
             &thread,
             &messages,
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap();
@@ -8851,7 +8886,6 @@ mod subchat_tests {
                 &config,
                 &stateful_thread_from_config(child, &config),
                 &messages,
-                TrajectoryCommitIntent::Ephemeral,
             )
             .await
             .unwrap();
@@ -8864,6 +8898,9 @@ mod subchat_tests {
     #[tokio::test]
     async fn legacy_subagent_context_cap_is_explicit_only_and_follows_live_session() {
         let gcx = make_test_gcx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() =
+            vec![workspace.path().to_path_buf()];
         let mut caps = CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/1m".into(),
@@ -8909,9 +8946,6 @@ mod subchat_tests {
         assert!(launched(Some(1_000_001)).err().unwrap().contains("exceeds"));
         assert!(launched(Some(0)).is_err());
 
-        let workspace = tempfile::tempdir().unwrap();
-        *app.gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
         let messages = vec![ChatMessage::new("user".into(), "task".into())];
         let _runner_guard =
             super::install_stateful_subchat_session(&app, "child", &explicit, &messages, None)
@@ -8961,7 +8995,7 @@ mod subchat_tests {
         super::refresh_live_context_window(&ccx, &explicit).await;
         assert_eq!(ccx.lock().await.n_ctx, 1_000_000);
 
-        let progress = Arc::new(StdMutex::new(messages.clone()));
+        let progress = new_subchat_progress(messages.clone());
         super::save_failed_subchat_trajectory(
             app.gcx.clone(),
             "child",
@@ -8970,6 +9004,7 @@ mod subchat_tests {
             "provider failed",
         )
         .await;
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "child")
             .await
             .unwrap();
@@ -9020,7 +9055,6 @@ mod subchat_tests {
                                 &config,
                                 &thread,
                                 &messages,
-                                TrajectoryCommitIntent::Ephemeral,
                             ),
                         ),
                     )
@@ -9083,9 +9117,7 @@ mod subchat_tests {
             &app,
             &config,
             &thread,
-            &[ChatMessage::new("user".into(), "stale".into())],
-            TrajectoryCommitIntent::Ephemeral
-        )
+            &[ChatMessage::new("user".into(), "stale".into())])
         .await
         .is_err());
         let mut session = session.lock().await;
@@ -9141,6 +9173,7 @@ mod subchat_tests {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: None,
@@ -9220,6 +9253,7 @@ mod subchat_tests {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: None,
@@ -9346,11 +9380,10 @@ mod subchat_tests {
             ..Default::default()
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hello".to_string())];
-        save_trajectory_as_with_intent(
+        save_trajectory_as(
             gcx.clone(),
             &thread,
             &messages,
-            TrajectoryCommitIntent::Checkpoint,
         )
         .await;
 
@@ -9407,11 +9440,10 @@ mod subchat_tests {
             ..Default::default()
         };
         let messages = vec![ChatMessage::new("user".to_string(), "hello".to_string())];
-        save_trajectory_as_with_intent(
+        save_trajectory_as(
             gcx.clone(),
             &persisted_thread,
             &messages,
-            TrajectoryCommitIntent::Checkpoint,
         )
         .await;
         let sessions = gcx.chat_sessions.clone();
@@ -9484,6 +9516,7 @@ mod subchat_tests {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: None,
@@ -9545,7 +9578,6 @@ mod subchat_tests {
             &config,
             &thread,
             &messages,
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap_err();
@@ -9564,10 +9596,10 @@ mod subchat_tests {
             &config,
             &thread,
             &messages,
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let loaded = crate::chat::trajectories::load_trajectory_for_chat(gcx, "child-ref-chat")
             .await
             .unwrap();
@@ -9585,7 +9617,6 @@ mod subchat_tests {
             &config,
             &thread,
             &appended,
-            TrajectoryCommitIntent::Checkpoint,
         )
         .await
         .unwrap();
@@ -9605,7 +9636,6 @@ mod subchat_tests {
             &config,
             &thread,
             &final_messages,
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap();
@@ -9626,7 +9656,6 @@ mod subchat_tests {
             &config,
             &thread,
             &final_messages,
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap_err();
@@ -9656,7 +9685,6 @@ mod subchat_tests {
                 "user".into(),
                 "stale runner replacement".into(),
             )],
-            TrajectoryCommitIntent::Required,
         )
         .await
         .unwrap_err();

@@ -1,4 +1,4 @@
-schema_version: 26
+schema_version: 27
 id: buddy
 title: Buddy
 description: Persistent project companion for setup, diagnostics, and knowledge management
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

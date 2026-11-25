@@ -1,23 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
+import { cleanup } from "@testing-library/react";
 
-import { render, screen } from "../../utils/test-utils";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import type { AppStore } from "../../app/store";
+import type { IndexingStatus } from "../../services/refact/clientState";
+import { workingIndexingStatus } from "../../services/refact/clientStateFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import { render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
-import type { RagStatus } from "../../services/refact/types";
 import { EngineStatusChip } from "./EngineStatusChip";
-
-const ragStatus: RagStatus = {
-  ast: null,
-  ast_alive: "turned_off",
-  codegraph: {
-    counts: { nodes: 12, edges: 6, files: 3, fts_docs: 3 },
-    queued: 0,
-    state: "working",
-    error: "",
-  },
-  codegraph_alive: "working",
-  codegraph_error: "",
-};
 
 const config = {
   host: "web" as const,
@@ -25,16 +20,45 @@ const config = {
   lspUrl: "https://engine.example.com/refact/v1/ping/Refact",
   themeProps: {},
 };
+const stores: AppStore[] = [];
 
-function useRagHandler() {
-  server.use(http.get("*/v1/rag-status", () => HttpResponse.json(ragStatus)));
+const indexingSnapshot = (indexing: IndexingStatus | null) => ({
+  schema_version: 1,
+  sections: { indexing },
+});
+const indexingChange = (value: IndexingStatus | null) => ({
+  schema_version: 1,
+  section: "indexing",
+  value,
+});
+
+function mockIndexing() {
+  return catalogEventBus({
+    "workspace.indexing": indexingSnapshot(workingIndexingStatus),
+  });
+}
+
+function recordRequests() {
+  const requests: string[] = [];
+  server.events.on("request:start", ({ request }) => {
+    requests.push(`${request.method} ${new URL(request.url).pathname}`);
+  });
+  return requests;
 }
 
 function renderChip() {
-  return render(<EngineStatusChip />, { preloadedState: { config } });
+  const view = render(<EngineStatusChip />, { preloadedState: { config } });
+  stores.push(view.store);
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return view;
 }
 
 afterEach(() => {
+  cleanup();
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  server.events.removeAllListeners();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -42,7 +66,7 @@ afterEach(() => {
 describe("EngineStatusChip", () => {
   it("renders a pill trigger with the engine host label", () => {
     window.__REFACT_ENGINE_ORIGIN_CANDIDATES__ = [];
-    useRagHandler();
+    mockIndexing();
     renderChip();
 
     const chip = screen.getByRole("button", { name: "Engine status" });
@@ -50,9 +74,68 @@ describe("EngineStatusChip", () => {
     expect(chip).toHaveTextContent("engine.example.com/refact");
   });
 
+  it("updates the chip and its open details from a single bus connection", async () => {
+    const bus = mockIndexing();
+    const requests = recordRequests();
+    const view = renderChip();
+    expect(
+      await screen.findByLabelText("Indexing: working"),
+    ).toBeInTheDocument();
+    await view.user.click(
+      screen.getByRole("button", { name: "Engine status" }),
+    );
+    expect(
+      await screen.findByRole("img", { name: "CodeGraph status: success" }),
+    ).toBeInTheDocument();
+    await waitFor(() => expect(bus.controls).toHaveLength(2));
+
+    act(() => {
+      bus.update("tasks.list", {
+        type: "task_deleted",
+        seq: 7,
+        task_id: "task-fixture",
+      });
+      bus.update(
+        "workspace.indexing",
+        indexingChange({
+          ...workingIndexingStatus,
+          state: "indexing",
+          counts: null,
+          queued: 4,
+        }),
+      );
+    });
+    expect(
+      await screen.findByLabelText("Indexing: indexing"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "CodeGraph status: working" }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      bus.update("workspace.indexing", indexingChange(null));
+    });
+    expect(
+      await screen.findByLabelText("Indexing: unavailable"),
+    ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("img", { name: "CodeGraph status: warning" }),
+      ).toBeInTheDocument(),
+    );
+    expect(bus.opens).toEqual([
+      "https://engine.example.com/refact/v1/event-bus",
+    ]);
+    expect(
+      requests.filter(
+        (request) => !/\/v1\/event-bus(\/control)?$/.test(request),
+      ),
+    ).toEqual([]);
+  });
+
   it("opens the daemon page from the popover action", async () => {
     window.__REFACT_ENGINE_ORIGIN_CANDIDATES__ = [];
-    useRagHandler();
+    mockIndexing();
     const view = renderChip();
 
     await view.user.click(
@@ -69,7 +152,7 @@ describe("EngineStatusChip", () => {
 
   it("opens the engine URL externally instead of navigating", async () => {
     window.__REFACT_ENGINE_ORIGIN_CANDIDATES__ = [];
-    useRagHandler();
+    mockIndexing();
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     const view = renderChip();
 

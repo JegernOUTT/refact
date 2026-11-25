@@ -1,3 +1,4 @@
+import { useAppSelector } from "../../hooks/useAppSelector";
 import React, { useCallback, useMemo, useState } from "react";
 import classNames from "classnames";
 import {
@@ -10,11 +11,10 @@ import {
   Send,
   Settings,
 } from "lucide-react";
-import { useAppSelector } from "../../hooks/useAppSelector";
 import { selectToolResultByThreadAndId } from "../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../features/Chat/Thread";
-import { selectApiKey, selectConfig } from "../../features/Config/configSlice";
-import { sendChatCommand } from "../../services/refact/chatCommands";
+import { sendChatSubmission } from "../../features/Chat/Thread/actions";
+import { useAppDispatch } from "../../hooks/useAppDispatch";
 import type { ToolCall, ToolMessage } from "../../services/refact/types";
 import {
   Badge,
@@ -597,8 +597,7 @@ export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
 }) => {
   const chatId = useThreadId();
   const unrecorded = useUnrecordedResultState(toolCall.id);
-  const config = useAppSelector(selectConfig);
-  const apiKey = useAppSelector(selectApiKey);
+  const dispatch = useAppDispatch();
 
   const maybeResult = useAppSelector(
     (state) =>
@@ -653,15 +652,11 @@ export const AgentStatusView: React.FC<AgentStatusViewProps> = ({
 
   const handleSubmitCommand = useCallback(
     async (command: string) => {
-      await sendChatCommand(
-        chatId,
-        config,
-        apiKey ?? undefined,
-        { type: "user_message", content: command },
-        true,
+      await dispatch(
+        sendChatSubmission({ chatId, content: command, priority: true }),
       );
     },
-    [apiKey, chatId, config],
+    [chatId, dispatch],
   );
 
   return (

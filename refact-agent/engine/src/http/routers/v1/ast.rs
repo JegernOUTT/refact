@@ -136,24 +136,6 @@ pub async fn handle_v1_ast_file_symbols(
         .unwrap())
 }
 
-pub async fn handle_v1_ast_status(
-    State(app): State<AppState>,
-    _: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let global_context = app.gcx.clone();
-    let status = crate::codegraph::cg_status::get_codegraph_status(global_context).await;
-    let json_string = serde_json::to_string_pretty(&status).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization problem: {}", e),
-        )
-    })?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(json_string))
-        .unwrap())
-}
-
 #[cfg(test)]
 mod tests {
 

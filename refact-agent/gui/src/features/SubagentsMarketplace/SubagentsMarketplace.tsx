@@ -1,5 +1,6 @@
 import React from "react";
-import { useGetRegistryQuery } from "../../services/refact/customization";
+import { ErrorState, LoadingState } from "../../components/ui";
+import { useCustomizationRegistry } from "../Customization/useCustomizationRegistry";
 import {
   type ExtensionMarketplaceItem,
   useGetSubagentsMarketplaceQuery,
@@ -21,15 +22,28 @@ export const SubagentsMarketplace: React.FC<SubagentsMarketplaceProps> = ({
   backFromMarketplace,
   embedded = false,
 }) => {
-  const { data: registry } = useGetRegistryQuery(undefined);
+  const {
+    data: registry,
+    continuity,
+    isLoading: registryLoading,
+  } = useCustomizationRegistry();
   const { data, isLoading, error } = useGetSubagentsMarketplaceQuery(undefined);
   const [installSubagent, { isLoading: isInstalling }] =
     useInstallMarketplaceSubagentMutation();
 
-  const hasProjectRoot = registry?.has_project_root ?? false;
+  if (registryLoading)
+    return <LoadingState label="Loading customization catalog" />;
+  if (!registry)
+    return (
+      <ErrorState
+        title="Customization catalog unavailable"
+        description="Project installation scope could not be confirmed."
+      />
+    );
 
   return (
     <ExtensionsMarketplace
+      key={continuity}
       host={host}
       tabbed={tabbed}
       title="Subagents Marketplace"
@@ -41,7 +55,7 @@ export const SubagentsMarketplace: React.FC<SubagentsMarketplaceProps> = ({
       isLoading={isLoading}
       error={error}
       isInstalling={isInstalling}
-      hasProjectRoot={hasProjectRoot}
+      hasProjectRoot={registry.has_project_root}
       onInstall={async (
         item: ExtensionMarketplaceItem,
         scope,
@@ -56,11 +70,7 @@ export const SubagentsMarketplace: React.FC<SubagentsMarketplaceProps> = ({
           overwrite: overwrite ?? false,
         }).unwrap();
       }}
-      onInstalled={(item) => ({
-        name: "customization",
-        kind: "subagents",
-        configId: item.id,
-      })}
+      onInstalled={() => ({ name: "customization", kind: "subagents" })}
     />
   );
 };

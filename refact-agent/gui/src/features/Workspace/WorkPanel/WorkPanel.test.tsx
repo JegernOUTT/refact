@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act } from "react-dom/test-utils";
 import userEvent from "@testing-library/user-event";
-import { http, HttpResponse } from "msw";
 import {
   cleanup,
   render,
@@ -10,17 +9,19 @@ import {
   waitFor,
   within,
 } from "../../../utils/test-utils";
-import { server } from "../../../utils/mockServer";
 import { WorkPanel } from "./WorkPanel";
 import { workFixture } from "../../../services/refact/workFixtures";
-import { setChatModel } from "../../Chat/Thread/actions";
-import { selectCurrentThreadId } from "../../Chat/Thread/selectors";
-import { updateConfig } from "../../Config/configSlice";
 import { AgentWorkSection } from "./AgentWorkSection";
-import { workApi } from "../../../services/refact/work";
-import * as subscription from "../../../services/refact/workSubscription";
+
+import { stopEventBus } from "../../../services/refact/eventBus/store";
+import { encodeVariant } from "../../../services/refact/eventBus/variant";
+import {
+  coordinationBusFixture,
+  renderOnBus,
+} from "./coordinationBusTestFixture";
 
 let usesTooltipClock = false;
+let stopBus: (() => void) | undefined;
 
 function tooltipUser() {
   vi.useFakeTimers({
@@ -34,6 +35,7 @@ function tooltipUser() {
 afterEach(async () => {
   try {
     if (usesTooltipClock) {
+      stopBus?.();
       cleanup();
       for (let pass = 0; pass < 3 && vi.getTimerCount() > 0; pass += 1) {
         await act(async () => {
@@ -45,50 +47,33 @@ afterEach(async () => {
   } finally {
     if (usesTooltipClock) vi.useRealTimers();
     usesTooltipClock = false;
+    stopBus = undefined;
     vi.restoreAllMocks();
   }
 });
 
-const renderPanel = () =>
-  render(<WorkPanel />, {
-    preloadedState: {
-      config: {
-        host: "ide",
-        lspPort: 8001,
-        themeProps: { appearance: "dark" },
-      },
-    },
-  });
+const renderPanel = () => renderOnBus(<WorkPanel />);
 
-function settingsHandler() {
-  server.use(
-    http.get("*/v1/coordination-settings", () =>
-      HttpResponse.json({ effective: {} }),
-    ),
-  );
-}
+const workHandler = (payload: unknown, variant?: string) =>
+  coordinationBusFixture([{ topic: "work.overview", payload, variant }]);
 
 describe("Work panel", () => {
   it("keeps project-work selections on the generic callback", async () => {
     const user = tooltipUser();
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [{ ...workFixture.rows[0], chat_id: "project-chat" }],
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [{ ...workFixture.rows[0], chat_id: "project-chat" }],
+    });
     const onNavigate = vi.fn();
     const onAgentNavigate = vi.fn();
-    render(
+    const view = renderOnBus(
       <AgentWorkSection
         chatId={null}
         onNavigate={onNavigate}
         onAgentNavigate={onAgentNavigate}
       />,
     );
+    stopBus = () => view.store.dispatch(stopEventBus());
     await user.click(screen.getByRole("button", { name: "Project work" }));
     await user.click(
       await screen.findByRole("button", { name: "Open trajectory" }),
@@ -98,12 +83,13 @@ describe("Work panel", () => {
   });
 
   it("renders explicit unavailable state without empty success", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({ code: "scope_denied" }, { status: 403 }),
-      ),
-    );
+    coordinationBusFixture([
+      {
+        topic: "work.overview",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Work unavailable",
@@ -111,12 +97,7 @@ describe("Work panel", () => {
     expect(screen.queryByText("No observed work")).not.toBeInTheDocument();
   });
   it("renders an honest empty projection", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({ ...workFixture, rows: [], total: 0, returned: 0 }),
-      ),
-    );
+    workHandler({ ...workFixture, rows: [], total: 0, returned: 0 });
     renderPanel();
     expect(await screen.findByText("No observed work")).toBeInTheDocument();
     expect(
@@ -124,22 +105,17 @@ describe("Work panel", () => {
     ).toBeInTheDocument();
   });
   it("distinguishes parked, attention and historical work", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [
-            {
-              ...workFixture.rows[0],
-              state: "parked",
-              attention: true,
-              freshness: "stale",
-            },
-          ],
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [
+        {
+          ...workFixture.rows[0],
+          state: "parked",
+          attention: true,
+          freshness: "stale",
+        },
+      ],
+    });
     renderPanel();
     expect(await screen.findByText("Parked")).toBeInTheDocument();
     expect(screen.getByText("Needs attention")).toBeInTheDocument();
@@ -149,15 +125,10 @@ describe("Work panel", () => {
   });
 
   it("renders a closed row instead of blanking the panel", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [{ ...workFixture.rows[0], state: "closed" }],
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [{ ...workFixture.rows[0], state: "closed" }],
+    });
     renderPanel();
     expect(await screen.findByLabelText("Work state")).toHaveAttribute(
       "data-value",
@@ -167,33 +138,28 @@ describe("Work panel", () => {
   });
 
   it("reports zero, one and many waiting questions without inventing a count", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [
-            { ...workFixture.rows[0], open_questions: 0 },
-            {
-              ...workFixture.rows[0],
-              key: { runtime: "trajectory", id: "one" },
-              open_questions: 1,
-            },
-            {
-              ...workFixture.rows[0],
-              key: { runtime: "trajectory", id: "many" },
-              open_questions: 4,
-            },
-            {
-              ...workFixture.rows[0],
-              key: { runtime: "trajectory", id: "silent" },
-            },
-          ],
-          total: 4,
-          returned: 4,
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [
+        { ...workFixture.rows[0], open_questions: 0 },
+        {
+          ...workFixture.rows[0],
+          key: { runtime: "trajectory", id: "one" },
+          open_questions: 1,
+        },
+        {
+          ...workFixture.rows[0],
+          key: { runtime: "trajectory", id: "many" },
+          open_questions: 4,
+        },
+        {
+          ...workFixture.rows[0],
+          key: { runtime: "trajectory", id: "silent" },
+        },
+      ],
+      total: 4,
+      returned: 4,
+    });
     renderPanel();
     const questions = await screen.findAllByLabelText("Waiting questions");
     expect(questions.map((node) => node.textContent)).toEqual([
@@ -206,23 +172,18 @@ describe("Work panel", () => {
   });
 
   it("names the admission class a queued row waits in, or says unknown", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [
-            { ...workFixture.rows[0], priority: "user_blocking" },
-            {
-              ...workFixture.rows[0],
-              key: { runtime: "trajectory", id: "plain" },
-            },
-          ],
-          total: 2,
-          returned: 2,
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [
+        { ...workFixture.rows[0], priority: "user_blocking" },
+        {
+          ...workFixture.rows[0],
+          key: { runtime: "trajectory", id: "plain" },
+        },
+      ],
+      total: 2,
+      returned: 2,
+    });
     renderPanel();
     const classes = await screen.findAllByLabelText("Admission class");
     expect(classes[0]).toHaveAttribute("data-value", "user_blocking");
@@ -231,21 +192,16 @@ describe("Work panel", () => {
   });
 
   it("withholds the per-row signals of a withheld row rather than guessing them", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [
-            {
-              ...workFixture.rows[0],
-              title: undefined,
-              disclosure: "withheld",
-            },
-          ],
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [
+        {
+          ...workFixture.rows[0],
+          title: undefined,
+          disclosure: "withheld",
+        },
+      ],
+    });
     renderPanel();
     await screen.findByText("Work withheld by privacy policy");
     expect(
@@ -259,33 +215,29 @@ describe("Work panel", () => {
   });
 
   it("renders one, many and paged rows with truthful totals", async () => {
-    settingsHandler();
     const many = Array.from({ length: 3 }, (_, index) => ({
       ...workFixture.rows[0],
       key: { runtime: "trajectory" as const, id: `chat-${index}` },
       title: `Work ${index}`,
       state: index === 0 ? ("queued" as const) : ("running" as const),
     }));
-    server.use(
-      http.get("*/v1/work", ({ request }) =>
-        HttpResponse.json(
-          new URL(request.url).searchParams.get("cursor") === "page-2"
-            ? {
-                ...workFixture,
-                rows: [many[2]],
-                total: 3,
-                returned: 1,
-              }
-            : {
-                ...workFixture,
-                rows: many.slice(0, 2),
-                total: 3,
-                returned: 2,
-                next_cursor: "page-2",
-              },
-        ),
-      ),
-    );
+    coordinationBusFixture([
+      {
+        topic: "work.overview",
+        payload: {
+          ...workFixture,
+          rows: many.slice(0, 2),
+          total: 3,
+          returned: 2,
+          next_cursor: "page-2",
+        },
+      },
+      {
+        topic: "work.overview",
+        variant: encodeVariant("work-list", { cursor: "page-2" }),
+        payload: { ...workFixture, rows: [many[2]], total: 3, returned: 1 },
+      },
+    ]);
     renderPanel();
     expect(await screen.findByText("Work 0")).toBeInTheDocument();
     expect(screen.getByText("Work 1")).toBeInTheDocument();
@@ -301,8 +253,7 @@ describe("Work panel", () => {
   });
 
   it("renders nothing about overlap when the page reports none", async () => {
-    settingsHandler();
-    server.use(http.get("*/v1/work", () => HttpResponse.json(workFixture)));
+    workHandler(workFixture);
     renderPanel();
     await screen.findByText("Board work");
     expect(screen.queryByLabelText("File overlap")).not.toBeInTheDocument();
@@ -311,29 +262,24 @@ describe("Work panel", () => {
   });
 
   it("marks a withheld row without leaking it and without inventing a count", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({
-          ...workFixture,
-          rows: [
-            {
-              ...workFixture.rows[0],
-              title: undefined,
-              disclosure: "withheld",
-            },
-            {
-              ...workFixture.rows[0],
-              key: { runtime: "trajectory", id: "visible" },
-              title: "Visible work",
-              disclosure: "full",
-            },
-          ],
-          total: 2,
-          returned: 2,
-        }),
-      ),
-    );
+    workHandler({
+      ...workFixture,
+      rows: [
+        {
+          ...workFixture.rows[0],
+          title: undefined,
+          disclosure: "withheld",
+        },
+        {
+          ...workFixture.rows[0],
+          key: { runtime: "trajectory", id: "visible" },
+          title: "Visible work",
+          disclosure: "full",
+        },
+      ],
+      total: 2,
+      returned: 2,
+    });
     renderPanel();
     expect(
       await screen.findByText("Work withheld by privacy policy"),
@@ -352,277 +298,80 @@ describe("Work panel", () => {
   });
 
   it("reports the withheld count only when the payload supplies one", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work", () =>
-        HttpResponse.json({ ...workFixture, withheld_rows: 3 }),
-      ),
-    );
+    workHandler({ ...workFixture, withheld_rows: 3 });
     renderPanel();
     expect(
       await screen.findByLabelText("Withheld work count"),
     ).toHaveTextContent("3 rows were reduced by your privacy policy.");
   });
 
-  it("hides cached rows immediately after a visibility failure", async () => {
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 10_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work", () => HttpResponse.json(workFixture)),
-      http.get(
-        "*/v1/work/subscribe",
-        () =>
-          new HttpResponse(
-            'event: work_error\ndata: {"code":"policy_unavailable"}\n\n',
-            { headers: { "Content-Type": "text/event-stream" } },
-          ),
-      ),
+  it("hides cached rows after revocation and requires a fresh snapshot before showing them again", async () => {
+    const bus = workHandler(workFixture);
+    renderPanel();
+    const title = workFixture.rows[0].title ?? "";
+    expect(await screen.findByText(title)).toBeInTheDocument();
+    await act(async () => {
+      bus.topicError("work.overview", "revoked");
+      await Promise.resolve();
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Access is denied",
     );
-    const view = renderPanel();
+    expect(screen.queryByText(title)).not.toBeInTheDocument();
+    await act(async () => {
+      bus.push({ topic: "work.overview", payload: workFixture });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(title)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText(title)).toBeInTheDocument();
+  });
+
+  it("renders live changes and can explicitly return from an unavailable cursor", async () => {
+    const variant = encodeVariant("work-list", { cursor: "expired" });
+    const first = { ...workFixture, next_cursor: "expired" };
+    const bus = coordinationBusFixture([
+      { topic: "work.overview", payload: first },
+      {
+        topic: "work.overview",
+        variant,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
+    renderPanel();
+    expect(
+      await screen.findByRole("button", { name: "Next page" }),
+    ).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Work unavailable",
     );
-    expect(screen.queryByText("Board work")).not.toBeInTheDocument();
-    expect(JSON.stringify(view.store.getState().workApi)).not.toContain(
-      "Board work",
-    );
-    view.unmount();
-    view.store.dispatch(workApi.util.resetApiState());
-  });
-
-  it("Refresh reconnects immediately and keeps old rows hidden until a fresh stream snapshot", async () => {
-    const streams: subscription.WorkStreamOptions[] = [];
-    let releaseRefresh: (() => void) | undefined;
-    const refreshReady = new Promise<void>((resolve) => {
-      releaseRefresh = resolve;
-    });
-    let requests = 0;
-    const stopped = vi.fn();
-    vi.spyOn(subscription, "subscribeToWork").mockImplementation(
-      (_url, _token, options) => {
-        streams.push(options);
-        return stopped;
-      },
-    );
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 60_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work", async () => {
-        requests += 1;
-        if (requests > 1) await refreshReady;
-        return HttpResponse.json(workFixture);
-      }),
-    );
-    const view = renderPanel();
-    await screen.findByText("Board work");
-    await waitFor(() => expect(streams).toHaveLength(1));
-    act(() => {
-      streams[0].onError(
-        "Work visibility changed or service became unavailable",
-        { kind: "visibility", data: { code: "policy_unavailable" } },
-      );
-    });
-    await screen.findByRole("alert");
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(streams).toHaveLength(2));
-    await waitFor(() => expect(requests).toBe(2));
-    expect(screen.queryByText("Board work")).not.toBeInTheDocument();
-    expect(stopped).toHaveBeenCalledOnce();
-    act(() => {
-      streams[1].onSnapshot({
-        ...workFixture,
-        seq: 71,
-        rows: [{ ...workFixture.rows[0], title: "Fresh result" }],
-      });
-    });
-    expect(await screen.findByText("Fresh result")).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-    releaseRefresh?.();
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Refresh project work" }),
-      ).toBeEnabled(),
-    );
-    expect(screen.getByText("Fresh result")).toBeInTheDocument();
-    expect(screen.queryByText("Board work")).not.toBeInTheDocument();
-    view.unmount();
-    view.store.dispatch(workApi.util.resetApiState());
-  });
-
-  it("rejects a REST completion dispatched before a stream denial until an explicit fresh request", async () => {
-    const streams: subscription.WorkStreamOptions[] = [];
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let requests = 0;
-    vi.spyOn(subscription, "subscribeToWork").mockImplementation(
-      (_url, _token, options) => {
-        streams.push(options);
-        return vi.fn();
-      },
-    );
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 60_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work", async () => {
-        requests += 1;
-        if (requests === 2) await pending;
-        return HttpResponse.json(workFixture);
-      }),
-    );
-    const view = renderPanel();
-    await screen.findByText("Board work");
-    await waitFor(() => expect(streams).toHaveLength(1));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh project work" }),
-    );
-    await waitFor(() => expect(requests).toBe(2));
-    act(() =>
-      streams[streams.length - 1].onError("denied", {
-        kind: "http",
-        status: 401,
-      }),
-    );
-    await screen.findByRole("alert");
-    release();
-    await waitFor(() =>
-      expect(
-        view.store.dispatch(workApi.util.getRunningQueriesThunk()),
-      ).toHaveLength(0),
-    );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Authentication is required",
-    );
-    expect(JSON.stringify(view.store.getState().workApi)).not.toContain(
-      "Board work",
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("Board work")).toBeInTheDocument();
-    expect(requests).toBe(3);
-    view.unmount();
-    view.store.dispatch(workApi.util.resetApiState());
-  });
-
-  it("keeps only same-scope transport failures readable and drops late callbacks after token and endpoint changes", async () => {
-    const streams: subscription.WorkStreamOptions[] = [];
-    const stopped = vi.fn();
-    const requests: { url: string; authorization: string | null }[] = [];
-    vi.spyOn(subscription, "subscribeToWork").mockImplementation(
-      (_url, _token, options) => {
-        streams.push(options);
-        return stopped;
-      },
-    );
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 60_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work", ({ request }) => {
-        requests.push({
-          url: request.url,
-          authorization: request.headers.get("Authorization"),
-        });
-        return HttpResponse.json(workFixture);
-      }),
-    );
-    const view = renderPanel();
-    await screen.findByText("Board work");
-    await waitFor(() => expect(streams).toHaveLength(1));
-    act(() => streams[0].onError("private raw failure", { kind: "transport" }));
-    expect(screen.getByText("Board work")).toBeInTheDocument();
-    expect(screen.getByText(/Showing a stale snapshot/)).toHaveTextContent(
-      "Reconnecting",
-    );
-    expect(screen.queryByText("private raw failure")).not.toBeInTheDocument();
-    act(() => {
-      view.store.dispatch(
-        updateConfig({
-          lspUrl: "http://localhost:9123/project/new",
-          apiKey: "new-token",
-        }),
-      );
-    });
-    await waitFor(() => expect(streams).toHaveLength(2));
-    expect(stopped).toHaveBeenCalledOnce();
-    act(() => {
-      view.store.dispatch(
-        setChatModel({
-          model: "different/model",
-          chatId: selectCurrentThreadId(view.store.getState()),
-        }),
-      );
-    });
-    await waitFor(() => expect(streams).toHaveLength(3));
-    act(() =>
-      streams[0].onSnapshot({
-        ...workFixture,
-        rows: [{ ...workFixture.rows[0], title: "Late private row" }],
-      }),
-    );
-    expect(screen.queryByText("Late private row")).not.toBeInTheDocument();
-    expect(requests[requests.length - 1]).toEqual({
-      url: "http://localhost:9123/project/new/v1/work",
-      authorization: "Bearer new-token",
-    });
-    act(() =>
-      streams[2].onError("secret path /private", { kind: "http", status: 401 }),
-    );
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Authentication is required",
-    );
-    expect(screen.queryByText("Board work")).not.toBeInTheDocument();
     expect(
-      screen.queryByText(/Showing a stale snapshot/),
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText("secret path /private")).not.toBeInTheDocument();
-    view.unmount();
-  });
-
-  it("refetches an expired cursor from the first page without repeating the expired request", async () => {
-    settingsHandler();
-    const cursors: (string | null)[] = [];
-    server.use(
-      http.get("*/v1/work", ({ request }) => {
-        const cursor = new URL(request.url).searchParams.get("cursor");
-        cursors.push(cursor);
-        return cursor
-          ? HttpResponse.json(
-              { code: "cursor_expired", message: "private" },
-              { status: 409 },
-            )
-          : HttpResponse.json({ ...workFixture, next_cursor: "expired" });
-      }),
-    );
-    renderPanel();
-    await screen.findByText("Board work");
-    fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-    await waitFor(() => expect(cursors).toEqual([null, "expired", null]));
-    expect(await screen.findByText("Board work")).toBeInTheDocument();
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      await screen.findByText(workFixture.rows[0].title ?? ""),
+    ).toBeInTheDocument();
+    await act(async () => {
+      bus.push({
+        topic: "work.overview",
+        payload: {
+          ...first,
+          rows: [{ ...first.rows[0], title: "Work changed on the bus" }],
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(
+      await screen.findByText("Work changed on the bus"),
+    ).toBeInTheDocument();
+    expect(
+      bus.controls
+        .flatMap((control) => control.replace ?? [])
+        .filter(
+          (key) =>
+            key.scope.kind === "project" && key.scope.variant === variant,
+        ),
+    ).toHaveLength(1);
   });
 
   it("selects overflow views by keyboard and retains the current view label", async () => {
@@ -652,35 +401,25 @@ describe("Work panel", () => {
 
   it("keeps every exact dock label keyboard reachable and mounts only the selected view", async () => {
     const user = tooltipUser();
-    const requests: string[] = [];
-    server.use(
-      http.get("*/v1/:surface", ({ request, params }) => {
-        if (
-          !["work", "attention", "hooks", "metrics"].includes(
-            String(params.surface),
-          )
-        )
-          return HttpResponse.json({});
-        expect(request.headers.get("Authorization")).toBe("Bearer dock-token");
-        requests.push(request.url);
-        return HttpResponse.json(
-          { code: "unauthorized", message: "/private/token" },
-          { status: 401 },
-        );
-      }),
-    );
-    settingsHandler();
-    render(<AgentWorkSection chatId={null} />, {
-      preloadedState: {
-        config: {
-          host: "ide",
-          lspPort: 8001,
-          lspUrl: "http://localhost:9124/project/dock",
-          apiKey: "dock-token",
-          themeProps: { appearance: "dark" },
-        },
+    const bus = coordinationBusFixture([
+      {
+        topic: "work.overview",
+        type: "unavailable",
+        payload: { code: "unavailable" },
       },
-    });
+      {
+        topic: "attention",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+      {
+        topic: "metrics.overview",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
+    const view = renderOnBus(<AgentWorkSection chatId={null} />);
+    stopBus = () => view.store.dispatch(stopEventBus());
     const nav = screen.getByRole("group", { name: "Agent work scope" });
     const labels = [
       "This chat",
@@ -689,14 +428,16 @@ describe("Work panel", () => {
       "Attention",
       "Hooks",
       "Metrics",
-    ];
+    ] as const;
     expect(
       within(nav)
         .getAllByRole("button")
         .map((button) => button.getAttribute("aria-label"))
         .filter((label) => label !== "More views"),
     ).toEqual(labels);
-    expect(requests).toEqual([]);
+    expect(bus.controls.flatMap((control) => control.replace ?? [])).toEqual(
+      [],
+    );
     within(nav).getByRole("button", { name: "This chat" }).focus();
     for (const label of labels.slice(1)) {
       await user.tab();
@@ -711,17 +452,37 @@ describe("Work panel", () => {
           await screen.findByText("No event selected"),
         ).toBeInTheDocument();
       } else {
-        expect(await screen.findByRole("alert")).toHaveTextContent(
-          "Authentication is required",
+        if (label === "Hooks") {
+          await waitFor(() =>
+            expect(
+              bus.controls
+                .flatMap((control) => control.replace ?? [])
+                .some((key) => key.topic === "catalog.hooks"),
+            ).toBe(true),
+          );
+          act(() => bus.topicError("catalog.hooks", "unauthorized"));
+        }
+        const title = {
+          "Project work": "Work unavailable",
+          Attention: "Attention queue unavailable",
+          Hooks: "Hooks unavailable",
+          Metrics: "Metrics unavailable",
+          "This chat": "",
+        }[label];
+        await waitFor(() =>
+          expect(screen.getByRole("alert")).toHaveTextContent(title),
         );
       }
-      expect(screen.queryByText("/private/token")).not.toBeInTheDocument();
     }
-    expect(requests.map((url) => new URL(url).pathname)).toEqual([
-      "/project/dock/v1/work",
-      "/project/dock/v1/attention",
-      "/project/dock/v1/hooks",
-      "/project/dock/v1/metrics",
+    expect(
+      bus.controls
+        .flatMap((control) => control.replace ?? [])
+        .map((key) => key.topic),
+    ).toEqual([
+      "work.overview",
+      "attention",
+      "catalog.hooks",
+      "metrics.overview",
     ]);
     expect(
       screen.queryByRole("region", { name: "Project work" }),

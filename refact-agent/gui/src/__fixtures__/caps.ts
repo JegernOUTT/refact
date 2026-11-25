@@ -384,7 +384,7 @@ export const STUB_CAPS_RESPONSE: CapsResponse = {
   chat_buddy_model: "",
   caps_version: 0,
   code_chat_default_system_prompt: "default",
-  metadata: {},
+  metadata: { features: [] },
   customization: "",
 };
 
@@ -402,7 +402,7 @@ export const EMPTY_CAPS_RESPONSE: CapsResponse = {
   tokenizer_path_template: "",
   customization: "",
   tokenizer_rewrite_path: {},
-  metadata: {},
+  metadata: { features: [] },
   chat_light_model: "",
   chat_thinking_model: "",
   chat_buddy_model: "",

@@ -1,4 +1,4 @@
-schema_version: 19
+schema_version: 20
 id: shell
 title: Shell
 description: Execute shell commands for system tasks
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: false
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

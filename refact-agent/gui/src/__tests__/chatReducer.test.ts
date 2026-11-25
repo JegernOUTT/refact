@@ -16,6 +16,8 @@ import {
   setChatModel,
   setMaxNewTokens,
 } from "../features/Chat/Thread/actions";
+import { STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
+import { capsModelSnapshotReceived } from "../services/refact/caps";
 import type { ChatEventEnvelope } from "../services/refact/chatSubscription";
 
 function requireThread(state: Chat, threadId: string) {
@@ -23,6 +25,39 @@ function requireThread(state: Chat, threadId: string) {
   expect(runtime).toBeDefined();
   if (!runtime) throw new Error(`Expected thread ${threadId} to exist`);
   return runtime;
+}
+
+function modelCapsSnapshot(
+  defaultModel: string,
+  capacities: Record<string, number>,
+) {
+  return capsModelSnapshotReceived({
+    caps_version: 1,
+    chat_default_model: defaultModel,
+    chat_models: Object.fromEntries(
+      Object.entries(capacities).map(([model, n_ctx]) => [
+        model,
+        {
+          id: model,
+          type: "chat",
+          name: model,
+          n_ctx,
+          enabled: true,
+          supports_tools: true,
+          supports_multimodality: false,
+          supports_clicks: false,
+          supports_agent: true,
+          default_temperature: null,
+        },
+      ]),
+    ),
+    chat_model_2: "",
+    task_planner_agent_model: "",
+    chat_thinking_model: "",
+    chat_light_model: "",
+    chat_buddy_model: "",
+    metadata: null,
+  });
 }
 
 describe("Chat Thread Reducer - Core Functionality", () => {
@@ -111,7 +146,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -164,7 +198,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -330,7 +363,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           tool_use: "agent",
           boost_reasoning: false,
           include_project_info: true,
-          checkpoints_enabled: false,
           context_tokens_cap: 8192,
           is_title_generated: false,
           // temperature intentionally absent — backend has None
@@ -374,7 +406,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           tool_use: "agent",
           boost_reasoning: false,
           include_project_info: true,
-          checkpoints_enabled: false,
           context_tokens_cap: 8192,
           is_title_generated: false,
           // max_tokens intentionally absent
@@ -415,7 +446,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           tool_use: "agent",
           boost_reasoning: false,
           include_project_info: true,
-          checkpoints_enabled: false,
           context_tokens_cap: 8192,
           auto_compression_cap: 6144,
           is_title_generated: false,
@@ -461,7 +491,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           tool_use: "agent",
           boost_reasoning: false,
           include_project_info: true,
-          checkpoints_enabled: false,
           context_tokens_cap: 8192,
           is_title_generated: false,
           temperature: 0.7,
@@ -486,87 +515,58 @@ describe("Chat Thread Reducer - Core Functionality", () => {
     });
   });
 
-  describe("Caps default model initialization", () => {
-    test("caps_fulfilled_sets_default_model_when_thread_model_is_empty", () => {
+  describe("Pushed model caps", () => {
+    const modelSwitchCaps = modelCapsSnapshot("old-model", {
+      "old-model": 8192,
+      "new-model": 128000,
+    });
+
+    test("only the pushed caps snapshot initializes a thread's default model", () => {
       expect(initialState.threads[chatId]?.thread.model).toBe("");
 
-      const capsPayload = {
-        chat_default_model: "gpt-4o",
-        chat_models: {
-          "gpt-4o": { n_ctx: 128000 },
-        },
-      };
-
-      // RTK Query matchFulfilled checks: meta.requestStatus === "fulfilled"
-      // AND meta.arg.endpointName === "getCaps"
-      const action = {
+      const afterStandaloneCaps = chatReducer(initialState, {
         type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
+        payload: STUB_CAPS_RESPONSE,
         meta: {
           requestId: "test",
           requestStatus: "fulfilled" as const,
           arg: { endpointName: "getCaps" },
         },
-      };
+      });
+      expect(afterStandaloneCaps).toBe(initialState);
 
-      const afterCaps = chatReducer(initialState, action);
+      const afterCaps = chatReducer(
+        afterStandaloneCaps,
+        modelCapsSnapshot("gpt-4o", { "gpt-4o": 128000 }),
+      );
       expect(afterCaps.threads[chatId]?.thread.model).toBe("gpt-4o");
     });
 
-    test("caps_fulfilled_does_not_override_existing_model", () => {
+    test("caps_snapshot_does_not_override_existing_model", () => {
+      const otherChatId = "other";
       const withModel = chatReducer(
         initialState,
-        createChatWithId({ id: "other", model: "claude-3-5-sonnet" }),
+        createChatWithId({ id: otherChatId, model: "claude-3-5-sonnet" }),
       );
-      const otherChatId = "other";
 
-      const capsPayload = {
-        chat_default_model: "gpt-4o",
-        chat_models: {
-          "gpt-4o": { n_ctx: 128000 },
-          "claude-3-5-sonnet": { n_ctx: 200000 },
-        },
-      };
-
-      const action = {
-        type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
-        meta: {
-          requestId: "test",
-          requestStatus: "fulfilled" as const,
-          arg: { endpointName: "getCaps" },
-        },
-      };
-
-      // Switch to 'other' chat so it becomes the current thread
       const withOtherCurrent = { ...withModel, current_thread_id: otherChatId };
-      const afterCaps = chatReducer(withOtherCurrent, action);
-      // claude-3-5-sonnet should be preserved, not overridden by gpt-4o
+      const afterCaps = chatReducer(
+        withOtherCurrent,
+        modelCapsSnapshot("gpt-4o", {
+          "gpt-4o": 128000,
+          "claude-3-5-sonnet": 200000,
+        }),
+      );
       expect(afterCaps.threads[otherChatId]?.thread.model).toBe(
         "claude-3-5-sonnet",
       );
+      expect(
+        afterCaps.threads[otherChatId]?.thread.modelMaximumContextTokens,
+      ).toBe(200000);
     });
 
-    test("caps_fulfilled_keeps_request_context_uncapped_after_model_switch", () => {
-      const capsPayload = {
-        chat_default_model: "old-model",
-        chat_models: {
-          "old-model": { n_ctx: 8192 },
-          "new-model": { n_ctx: 128000 },
-        },
-      };
-
-      const capsAction = {
-        type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
-        meta: {
-          requestId: "test",
-          requestStatus: "fulfilled" as const,
-          arg: { endpointName: "getCaps" },
-        },
-      };
-
-      const initialized = chatReducer(initialState, capsAction);
+    test("caps_snapshot_keeps_request_context_uncapped_after_model_switch", () => {
+      const initialized = chatReducer(initialState, modelSwitchCaps);
       expect(
         initialized.threads[chatId]?.thread.context_tokens_cap,
       ).toBeUndefined();
@@ -575,7 +575,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
         initialized,
         setChatModel({ model: "new-model" }),
       );
-      const afterCaps = chatReducer(switchedModel, capsAction);
+      const afterCaps = chatReducer(switchedModel, modelSwitchCaps);
 
       expect(
         afterCaps.threads[chatId]?.thread.currentMaximumContextTokens,
@@ -585,26 +585,8 @@ describe("Chat Thread Reducer - Core Functionality", () => {
       ).toBeUndefined();
     });
 
-    test("caps_fulfilled_preserves_lower_explicit_context_cap_after_model_switch", () => {
-      const capsPayload = {
-        chat_default_model: "old-model",
-        chat_models: {
-          "old-model": { n_ctx: 8192 },
-          "new-model": { n_ctx: 128000 },
-        },
-      };
-
-      const capsAction = {
-        type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
-        meta: {
-          requestId: "test",
-          requestStatus: "fulfilled" as const,
-          arg: { endpointName: "getCaps" },
-        },
-      };
-
-      const initialized = chatReducer(initialState, capsAction);
+    test("caps_snapshot_preserves_lower_explicit_context_cap_after_model_switch", () => {
+      const initialized = chatReducer(initialState, modelSwitchCaps);
       const existingRuntime = requireThread(initialized, chatId);
       const withExplicitCap: Chat = {
         ...initialized,
@@ -624,7 +606,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
         withExplicitCap,
         setChatModel({ model: "new-model" }),
       );
-      const afterCaps = chatReducer(switchedModel, capsAction);
+      const afterCaps = chatReducer(switchedModel, modelSwitchCaps);
 
       expect(
         afterCaps.threads[chatId]?.thread.currentMaximumContextTokens,
@@ -632,24 +614,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
       expect(afterCaps.threads[chatId]?.thread.context_tokens_cap).toBe(4096);
     });
 
-    test("caps_fulfilled_preserves_explicit_cap_after_preview_updates_current_context", () => {
-      const capsPayload = {
-        chat_default_model: "old-model",
-        chat_models: {
-          "old-model": { n_ctx: 8192 },
-          "new-model": { n_ctx: 128000 },
-        },
-      };
-
-      const capsAction = {
-        type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
-        meta: {
-          requestId: "test",
-          requestStatus: "fulfilled" as const,
-          arg: { endpointName: "getCaps" },
-        },
-      };
+    test("caps_snapshot_preserves_explicit_cap_after_preview_updates_current_context", () => {
       const previewAction = {
         type: "commands/executeQuery/fulfilled",
         payload: {
@@ -665,7 +630,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
         },
       };
 
-      const initialized = chatReducer(initialState, capsAction);
+      const initialized = chatReducer(initialState, modelSwitchCaps);
       const existingRuntime = requireThread(initialized, chatId);
       const withExplicitCap: Chat = {
         ...initialized,
@@ -692,7 +657,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
         afterPreview,
         setChatModel({ model: "new-model" }),
       );
-      const afterCaps = chatReducer(switchedModel, capsAction);
+      const afterCaps = chatReducer(switchedModel, modelSwitchCaps);
 
       expect(afterCaps.threads[chatId]?.thread.modelMaximumContextTokens).toBe(
         128000,
@@ -723,23 +688,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
     });
 
     test("snapshot_clears_saved_request_cap_and_preserves_model_capacity", () => {
-      const capsPayload = {
-        chat_default_model: "old-model",
-        chat_models: {
-          "old-model": { n_ctx: 8192 },
-          "new-model": { n_ctx: 128000 },
-        },
-      };
-
-      const capsAction = {
-        type: "caps/executeQuery/fulfilled",
-        payload: capsPayload,
-        meta: {
-          requestId: "test",
-          requestStatus: "fulfilled" as const,
-          arg: { endpointName: "getCaps" },
-        },
-      };
       const snapshotEvent: ChatEventEnvelope = {
         chat_id: chatId,
         seq: "1",
@@ -753,7 +701,6 @@ describe("Chat Thread Reducer - Core Functionality", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: false,
           is_title_generated: false,
         },
         runtime: {
@@ -769,7 +716,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
       };
 
       const initialized = chatReducer(
-        chatReducer(initialState, capsAction),
+        chatReducer(initialState, modelSwitchCaps),
         setContextTokensCap({ chatId, value: 8192 }),
       );
       const afterSnapshot = chatReducer(
@@ -780,7 +727,7 @@ describe("Chat Thread Reducer - Core Functionality", () => {
         afterSnapshot,
         setChatModel({ model: "new-model" }),
       );
-      const afterCaps = chatReducer(switchedModel, capsAction);
+      const afterCaps = chatReducer(switchedModel, modelSwitchCaps);
 
       expect(
         afterSnapshot.threads[chatId]?.thread.modelMaximumContextTokens,

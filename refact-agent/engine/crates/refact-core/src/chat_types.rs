@@ -32,16 +32,6 @@ pub fn deserialize_path<'de, D: serde::Deserializer<'de>>(
     Ok(PathBuf::from(String::deserialize(deserializer)?))
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-pub struct Checkpoint {
-    #[serde(
-        serialize_with = "serialize_path",
-        deserialize_with = "deserialize_path"
-    )]
-    pub workspace_folder: PathBuf,
-    pub commit_hash: String,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 pub struct MultimodalElement {
     pub m_type: String,
@@ -429,12 +419,9 @@ pub fn chat_content_raw_from_value(value: Value) -> Result<ChatContentRaw, Strin
                 Value::Number(_) => "number",
                 _ => "unknown",
             };
-            let value_str =
-                serde_json::to_string(&other).unwrap_or_else(|_| "failed to serialize".to_string());
             tracing::error!(
-                "deserialize_chat_content() can't parse content type: {}, value: {}",
-                type_name,
-                value_str
+                "deserialize_chat_content() can't parse content type: {}",
+                type_name
             );
             Err("deserialize_chat_content() can't parse content".to_string())
         }
@@ -528,11 +515,6 @@ impl<'de> Deserialize<'de> for ChatMessage {
             .get("usage")
             .and_then(|v| serde_json::from_value(v.clone()).ok());
 
-        let checkpoints: Vec<Checkpoint> = obj
-            .get("checkpoints")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-
         const KNOWN_FIELDS: &[&str] = &[
             "role",
             "content",
@@ -569,7 +551,6 @@ impl<'de> Deserialize<'de> for ChatMessage {
             tool_failed,
             preserve,
             usage,
-            checkpoints,
             thinking_blocks,
             citations,
             server_content_blocks,
@@ -963,8 +944,6 @@ pub struct ChatMessage {
     pub preserve: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<ChatUsage>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub checkpoints: Vec<Checkpoint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_blocks: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1015,6 +994,26 @@ pub fn web_search_trailer_start(text: &str) -> Option<usize> {
                 index - 1
             })
         })
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_workspace_checkpoints_are_ignored_without_losing_message_data() {
+    let message: ChatMessage = serde_json::from_value(serde_json::json!({
+        "message_id": "legacy-user",
+        "role": "user",
+        "content": "Keep this message",
+        "checkpoints": [{"workspace_folder": "/old/project", "commit_hash": "123abc"}],
+        "future_metadata": {"keep": true}
+    }))
+    .unwrap();
+
+    assert_eq!(message.message_id, "legacy-user");
+    assert_eq!(message.content.content_text_only(), "Keep this message");
+    assert!(!message.extra.contains_key("checkpoints"));
+    let saved = serde_json::to_value(&message).unwrap();
+    assert!(saved.get("checkpoints").is_none());
+    assert_eq!(saved["future_metadata"], serde_json::json!({"keep": true}));
 }
 
 #[cfg(test)]

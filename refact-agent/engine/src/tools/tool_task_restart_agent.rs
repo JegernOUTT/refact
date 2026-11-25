@@ -459,36 +459,46 @@ impl RestartRecovery {
         }
         drop(sessions);
         let stopped = async {
+            let changes = match &self.session {
+                Some(session) => session.lock().await.state_changed.clone(),
+                None => std::sync::Arc::new(tokio::sync::Notify::new()),
+            };
             loop {
+                let changed = changes.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 let session_busy = if let Some(session) = &self.session {
                     let session = session.lock().await;
                     session.turn_depth > 0
-                        || session
-                            .queue_processor_running
-                            .load(std::sync::atomic::Ordering::SeqCst)
-                        || matches!(
-                            session.runtime.state,
-                            refact_runtime_api::SessionState::Generating
-                                | refact_runtime_api::SessionState::ExecutingTools
-                        )
+                        || session.queue_processor_running.load(std::sync::atomic::Ordering::SeqCst)
+                        || matches!(session.runtime.state,
+                            refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools)
                 } else {
                     false
                 };
-                let operation_busy = app
-                    .agent_executions
-                    .get(chat)
-                    .is_some_and(|execution| execution.active_operations() > 0);
-                if !session_busy && !operation_busy {
-                    return;
+                let busy_execution = app.agent_executions.get(chat).filter(|execution| execution.active_operations() > 0);
+                if !session_busy && busy_execution.is_none() {
+                    return Ok(());
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let drained = async {
+                    if let Some(execution) = busy_execution {
+                        execution.operations_drained().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                tokio::select! {
+                    _ = app.gcx.shutdown.cancelled() => return Err("Previous operation drain interrupted by engine shutdown".to_owned()),
+                    _ = changed => {},
+                    _ = drained => {},
+                }
             }
         };
         tokio::time::timeout(AGENT_ABORT_TIMEOUT, stopped)
             .await
             .map_err(|_| {
                 "Previous operation did not stop; checkout and ownership retained".to_string()
-            })?;
+            })??;
         if let Some(expected) = &self.session {
             let final_recovery =
                 Self::capture(app, source, task_id, planner, original, true).await?;
@@ -2124,11 +2134,15 @@ mod tests {
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models
             .insert("test/model".into(), Arc::new(Default::default()));
-        gcx.caps_state.write().await.caps = Some(Arc::new(caps));
-        gcx.caps_state.write().await.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
         let planner = Uuid::new_v4().to_string();
         let meta = refact_chat_api::TaskMeta {
             task_id: "task-1".into(),
@@ -2393,11 +2407,15 @@ mod tests {
             "test/model".into(),
             Arc::new(crate::caps::ChatModelRecord::default()),
         );
-        gcx.caps_state.write().await.caps = Some(Arc::new(caps));
-        gcx.caps_state.write().await.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
         let meta = storage::load_task_meta(gcx.clone(), "task-1")
             .await
             .unwrap();

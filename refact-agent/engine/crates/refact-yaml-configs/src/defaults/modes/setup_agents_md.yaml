@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: setup_agents_md
 title: Setup AGENTS.md
 description: Guided creation or update of AGENTS.md project instructions
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

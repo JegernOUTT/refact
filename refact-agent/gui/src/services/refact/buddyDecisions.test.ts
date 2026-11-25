@@ -1,4 +1,14 @@
-import { configureStore } from "@reduxjs/toolkit";
+import { waitFor } from "@testing-library/react";
+import { updateConfig } from "../../features/Config/configSlice";
+import { setCurrentProjectInfo } from "../../features/Chat/currentProject";
+import { setUpStore } from "../../app/store";
+import { useBuddyNativeDecisions } from "../../features/Buddy/bus/native";
+import {
+  act,
+  installNativeBuddyBus,
+  nativeBuddySnapshot,
+  renderNativeBuddyHook,
+} from "../../features/Buddy/__tests__/nativeBuddyBusFixture";
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { buddyApi } from "./buddy";
@@ -7,33 +17,11 @@ import {
   parseNativeDecisionSnapshot,
 } from "./buddyDecisions";
 import { buddyOperatorIdentity } from "./buddyOperator";
-import type { EngineApiConfig } from "./apiUrl";
 
 type FetchLike = (
   input: RequestInfo | URL,
   init?: RequestInit,
 ) => Promise<Response>;
-
-type Config = EngineApiConfig & { apiKey: string | null };
-type Project = { name: string; workspaceRoots: string[] };
-
-function store(config: Config, project: Project) {
-  return configureStore({
-    reducer: {
-      config: (state: Config = config) => state,
-      current_project: (
-        state: Project = project,
-        action: { type: string; payload?: Project },
-      ) =>
-        action.type === "project/set" && action.payload
-          ? action.payload
-          : state,
-      [buddyApi.reducerPath]: buddyApi.reducer,
-    },
-    middleware: (getDefaultMiddleware) =>
-      getDefaultMiddleware().concat(buddyApi.middleware),
-  });
-}
 
 function response(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -60,178 +48,156 @@ const snapshot = {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Buddy native decisions API", () => {
-  test("rejects reads whose requested endpoint identity is not the current one", async () => {
+  const answerRequest = {
+    chat_id: "chat-a",
+    tool_call_id: "ask-1",
+    project_root: "/repo",
+    asked_at_ms: 1,
+    client_request_id: "request-1",
+    answers: [{ id: "continue", answer: true }],
+  };
+
+  test("does not send an answer for a stale endpoint", async () => {
     const fetch = vi.fn<FetchLike>();
     vi.stubGlobal("fetch", fetch);
-    const testStore = store(
-      { host: "ide", lspPort: 8123, apiKey: null },
-      { name: "project-a", workspaceRoots: ["/repo"] },
-    );
-
-    const staleList = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeDecisions.initiate({
-        endpoint_identity: "old-project",
-      }),
-    );
-    const staleQuestion = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeQuestion.initiate({
-        project_root: "/repo",
-        chat_id: "chat-a",
-        tool_call_id: "ask-1",
-        endpoint_identity: "old-project",
-      }),
-    );
-    const staleAnswer = await testStore.dispatch(
+    const store = setUpStore();
+    const staleAnswer = await store.dispatch(
       buddyDecisionsApi.endpoints.answerBuddyNativeQuestion.initiate({
-        chat_id: "chat-a",
-        tool_call_id: "ask-1",
-        project_root: "/repo",
-        asked_at_ms: 1,
-        client_request_id: "request-1",
+        ...answerRequest,
         endpoint_identity: "old-project",
-        answers: [{ id: "continue", answer: true }],
       }),
     );
-
-    expect(staleList.error).toMatchObject({ status: "CUSTOM_ERROR" });
-    expect(staleQuestion.error).toMatchObject({ status: "CUSTOM_ERROR" });
     expect(staleAnswer.error).toMatchObject({ status: "CUSTOM_ERROR" });
     expect(fetch).not.toHaveBeenCalled();
-    testStore.dispatch(buddyApi.util.resetApiState());
+    store.dispatch(buddyApi.util.resetApiState());
   });
 
-  test("rejects in-flight reads and mutations when the project changes mid-request", async () => {
+  test("rejects an in-flight answer when the project changes mid-request", async () => {
     const fetch = vi.fn<FetchLike>();
     vi.stubGlobal("fetch", fetch);
-    const testStore = store(
-      { host: "ide", lspPort: 8123, apiKey: null },
-      { name: "project-a", workspaceRoots: ["/repo"] },
-    );
-    const identity = buddyOperatorIdentity(testStore.getState());
-    const switchProject = () =>
-      testStore.dispatch({
-        type: "project/set",
-        payload: { name: "project-b", workspaceRoots: ["/other"] },
-      });
-
-    fetch.mockImplementationOnce(() => {
-      switchProject();
-      return Promise.resolve(response(snapshot));
+    const store = setUpStore({
+      config: {
+        host: "web",
+        lspPort: 8123,
+        lspUrl: "http://127.0.0.1:8123",
+        themeProps: {},
+      },
     });
-    const list = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeDecisions.initiate({
-        endpoint_identity: identity,
-      }),
+    store.dispatch(
+      setCurrentProjectInfo({ name: "project-a", workspaceRoots: ["/repo"] }),
     );
-    expect(list.error).toMatchObject({ status: "CUSTOM_ERROR" });
-    expect(list.data).toBeUndefined();
-
-    testStore.dispatch({
-      type: "project/set",
-      payload: { name: "project-a", workspaceRoots: ["/repo"] },
-    });
+    const identity = buddyOperatorIdentity(store.getState());
     fetch.mockImplementationOnce(() => {
-      switchProject();
+      store.dispatch(
+        setCurrentProjectInfo({
+          name: "project-b",
+          workspaceRoots: ["/other"],
+        }),
+      );
       return Promise.resolve(response({ status: "queued" }));
     });
-    const answer = await testStore.dispatch(
+    const answer = await store.dispatch(
       buddyDecisionsApi.endpoints.answerBuddyNativeQuestion.initiate({
-        chat_id: "chat-a",
-        tool_call_id: "ask-1",
-        project_root: "/repo",
-        asked_at_ms: 1,
-        client_request_id: "request-2",
+        ...answerRequest,
         endpoint_identity: identity,
-        answers: [{ id: "continue", answer: true }],
       }),
     );
     expect(answer.error).toMatchObject({ status: "CUSTOM_ERROR" });
-    expect(fetch).toHaveBeenCalledTimes(2);
-    testStore.dispatch(buddyApi.util.resetApiState());
+    expect(answer.data).toBeUndefined();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    store.dispatch(buddyApi.util.resetApiState());
   });
 
-  test("rejects native question responses that do not match the requested identity", async () => {
-    const fetch = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetch);
-    const testStore = store(
-      { host: "ide", lspPort: 8123, apiKey: null },
-      { name: "project-a", workspaceRoots: ["/repo"] },
-    );
-    const identity = buddyOperatorIdentity(testStore.getState());
-    const args = {
-      project_root: "/repo",
-      chat_id: "chat-a",
-      tool_call_id: "ask-1",
-      endpoint_identity: identity,
+  test("rejects invalid recent decision rows without treating the topic as empty", async () => {
+    const valid = {
+      project_root: row.project_root,
+      chat_id: row.chat_id,
+      tool_call_id: question.tool_call_id,
+      asked_at_ms: question.asked_at_ms,
+      durable: true,
+      status: "answered",
     };
-
-    for (const changed of [
-      { ...row, project_root: "/other" },
-      { ...row, chat_id: "chat-b" },
-      { ...row, question: { ...question, tool_call_id: "ask-2" } },
-    ]) {
-      fetch.mockResolvedValueOnce(response(changed));
-      const result = await testStore.dispatch(
-        buddyDecisionsApi.endpoints.getBuddyNativeQuestion.initiate(args, {
-          forceRefetch: true,
-        }),
-      );
-      expect(result.error).toMatchObject({ status: "CUSTOM_ERROR" });
-      expect(result.data).toBeUndefined();
-    }
-
-    fetch.mockResolvedValueOnce(response(row));
-    const ok = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeQuestion.initiate(args, {
-        forceRefetch: true,
-      }),
+    const bus = installNativeBuddyBus([
+      nativeBuddySnapshot("buddy.decisions", snapshot),
+    ]);
+    const { result } = renderNativeBuddyHook(useBuddyNativeDecisions);
+    await waitFor(() =>
+      expect(result.current.currentData?.body.questions).toHaveLength(1),
     );
-    expect(ok.data?.chat_id).toBe("chat-a");
-    expect(ok.data?.question.tool_call_id).toBe("ask-1");
-    testStore.dispatch(buddyApi.util.resetApiState());
+    let revision = 1;
+    for (const changed of [
+      { project_root: "/other" },
+      { chat_id: "" },
+      { tool_call_id: "" },
+      { asked_at_ms: -1 },
+      { durable: false },
+      { status: null },
+    ]) {
+      await bus.push(
+        nativeBuddySnapshot(
+          "buddy.decisions",
+          {
+            ...snapshot,
+            recent: [{ ...valid, ...changed }],
+          },
+          ++revision,
+        ),
+      );
+      expect(result.current.error).toMatchObject({
+        message: "Invalid native question resolution",
+      });
+      expect(result.current.currentData).toBeUndefined();
+    }
+    const undurable = {
+      ...valid,
+      chat_id: "chat-b",
+      durable: false,
+      status: null,
+    };
+    await bus.push(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          recent: [valid, undurable],
+        },
+        ++revision,
+      ),
+    );
+    expect(result.current.error).toBeUndefined();
+    expect(result.current.currentData?.body.recent).toEqual([valid, undurable]);
   });
 
-  test("keeps per-endpoint cache entries separate for different endpoint identities", async () => {
-    const fetch = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetch);
-    const testStore = store(
-      { host: "ide", lspPort: 8123, apiKey: null },
-      { name: "project-a", workspaceRoots: ["/repo"] },
+  test("does not carry a decision projection or cursor across endpoints", async () => {
+    const bus = installNativeBuddyBus([
+      nativeBuddySnapshot("buddy.decisions", snapshot),
+    ]);
+    const { result, store } = renderNativeBuddyHook(useBuddyNativeDecisions);
+    await waitFor(() =>
+      expect(result.current.currentData?.body.questions).toHaveLength(1),
     );
-    const identityA = buddyOperatorIdentity(testStore.getState());
-    fetch.mockResolvedValueOnce(response(snapshot));
-    const first = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeDecisions.initiate({
-        endpoint_identity: identityA,
-      }),
-    );
-    expect(first.data?.questions).toHaveLength(1);
-
-    testStore.dispatch({
-      type: "project/set",
-      payload: { name: "project-b", workspaceRoots: ["/other"] },
-    });
-    const identityB = buddyOperatorIdentity(testStore.getState());
-    expect(identityB).not.toBe(identityA);
-    fetch.mockResolvedValueOnce(
-      response({
+    bus.setSnapshot(
+      nativeBuddySnapshot("buddy.decisions", {
         ...snapshot,
         project_root: "/other",
-        questions: [{ ...row, project_root: "/other" }],
+        questions: [{ ...row, project_root: "/other", chat_id: "chat-b" }],
       }),
     );
-    const second = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeDecisions.initiate({
-        endpoint_identity: identityB,
+    act(() => {
+      store.dispatch(updateConfig({ lspUrl: "http://127.0.0.1:8124" }));
+    });
+    expect(result.current.currentData).toBeUndefined();
+    await waitFor(() =>
+      expect(result.current.currentData?.body).toMatchObject({
+        project_root: "/other",
+        questions: [expect.objectContaining({ chat_id: "chat-b" })],
       }),
     );
-    expect(second.data?.project_root).toBe("/other");
-
-    const cachedA = buddyDecisionsApi.endpoints.getBuddyNativeDecisions.select({
-      endpoint_identity: identityA,
-    })(testStore.getState() as never);
-    expect(cachedA.data?.project_root).toBe("/repo");
-    testStore.dispatch(buddyApi.util.resetApiState());
+    expect(bus.controls.at(-1)?.replace?.[0]).toMatchObject({
+      topic: "buddy.decisions",
+    });
+    expect(bus.controls.at(-1)?.replace?.[0].cursor).toBeUndefined();
+    expect(bus.buddyRequests).toEqual([]);
   });
 
   test("rejects snapshots with mismatched project roots or duplicate question identities", () => {
@@ -255,22 +221,21 @@ describe("Buddy native decisions API", () => {
     ).toHaveLength(2);
   });
 
-  test("preserves transport failures instead of reporting native questions as empty", async () => {
-    const fetch = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetch);
-    const testStore = store(
-      { host: "ide", lspPort: 8123, apiKey: null },
-      { name: "project-a", workspaceRoots: ["/repo"] },
+  test("preserves topic unavailability instead of reporting native questions as empty", async () => {
+    const bus = installNativeBuddyBus([
+      nativeBuddySnapshot("buddy.decisions", snapshot),
+    ]);
+    const { result } = renderNativeBuddyHook(useBuddyNativeDecisions);
+    await waitFor(() =>
+      expect(result.current.currentData?.body.questions).toHaveLength(1),
     );
-    const identity = buddyOperatorIdentity(testStore.getState());
-    fetch.mockResolvedValueOnce(response({ error: "unavailable" }, 503));
-    const result = await testStore.dispatch(
-      buddyDecisionsApi.endpoints.getBuddyNativeDecisions.initiate({
-        endpoint_identity: identity,
-      }),
-    );
-    expect(result.error).toMatchObject({ status: 503 });
-    expect(result.data).toBeUndefined();
-    testStore.dispatch(buddyApi.util.resetApiState());
+    await bus.push({
+      topic: "buddy.decisions",
+      type: "unavailable",
+      payload: { code: "unavailable" },
+    });
+    expect(result.current.error).toMatchObject({ code: "unavailable" });
+    expect(result.current.currentData).toBeUndefined();
+    expect(bus.buddyRequests).toEqual([]);
   });
 });

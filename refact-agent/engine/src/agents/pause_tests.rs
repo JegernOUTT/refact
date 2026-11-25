@@ -151,6 +151,7 @@ fn config(agent: &str) -> SubchatConfig {
         parent_tool_call_id: None,
         parent_subchat_tx: None,
         abort_flag: None,
+        abort_token: None,
         soft_abort: false,
         activity_stamp: None,
         background_agent_id: Some(agent.into()),

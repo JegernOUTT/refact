@@ -1,23 +1,23 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { act } from "react-dom/test-utils";
 import { http, HttpResponse } from "msw";
-import { fireEvent, screen, waitFor, render } from "../../utils/test-utils";
+import { act } from "react-dom/test-utils";
+import { fireEvent, screen, waitFor } from "../../utils/test-utils";
 import type { Chat } from "../Chat/Thread/types";
 import {
   ChatThreadProvider,
   selectThreadWorktreeById,
   setThreadWorktree,
 } from "../Chat/Thread";
-import { worktreesApi } from "../../services/refact/worktrees";
 import { updateConfig } from "../Config/configSlice";
 import type {
   WorktreeDiffResponse,
+  WorktreeInventory,
   WorktreeListResponse,
   WorktreeMeta,
   WorktreeRecordView,
 } from "../../services/refact";
 import { WorktreeControl } from "./WorktreeControl";
-import { server } from "../../utils/mockServer";
+import { chatModesSnapshot, server } from "../../utils/mockServer";
 import { resetChatParamsSyncState } from "../../services/refact/chatCommands";
 import * as chatCommands from "../../services/refact/chatCommands";
 import { setCurrentProjectInfo } from "../Chat/currentProject";
@@ -27,6 +27,16 @@ import {
   setProjectStorageNamespace,
   setProjectStorageNamespaceFromProjectInfo,
 } from "../../utils/chatUiPersistence";
+
+import {
+  installWorktreeBus,
+  inventorySnapshot,
+  renderOnWorktreeBus as render,
+} from "./worktreeBusTestFixture";
+import {
+  variantParams,
+  workspaceBusUnavailable,
+} from "../Workspace/FilesPanel/workspaceBusFixture";
 
 type JsonObject = Record<string, unknown>;
 type Host = "web" | "ide" | "vscode" | "jetbrains";
@@ -87,80 +97,66 @@ function makeWorktreeList(
   };
 }
 
-function worktreesList(
+let list: WorktreeListResponse;
+let summaryRows: WorktreeInventory["worktrees"];
+let bus: ReturnType<typeof installWorktreeBus>;
+
+function setWorktreesList(
   records: WorktreeRecordView[],
   sourceCurrentBranch: string | null = "dev",
   sourceBranches?: string[],
-  requests?: string[],
 ) {
-  return http.get("*/v1/worktrees", ({ request }) => {
-    const includeBranches = new URL(request.url).searchParams.get(
-      "include_branches",
-    );
-    requests?.push(includeBranches ?? "default");
-    const list = makeWorktreeList(records, sourceCurrentBranch, sourceBranches);
-    return HttpResponse.json(
-      includeBranches === "false" ? { ...list, source_branches: [] } : list,
-    );
-  });
+  list = makeWorktreeList(records, sourceCurrentBranch, sourceBranches);
 }
 
-function worktreeDiff() {
-  return http.get("*/v1/worktrees/:id/diff", ({ params }) => {
-    const id = String(params.id);
-    const response: WorktreeDiffResponse = {
-      id,
+function worktreeDiff(id: string): WorktreeDiffResponse {
+  return {
+    id,
+    branch: null,
+    base_branch: null,
+    base_commit: null,
+    status: {
+      path_exists: true,
+      is_git_worktree: true,
+      dirty: false,
+      staged_count: 0,
+      unstaged_count: 0,
+      untracked_count: 0,
       branch: null,
-      base_branch: null,
-      base_commit: null,
-      status: {
-        path_exists: true,
-        is_git_worktree: true,
-        dirty: false,
-        staged_count: 0,
-        unstaged_count: 0,
-        untracked_count: 0,
-        branch: null,
-        head_commit: null,
-      },
-      files: [],
-      stats: {
-        committed_files: 0,
-        staged_files: 0,
-        unstaged_files: 0,
-        untracked_files: 0,
-        files_changed: 0,
-        additions: 0,
-        deletions: 0,
-      },
-      patch: "",
-      patch_truncated: false,
-    };
-    return HttpResponse.json(response);
-  });
+      head_commit: null,
+    },
+    files: [],
+    stats: {
+      committed_files: 0,
+      staged_files: 0,
+      unstaged_files: 0,
+      untracked_files: 0,
+      files_changed: 0,
+      additions: 0,
+      deletions: 0,
+    },
+    patch: "",
+    patch_truncated: false,
+  };
 }
 
 function chatModes() {
-  return http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({
-      modes: [
-        {
-          id: "agent",
-          title: "Agent",
-          description: "Agent mode",
-          tools_count: 0,
-          thread_defaults: {
-            include_project_info: true,
-            checkpoints_enabled: true,
-            auto_approve_editing_tools: false,
-            auto_approve_dangerous_commands: false,
-          },
-          ui: { order: 1, tags: ["agent"] },
+  return chatModesSnapshot({
+    modes: [
+      {
+        id: "agent",
+        title: "Agent",
+        description: "Agent mode",
+        tools_count: 0,
+        thread_defaults: {
+          include_project_info: true,
+          auto_approve_editing_tools: false,
+          auto_approve_dangerous_commands: false,
         },
-      ],
-      errors: [],
-    }),
-  );
+        ui: { order: 1, tags: ["agent"] },
+      },
+    ],
+  });
 }
 
 function commandCapture(calls: JsonObject[]) {
@@ -267,7 +263,6 @@ function makeChatState(chatId: string, worktree?: WorktreeMeta | null): Chat {
     },
     system_prompt: {},
     tool_use: "agent",
-    checkpoints_enabled: true,
     sse_refresh_requested: null,
     stream_version: 0,
   };
@@ -277,6 +272,7 @@ function configState(host: Host = "web") {
   return {
     host,
     lspPort: 8001,
+    lspUrl: "http://127.0.0.1:8001",
     apiKey: null,
     themeProps: { appearance: "dark" as const },
     features: { images: true, statistics: true, ast: true },
@@ -290,7 +286,7 @@ function renderControl(
   sourceCurrentBranch: string | null = "dev",
   sourceBranches?: string[],
 ) {
-  server.use(worktreesList(records, sourceCurrentBranch, sourceBranches));
+  setWorktreesList(records, sourceCurrentBranch, sourceBranches);
   return render(<WorktreeControl />, {
     preloadedState: {
       chat: makeChatState("chat-1", worktree),
@@ -301,35 +297,65 @@ function renderControl(
 
 beforeEach(() => {
   resetChatParamsSyncState();
-  server.use(
-    worktreesList([]),
-    worktreeDiff(),
-    chatModes(),
-    http.get("*/v1/worktrees/summary", () =>
-      HttpResponse.json({ source_workspace_root: "/repo", worktrees: [] }),
-    ),
-  );
+  setWorktreesList([]);
+  summaryRows = [];
+  bus = installWorktreeBus(({ topic, scope }) => {
+    if (topic !== "workspace.worktrees") return undefined;
+    const { kind, params } = variantParams(scope.variant);
+    if (kind === "sync") {
+      return {
+        id: params.get("id"),
+        status: "idle",
+        source_head: "src-head",
+        target_branch: params.get("target_branch") ?? "main",
+        target_head: "tgt-head",
+        operation: null,
+        conflicts: [],
+        warnings: [],
+        instructions: "",
+      };
+    }
+    if (kind === "diff") return worktreeDiff(params.get("id") ?? "");
+    if (kind === "" || kind === "list")
+      return inventorySnapshot(list, summaryRows);
+    return undefined;
+  });
+  server.use(chatModes());
 });
 
 describe("WorktreeControl", () => {
-  test("summary is lazy and cards place the attached checkout first", async () => {
+  test("shows summary metadata and places the attached checkout first", async () => {
     const other = makeWorktreeRecord("wt-other", "feature/other");
     const selected = makeWorktreeRecord("wt-selected", "feature/selected");
-    const requests: string[] = [];
-    server.use(
-      http.get("*/v1/worktrees/summary", ({ request }) => {
-        requests.push(request.url);
-        return HttpResponse.json({
-          source_workspace_root: "/repo",
-          worktrees: [
-            { id: selected.meta.id, disk_usage_bytes: 0, branch_merged: false },
-          ],
-        });
-      }),
-    );
+    summaryRows = [
+      {
+        id: selected.meta.id,
+        source: "registered",
+        root: selected.meta.root,
+        status: selected.status,
+        references: selected.references,
+        reference_count: selected.reference_count,
+        shared: false,
+        stale: false,
+        conflicted: false,
+        changed_files: 0,
+        committed_files: 0,
+        staged_files: 0,
+        unstaged_files: 0,
+        untracked_files: 0,
+        additions: 0,
+        deletions: 0,
+        cleanup_candidate: false,
+        cleanup_blockers: [],
+        disk_usage_bytes: 0,
+        branch_merged: false,
+        registry_missing: false,
+        cache_dir_missing_from_registry: false,
+        attached_chat_ids: [],
+        attached_task_ids: [],
+      },
+    ];
     const { user } = renderControl([other, selected], selected.meta);
-    await screen.findByTestId("worktree-control-trigger");
-    expect(requests).toHaveLength(0);
     await user.click(screen.getByTestId("worktree-control-trigger"));
     expect(await screen.findByText("0 B")).toBeInTheDocument();
     expect(screen.getByText("Not in base")).toBeInTheDocument();
@@ -338,7 +364,6 @@ describe("WorktreeControl", () => {
     expect(
       screen.getByRole("button", { name: "Select worktree feature/selected" }),
     ).toHaveFocus();
-    expect(requests).toHaveLength(1);
   });
 
   test.each([
@@ -458,105 +483,60 @@ describe("WorktreeControl", () => {
     expect(commands).toEqual([]);
   });
 
-  test("fetches the list once without branches and loads branches only for create", async () => {
-    const requests: string[] = [];
-    server.use(worktreesList([], "dev", ["dev", "feature/base"], requests));
-    const { user, rerender } = render(<WorktreeControl />, {
-      preloadedState: {
-        chat: makeChatState("chat-1", null),
-        config: configState("web"),
-      },
-    });
-
-    await waitFor(() => expect(requests).toEqual(["false"]));
-    rerender(<WorktreeControl />);
+  test("lists source branches in the create modal", async () => {
+    const { user } = renderControl([], null, "web", "dev", [
+      "dev",
+      "feature/base",
+    ]);
     await user.click(screen.getByTestId("worktree-control-trigger"));
-    await waitFor(() => expect(requests).toEqual(["false", "false"]));
     await user.click(
       await screen.findByRole("button", { name: "Create worktree" }),
     );
-    await waitFor(() => expect(requests).toEqual(["false", "false", "true"]));
     await user.click(screen.getByLabelText("Base branch"));
     expect(
       await screen.findByRole("button", { name: "feature/base" }),
     ).toBeInTheDocument();
   });
 
-  test("empty, stale, and failed inventory retain attached scope without commands", async () => {
+  test("empty, stale, and unavailable live inventory retain attached scope without commands", async () => {
     const record = makeWorktreeRecord("wt-branch", "refact/chat/branch");
     const other = makeWorktreeRecord("wt-other", "refact/chat/other");
     const commandCalls: JsonObject[] = [];
     server.use(commandCapture(commandCalls));
     const { store, user } = renderControl([], record.meta);
-
-    await act(async () => {
-      await store
-        .dispatch(
-          worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-            subscribe: false,
-          }),
-        )
-        .unwrap();
-    });
+    const trigger = screen.getByTestId("worktree-control-trigger");
+    await user.click(trigger);
+    expect(
+      await screen.findByText(/Attached checkout is not in this list/),
+    ).toBeVisible();
+    expect(trigger).toHaveTextContent("refact/chat/branch");
     expect(selectThreadWorktreeById(store.getState(), "chat-1")).toEqual(
       record.meta,
     );
-    expect(screen.getByTestId("worktree-control-trigger")).toHaveTextContent(
-      "refact/chat/branch",
-    );
-    expect(commandCalls).toHaveLength(0);
 
-    server.use(worktreesList([other]));
-    await act(async () => {
-      await store
-        .dispatch(
-          worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-            subscribe: false,
-            forceRefetch: true,
-          }),
-        )
-        .unwrap();
-    });
+    setWorktreesList([other]);
+    bus.push("workspace.worktrees", undefined, inventorySnapshot(list));
+    expect(
+      await screen.findByRole("button", {
+        name: "Select worktree refact/chat/other",
+      }),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/Attached checkout is not in this list/),
+    ).toBeVisible();
     expect(selectThreadWorktreeById(store.getState(), "chat-1")).toEqual(
       record.meta,
     );
-    expect(commandCalls).toHaveLength(0);
-    await user.click(screen.getByTestId("worktree-control-trigger"));
+
+    bus.push("workspace.worktrees", undefined, workspaceBusUnavailable);
     expect(
       await screen.findByText(
-        "Attached checkout is not in this list. It may be stale or incomplete; attachment unchanged.",
+        "Worktree list unavailable. Attached checkout unchanged.",
       ),
-    ).toBeInTheDocument();
-    await act(async () => {
-      await store
-        .dispatch(
-          worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-            subscribe: false,
-          }),
-        )
-        .unwrap();
-    });
-    await user.keyboard("{Escape}");
-
-    server.use(
-      http.get("*/v1/worktrees", () =>
-        HttpResponse.json({ error: "Inventory unavailable" }, { status: 503 }),
-      ),
-    );
-    await act(async () => {
-      const result = await store.dispatch(
-        worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-          subscribe: false,
-          forceRefetch: true,
-        }),
-      );
-      expect(result).toMatchObject({ error: { status: 503 } });
-    });
+    ).toBeVisible();
+    expect(trigger).toHaveTextContent("refact/chat/branch");
     expect(selectThreadWorktreeById(store.getState(), "chat-1")).toEqual(
       record.meta,
-    );
-    expect(screen.getByTestId("worktree-control-trigger")).toHaveTextContent(
-      "refact/chat/branch",
     );
     expect(commandCalls).toHaveLength(0);
   });
@@ -591,8 +571,8 @@ describe("WorktreeControl", () => {
     const commandCalls: JsonObject[] = [];
     const createCalls: JsonObject[] = [];
     const deleteCalls: string[] = [];
+    setWorktreesList([]);
     server.use(
-      worktreesList([]),
       commandCapture(commandCalls),
       createWorktreeHandler(global, createCalls),
       deleteWorktreeHandler(deleteCalls),
@@ -616,15 +596,6 @@ describe("WorktreeControl", () => {
       },
     );
 
-    await act(async () => {
-      await store
-        .dispatch(
-          worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-            subscribe: false,
-          }),
-        )
-        .unwrap();
-    });
     const triggers = screen.getAllByTestId("worktree-control-trigger");
     expect(triggers).toHaveLength(3);
     expect(triggers[0]).toHaveTextContent("refact/chat/left");
@@ -668,9 +639,6 @@ describe("WorktreeControl", () => {
 
   test("an attached worktree missing from the inventory keeps its diff, merge and delete actions", async () => {
     const record = makeWorktreeRecord("wt-unlisted", "refact/chat/unlisted");
-    server.use(
-      http.get("*/v1/worktrees", () => HttpResponse.json(makeWorktreeList([]))),
-    );
     const { user } = render(<WorktreeControl />, {
       preloadedState: {
         chat: makeChatState("chat-1", record.meta),
@@ -693,24 +661,10 @@ describe("WorktreeControl", () => {
     ).toBeInTheDocument();
   });
 
-  test("empty, mismatched and failed inventory refreshes never detach an attached checkout", async () => {
+  test("live inventory for a different project never detaches the attached checkout", async () => {
     const record = makeWorktreeRecord("wt-retained", "refact/chat/retained");
     const commandCalls: JsonObject[] = [];
-    let list = makeWorktreeList([]);
-    let fail = false;
-    const listSources: string[] = [];
-    server.use(
-      http.get("*/v1/worktrees", () => {
-        listSources.push(list.source_workspace_root);
-        return fail
-          ? HttpResponse.json(
-              { error: "inventory unavailable" },
-              { status: 503 },
-            )
-          : HttpResponse.json(list);
-      }),
-      commandCapture(commandCalls),
-    );
+    server.use(commandCapture(commandCalls));
     const { user, store } = render(<WorktreeControl />, {
       preloadedState: {
         chat: makeChatState("chat-1", record.meta),
@@ -750,20 +704,11 @@ describe("WorktreeControl", () => {
       record.meta,
     );
     await user.click(screen.getByTestId("worktree-control-trigger"));
-    const refresh = screen.getByRole("button", {
-      name: "Refresh worktree list",
-    });
-    await waitFor(() => expect(refresh).toBeEnabled());
-    await user.click(refresh);
-    await waitFor(() => expect(listSources).toContain("/other-repo"));
-    await waitFor(() => expect(refresh).toBeEnabled());
-    fail = true;
-    await user.click(refresh);
+    bus.push("workspace.worktrees", undefined, inventorySnapshot(list));
+    expect(await screen.findByText("other-main")).toBeVisible();
     expect(
-      await screen.findByText(
-        "Worktree list unavailable. Attached checkout unchanged.",
-      ),
-    ).toBeInTheDocument();
+      screen.getByText(/Attached checkout is not in this list/),
+    ).toBeVisible();
     expect(screen.getByTestId("worktree-control-trigger")).toHaveTextContent(
       "refact/chat/retained",
     );
@@ -802,8 +747,8 @@ describe("WorktreeControl", () => {
       const commandCalls: JsonObject[] = [];
       const createCalls: JsonObject[] = [];
       const deleteCalls: string[] = [];
+      setWorktreesList([record, target, global]);
       server.use(
-        worktreesList([record, target, global]),
         commandCapture(commandCalls),
         createWorktreeHandler(target, createCalls),
         deleteWorktreeHandler(deleteCalls),
@@ -815,15 +760,6 @@ describe("WorktreeControl", () => {
         { preloadedState: { chat, config: configState() } },
       );
 
-      await act(async () => {
-        await store
-          .dispatch(
-            worktreesApi.endpoints.listWorktrees.initiate(undefined, {
-              subscribe: false,
-            }),
-          )
-          .unwrap();
-      });
       const trigger = screen.getByTestId("worktree-control-trigger");
       expect(trigger).toHaveTextContent("refact/task/managed");
       expect(trigger).not.toHaveTextContent("refact/chat/global");
@@ -882,10 +818,8 @@ describe("WorktreeControl", () => {
       },
     };
     const commandCalls: JsonObject[] = [];
-    server.use(
-      worktreesList([global, paneTarget]),
-      commandCaptureWithChatIds(commandCalls),
-    );
+    setWorktreesList([global, paneTarget]);
+    server.use(commandCaptureWithChatIds(commandCalls));
 
     const { user } = render(
       <ChatThreadProvider chatId="pane-chat">
@@ -939,8 +873,8 @@ describe("WorktreeControl", () => {
     const created = makeWorktreeRecord("wt-new", "refact/chat/new");
     const createCalls: JsonObject[] = [];
     const commandCalls: JsonObject[] = [];
+    setWorktreesList([]);
     server.use(
-      worktreesList([]),
       createWorktreeHandler(created, createCalls),
       commandCapture(commandCalls),
     );
@@ -986,8 +920,8 @@ describe("WorktreeControl", () => {
       releaseAttach = resolve;
     });
     const onOpenChange = vi.fn();
+    setWorktreesList([]);
     server.use(
-      worktreesList([]),
       createWorktreeHandler(created, createCalls),
       http.post("*/v1/chats/:id/commands", async ({ request }) => {
         commandCalls.push((await request.json()) as JsonObject);
@@ -1042,7 +976,8 @@ describe("WorktreeControl", () => {
   test("successful select and detach notify parent menu close", async () => {
     const record = makeWorktreeRecord("wt-notify", "refact/chat/notify");
     const onOpenChange = vi.fn();
-    server.use(worktreesList([record]), commandCapture([]));
+    setWorktreesList([record]);
+    server.use(commandCapture([]));
 
     const { user } = render(<WorktreeControl onOpenChange={onOpenChange} />, {
       preloadedState: {
@@ -1073,11 +1008,8 @@ describe("WorktreeControl", () => {
   test("create modal requires and sends selected base branch", async () => {
     const created = makeWorktreeRecord("wt-explicit-base", "refact/chat/base");
     const createCalls: JsonObject[] = [];
-    server.use(
-      worktreesList([], "dev", ["dev", "feature/base"]),
-      createWorktreeHandler(created, createCalls),
-      commandCapture([]),
-    );
+    setWorktreesList([], "dev", ["dev", "feature/base"]);
+    server.use(createWorktreeHandler(created, createCalls), commandCapture([]));
 
     const { user } = renderControl([], null, "web", "dev", [
       "dev",
@@ -1106,8 +1038,8 @@ describe("WorktreeControl", () => {
     const created = makeWorktreeRecord("wt-orphan", "refact/chat/orphan", 0);
     const createCalls: JsonObject[] = [];
     const deleteCalls: string[] = [];
+    setWorktreesList([]);
     server.use(
-      worktreesList([]),
       createWorktreeHandler(created, createCalls),
       deleteWorktreeHandler(deleteCalls),
       http.post("*/v1/chats/:id/commands", () =>
@@ -1191,8 +1123,8 @@ describe("WorktreeControl", () => {
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
+      setWorktreesList([first, second, target]);
       server.use(
-        worktreesList([first, second, target]),
         http.post("*/v1/chats/:id/commands", async ({ request }) => {
           commandCalls.push((await request.json()) as JsonObject);
           await gate;
@@ -1300,7 +1232,8 @@ describe("WorktreeControl", () => {
   test("selecting existing shared worktree attaches it to current chat", async () => {
     const shared = makeWorktreeRecord("wt-shared", "refact/chat/shared", 2);
     const commandCalls: JsonObject[] = [];
-    server.use(worktreesList([shared]), commandCapture(commandCalls));
+    setWorktreesList([shared]);
+    server.use(commandCapture(commandCalls));
 
     const { user } = renderControl([shared]);
 
@@ -1325,8 +1258,8 @@ describe("WorktreeControl", () => {
 
   test("attach failure displays structured backend error and rolls back label", async () => {
     const record = makeWorktreeRecord("wt-error", "refact/chat/error");
+    setWorktreesList([record]);
     server.use(
-      worktreesList([record]),
       http.post("*/v1/chats/:id/commands", () =>
         HttpResponse.json(
           { code: "bad_request", error: "Worktree 'wt-error' not found" },
@@ -1357,10 +1290,8 @@ describe("WorktreeControl", () => {
   test("open-in-new-window falls back to copied path when host cannot open folders", async () => {
     const record = makeWorktreeRecord("wt-open", "refact/chat/open");
     const openCalls: string[] = [];
-    server.use(
-      worktreesList([record]),
-      openWorktreeHandler(record, true, openCalls),
-    );
+    setWorktreesList([record]);
+    server.use(openWorktreeHandler(record, true, openCalls));
 
     const { user } = renderControl([record], record.meta, "web");
 
@@ -1385,8 +1316,8 @@ describe("WorktreeControl", () => {
     const detachGate = new Promise<void>((resolve) => {
       releaseDetach = resolve;
     });
+    setWorktreesList([record]);
     server.use(
-      worktreesList([record]),
       http.post("*/v1/chats/:id/commands", async ({ request }) => {
         commandCalls.push((await request.json()) as JsonObject);
         await detachGate;
@@ -1451,8 +1382,8 @@ describe("WorktreeControl", () => {
   test("rejected explicit detach keeps its binding and never announces main", async () => {
     const record = makeWorktreeRecord("wt-rejected", "refact/chat/rejected");
     const commandCalls: JsonObject[] = [];
+    setWorktreesList([record]);
     server.use(
-      worktreesList([record]),
       http.post("*/v1/chats/:id/commands", async ({ request }) => {
         commandCalls.push((await request.json()) as JsonObject);
         return HttpResponse.json(
@@ -1487,8 +1418,8 @@ describe("WorktreeControl", () => {
 
   test("a locked chat (423) is a rejection that shows the engine message", async () => {
     const record = makeWorktreeRecord("wt-locked", "refact/chat/locked");
+    setWorktreesList([record]);
     server.use(
-      worktreesList([record]),
       http.post("*/v1/chats/:id/commands", () =>
         HttpResponse.json(
           { error: "chat is locked by an unknown tool outcome" },
@@ -1518,18 +1449,11 @@ describe("WorktreeControl", () => {
     const record = makeWorktreeRecord("wt-merged", "refact/chat/merged");
     const mergeCalls: JsonObject[] = [];
     const commandCalls: JsonObject[] = [];
-    let removed = false;
-    let removedInventoryReads = 0;
     const { user } = renderControl([record], record.meta);
     server.use(
-      http.get("*/v1/worktrees", () => {
-        if (removed) removedInventoryReads += 1;
-        return HttpResponse.json(makeWorktreeList(removed ? [] : [record]));
-      }),
       commandCapture(commandCalls),
       http.post("*/v1/worktrees/:id/merge", async ({ request }) => {
         mergeCalls.push((await request.json()) as JsonObject);
-        removed = true;
         return HttpResponse.json({
           id: record.meta.id,
           status: "merged",
@@ -1552,12 +1476,15 @@ describe("WorktreeControl", () => {
     );
     await user.click(screen.getByRole("button", { name: "Merge" }));
 
+    expect(await screen.findByText("Merge completed.")).toBeVisible();
+    setWorktreesList([], "dev-after-cleanup");
+    bus.push("workspace.worktrees", undefined, inventorySnapshot(list));
+
     await waitFor(() => {
       expect(screen.getByTestId("worktree-control-trigger")).toHaveTextContent(
-        "dev",
+        "dev-after-cleanup",
       );
       expect(commandCalls.length).toBeGreaterThan(0);
-      expect(removedInventoryReads).toBeGreaterThan(0);
     });
     expect(
       screen.getByRole("dialog", { name: "Merge worktree" }),

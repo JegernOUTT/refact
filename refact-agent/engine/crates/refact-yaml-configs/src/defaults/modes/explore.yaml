@@ -1,4 +1,4 @@
-schema_version: 28
+schema_version: 29
 id: explore
 title: Explore
 description: Read-only exploration for context gathering without editing
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

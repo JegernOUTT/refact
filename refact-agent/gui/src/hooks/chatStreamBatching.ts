@@ -1,5 +1,13 @@
 import type { DeltaOp } from "../services/refact/chatSubscription";
-import type { BackgroundAgentSummary } from "../services/refact/types";
+import {
+  isThinkingBlocksDelta,
+  isToolCallDelta,
+  type BackgroundAgentSummary,
+} from "../services/refact/types";
+import {
+  hasThinkingText,
+  isActivateSkillOnly,
+} from "../components/ChatContent/ChatContentDisplayItems";
 
 export const MAX_MERGED_DELTA_OPS = 256;
 export const MAX_BUFFERED_STREAM_TEXT_UNITS = 2_000_000;
@@ -23,6 +31,38 @@ export function streamDeltaTextUnits(ops: DeltaOp[]): number {
     }
   }
   return textUnits;
+}
+
+export function hasAnswerStreamDelta(ops: DeltaOp[]): boolean {
+  return ops.some((op) => op.op === "append_content" && /\S/.test(op.text));
+}
+
+export function hasVisibleStreamDelta(ops: DeltaOp[]): boolean {
+  if (hasAnswerStreamDelta(ops)) return true;
+  let calls: DeltaOp | undefined;
+  for (const op of ops) {
+    if (op.op === "set_tool_calls") calls = op;
+  }
+  if (isToolCallDelta(calls) && isActivateSkillOnly(calls.tool_calls))
+    return false;
+  return ops.some((op) => {
+    switch (op.op) {
+      case "append_reasoning":
+      case "set_reasoning":
+        return /\S/.test(op.text);
+      case "set_tool_calls":
+        return op.tool_calls.length > 0;
+      case "set_thinking_blocks": {
+        const thinking = { thinking_blocks: op.blocks };
+        return isThinkingBlocksDelta(thinking) && hasThinkingText(thinking);
+      }
+      case "add_citation":
+      case "add_server_content_block":
+        return true;
+      default:
+        return false;
+    }
+  });
 }
 
 export function streamDeltaFlushDelayMs(

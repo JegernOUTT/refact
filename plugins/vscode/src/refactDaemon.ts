@@ -6,13 +6,23 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { type RefactConnectionIssue } from "./backendStatus";
+import { BusOwner, systemClock, type BusClock } from "./eventBus/owner";
+import {
+    DAEMON_BUS_CONTROL_PATH,
+    DAEMON_BUS_STREAM_PATH,
+    TOPIC_DAEMON_IDENTITY,
+    isControl,
+    isRecord,
+} from "./eventBus/protocol";
+import { nodeBusTransport, type BusTransport } from "./eventBus/transport";
 
 export const DEFAULT_DAEMON_PORT = 8488;
 export const DEFAULT_BROWSER_HOST = "127.0.0.1";
-export const DAEMON_POLL_TIMEOUT_MS = 30000;
+export const DAEMON_READY_TIMEOUT_MS = 30000;
 export const DAEMON_SHUTDOWN_TIMEOUT_MS = 15000;
-export const DAEMON_SHUTDOWN_POLL_MS = 200;
 export const DAEMON_OPEN_PROJECT_TIMEOUT_MS = 130000;
+export const DAEMON_HANDSHAKE_TIMEOUT_MS = 2000;
+export const DAEMON_LAUNCH_NONCE_ENV = "REFACT_DAEMON_LAUNCH_NONCE";
 
 const DAEMON_LOG_TAIL_BYTES = 12000;
 
@@ -39,10 +49,8 @@ export type DaemonStatus = {
     executable_sha256?: string | null;
     port: number;
     started_at_ms: number;
-    uptime_secs: number;
-    workers: number;
-    cron_pending?: Record<string, number>;
     authToken?: string | null;
+    launchNonce?: string;
 };
 
 export type ProjectSettings = {
@@ -66,6 +74,8 @@ export type DaemonClientOptions = {
     timeoutMs?: number;
     homeDir?: string;
     daemonJsonPath?: string;
+    busTransport?: BusTransport;
+    busClock?: BusClock;
 };
 
 export type DaemonEndpoint = {
@@ -74,6 +84,16 @@ export type DaemonEndpoint = {
 };
 
 type ReadDaemonInfo = (port: number, authToken?: string) => Promise<DaemonStatus | undefined>;
+
+export type DaemonExit = { code: number | null; signal: string | null };
+export type SpawnedDaemon = { pid?: number; exit: Promise<DaemonExit> };
+
+/** Event sources for daemon startup/shutdown waits; there is no polling interval anywhere. */
+export type DaemonSignals = {
+    watch(dir: string, onSignal: () => void): { close(): void };
+    setTimeout(callback: () => void, delayMs: number): unknown;
+    clearTimeout(handle: unknown): void;
+};
 type ShutdownDaemon = (
     port: number,
     reason: string,
@@ -81,7 +101,7 @@ type ShutdownDaemon = (
     options?: DaemonClientOptions,
 ) => Promise<void>;
 type IsProcessRunning = (pid: number) => boolean;
-type SpawnDaemon = (binPath: string, options?: DaemonClientOptions, port?: number) => void | Promise<void>;
+type SpawnDaemon = (binPath: string, options?: DaemonClientOptions, port?: number, launchNonce?: string) => void | SpawnedDaemon | Promise<void | SpawnedDaemon>;
 
 export type FindDaemonOptions = DaemonClientOptions & {
     pluginVersion?: string;
@@ -96,9 +116,7 @@ export type EnsureDaemonOptions = DaemonClientOptions & {
     shutdownDaemon?: ShutdownDaemon;
     isProcessRunning?: IsProcessRunning;
     shutdownTimeoutMs?: number;
-    shutdownPollMs?: number;
-    sleep?: (ms: number) => Promise<void>;
-    now?: () => number;
+    signals?: DaemonSignals;
 };
 
 export type OpenProjectOptions = DaemonClientOptions & {
@@ -157,6 +175,12 @@ export function workspaceBusyIssue(status: number, body: string): RefactConnecti
 type DaemonInfoWire = {
     port?: number | string;
     auth_token?: string | null;
+    pid?: number;
+    version?: string;
+    executable_sha256?: string | null;
+    started_at_ms?: number;
+    launch_nonce?: string | null;
+    instance_id?: string;
 };
 
 function normalizeDaemonPort(port: number | undefined): number {
@@ -259,10 +283,6 @@ function daemonStatusForEndpoint(status: DaemonStatus, endpoint: DaemonEndpoint)
 export function daemonRequestHeaders(authToken: string | null | undefined, headers: Record<string, string> = {}): Record<string, string> {
     const token = normalizeAuthToken(authToken);
     return token ? { ...headers, Authorization: `Bearer ${token}` } : headers;
-}
-
-export function daemonStatusUrl(port: number = DEFAULT_DAEMON_PORT): string {
-    return `${daemonBaseUrl(port)}/daemon/v1/status`;
 }
 
 export function daemonShutdownUrl(port: number = DEFAULT_DAEMON_PORT): string {
@@ -516,20 +536,124 @@ function ensureDaemonSpawnTarget(binPath: string): void {
     }
 }
 
+type DaemonIdentity = { instanceId: string; version: string; launchNonce?: string };
+type DaemonHandshake =
+    | { kind: "identity"; identity: DaemonIdentity }
+    | { kind: "unsupported" }
+    | { kind: "unreachable" };
+
+/**
+ * Confirms a daemon through its event bus: hello with a daemon identity, then the daemon.identity
+ * snapshot. The connection is closed right away; it only proves liveness, version and identity.
+ */
+export function daemonHandshake(
+    endpoint: DaemonEndpoint,
+    timeoutMs: number,
+    options: DaemonClientOptions = {},
+): Promise<DaemonHandshake> {
+    return new Promise(resolve => {
+        const clock = options.busClock ?? systemClock;
+        let done = false;
+        let timer: unknown;
+        let requestId = 0;
+        let helloIdentity: { instance_id: string; launch_nonce?: string } | undefined;
+        const finish = (value: DaemonHandshake) => {
+            if (done) { return; }
+            done = true;
+            clock.clearTimeout(timer);
+            owner.dispose();
+            resolve(value);
+        };
+        const owner = new BusOwner(options.busTransport ?? nodeBusTransport, {
+            lost: () => finish({ kind: "unreachable" }),
+            failed: failure => finish({ kind: failure.kind === "unsupported" ? "unsupported" : "unreachable" }),
+        }, { clock, escalateAfter: 1 });
+        const port = owner.openPort({
+            name: "daemon-handshake",
+            view: false,
+            onFrame: frame => {
+                if (isControl(frame)) {
+                    if (frame.type === "hello" && frame.payload.identity.kind === "daemon") {
+                        helloIdentity = frame.payload.identity;
+                        port.control({ request_id: ++requestId, replace: [{ topic: TOPIC_DAEMON_IDENTITY, scope: { kind: "daemon" } }] });
+                    } else if (frame.type === "topic_error") {
+                        finish({ kind: "unreachable" });
+                    }
+                    return;
+                }
+                if (frame.topic !== TOPIC_DAEMON_IDENTITY || frame.type !== "snapshot") { return; }
+                const payload = frame.payload;
+                const nonce = isRecord(payload) && typeof payload.launch_nonce === "string" ? payload.launch_nonce : undefined;
+                if (helloIdentity && isRecord(payload) && payload.kind === "daemon" && payload.instance_id === helloIdentity.instance_id
+                    && nonce === helloIdentity.launch_nonce && typeof payload.version === "string" && payload.version.trim()) {
+                    const identity: DaemonIdentity = { instanceId: helloIdentity.instance_id, version: payload.version, launchNonce: nonce };
+                    finish({ kind: "identity", identity });
+                } else {
+                    finish({ kind: "unreachable" });
+                }
+            },
+        });
+        timer = clock.setTimeout(() => finish({ kind: "unreachable" }), timeoutMs);
+        owner.attach({
+            streamUrl: `${daemonBaseUrl(endpoint.port)}/${DAEMON_BUS_STREAM_PATH}`,
+            controlUrl: `${daemonBaseUrl(endpoint.port)}/${DAEMON_BUS_CONTROL_PATH}`,
+            authToken: endpoint.authToken,
+            expect: "daemon",
+        });
+    });
+}
+
+function positiveInteger(value: unknown): number | undefined {
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+function diskStatusForPort(info: DaemonInfoWire | undefined, endpoint: DaemonEndpoint): DaemonStatus | undefined {
+    if (!info || normalizeDiskDaemonPort(info.port) !== endpoint.port) { return undefined; }
+    const version = typeof info.version === "string" ? info.version.trim() : "";
+    if (!version) { return undefined; }
+    const status: DaemonStatus = {
+        pid: positiveInteger(info.pid) ?? 0,
+        version,
+        executable_sha256: typeof info.executable_sha256 === "string" && info.executable_sha256 ? info.executable_sha256 : null,
+        port: endpoint.port,
+        started_at_ms: typeof info.started_at_ms === "number" && Number.isFinite(info.started_at_ms) ? info.started_at_ms : 0,
+        authToken: endpoint.authToken ?? null,
+    };
+    if (typeof info.launch_nonce === "string" && info.launch_nonce) { status.launchNonce = info.launch_nonce; }
+    return status;
+}
+
+/**
+ * Identifies the daemon through the bus; matching disk metadata can supplement but not replace it.
+ */
 export async function readDaemonInfo(
     port: number = DEFAULT_DAEMON_PORT,
-    timeoutMsOrAuthToken: number | string | undefined = 2000,
+    timeoutMsOrAuthToken: number | string | undefined = DAEMON_HANDSHAKE_TIMEOUT_MS,
     maybeAuthToken?: string,
+    options: DaemonClientOptions = {},
 ): Promise<DaemonStatus | undefined> {
-    const timeoutMs = typeof timeoutMsOrAuthToken === "number" ? timeoutMsOrAuthToken : 2000;
+    const timeoutMs = typeof timeoutMsOrAuthToken === "number" ? timeoutMsOrAuthToken : DAEMON_HANDSHAKE_TIMEOUT_MS;
     const authToken = typeof timeoutMsOrAuthToken === "string" ? timeoutMsOrAuthToken : maybeAuthToken;
+    const endpoint = endpointWithToken(normalizeDaemonPort(port), normalizeAuthToken(authToken));
     try {
-        const endpoint = endpointWithToken(normalizeDaemonPort(port), normalizeAuthToken(authToken));
-        const status = await requestJson<DaemonStatus>(
-            daemonStatusUrl(endpoint.port),
-            { method: "GET" },
-            timeoutMs,
-        );
+        const handshake = await daemonHandshake(endpoint, timeoutMs, options);
+        if (handshake.kind !== "identity") { return undefined; }
+        const { identity } = handshake;
+        const info = readDaemonInfoFromDisk(options);
+        if (info && normalizeDiskDaemonPort(info.port) === endpoint.port &&
+            info.instance_id !== undefined && info.instance_id !== identity.instanceId) { return undefined; }
+        const disk = diskStatusForPort(info, endpoint);
+        if (disk && disk.version.trim() !== identity.version.trim()) { return undefined; }
+        if (disk?.launchNonce && disk.launchNonce !== identity.launchNonce) { return undefined; }
+        const status: DaemonStatus = {
+            pid: disk?.pid ?? 0,
+            version: identity.version,
+            executable_sha256: disk?.executable_sha256 ?? null,
+            port: endpoint.port,
+            started_at_ms: disk?.started_at_ms ?? 0,
+            authToken: endpoint.authToken ?? null,
+        };
+        if (identity.launchNonce) { status.launchNonce = identity.launchNonce; }
         return daemonStatusForEndpoint(status, endpoint);
     } catch (error) {
         console.log(["readDaemonInfo", error]);
@@ -538,7 +662,7 @@ export async function readDaemonInfo(
 }
 
 export async function findExistingDaemon(options: FindDaemonOptions = {}): Promise<DaemonStatus | undefined> {
-    const readInfo = options.readDaemonInfo ?? readDaemonInfo;
+    const readInfo = options.readDaemonInfo ?? defaultReadDaemonInfo(options);
     for (const endpoint of daemonEndpoints(options)) {
         const status = await readInfo(endpoint.port, endpoint.authToken);
         if (status && daemonExecutableMatchesExpected(status, options.pluginVersion, options.expectedExecutableSha256)) {
@@ -548,16 +672,18 @@ export async function findExistingDaemon(options: FindDaemonOptions = {}): Promi
     return undefined;
 }
 
+function defaultReadDaemonInfo(options: DaemonClientOptions): ReadDaemonInfo {
+    return (port, authToken) => readDaemonInfo(port, authToken, undefined, options);
+}
+
 export async function ensureDaemon(binPath: string, options: EnsureDaemonOptions = {}, spawnPort?: number): Promise<DaemonStatus> {
     const expectedExecutableSha256 = await sha256OfFile(binPath);
     const preferredEndpoint = daemonEndpoints(options)[0];
-    const timeoutMs = options.timeoutMs ?? DAEMON_POLL_TIMEOUT_MS;
+    const timeoutMs = options.timeoutMs ?? DAEMON_READY_TIMEOUT_MS;
     const shutdownTimeoutMs = options.shutdownTimeoutMs ?? DAEMON_SHUTDOWN_TIMEOUT_MS;
-    const shutdownPollMs = Math.max(1, Math.trunc(options.shutdownPollMs ?? DAEMON_SHUTDOWN_POLL_MS));
-    const sleep = options.sleep ?? delay;
-    const now = options.now ?? Date.now;
+    const signals = options.signals ?? defaultDaemonSignals;
     const spawnDaemon = options.spawnDaemon ?? defaultSpawnDaemon;
-    const readInfo = options.readDaemonInfo ?? readDaemonInfo;
+    const readInfo = options.readDaemonInfo ?? defaultReadDaemonInfo(options);
     const requestShutdown = options.shutdownDaemon ?? shutdownDaemon;
     const isProcessRunning = options.isProcessRunning ?? defaultIsProcessRunning;
     let current: DaemonStatus | undefined;
@@ -586,27 +712,31 @@ export async function ensureDaemon(binPath: string, options: EnsureDaemonOptions
         } catch (error) {
             throw new Error(`Refact daemon shutdown failed before upgrade on port ${shutdownEndpoint.port}: ${errorMessage(error)}`);
         }
-        await waitForOldDaemonExit(shutdownEndpoint, current.pid, shutdownTimeoutMs, shutdownPollMs, sleep, now, readInfo, isProcessRunning);
+        await waitForOldDaemonExit(shutdownEndpoint, current, shutdownTimeoutMs, signals, isProcessRunning, options);
         currentEndpoint = shutdownEndpoint;
     }
 
+    const launchNonce = crypto.randomBytes(16).toString("hex");
+    let spawned: SpawnedDaemon | void;
     try {
-        await spawnDaemon(binPath, options, spawnPort);
+        spawned = await spawnDaemon(binPath, options, spawnPort, launchNonce);
     } catch (error) {
         throw new Error(daemonStartupFailureMessage(`Failed to start Refact daemon from ${binPath}: ${errorMessage(error)}`, options));
     }
     const minimumVersion = current ? options.pluginVersion : undefined;
     try {
-        return await pollDaemon(
-            () => mergeDaemonEndpoints(daemonEndpoints(options), [preferredEndpoint, ...(currentEndpoint ? [currentEndpoint] : [])]),
+        return await waitForDaemonReady({
+            endpoints: () => mergeDaemonEndpoints(daemonEndpoints(options), [preferredEndpoint, ...(currentEndpoint ? [currentEndpoint] : [])]),
             timeoutMs,
             minimumVersion,
-            options.pluginVersion,
+            pluginVersion: options.pluginVersion,
             expectedExecutableSha256,
-            sleep,
-            now,
+            signals,
             readInfo,
-        );
+            spawned: spawned || undefined,
+            launchNonce,
+            options,
+        });
     } catch (error) {
         throw new Error(daemonStartupFailureMessage(errorMessage(error), options));
     }
@@ -661,28 +791,103 @@ async function shutdownDaemon(port: number, reason: string, authToken?: string, 
     );
 }
 
+function daemonInfoDescribes(info: DaemonInfoWire | undefined, daemon: DaemonStatus): boolean {
+    if (!info || normalizeDiskDaemonPort(info.port) !== daemon.port) { return false; }
+    const pid = positiveInteger(info.pid);
+    if (pid !== undefined && daemon.pid > 0 && pid !== daemon.pid) { return false; }
+    if (typeof info.started_at_ms === "number" && daemon.started_at_ms > 0 && info.started_at_ms !== daemon.started_at_ms) { return false; }
+    return true;
+}
+
+/**
+ * Resolves once `check` yields a value. It is evaluated at the start, whenever the daemon directory
+ * changes, and once more at a single deadline; an optional abort promise fails the wait early.
+ */
+function awaitDaemonEvent<T>(params: {
+    check: () => Promise<T | undefined>;
+    signals: DaemonSignals;
+    dir: string;
+    timeoutMs: number;
+    timeoutError: () => Error;
+    exited?: Promise<Error | undefined>;
+}): Promise<T> {
+    const { check, signals } = params;
+    return new Promise<T>((resolve, reject) => {
+        let settled = false;
+        let running = false;
+        let dirty = false;
+        let finalError: Error | undefined;
+        let watcher: { close(): void } | undefined;
+        let timer: unknown;
+        const finish = (callback: () => void) => {
+            if (settled) { return; }
+            settled = true;
+            watcher?.close();
+            if (timer !== undefined) { signals.clearTimeout(timer); }
+            callback();
+        };
+        const evaluate = async () => {
+            if (settled) { return; }
+            if (running) { dirty = true; return; }
+            running = true;
+            try {
+                do {
+                    dirty = false;
+                    const failure = finalError;
+                    const value = await check();
+                    if (value !== undefined) {
+                        finish(() => resolve(value));
+                        return;
+                    }
+                    if (failure && failure === finalError) {
+                        finish(() => reject(failure));
+                        return;
+                    }
+                } while (dirty && !settled);
+            } catch (error) {
+                finish(() => reject(error));
+            } finally {
+                running = false;
+            }
+        };
+        try {
+            watcher = signals.watch(params.dir, () => { void evaluate(); });
+        } catch (error) {
+            console.log(["daemon directory watch unavailable", errorMessage(error)]);
+        }
+        timer = signals.setTimeout(() => {
+            finalError ??= params.timeoutError();
+            void evaluate();
+        }, params.timeoutMs);
+        void params.exited?.then(error => {
+            if (!error || settled) { return; }
+            finalError = error;
+            void evaluate();
+        });
+        void evaluate();
+    });
+}
+
 async function waitForOldDaemonExit(
     endpoint: DaemonEndpoint,
-    oldPid: number,
+    oldDaemon: DaemonStatus,
     timeoutMs: number,
-    pollMs: number,
-    sleep: (ms: number) => Promise<void>,
-    now: () => number,
-    readInfo: ReadDaemonInfo,
+    signals: DaemonSignals,
     isProcessRunning: IsProcessRunning,
+    options: DaemonClientOptions,
 ): Promise<void> {
-    const deadline = now() + timeoutMs;
-    while (true) {
-        await readInfo(endpoint.port, endpoint.authToken);
-        if (!isProcessRunning(oldPid)) {
-            return;
-        }
-        const remainingMs = deadline - now();
-        if (remainingMs <= 0) {
-            throw new Error(daemonShutdownTimeoutMessage(endpoint.port, oldPid, timeoutMs));
-        }
-        await sleep(Math.min(pollMs, remainingMs));
-    }
+    const infoPath = options.daemonJsonPath ?? daemonJsonPath(options.homeDir);
+    const infoPresentAtStart = daemonInfoDescribes(readDaemonInfoFromDisk(options), oldDaemon);
+    await awaitDaemonEvent<true>({
+        check: async () => {
+            if (!isProcessRunning(oldDaemon.pid)) { return true; }
+            return infoPresentAtStart && !daemonInfoDescribes(readDaemonInfoFromDisk(options), oldDaemon) ? true : undefined;
+        },
+        signals,
+        dir: path.dirname(infoPath),
+        timeoutMs,
+        timeoutError: () => new Error(daemonShutdownTimeoutMessage(endpoint.port, oldDaemon.pid, timeoutMs)),
+    });
 }
 
 function daemonShutdownTimeoutMessage(port: number, pid: number, timeoutMs: number): string {
@@ -690,35 +895,53 @@ function daemonShutdownTimeoutMessage(port: number, pid: number, timeoutMs: numb
     return `Refact daemon on port ${port} did not exit within ${seconds}s after shutdown. Retry shortly, or stop process ${pid} before retrying.`;
 }
 
-async function pollDaemon(
-    endpoints: () => DaemonEndpoint[],
-    timeoutMs: number,
-    minimumVersion: string | undefined,
-    pluginVersion: string | undefined,
-    expectedExecutableSha256: string | undefined,
-    sleep: (ms: number) => Promise<void>,
-    now: () => number,
-    readInfo: ReadDaemonInfo,
-): Promise<DaemonStatus> {
-    const deadline = now() + timeoutMs;
-    let lastPort = DEFAULT_DAEMON_PORT;
-    while (now() <= deadline) {
-        const candidates = endpoints();
-        lastPort = candidates[0]?.port ?? lastPort;
-        for (const endpoint of candidates) {
-            const status = await readInfo(endpoint.port, endpoint.authToken);
+async function waitForDaemonReady(params: {
+    endpoints: () => DaemonEndpoint[];
+    timeoutMs: number;
+    minimumVersion: string | undefined;
+    pluginVersion: string | undefined;
+    expectedExecutableSha256: string | undefined;
+    signals: DaemonSignals;
+    readInfo: ReadDaemonInfo;
+    spawned?: SpawnedDaemon;
+    launchNonce: string;
+    options: DaemonClientOptions;
+}): Promise<DaemonStatus> {
+    let adoptWinner = false;
+    const check = async (): Promise<DaemonStatus | undefined> => {
+        for (const endpoint of params.endpoints()) {
+            const status = await params.readInfo(endpoint.port, endpoint.authToken);
             if (status
-                && (!minimumVersion || compareVersions(status.version, minimumVersion) >= 0)
-                && daemonExecutableMatchesExpected(status, pluginVersion, expectedExecutableSha256)) {
+                && (!params.spawned || status.launchNonce === params.launchNonce || (adoptWinner && !!status.launchNonce))
+                && (!params.minimumVersion || compareVersions(status.version, params.minimumVersion) >= 0)
+                && daemonExecutableMatchesExpected(status, params.pluginVersion, params.expectedExecutableSha256)) {
                 return daemonStatusForEndpoint(status, endpoint);
             }
         }
-        await sleep(250);
-    }
-    throw new Error(`Refact daemon did not become ready on port ${lastPort}`);
+        return undefined;
+    };
+    let lastPort = DEFAULT_DAEMON_PORT;
+    const infoPath = params.options.daemonJsonPath ?? daemonJsonPath(params.options.homeDir);
+    const exited = params.spawned?.exit.then(exit => {
+        if (exit.code === 0 && exit.signal === null) { return undefined; }
+        adoptWinner = exit.signal === null && exit.code !== null;
+        const reason = exit.signal ? `signal ${exit.signal}` : `exit code ${exit.code}`;
+        return new Error(`Refact daemon process exited with ${reason} before it became ready`);
+    });
+    return awaitDaemonEvent<DaemonStatus>({
+        check: async () => {
+            lastPort = params.endpoints()[0]?.port ?? lastPort;
+            return check();
+        },
+        signals: params.signals,
+        dir: path.dirname(infoPath),
+        timeoutMs: params.timeoutMs,
+        timeoutError: () => new Error(`Refact daemon did not become ready on port ${lastPort}`),
+        exited,
+    });
 }
 
-function defaultSpawnDaemon(binPath: string, options: DaemonClientOptions = {}, port?: number): Promise<void> {
+function defaultSpawnDaemon(binPath: string, options: DaemonClientOptions = {}, port?: number, launchNonce?: string): Promise<SpawnedDaemon> {
     const command = daemonSpawnCommand(binPath, port);
     const spawnIo = daemonSpawnStdio(options);
     return new Promise((resolve, reject) => {
@@ -734,11 +957,15 @@ function defaultSpawnDaemon(binPath: string, options: DaemonClientOptions = {}, 
             const child = spawn(command.command, command.args, {
                 detached: true,
                 stdio: spawnIo.stdio,
+                env: launchNonce ? { ...process.env, [DAEMON_LAUNCH_NONCE_ENV]: launchNonce } : process.env,
+            });
+            const exit = new Promise<DaemonExit>(resolveExit => {
+                child.once("exit", (code, signal) => resolveExit({ code, signal }));
             });
             child.once("error", error => settle(() => reject(error)));
             child.once("spawn", () => {
                 child.unref();
-                settle(() => resolve());
+                settle(() => resolve({ pid: child.pid, exit }));
             });
         } catch (error) {
             settle(() => reject(error));
@@ -775,9 +1002,15 @@ function defaultIsProcessRunning(pid: number): boolean {
     }
 }
 
-function delay(ms: number): Promise<void> {
-    return new Promise(resolve => setTimeout(resolve, ms));
-}
+const defaultDaemonSignals: DaemonSignals = {
+    watch: (dir, onSignal) => {
+        const watcher = fs.watch(dir, { persistent: false }, () => onSignal());
+        watcher.on("error", () => onSignal());
+        return { close: () => watcher.close() };
+    },
+    setTimeout: (callback, delayMs) => setTimeout(callback, delayMs),
+    clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
 
 function sha256File(filePath: string): Promise<string> {
     return new Promise((resolve, reject) => {

@@ -13,11 +13,12 @@ import type {
   DaemonEvent,
   DaemonWorker,
 } from "../../../services/refact/daemon";
+import { useDaemonEventsStream } from "../../../hooks/useDaemonEventsStream";
 import {
-  selectDaemonEvents,
-  selectDaemonStreamStatus,
-} from "../dashboardSlice";
-import { filterDaemonEvents, timelineFollowAfterScroll } from "./activityState";
+  filterDaemonEvents,
+  newestDaemonEventFirst,
+  timelineFollowAfterScroll,
+} from "./activityState";
 import styles from "./ActivityPage.module.css";
 
 const TIMESTAMP_FORMAT = new Intl.DateTimeFormat(undefined, {
@@ -49,6 +50,8 @@ function formatPayload(payload: unknown): string {
     return "Payload unavailable";
   }
 }
+
+const emptyEvents: DaemonEvent[] = [];
 
 type EventRowProps = {
   event: DaemonEvent;
@@ -89,8 +92,14 @@ export function EventsTimeline({
   projectIdParam,
   workers,
 }: EventsTimelineProps) {
-  const events = useAppSelector(selectDaemonEvents);
-  const streamStatus = useAppSelector(selectDaemonStreamStatus);
+  const query = useDaemonEventsStream();
+  const events = query.data ?? emptyEvents;
+  const busStatus = useAppSelector((state) => state.eventBus.status);
+  const streamStatus = query.isError
+    ? "Unavailable"
+    : query.isLoading
+      ? "connecting"
+      : busStatus;
   const [selectedKinds, setSelectedKinds] = useState<Set<string>>(new Set());
   const [projectId, setProjectId] = useState<string | null>(
     projectIdParam ?? null,
@@ -113,7 +122,7 @@ export function EventsTimeline({
   const visibleEvents = useMemo(
     () =>
       filterDaemonEvents(events, selectedKinds, projectId).sort(
-        (left, right) => right.seq - left.seq,
+        newestDaemonEventFirst,
       ),
     [events, projectId, selectedKinds],
   );

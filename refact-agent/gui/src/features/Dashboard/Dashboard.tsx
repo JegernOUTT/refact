@@ -1,10 +1,4 @@
-import React, {
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 import { FilterBar } from "./components/FilterBar/FilterBar";
 import { StreamSection } from "./components/Stream";
 import { BuddyDashboardScene } from "../Buddy/BuddyDashboardScene";
@@ -19,8 +13,7 @@ import {
 import { push } from "../Pages/pagesSlice";
 import { restoreChat } from "../Chat/Thread";
 import type { ChatHistoryItem } from "../History/historySlice";
-import { tasksApi } from "../../services/refact/tasks";
-import { selectTaskMetas, type StreamFilter } from "./streamSelectors";
+import { type StreamFilter } from "./streamSelectors";
 
 const OfflineState: React.FC = () => {
   const backendStatus = useAppSelector(selectBackendStatus);
@@ -51,7 +44,6 @@ export const Dashboard: React.FC = () => {
   });
   const historyLoading = useAppSelector((state) => state.history.isLoading);
   const historyError = useAppSelector((state) => state.history.loadError);
-  const tasks = useAppSelector(selectTaskMetas);
 
   const [filter, setFilter] = useState<StreamFilter>({
     kind: "all",
@@ -63,16 +55,6 @@ export const Dashboard: React.FC = () => {
   const tasksLoading = tasksSection.status === "loading";
   const tasksError = tasksSection.error;
   const chatsError = historyError;
-
-  const shouldFetchTasks =
-    !isOffline && !tasksLoading && !tasksError && tasks.length === 0;
-  useEffect(() => {
-    if (!shouldFetchTasks) return undefined;
-    const query = dispatch(
-      tasksApi.endpoints.listTasks.initiate(undefined, { forceRefetch: true }),
-    );
-    return () => query.unsubscribe();
-  }, [dispatch, shouldFetchTasks]);
 
   const handleOpenChat = useCallback(
     (chatId: string) => {

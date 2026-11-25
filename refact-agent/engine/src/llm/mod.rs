@@ -5,7 +5,3 @@ pub use refact_llm::params::*;
 pub use refact_llm::{adapter, canonical, logging, params, provider_quirks};
 
 pub mod adapters;
-pub mod pressure;
-
-#[cfg(test)]
-mod pressure_reconfigure_tests;

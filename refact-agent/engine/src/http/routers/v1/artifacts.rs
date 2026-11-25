@@ -69,6 +69,11 @@ pub async fn handle_v1_artifacts_resolve(
                 "Chat has no resolvable artifacts location".into(),
             )
         })?;
+    let storage = workspace.dir().to_owned();
+    if tokio::task::spawn_blocking(move || crate::python_tool::workspace::run_privacy_pending(&storage))
+        .await.map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))? {
+        return Err(ScratchError::new(StatusCode::CONFLICT, "Python artifacts are awaiting privacy publication".into()));
+    }
     let root = workspace.artifacts_dir();
     let path = root.join(&query.path);
     artifact_path_checked(&root, &path).await.map_err(bad)?;

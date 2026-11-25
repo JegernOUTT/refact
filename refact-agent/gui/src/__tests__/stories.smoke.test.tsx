@@ -33,7 +33,6 @@ import * as taskPlannerDialogStories from "../components/ChatForm/TaskPlannerDia
 import * as mcpImportDialogStories from "../components/IntegrationsView/MCPImportDialog.stories";
 import * as trajectoryStories from "../components/Trajectory/Trajectory.stories";
 import * as threadInfoButtonStories from "../components/Buttons/ThreadInfoButton.stories";
-import * as checkpointsStories from "../features/Checkpoints/Checkpoints.stories";
 import * as errorCalloutStories from "../components/Callout/ErrorCallout.stories";
 import * as toolConfirmationStories from "../components/ChatForm/ToolConfirmation.stories";
 import * as addCustomModelModalStories from "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories";
@@ -65,7 +64,6 @@ const COVERED_STORY_FILES = [
   "../components/IntegrationsView/MCPImportDialog.stories.tsx",
   "../components/TaskProgressWidget/TaskProgressWidget.stories.tsx",
   "../components/Trajectory/Trajectory.stories.tsx",
-  "../features/Checkpoints/Checkpoints.stories.tsx",
   "../features/Privacy/ChatShield.stories.tsx",
   "../features/Providers/ProviderForm/ProviderModelsList/AddCustomModelModal.stories.tsx",
   "../features/Worktrees/CreateWorktreeModal.stories.tsx",
@@ -259,7 +257,6 @@ const smokeCases: SmokeCase[] = [
   ),
   ...casesFrom("Trajectory", composeStories(trajectoryStories)),
   ...casesFrom("ThreadInfoButton", composeStories(threadInfoButtonStories)),
-  ...casesFrom("Checkpoints", composeStories(checkpointsStories)),
   ...casesFrom("ErrorCallout", composeStories(errorCalloutStories)),
   ...casesFrom("ToolConfirmation", composeStories(toolConfirmationStories)),
 ];

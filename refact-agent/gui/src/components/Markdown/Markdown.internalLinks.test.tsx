@@ -29,7 +29,6 @@ function snapshotWithLink(chatId: string): ChatEventEnvelope {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: false,
       is_title_generated: false,
     },
     runtime: {

@@ -48,6 +48,9 @@ function renderPulse(
 ) {
   const chat = createDefaultChatState();
   const threadId = chat.current_thread_id;
+  chat.threads[threadId].settings_revision = "r0";
+  chat.threads[threadId].admission_window =
+    "12345678123442348223123456789abc.12345678123442348223123456789abc";
   chat.threads[threadId].thread.messages =
     content === null
       ? [{ role: "assistant", content: "", tool_calls: [TOOL_CALL] }]
@@ -108,8 +111,12 @@ describe("AgentPulseView parsing", () => {
 describe("AgentPulseContent", () => {
   it("dispatches action commands", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendChatCommand")
-      .mockResolvedValue(undefined);
+      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+        settings_revision: "r0",
+      });
     renderPulse(PULSE_OUTPUT);
     const outer = screen.getByTestId("transcript-toggle");
     fireEvent.click(outer);
@@ -119,17 +126,13 @@ describe("AgentPulseContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand("pause", "T-29", DEFAULT_PAUSE_REASON),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand(
-            "pause",
-            "T-29",
-            DEFAULT_PAUSE_REASON,
-          ),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -138,13 +141,13 @@ describe("AgentPulseContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand("diff", "T-29"),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand("diff", "T-29"),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -157,17 +160,17 @@ describe("AgentPulseContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand(
+          "steer",
+          "T-29",
+          "Please add the renderer tests",
+        ),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand(
-            "steer",
-            "T-29",
-            "Please add the renderer tests",
-          ),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -178,17 +181,13 @@ describe("AgentPulseContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand("cancel", "T-29", DEFAULT_CANCEL_REASON),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand(
-            "cancel",
-            "T-29",
-            DEFAULT_CANCEL_REASON,
-          ),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
     expect(outer).toHaveAttribute("aria-expanded", "true");
@@ -275,8 +274,12 @@ describe("AgentPulseView transcript route", () => {
     "keeps absent/malformed/failed transport honest: %s",
     (content, failed, waiting, status, pillText) => {
       const send = vi
-        .spyOn(chatCommands, "sendChatCommand")
-        .mockResolvedValue(undefined);
+        .spyOn(chatCommands, "sendVersionedUserMessage")
+        .mockResolvedValue({
+          status: "queued",
+          client_request_id: "fixture",
+          settings_revision: "r0",
+        });
       renderPulse(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

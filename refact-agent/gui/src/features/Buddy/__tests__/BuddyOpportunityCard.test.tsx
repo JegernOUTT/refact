@@ -1,18 +1,46 @@
 import { http, HttpResponse, delay } from "msw";
 import { describe, expect, it } from "vitest";
 import { render, screen, waitFor } from "../../../utils/test-utils";
+import { setUpStore } from "../../../app/store";
 import { server } from "../../../utils/mockServer";
 import { BuddyOpportunityCard } from "../BuddyOpportunityCard";
+import { selectBuddyOperatorStatus } from "../bus/operatorStatus";
+import { useBuddyStateBridge } from "../bus/useBuddyStateBridge";
+import { attachBuddyTestBus } from "./buddyStateBusFixture";
 import type { BuddyAction, BuddyOpportunity, BuddySnapshot } from "../types";
 
 const CONFIG_STATE = {
   config: {
     apiKey: "test",
-    lspPort: 8001,
+    lspPort: 18123,
+    lspUrl: "http://127.0.0.1:18123",
     themeProps: {},
-    host: "vscode" as const,
+    host: "web" as const,
   },
 };
+
+function OpportunityWithBridge({
+  opportunity,
+}: {
+  opportunity: BuddyOpportunity;
+}) {
+  useBuddyStateBridge(true);
+  return <BuddyOpportunityCard opportunity={opportunity} />;
+}
+
+async function renderOpportunity(opportunity: BuddyOpportunity) {
+  const store = setUpStore(CONFIG_STATE);
+  attachBuddyTestBus(store);
+  const view = render(<OpportunityWithBridge opportunity={opportunity} />, {
+    store,
+  });
+  await waitFor(() =>
+    expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+      "disabled",
+    ),
+  );
+  return view;
+}
 
 function makeOpportunity(
   overrides?: Partial<BuddyOpportunity>,
@@ -143,12 +171,7 @@ describe("BuddyOpportunityCard", () => {
       }),
     );
 
-    const { user } = render(
-      <BuddyOpportunityCard opportunity={opportunity} />,
-      {
-        preloadedState: CONFIG_STATE,
-      },
-    );
+    const { user } = await renderOpportunity(opportunity);
 
     await user.click(screen.getByRole("button", { name: "Open Stats" }));
 
@@ -167,12 +190,7 @@ describe("BuddyOpportunityCard", () => {
     const opportunity = makeOpportunity({
       proposed_actions: [{ kind: "dismiss" }],
     });
-    const { user } = render(
-      <BuddyOpportunityCard opportunity={opportunity} />,
-      {
-        preloadedState: CONFIG_STATE,
-      },
-    );
+    const { user } = await renderOpportunity(opportunity);
 
     await user.click(screen.getByRole("button", { name: "Dismiss" }));
 
@@ -198,12 +216,7 @@ describe("BuddyOpportunityCard", () => {
     const opportunity = makeOpportunity({
       proposed_actions: [{ kind: "create_pulse_report", scope: "all" }],
     });
-    const { user } = render(
-      <BuddyOpportunityCard opportunity={opportunity} />,
-      {
-        preloadedState: CONFIG_STATE,
-      },
-    );
+    const { user } = await renderOpportunity(opportunity);
 
     await user.click(
       screen.getByRole("button", { name: "Create system report" }),
@@ -230,12 +243,7 @@ describe("BuddyOpportunityCard", () => {
         { kind: "dismiss" },
       ],
     });
-    const { user } = render(
-      <BuddyOpportunityCard opportunity={opportunity} />,
-      {
-        preloadedState: CONFIG_STATE,
-      },
-    );
+    const { user } = await renderOpportunity(opportunity);
 
     expect(screen.getByLabelText("Quest")).toBeInTheDocument();
     expect(

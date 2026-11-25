@@ -76,6 +76,8 @@ fn status_filter_was_explicit(args: &HashMap<String, Value>) -> bool {
 fn replace_session_wake_up_at(session: &mut ChatSession, wake_up_after_secs: Option<u64>) {
     session.wake_up_at =
         wake_up_after_secs.map(|secs| Utc::now() + chrono::Duration::seconds(secs as i64));
+    session.state_changed.notify_waiters();
+    session.signal_task_monitor();
 }
 
 pub(crate) async fn execute_task_agents_wait(

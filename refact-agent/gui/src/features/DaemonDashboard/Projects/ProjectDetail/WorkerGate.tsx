@@ -12,11 +12,10 @@ import styles from "./ProjectDetail.module.css";
 
 type WorkerGateProps = {
   worker: DaemonWorker;
-  onMutated: () => void;
   children: ReactNode;
 };
 
-export function WorkerGate({ worker, onMutated, children }: WorkerGateProps) {
+export function WorkerGate({ worker, children }: WorkerGateProps) {
   const [restart, restartState] = useRestartProjectMutation();
 
   if (isReadyWorker(worker)) {
@@ -34,7 +33,6 @@ export function WorkerGate({ worker, onMutated, children }: WorkerGateProps) {
             onClick={() =>
               void restart(worker.project_id)
                 .unwrap()
-                .then(onMutated)
                 .catch(() => undefined)
             }
             variant="primary"
@@ -44,7 +42,7 @@ export function WorkerGate({ worker, onMutated, children }: WorkerGateProps) {
           {error ? <FieldError>{error}</FieldError> : null}
         </div>
       }
-      description="Start the worker to load this project data."
+      description="Project data is unavailable while the worker is stopped."
       icon={Power}
       title="Worker is stopped"
     />

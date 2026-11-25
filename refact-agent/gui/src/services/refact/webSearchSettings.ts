@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
@@ -66,7 +67,6 @@ export type TestWebSearchResponse = {
 
 export const webSearchSettingsApi = createApi({
   reducerPath: "webSearchSettingsApi",
-  tagTypes: ["WebSearchSettings"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, { getState }) => {
       const token = (getState() as RootState).config.apiKey;
@@ -75,19 +75,6 @@ export const webSearchSettingsApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getWebSearchSettings: builder.query<WebSearchSettingsResponse, undefined>({
-      queryFn: async (_arg, api, _extra, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            "/v1/web-search-settings",
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WebSearchSettingsResponse };
-      },
-      providesTags: ["WebSearchSettings"],
-    }),
     updateWebSearchSettings: builder.mutation<
       WebSearchSettingsResponse,
       { config: WebSearchConfigPatch }
@@ -102,17 +89,8 @@ export const webSearchSettingsApi = createApi({
           body,
         });
         if (result.error) return { error: result.error };
-        const data = result.data as WebSearchSettingsResponse;
-        api.dispatch(
-          webSearchSettingsApi.util.updateQueryData(
-            "getWebSearchSettings",
-            undefined,
-            () => data,
-          ),
-        );
-        return { data };
+        return { data: result.data as WebSearchSettingsResponse };
       },
-      invalidatesTags: (_result, error) => (error ? [] : ["WebSearchSettings"]),
     }),
     testWebSearchProviders: builder.mutation<
       TestWebSearchResponse,
@@ -134,7 +112,15 @@ export const webSearchSettingsApi = createApi({
   }),
 });
 export const {
-  useGetWebSearchSettingsQuery,
   useUpdateWebSearchSettingsMutation,
   useTestWebSearchProvidersMutation,
 } = webSearchSettingsApi;
+
+export function useGetWebSearchSettingsQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<WebSearchSettingsResponse>(
+    options?.skip ? undefined : { topic: "settings.web-search" },
+  );
+}

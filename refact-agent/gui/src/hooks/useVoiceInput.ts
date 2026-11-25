@@ -1,10 +1,11 @@
 import { useState, useCallback, useEffect } from "react";
 import { useStreamingVoiceRecording } from "./useStreamingVoiceRecording";
 import {
-  getVoiceStatus,
   downloadVoiceModel,
-  VoiceStatusResponse,
+  isVoiceStatus,
+  type VoiceStatusResponse,
 } from "../services/refact/voice";
+import { useBusProjection } from "../services/refact/eventBus/store";
 import { useConfig } from "./useConfig";
 
 export interface UseVoiceInputResult {
@@ -21,6 +22,16 @@ export interface UseVoiceInputResult {
   cancelRecording: () => void;
 }
 
+const voiceStatusInterest = { topic: "voice.status" };
+
+const jetBrainsStatus: VoiceStatusResponse = {
+  enabled: false,
+  model_loaded: false,
+  model_name: "",
+  is_downloading: false,
+  download_progress: 0,
+};
+
 export function useVoiceInput(
   onTranscript: (text: string) => void,
 ): UseVoiceInputResult {
@@ -36,43 +47,20 @@ export function useVoiceInput(
     cancelRecording,
   } = useStreamingVoiceRecording(config);
   const [error, setError] = useState<string | null>(null);
-  const [status, setStatus] = useState<VoiceStatusResponse | null>(null);
+  const { data } = useBusProjection<unknown>(
+    isJetBrains ? undefined : voiceStatusInterest,
+  );
+  const status = isJetBrains
+    ? jetBrainsStatus
+    : isVoiceStatus(data)
+      ? data
+      : undefined;
 
   useEffect(() => {
     if (recordingError) {
       setError(recordingError);
     }
   }, [recordingError]);
-
-  useEffect(() => {
-    if (isJetBrains) {
-      setStatus({
-        enabled: false,
-        model_loaded: false,
-        model_name: "",
-        is_downloading: false,
-        download_progress: 0,
-      });
-      return;
-    }
-    getVoiceStatus(config)
-      .then(setStatus)
-      .catch(() => setStatus(null));
-  }, [config, isJetBrains]);
-
-  useEffect(() => {
-    if (!status?.is_downloading) return;
-
-    const interval = setInterval(() => {
-      getVoiceStatus(config)
-        .then(setStatus)
-        .catch(() => {
-          // Silently ignore errors during polling
-        });
-    }, 1000);
-
-    return () => clearInterval(interval);
-  }, [status?.is_downloading, config]);
 
   const toggleRecording = useCallback(async (): Promise<string | null> => {
     setError(null);
@@ -102,8 +90,6 @@ export function useVoiceInput(
           downloadVoiceModel(config).catch(() => {
             // Silently ignore download errors
           });
-          const newStatus = await getVoiceStatus(config).catch(() => null);
-          if (newStatus) setStatus(newStatus);
         }
         setError(message);
       }

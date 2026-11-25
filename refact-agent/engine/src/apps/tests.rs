@@ -1,3 +1,64 @@
+use refact_runtime_api::event_bus::{
+    ControlEnvelope, ControlRecord, ControlRequest, Interest, TopicKey, WireRecord,
+};
+use crate::event_bus::{
+    self,
+    hub::{Connection, Partition, Principal},
+};
+
+pub(crate) async fn subscribe(app: &crate::app_state::AppState, keys: Vec<TopicKey>) -> Connection {
+    let principal = Principal::new("apps-tests".into());
+    let mut conn = app
+        .gcx
+        .event_bus
+        .open(principal.clone(), event_bus::identity(&app.gcx))
+        .unwrap();
+    let WireRecord::Control(ControlEnvelope {
+        record: ControlRecord::Hello(hello),
+        ..
+    }) = conn.next().await.unwrap()
+    else {
+        panic!("hello first")
+    };
+    app.gcx
+        .event_bus
+        .commit_with_fresh_snapshots(
+            &principal,
+            ControlRequest {
+                connection_id: hello.connection_id,
+                request_id: 1,
+                replace: Some(
+                    keys.into_iter()
+                        .map(|key| Interest {
+                            topic: key.topic,
+                            scope: key.scope,
+                            cursor: None,
+                        })
+                        .collect(),
+                ),
+                reset: None,
+            },
+            |key| {
+                event_bus::validate_project_key(key, event_bus::project_id(&app.gcx))
+                    .map(|_| Partition::Project)
+            },
+            |_| true,
+        )
+        .unwrap();
+    conn
+}
+
+pub(crate) async fn subscribe_view(
+    app: &crate::app_state::AppState,
+    chat_id: Option<&str>,
+    app_id: uuid::Uuid,
+    binding: Option<uuid::Uuid>,
+) -> (Connection, uuid::Uuid, TopicKey) {
+    let view_id = uuid::Uuid::new_v4();
+    let key = event_bus::apps_topics::view_key(&app.gcx, chat_id, view_id, app_id, binding);
+    (subscribe(app, vec![key.clone()]).await, view_id, key)
+}
+
 use super::*;
 use serde_json::json;
 
@@ -47,10 +108,12 @@ async fn worker_http_accepts_large_state_without_weakening_view_origin_or_cas() 
     )
     .await
     .unwrap();
+    let (_stream, view_id, _) = subscribe_view(&app, None, id, None).await;
     let view = execute(
         &app,
         Caller::Host,
         Command::ViewRegister {
+            view_id,
             app_id: id,
             chat_id: None,
             binding_id: None,
@@ -186,10 +249,12 @@ async fn published_document_and_view_state_use_immutable_bundle_and_exact_creden
     .unwrap();
     let doc = document(&app, id, None, None).await.unwrap();
     assert!(!doc["html"].as_str().unwrap().contains("draft only"));
+    let (_stream, view_id, _) = subscribe_view(&app, None, id, None).await;
     let view = execute(
         &app,
         Caller::Host,
         Command::ViewRegister {
+            view_id,
             app_id: id,
             chat_id: None,
             binding_id: None,
@@ -255,13 +320,15 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
         }),
     );
     {
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let service = crate::worktrees::service::WorktreeService::new_async(
@@ -348,10 +415,19 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
             .unwrap()["app_id"],
         json!(id)
     );
+    event_bus::apps_topics::start(&app.gcx);
+    let (mut stream, view_id, _) =
+        subscribe_view(&app, Some("worktree-chat"), id, Some(binding)).await;
+    use refact_runtime_api::event_bus::Topic;
+    next_apps_snapshot("chat initial", &mut stream, Topic::AppsViews, |p| {
+        p["views"] == json!([])
+    })
+    .await;
     let view = execute(
         &app,
         caller,
         Command::ViewRegister {
+            view_id,
             app_id: id,
             chat_id: Some("worktree-chat".into()),
             binding_id: Some(binding),
@@ -359,6 +435,10 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
     )
     .await
     .unwrap();
+    next_apps_snapshot("chat registration", &mut stream, Topic::AppsViews, |p| {
+        p["views"][0]["view_id"] == json!(view_id) && p["views"][0]["binding_id"] == json!(binding)
+    })
+    .await;
     let view_id = serde_json::from_value(view["view_id"].clone()).unwrap();
     let set = || Command::StateSet {
         app_id: id,
@@ -568,6 +648,37 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
     )
     .await
     .is_err());
+    {
+        let mut guard = session.lock().await;
+        let saved = guard.thread.app_workspace.clone();
+        let detached = serde_json::from_value(json!({
+            "schema_version":1,"revision":2,"bindings":[],
+            "layout":{"kind":"leaf","tabs":[{"kind":"chat","ref":"self"}],"active":0}
+        }))
+        .unwrap();
+        crate::chat::app_workspace::apply_set_app_workspace_locked(&mut guard, 1, detached)
+            .unwrap();
+        drop(guard);
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            loop {
+                match stream
+                    .next()
+                    .await
+                    .expect("revocation expected before stream closure")
+                {
+                    WireRecord::Control(ControlEnvelope {
+                        record: ControlRecord::TopicError(error),
+                        ..
+                    }) if error.code == refact_runtime_api::event_bus::ErrorCode::Revoked => break,
+                    _ => continue,
+                }
+            }
+        })
+        .await
+        .expect("binding detach immediately revokes the view topic");
+        assert!(host.views.lock().await.lookup(view_id).is_err());
+        session.lock().await.thread.app_workspace = saved;
+    }
     let mut removed = registry.clone();
     removed.records.clear();
     service
@@ -580,4 +691,384 @@ async fn registered_worktree_uses_project_catalog_and_binding() {
             .is_err()
     );
     app.gcx.apps.shutdown().await;
+}
+
+async fn next_apps_snapshot(
+    label: &str,
+    conn: &mut Connection,
+    expected: refact_runtime_api::event_bus::Topic,
+    predicate: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let mut last = None;
+    let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        loop {
+            let record = conn.next().await.expect("bus remains open");
+            if let WireRecord::Data(frame) = record {
+                if frame.topic == expected && predicate(&frame.payload) {
+                    return frame.payload;
+                }
+                last = Some((frame.topic, frame.payload));
+            }
+        }
+    })
+    .await;
+    result.unwrap_or_else(|_| panic!("Apps bus snapshot {label}: last frame {last:?}"))
+}
+
+#[tokio::test]
+async fn apps_bus_projects_catalog_store_mutation_and_stream_renewal_is_not_required() {
+    use refact_runtime_api::event_bus::Topic;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    event_bus::apps_topics::start(&app.gcx);
+    let catalog = event_bus::project_key(&app.gcx, Topic::AppsCatalog);
+    let generic = event_bus::project_key(&app.gcx, Topic::AppsViews);
+    let mut catalog_stream = subscribe(&app, vec![catalog]).await;
+    let mut host = subscribe(&app, vec![generic]).await;
+    let initial = next_apps_snapshot(
+        "host catalog initial",
+        &mut catalog_stream,
+        Topic::AppsCatalog,
+        |p| p["apps"] == json!([]),
+    )
+    .await;
+    assert_eq!(initial["diagnostics"], json!([]));
+    next_apps_snapshot("host views initial", &mut host, Topic::AppsViews, |p| {
+        p["views"] == json!([])
+    })
+    .await;
+
+    let runtime = runtime(&app, &Caller::Host).await.unwrap();
+    let created = runtime
+        .store
+        .create("from-store", "From Store")
+        .await
+        .unwrap();
+    let app_id = created.manifest.app_id;
+    next_apps_snapshot(
+        "catalog create notification",
+        &mut catalog_stream,
+        Topic::AppsCatalog,
+        |p| p["apps"][0]["manifest"]["app_id"] == json!(app_id),
+    )
+    .await;
+    let bundle = runtime
+        .store
+        .publish("from-store", &created.revision)
+        .await
+        .unwrap();
+    next_apps_snapshot(
+        "catalog publish notification",
+        &mut catalog_stream,
+        Topic::AppsCatalog,
+        |p| p["apps"][0]["active_revision"] == json!(bundle.revision),
+    )
+    .await;
+
+    let opened = execute(
+        &app,
+        Caller::Host,
+        Command::Open {
+            app_id,
+            chat_id: None,
+            binding_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let delta = next_apps_snapshot("host open delta", &mut host, Topic::AppsViews, |p| {
+        p["data"]["request_id"] == opened["request_id"]
+    })
+    .await;
+    assert_eq!(delta["kind"], "view_request");
+    assert_eq!(delta["data"]["method"], "open");
+    let mut mounted_later = subscribe(
+        &app,
+        vec![event_bus::project_key(&app.gcx, Topic::AppsViews)],
+    )
+    .await;
+    let fresh = next_apps_snapshot(
+        "host remount checkpoint",
+        &mut mounted_later,
+        Topic::AppsViews,
+        |_| true,
+    )
+    .await;
+    assert_eq!(fresh["events"], json!([]));
+    assert!(fresh.get("data").is_none());
+    drop(mounted_later);
+
+    let (mut view_conn, view_id, key) = subscribe_view(&app, None, app_id, None).await;
+    next_apps_snapshot("view initial", &mut view_conn, Topic::AppsViews, |p| {
+        p["views"] == json!([])
+    })
+    .await;
+    let register = || {
+        execute(
+            &app,
+            Caller::Host,
+            Command::ViewRegister {
+                view_id,
+                app_id,
+                chat_id: None,
+                binding_id: None,
+            },
+        )
+    };
+    let receipt = register().await.unwrap();
+    let view = next_apps_snapshot("view registration", &mut view_conn, Topic::AppsViews, |p| {
+        p["views"][0]["view_id"] == json!(view_id)
+    })
+    .await;
+    assert!(!view
+        .to_string()
+        .contains(receipt["view_token"].as_str().unwrap()));
+    execute(
+        &app,
+        Caller::Host,
+        Command::ViewPresence {
+            view_id,
+            view_token: receipt["view_token"].as_str().unwrap().into(),
+            visible: Some(true),
+            focused: None,
+            ready: Some(true),
+        },
+    )
+    .await
+    .unwrap();
+    next_apps_snapshot("view after ready", &mut view_conn, Topic::AppsViews, |p| {
+        p["views"][0]["usable"] == true
+    })
+    .await;
+    next_apps_snapshot("host views live", &mut host, Topic::AppsViews, |p| {
+        p["views"][0]["view_id"] == json!(view_id)
+    })
+    .await;
+    drop(view_conn);
+    assert!(!app
+        .gcx
+        .event_bus
+        .interests()
+        .contains(&(Partition::Project, key)));
+    assert!(runtime.views.lock().await.lookup(view_id).is_err());
+    assert!(register().await.unwrap_err().contains("event bus interest"));
+    next_apps_snapshot("host views released", &mut host, Topic::AppsViews, |p| {
+        p["views"] == json!([])
+    })
+    .await;
+    app.gcx.apps.shutdown().await;
+}
+
+#[tokio::test]
+async fn apps_bus_retained_sources_follow_current_authorization() {
+    use refact_runtime_api::event_bus::Topic;
+
+    let dir = tempfile::tempdir().unwrap();
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().into()];
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    let runtime = runtime(&app, &Caller::Host).await.unwrap();
+    let mut created = runtime.store.create("fixture", "Fixture").await.unwrap();
+    created.manifest.sources.push(refact_apps_core::SourceDefinition {
+        source_id: "reading".into(),
+        channel: "display".into(),
+        driver: refact_apps_core::SourceDriver::Manual,
+        permissions: vec![],
+    });
+    let draft = runtime.store.write_file(
+        "fixture",
+        "app.json",
+        serde_json::to_vec(&created.manifest).unwrap(),
+        &created.revision,
+    ).await.unwrap();
+    let id = draft.manifest.app_id;
+    let app_id = id.to_string();
+    execute(&app, Caller::Host, Command::Publish {
+        app_id: id,
+        expected_revision: draft.revision,
+    }).await.unwrap();
+
+    let source = "reading";
+    let automation = &runtime.automation;
+    automation.set_grant(&app_id, source, true).await.unwrap();
+    event_bus::apps_topics::start(&app.gcx);
+    let (mut stream, view_id, _) = subscribe_view(&app, None, id, None).await;
+    execute(&app, Caller::Host, Command::ViewRegister {
+        view_id,
+        app_id: id,
+        chat_id: None,
+        binding_id: None,
+    }).await.unwrap();
+    next_apps_snapshot("authorized view has demand", &mut stream, Topic::AppsViews, |frame| {
+        frame["sources"][0]["status"] == "running"
+    }).await;
+
+    let live = json!({"fixture_reading": 41});
+    let fresh = json!({"fixture_reading": 42});
+    let has_journal_value = |frame: &serde_json::Value, value: &serde_json::Value| {
+        frame["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "source" && event["data"]["data"] == *value
+        })
+    };
+    let contains_value = |frame: &serde_json::Value, value: &serde_json::Value| {
+        (frame["sources"][0]["data"] == *value, has_journal_value(frame, value))
+    };
+    automation.publish(&app_id, source, live.clone()).await.unwrap();
+    next_apps_snapshot("authorized observation", &mut stream, Topic::AppsViews, |frame| {
+        contains_value(frame, &live) == (true, true)
+    }).await;
+
+    // Markers are emitted only after the transition has returned. No timed
+    // absence or scheduler timing assumptions in the negative assertions.
+    let mark = |name| {
+        runtime.events.emit("app_event", json!({"app_id": id, "fixture": name}));
+        name
+    };
+    let marked = |name| move |frame: &serde_json::Value| {
+        frame["events"].as_array().unwrap().iter().any(|event| {
+            event["kind"] == "app_event" && event["data"]["fixture"] == name
+        })
+    };
+
+    automation.pause(&app_id, source, true).await.unwrap();
+    let paused = next_apps_snapshot("paused source", &mut stream, Topic::AppsViews,
+        marked(mark("paused"))).await;
+    assert_eq!(contains_value(&paused, &live), (true, true), "pause is not revocation");
+    automation.pause(&app_id, source, false).await.unwrap();
+    let consumer = format!("view:{view_id}");
+    automation.set_demand(&app_id, source, &consumer, false).await.unwrap();
+    let idle = next_apps_snapshot("idle source", &mut stream, Topic::AppsViews,
+        marked(mark("idle"))).await;
+    assert_eq!(idle["sources"][0]["status"], "passive");
+    assert_eq!(contains_value(&idle, &live), (true, true), "lost demand is not revocation");
+    automation.set_demand(&app_id, source, &consumer, true).await.unwrap();
+
+    automation.set_grant(&app_id, source, false).await.unwrap();
+    let revoked = next_apps_snapshot("revoked source", &mut stream, Topic::AppsViews,
+        marked(mark("revoked"))).await;
+    assert_eq!(automation.snapshot(&app_id).await[0].data, Some(live.clone()));
+    automation.set_grant(&app_id, source, true).await.unwrap();
+    let regranted = next_apps_snapshot("regranted without new data", &mut stream, Topic::AppsViews,
+        marked(mark("regranted"))).await;
+    assert_eq!(
+        (contains_value(&revoked, &live), contains_value(&regranted, &live)),
+        ((false, false), (false, false)),
+        "revocation and regrant must not project old snapshot or journal data"
+    );
+    automation.publish(&app_id, source, fresh.clone()).await.unwrap();
+    let current = next_apps_snapshot("new observation", &mut stream, Topic::AppsViews, |frame| {
+        contains_value(frame, &fresh) == (true, true)
+    }).await;
+    assert_eq!(contains_value(&current, &live), (false, false));
+
+    use refact_scheduler_core::sources::SourcePolicy;
+    automation.set_policy(&app_id, source, SourcePolicy {
+        stale_after_ms: 8_000,
+        ..Default::default()
+    }).await.unwrap();
+    automation.set_grant(&app_id, source, true).await.unwrap();
+    let replaced = next_apps_snapshot("replaced source policy", &mut stream, Topic::AppsViews,
+        marked(mark("replaced"))).await;
+    assert_eq!(contains_value(&replaced, &fresh), (false, false));
+    app.gcx.apps.shutdown().await;
+}
+
+#[tokio::test]
+async fn apps_bus_authorization_and_legacy_routes_return_not_found() {
+    use axum::{
+        body::Body,
+        extract::ConnectInfo,
+        http::{Request, StatusCode},
+    };
+    use hyper::body::HttpBody;
+    use tower::ServiceExt;
+
+    let mut gcx = crate::global_context::tests::make_test_gcx().await;
+    std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
+    let app = crate::app_state::AppState::from_gcx(gcx).await;
+    let router = crate::http::routers::v1::make_v1_router(app.clone()).with_state(app);
+    let peer = ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 54321)));
+    for path in ["/apps", "/apps/subscribe"] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .extension(peer)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    for observation in [false, true] {
+        let request = |uri: &str| {
+            let builder = Request::builder().uri(uri).extension(peer);
+            if observation {
+                builder.header("x-refact-observation", "1")
+            } else {
+                builder
+            }
+        };
+        let initial = router
+            .clone()
+            .oneshot(request("/event-bus").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(initial.status(), StatusCode::OK);
+        let mut stream = initial.into_body();
+        let first = stream.data().await.unwrap().unwrap();
+        let hello: serde_json::Value =
+            serde_json::from_slice(first.strip_prefix(b"data:").unwrap()).unwrap();
+        let conn = &hello["payload"]["connection_id"];
+        let project = &hello["payload"]["identity"]["project_id"];
+        let call = |key: serde_json::Value| {
+            let wire = json!({"connection_id":conn,"request_id":1,"replace":[key]});
+            router.clone().oneshot(
+                request("/event-bus/control")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(wire.to_string()))
+                    .unwrap(),
+            )
+        };
+        for topic in ["apps.catalog", "apps.views"] {
+            let key = |scope: serde_json::Value| json!({"topic":topic,"scope":scope});
+            if observation {
+                let response = call(key(json!({"kind":"project","project_id":project})))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            } else {
+                for (scope, expected) in [
+                    (
+                        json!({"kind":"project","project_id":"wrong-project"}),
+                        StatusCode::FORBIDDEN,
+                    ),
+                    (
+                        json!({"kind":"project","project_id":project,"variant":"invalid-selector"}),
+                        StatusCode::BAD_REQUEST,
+                    ),
+                    (
+                        json!({"kind":"project","project_id":project,"chat_id":"missing-chat"}),
+                        if topic == "apps.views" {
+                            StatusCode::NOT_FOUND
+                        } else {
+                            StatusCode::BAD_REQUEST
+                        },
+                    ),
+                ] {
+                    assert_eq!(
+                        call(key(scope)).await.unwrap().status(),
+                        expected,
+                        "{topic}"
+                    );
+                }
+            }
+        }
+    }
 }

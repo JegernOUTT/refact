@@ -23,7 +23,6 @@ function createSnapshotEvent(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {

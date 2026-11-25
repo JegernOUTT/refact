@@ -36,6 +36,10 @@ export const sidebarSubscriptionStarted = createAction<{
   lspPort: number;
 }>("sidebar/subscriptionStarted");
 
+export const sidebarTaskSnapshotAnchored = createAction<string>(
+  "sidebar/taskSnapshotAnchored",
+);
+
 export const sidebarSectionSnapshotReceived = createAction<{
   section: SidebarSection;
   status: Exclude<SidebarSectionStatus, "loading">;
@@ -68,6 +72,9 @@ export const sidebarReducer = createReducer(initialState, (builder) => {
           state.sections[section] = loadingSection();
         }
       }
+    })
+    .addCase(sidebarTaskSnapshotAnchored, (state, action) => {
+      state.subscriptionId = action.payload;
     })
     .addCase(sidebarSectionSnapshotReceived, (state, action) => {
       state.sections[action.payload.section] = {

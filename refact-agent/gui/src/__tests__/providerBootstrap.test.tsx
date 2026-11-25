@@ -1,18 +1,35 @@
-import { http, HttpResponse, delay } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import React from "react";
+import { act } from "react-dom/test-utils";
+import { Provider } from "react-redux";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
-import { setUpStore } from "../app/store";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { setUpStore, type AppStore } from "../app/store";
 import { updateConfig } from "../features/Config/configSlice";
 import { setBackendStatus } from "../features/Connection";
 import { LoginPage } from "../features/Login";
+import { useGetConfiguredProvidersQuery } from "../hooks/useProvidersQuery";
 import {
-  capsApi,
-  providersApi,
+  providerCatalogInterest,
+  selectProviderCatalog,
   type ProviderListItem,
 } from "../services/refact";
-import { render, screen, waitFor } from "../utils/test-utils";
-import { server } from "../utils/mockServer";
+import { topicKeyId } from "../services/refact/eventBus/protocol";
+import {
+  busProjectionReceived,
+  eventBusSlice,
+  selectBusProjection,
+  startEventBus,
+  stopEventBus,
+} from "../services/refact/eventBus/store";
+import {
+  cleanup,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "../utils/test-utils";
 
 const inactiveProvider: ProviderListItem = {
   name: "openai",
@@ -24,43 +41,115 @@ const inactiveProvider: ProviderListItem = {
   status: "configured",
   model_count: 1,
 };
+const ready = { state: "ready", instance_id: "worker-fixture" };
+const stores: AppStore[] = [];
 
-function createStore() {
-  return setUpStore({
+function createStore(host: "web" | "vscode" = "vscode") {
+  const store = setUpStore({
     config: {
       apiKey: "test",
       lspPort: 8001,
       themeProps: {},
-      host: "vscode",
+      host,
+      ...(host === "web" ? { lspUrl: "http://127.0.0.1:8001" } : {}),
     },
+  });
+  stores.push(store);
+  return store;
+}
+
+function renderLoginPage(store = createStore()) {
+  return { ...render(<LoginPage />, { store }), store };
+}
+
+function startBus(store: AppStore) {
+  act(() => {
+    store.dispatch(startEventBus());
   });
 }
 
-function renderLoginPage() {
-  const store = createStore();
-  const view = render(<LoginPage />, { store });
-  return {
-    ...view,
-    store,
-  };
+function seedStaleProviders(store: AppStore) {
+  const scope = { kind: "project" as const, project_id: "project-fixture" };
+  store.dispatch(
+    eventBusSlice.actions.helloReceived({
+      kind: "worker",
+      instance_id: "worker-fixture",
+      project_id: scope.project_id,
+    }),
+  );
+  store.dispatch(
+    busProjectionReceived({
+      id: topicKeyId({ topic: "provider.catalog", scope }),
+      projection: {
+        ready: true,
+        frame: {
+          v: 1,
+          topic: "provider.catalog",
+          scope,
+          epoch: "stale",
+          seq: "0",
+          subscription_revision: 1,
+          type: "snapshot",
+          payload: { providers: [inactiveProvider] },
+        },
+      },
+    }),
+  );
+  const { result } = renderHook(() => useGetConfiguredProvidersQuery(), {
+    wrapper: ({ children }: { children: React.ReactNode }) => (
+      <Provider store={store}>{children}</Provider>
+    ),
+  });
+  expect(result.current.data?.providers).toEqual([
+    expect.objectContaining({ name: "openai", status: "configured" }),
+  ]);
 }
 
-beforeEach(() => {
-  vi.useRealTimers();
-  server.use(
-    http.get("*/v1/ping", async () => {
-      await delay(100);
-      return HttpResponse.text("pong");
+function renderWithStalePlugin(
+  connectionStatus: "starting" | "installing" | "failed",
+) {
+  const store = createStore();
+  store.dispatch(
+    updateConfig({
+      lspUrl: "http://127.0.0.1:8001",
+      browserUrl: "http://127.0.0.1:8001",
+      backendReady: false,
+      connectionStatus,
     }),
-    http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
   );
+  store.dispatch(setBackendStatus({ status: "online" }));
+  seedStaleProviders(store);
+  return renderLoginPage(store);
+}
+
+const capsSnapshot = (caps: unknown) => ({
+  schema_version: 1,
+  sections: { caps },
+});
+const capsChange = (value: unknown) => ({
+  schema_version: 1,
+  section: "caps",
+  value,
 });
 
-function mockCapsReady(store: ReturnType<typeof createStore>) {
-  void store.dispatch(
-    capsApi.util.upsertQueryData("getCaps", undefined, STUB_CAPS_RESPONSE),
-  );
+async function advanceUntil(done: () => boolean, leadMs: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(leadMs);
+  });
+  for (let waited = 0; !done() && waited < 5_000; waited += 100) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+  }
 }
+
+const heading = (name: string) => screen.queryByRole("heading", { name });
+
+afterEach(() => {
+  cleanup();
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  vi.useRealTimers();
+});
 
 describe("provider bootstrap gate", () => {
   it("shows connecting state instead of provider setup while backend status is unknown", () => {
@@ -92,111 +181,140 @@ describe("provider bootstrap gate", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows loading state instead of provider setup while providers are loading", async () => {
-    server.use(
-      http.get("*/v1/providers", async () => {
-        await delay(200);
-        return HttpResponse.json({ providers: [inactiveProvider] });
-      }),
+  it("shows loading state instead of provider setup until providers and caps are both pushed", async () => {
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [inactiveProvider] },
+      "provider.readiness": { providers: [inactiveProvider] },
+      "catalog.caps": capsSnapshot(null),
+    });
+    const { store } = renderLoginPage(createStore("web"));
+    startBus(store);
+    await waitFor(() =>
+      expect(store.getState().connection.backendStatus).toBe("online"),
     );
-
-    const { store } = renderLoginPage();
-
-    store.dispatch(
-      updateConfig({ backendReady: true, connectionStatus: "ready" }),
-    );
-    store.dispatch(setBackendStatus({ status: "online" }));
 
     expect(
       await screen.findByRole("heading", { name: "Loading Providers" }),
     ).toBeInTheDocument();
-    mockCapsReady(store);
-
     expect(
       screen.queryByRole("heading", { name: "Set Up Providers" }),
+    ).not.toBeInTheDocument();
+
+    act(() => {
+      bus.update("catalog.caps", capsChange(STUB_CAPS_RESPONSE));
+    });
+
+    expect(
+      await screen.findByRole("heading", { name: "Set Up Providers" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Loading Providers" }),
     ).not.toBeInTheDocument();
   });
 
   it("shows provider setup only after providers resolve with no active provider", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [inactiveProvider] }),
-      ),
-    );
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [inactiveProvider] },
+      "provider.readiness": { providers: [inactiveProvider] },
+    });
+    const { store } = renderLoginPage(createStore("web"));
+    expect(
+      screen.queryByRole("heading", { name: "Set Up Providers" }),
+    ).not.toBeInTheDocument();
 
-    const { store } = renderLoginPage();
-
-    store.dispatch(
-      updateConfig({ backendReady: true, connectionStatus: "ready" }),
-    );
-    store.dispatch(setBackendStatus({ status: "online" }));
+    startBus(store);
 
     expect(
       await screen.findByRole("heading", { name: "Set Up Providers" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /OpenAI/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(1);
   });
 
-  it("clears stale provider setup state when backend leaves online", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [inactiveProvider] }),
-      ),
-    );
-
-    const { store } = renderLoginPage();
-
-    store.dispatch(setBackendStatus({ status: "online" }));
-    void store.dispatch(
-      providersApi.util.upsertQueryData("getConfiguredProviders", undefined, {
-        providers: [inactiveProvider],
-        error_log: [],
-      }),
-    );
-
+  it("hides provider setup while the worker reports offline and restores it on recovery without resubscribing", async () => {
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [inactiveProvider] },
+      "provider.readiness": { providers: [inactiveProvider] },
+    });
+    const { store } = renderLoginPage(createStore("web"));
+    startBus(store);
     expect(
       await screen.findByRole("heading", { name: "Set Up Providers" }),
     ).toBeInTheDocument();
 
-    store.dispatch(setBackendStatus({ status: "offline" }));
-
-    await waitFor(() => {
-      expect(
-        screen.getByRole("heading", { name: "Connection Problem" }),
-      ).toBeInTheDocument();
+    act(() => {
+      bus.update("worker.health", { state: "offline", instance_id: null });
     });
+
+    expect(
+      await screen.findByRole("heading", { name: "Connection Problem" }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole("heading", { name: "Set Up Providers" }),
     ).not.toBeInTheDocument();
+
+    act(() => {
+      bus.update("worker.health", ready);
+    });
+
     expect(
-      providersApi.endpoints.getConfiguredProviders.select(undefined)(
-        store.getState(),
-      ).data,
-    ).toBeUndefined();
+      await screen.findByRole("heading", { name: "Set Up Providers" }),
+    ).toBeInTheDocument();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(1);
+  });
+
+  it("hides provider setup off-line without treating its retained projection as a key error", async () => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [inactiveProvider] },
+      "provider.readiness": { providers: [inactiveProvider] },
+    });
+    const { store } = renderLoginPage(createStore("web"));
+    startBus(store);
+    await vi.waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Set Up Providers" }),
+      ).toBeInTheDocument(),
+    );
+    expect(selectProviderCatalog(store.getState())?.providers).toHaveLength(1);
+
+    await advanceUntil(() => heading("Connection Problem") !== null, 44_000);
+
+    expect(
+      screen.getByRole("heading", { name: "Connection Problem" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("heading", { name: "Set Up Providers" }),
+    ).not.toBeInTheDocument();
+    expect(selectProviderCatalog(store.getState())?.providers).toBeUndefined();
+    expect(
+      selectBusProjection(store.getState(), providerCatalogInterest),
+    ).toEqual({ providers: [inactiveProvider] });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await vi.waitFor(() =>
+      expect(
+        screen.getByRole("heading", { name: "Set Up Providers" }),
+      ).toBeInTheDocument(),
+    );
+    expect(bus.opens).toHaveLength(2);
   });
 
   it("does not show provider setup from stale data while plugin backend is not ready", async () => {
-    const store = createStore();
-
-    store.dispatch(
-      updateConfig({
-        lspUrl: "http://127.0.0.1:8001",
-        browserUrl: "http://127.0.0.1:8001",
-        backendReady: false,
-        connectionStatus: "starting",
-      }),
-    );
-    store.dispatch(setBackendStatus({ status: "online" }));
-    void store.dispatch(
-      providersApi.util.upsertQueryData("getConfiguredProviders", undefined, {
-        providers: [inactiveProvider],
-        error_log: [],
-      }),
-    );
-    mockCapsReady(store);
-
-    render(<LoginPage />, { store });
+    renderWithStalePlugin("starting");
 
     expect(
       await screen.findByRole("heading", { name: "Connecting to Refact" }),
@@ -210,26 +328,7 @@ describe("provider bootstrap gate", () => {
   });
 
   it("shows setup copy instead of connection problem while plugin backend is installing", async () => {
-    const store = createStore();
-
-    store.dispatch(
-      updateConfig({
-        lspUrl: "http://127.0.0.1:8001",
-        browserUrl: "http://127.0.0.1:8001",
-        backendReady: false,
-        connectionStatus: "installing",
-      }),
-    );
-    store.dispatch(setBackendStatus({ status: "online" }));
-    void store.dispatch(
-      providersApi.util.upsertQueryData("getConfiguredProviders", undefined, {
-        providers: [inactiveProvider],
-        error_log: [],
-      }),
-    );
-    mockCapsReady(store);
-
-    render(<LoginPage />, { store });
+    renderWithStalePlugin("installing");
 
     expect(
       await screen.findByRole("heading", { name: "Setting up Refact" }),
@@ -249,26 +348,7 @@ describe("provider bootstrap gate", () => {
   });
 
   it("shows connection problem from stale provider data when plugin backend failed", async () => {
-    const store = createStore();
-
-    store.dispatch(
-      updateConfig({
-        lspUrl: "http://127.0.0.1:8001",
-        browserUrl: "http://127.0.0.1:8001",
-        backendReady: false,
-        connectionStatus: "failed",
-      }),
-    );
-    store.dispatch(setBackendStatus({ status: "online" }));
-    void store.dispatch(
-      providersApi.util.upsertQueryData("getConfiguredProviders", undefined, {
-        providers: [inactiveProvider],
-        error_log: [],
-      }),
-    );
-    mockCapsReady(store);
-
-    render(<LoginPage />, { store });
+    renderWithStalePlugin("failed");
 
     expect(
       await screen.findByRole("heading", { name: "Connection Problem" }),

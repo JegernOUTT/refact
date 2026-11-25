@@ -44,9 +44,7 @@ export const BuddyDashboardScene: React.FC = () => {
   const [dismissRuntimeMutation] = useDismissBuddyRuntimeEventMutation();
   const buddy = useBuddyState();
   const { state, signal: buddySignal } = buddy;
-  const { data: setupData } = useGetSetupStatusQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
+  const { data: setupData } = useGetSetupStatusQuery();
 
   const setupNeeded = !setupData?.configured && !setupDismissed;
   const progression = snapshot?.state.progression;

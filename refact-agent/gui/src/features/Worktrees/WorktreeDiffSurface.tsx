@@ -1,7 +1,5 @@
 import { useState } from "react";
 import { skipToken } from "@reduxjs/toolkit/query";
-import { useAppDispatch } from "../../hooks";
-import { gitReadApi } from "../../services/refact/gitRead";
 import { Button, Spinner } from "../../components/ui";
 import {
   useGetWorktreeQuery,
@@ -23,20 +21,16 @@ export function WorktreeDiffSurface({
   descriptor: WorktreeDiffDescriptor;
   surfaceKey?: string;
 }) {
-  const dispatch = useAppDispatch();
   const args = {
     id: descriptor.worktreeId,
     source_workspace_root: descriptor.sourceWorkspaceRoot,
   };
   const record = useGetWorktreeQuery(descriptor.root ? skipToken : args);
-  const query = useGetWorktreeDiffQuery(
-    { ...args, max_patch_bytes: 120000 },
-    { refetchOnMountOrArgChange: true },
-  );
+  const query = useGetWorktreeDiffQuery({ ...args, max_patch_bytes: 120000 });
   const [selected, setSelected] = useState<string | null>(null);
   const [generation, setGeneration] = useState(0);
-  const data = query.currentData;
-  const root = descriptor.root ?? record.currentData?.meta.root;
+  const data = query.data;
+  const root = descriptor.root ?? record.data?.meta.root;
   const file =
     data?.files.find((entry) => worktreeDiffEntryKey(entry) === selected) ??
     data?.files[0];
@@ -44,10 +38,8 @@ export function WorktreeDiffSurface({
     file && data && root ? worktreeFileDescriptor(root, file, data) : null;
   const error = query.error ?? record.error;
   const refresh = () => {
-    if (root)
-      dispatch(gitReadApi.util.invalidateTags([{ type: "GitFile", id: root }]));
-    void query.refetch();
-    if (!descriptor.root) void record.refetch();
+    query.refetch();
+    if (!descriptor.root) record.refetch();
     setGeneration((value) => value + 1);
   };
   return (

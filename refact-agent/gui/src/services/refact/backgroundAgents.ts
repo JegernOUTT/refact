@@ -4,7 +4,8 @@ import type { BaseQueryApi, FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import type { RootState } from "../../app/store";
 import {
   agentDisclosureDenied,
-  agentRosterAuthorized,
+  agentRosterSnapshotReceived,
+  selectAgentRoster,
   agentRosterReceived,
   agentRosterTransportFailed,
   isCurrentAgentRosterSource,
@@ -17,24 +18,24 @@ import {
   normalizeBackgroundAgentSummary,
   type ChatEventEnvelope,
 } from "./chatSubscription";
-import type { BackgroundAgentSummary } from "./types";
+import type { ProjectionFrame } from "./eventBus/protocol";
 import { setError } from "../../features/Errors/errorsSlice";
 import {
   backgroundAgentErrorText,
   sanitizeBackgroundAgentError,
 } from "./backgroundAgentErrors";
 
-export type BackgroundAgentsQuery = {
+type AgentRosterCommandScope = {
   chatId: string;
   source: AgentRosterSource;
 };
 
-export type CancelBackgroundAgentRequest = BackgroundAgentsQuery & {
+export type CancelBackgroundAgentRequest = AgentRosterCommandScope & {
   agentId: string;
   subtree?: boolean;
 };
 
-export type MessageBackgroundAgentRequest = BackgroundAgentsQuery & {
+export type MessageBackgroundAgentRequest = AgentRosterCommandScope & {
   agentId: string;
   text: string;
 };
@@ -75,6 +76,7 @@ export const captureAgentRosterConnection =
       config: state.config,
       rosterAllowed:
         !state.agentsPanel.denied &&
+        state.agentsPanel.rosterSnapshotHold === null &&
         state.agentsPanel.acceptedDisclosure === state.agentsPanel.disclosure,
     };
   };
@@ -86,6 +88,7 @@ export const receiveAgentRosterEvent =
     if (
       !isCurrentAgentRosterSource(state, source) ||
       state.agentsPanel.denied ||
+      state.agentsPanel.rosterSnapshotHold !== null ||
       state.agentsPanel.acceptedDisclosure !== source.disclosure
     )
       return false;
@@ -112,10 +115,7 @@ export const rejectAgentRosterStream =
             error.message,
           );
     if (denial) {
-      denyAgentDisclosure({ dispatch, getState }, source, {
-        status: "CUSTOM_ERROR",
-        error: "Agent stream access could not be validated.",
-      });
+      denyAgentDisclosure({ dispatch, getState }, source);
     } else if (isCurrentAgentRosterSource(getState(), source)) {
       dispatch(agentRosterTransportFailed(source));
     }
@@ -129,7 +129,7 @@ function mutationDenial(
 ) {
   if (!isCurrentAgentRosterSource(api.getState() as RootState, source)) return;
   api.dispatch(setError(backgroundAgentErrorText(error)));
-  denyAgentDisclosure(api, source, error);
+  denyAgentDisclosure(api, source);
 }
 
 type AgentQueryApi = {
@@ -142,11 +142,7 @@ function canRequest(api: AgentQueryApi, source: AgentRosterSource): boolean {
   return isCurrentAgentRosterSource(state, source) && !state.agentsPanel.denied;
 }
 
-export function denyAgentDisclosure(
-  api: AgentQueryApi,
-  source: AgentRosterSource,
-  _error: FetchBaseQueryError,
-) {
+function denyAgentDisclosure(api: AgentQueryApi, source: AgentRosterSource) {
   if (!isCurrentAgentRosterSource(api.getState() as RootState, source)) return;
   api.dispatch(
     agentDisclosureDenied({
@@ -157,20 +153,45 @@ export function denyAgentDisclosure(
       },
     }),
   );
-  const state = api.getState() as RootState;
-  for (const arg of backgroundAgentsApi.util.selectCachedArgsForQuery(
-    state,
-    "getBackgroundAgents",
-  )) {
-    api.dispatch(
-      backgroundAgentsApi.util.updateQueryData(
-        "getBackgroundAgents",
-        arg,
-        () => [],
-      ),
-    );
-  }
 }
+
+export const receiveAgentRosterProjection =
+  (source: AgentRosterSource, chatId: string, frame: ProjectionFrame) =>
+  (dispatch: BaseQueryApi["dispatch"], getState: () => RootState) => {
+    if (
+      !canRequest({ dispatch, getState }, source) ||
+      frame.topic !== "agents.status" ||
+      frame.scope.kind !== "project" ||
+      frame.scope.chat_id !== chatId
+    )
+      return;
+    const payload = frame.payload;
+    const code =
+      typeof payload === "object" && payload !== null && "code" in payload
+        ? payload.code
+        : undefined;
+    if (frame.type === "unavailable" && code === "unavailable") {
+      return "unavailable";
+    }
+    if (
+      frame.type === "unavailable" ||
+      !Array.isArray(payload) ||
+      !payload.every(isValidBackgroundAgent)
+    ) {
+      denyAgentDisclosure({ dispatch, getState }, source);
+      return;
+    }
+    if (frame.type !== "snapshot" && !selectAgentRoster(getState(), chatId))
+      return;
+    dispatch(
+      agentRosterSnapshotReceived({
+        source,
+        chatId,
+        agents: payload.map(normalizeBackgroundAgentSummary),
+      }),
+    );
+    return "accepted";
+  };
 
 export const backgroundAgentsApi = createApi({
   reducerPath: "backgroundAgentsApi",
@@ -181,51 +202,7 @@ export const backgroundAgentsApi = createApi({
       return headers;
     },
   }),
-  keepUnusedDataFor: 0,
-  tagTypes: ["BackgroundAgents"],
   endpoints: (builder) => ({
-    getBackgroundAgents: builder.query<
-      BackgroundAgentSummary[],
-      BackgroundAgentsQuery
-    >({
-      queryFn: async ({ chatId, source }, api, _opts, baseQuery) => {
-        if (!canRequest(api, source)) return { error: sourceChangedError };
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/background-agents", {
-            chat_id: chatId,
-          }),
-        });
-        if (!canRequest(api, source)) return { error: sourceChangedError };
-        if (result.error) {
-          const error = sanitizeBackgroundAgentError(
-            result.error,
-            (api.getState() as RootState).config.apiKey,
-          );
-          if (isAgentDisclosureDenial(result.error))
-            denyAgentDisclosure(api, source, error);
-          return { error };
-        }
-        if (
-          !Array.isArray(result.data) ||
-          !result.data.every(isValidBackgroundAgent)
-        ) {
-          const error: FetchBaseQueryError = {
-            status: "CUSTOM_ERROR",
-            error: "Invalid response from background agents",
-          };
-          denyAgentDisclosure(api, source, error);
-          return { error };
-        }
-        api.dispatch(agentRosterAuthorized(source));
-        return {
-          data: result.data.map(normalizeBackgroundAgentSummary),
-        };
-      },
-      providesTags: (_result, _error, { chatId }) => [
-        { type: "BackgroundAgents", id: chatId },
-      ],
-    }),
     cancelBackgroundAgent: builder.mutation<
       unknown,
       CancelBackgroundAgentRequest
@@ -238,7 +215,7 @@ export const backgroundAgentsApi = createApi({
       ) => {
         if (
           !canRequest(api, source) ||
-          !(api.getState() as RootState).agentsPanel.authorized
+          !selectAgentRoster(api.getState() as RootState, chatId)
         )
           return { error: sourceChangedError };
         const state = api.getState() as RootState;
@@ -262,7 +239,6 @@ export const backgroundAgentsApi = createApi({
         }
         return { data: result.data };
       },
-      invalidatesTags: (_result, error) => (error ? [] : ["BackgroundAgents"]),
     }),
     messageBackgroundAgent: builder.mutation<
       unknown,
@@ -276,7 +252,7 @@ export const backgroundAgentsApi = createApi({
       ) => {
         if (
           !canRequest(api, source) ||
-          !(api.getState() as RootState).agentsPanel.authorized
+          !selectAgentRoster(api.getState() as RootState, chatId)
         )
           return { error: sourceChangedError };
         const state = api.getState() as RootState;
@@ -300,13 +276,11 @@ export const backgroundAgentsApi = createApi({
         }
         return { data: result.data };
       },
-      invalidatesTags: (_result, error) => (error ? [] : ["BackgroundAgents"]),
     }),
   }),
 });
 
 export const {
-  useGetBackgroundAgentsQuery,
   useCancelBackgroundAgentMutation,
   useMessageBackgroundAgentMutation,
 } = backgroundAgentsApi;

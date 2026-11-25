@@ -1,6 +1,8 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { RootState } from "../../app/store";
+import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { getIntegrationScope, STALE_INTEGRATION_SCOPE } from "./integrations";
 
 export type MCPInteractionKind = "elicitation" | "sampling_approval";
 
@@ -50,9 +52,23 @@ export type MCPInteractionRespondRequest = {
   content?: Record<string, unknown>;
 };
 
+export type MCPInteractionSummary = Pick<
+  MCPInteraction,
+  "id" | "kind" | "created_at_ms" | "timeout_at_ms"
+>;
+
+export function useMcpInteractions(enabled: boolean) {
+  return useBusProjection<{ interactions: MCPInteractionSummary[] }>(
+    enabled ? { topic: "mcp.interactions" } : undefined,
+  );
+}
+
+const stale = () => ({
+  error: { status: "CUSTOM_ERROR" as const, error: STALE_INTEGRATION_SCOPE },
+});
+
 export const mcpInteractionsApi = createApi({
   reducerPath: "mcpInteractionsApi",
-  tagTypes: ["MCP_INTERACTIONS"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, api) => {
       const getState = api.getState as () => RootState;
@@ -65,27 +81,30 @@ export const mcpInteractionsApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    listMcpInteractions: builder.query<
-      { interactions: MCPInteraction[] },
-      undefined
+    getMcpInteractionDetail: builder.mutation<
+      MCPInteraction,
+      { id: string; scope: number }
     >({
-      providesTags: ["MCP_INTERACTIONS"],
-      async queryFn(_arg, api, _extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/mcp/interactions");
-        const result = await baseQuery(url);
+      async queryFn({ id, scope }, api, _extraOptions, baseQuery) {
+        const getState = api.getState as () => RootState;
+        if (getIntegrationScope(getState) !== scope) return stale();
+        const result = await baseQuery({
+          url: buildApiUrlFromState(getState(), "/v1/mcp/interactions/detail"),
+          method: "POST",
+          body: { id },
+        });
+        if (getIntegrationScope(getState) !== scope) return stale();
         if (result.error) return { error: result.error };
-        return {
-          data: result.data as { interactions: MCPInteraction[] },
-        };
+        return { data: result.data as MCPInteraction };
       },
     }),
     respondMcpInteraction: builder.mutation<
       { success: boolean },
-      MCPInteractionRespondRequest
+      MCPInteractionRespondRequest & { scope: number }
     >({
-      invalidatesTags: ["MCP_INTERACTIONS"],
-      async queryFn(arg, api, _extraOptions, baseQuery) {
+      async queryFn({ scope, ...arg }, api, _extraOptions, baseQuery) {
+        if (getIntegrationScope(api.getState as () => RootState) !== scope)
+          return stale();
         const state = api.getState() as RootState;
         const result = await baseQuery({
           url: buildApiUrlFromState(state, "/v1/mcp/interactions/respond"),
@@ -99,5 +118,7 @@ export const mcpInteractionsApi = createApi({
   }),
 });
 
-export const { useListMcpInteractionsQuery, useRespondMcpInteractionMutation } =
-  mcpInteractionsApi;
+export const {
+  useGetMcpInteractionDetailMutation,
+  useRespondMcpInteractionMutation,
+} = mcpInteractionsApi;

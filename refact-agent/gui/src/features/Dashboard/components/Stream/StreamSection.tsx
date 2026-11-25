@@ -93,23 +93,15 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
           const assignment = organization.byKey.get(
             organizationItemKey(item.organizationKey ?? item),
           );
-          if (
-            !assignment &&
-            !organization.assignments.currentData.unavailable_items?.some(
-              (key) =>
-                organizationItemKey(key) ===
-                organizationItemKey(item.organizationKey ?? item),
-            )
-          )
-            return true;
+          if (!assignment) return true;
           if (
             topicFilter &&
             (filter.topicId === "unclassified"
-              ? !assignment || assignment.topic_id !== null
-              : assignment?.topic_id !== filter.topicId)
+              ? assignment.topic_id !== null
+              : assignment.topic_id !== filter.topicId)
           )
             return false;
-          return tagFilters.every((id) => assignment?.tag_ids.includes(id));
+          return tagFilters.every((id) => assignment.tag_ids.includes(id));
         });
         if (filter.sort === "oldest" || filter.sort === "title")
           items.sort((a, b) =>
@@ -148,7 +140,7 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
       retry();
       return;
     }
-    void loadMore();
+    loadMore();
   }, [error, loadMore, retry]);
 
   const handleOpen = useCallback(
@@ -237,6 +229,12 @@ export const StreamSection: React.FC<StreamSectionProps> = ({
           (filter.tagIds?.length ?? 0) > 0) && (
           <div className={styles.scopeNote}>
             Filtering loaded history only. Load older chats to include more.
+          </div>
+        )}
+        {organization.assignments.currentData?.truncated && (
+          <div className={styles.scopeNote} role="status">
+            Some organization assignments are not shown. Items without metadata
+            remain visible and cannot be edited here.
           </div>
         )}
         {entries.length === 0 ? (

@@ -14,7 +14,7 @@ fun decisionEndpointIdentity(raw: String): String? = runCatching {
     val host = uri.host?.lowercase(java.util.Locale.ROOT) ?: return null
     val port = uri.port.takeUnless { it == -1 || (scheme == "http" && it == 80) || (scheme == "https" && it == 443) }
     val endpoints = setOf("ast-file-symbols", "ast-status", "at-command-completion", "at-command-preview",
-        "caps", "chat", "chats", "checkpoints-preview", "checkpoints-restore", "codegraph-status",
+        "caps", "chat", "chats", "codegraph-status",
         "code-intel/overview", "code-intel/graph", "code-intel/communities", "code-intel/dead-code",
         "code-intel/health", "code-intel/git-risk", "code-intel/duplication", "code-intel/pr-blast",
         "code-intel/security-scan", "code-lens", "customization", "docker-container-action",

@@ -1,12 +1,13 @@
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import {
+  browserFrame,
+  mockFrameDecoder,
+} from "../__fixtures__/browserEventBus";
 import { setUpStore } from "../app/store";
 import { InnerApp } from "../features/App";
-import {
-  frameStreamResponse,
-  mockFrameDecoder,
-} from "../features/Browser/frameStreamTestUtils";
+import { selectProjectBrowserStatus } from "../features/Browser/browserViews";
 import { applyChatEvent, createChatWithId } from "../features/Chat/Thread";
 import { setBackendStatus } from "../features/Connection";
 import { push } from "../features/Pages/pagesSlice";
@@ -18,7 +19,7 @@ import {
   setProjectStorageNamespace,
   setProjectStorageNamespaceFromProjectInfo,
 } from "../utils/chatUiPersistence";
-import { render, waitFor } from "../utils/test-utils";
+import { render, screen, waitFor } from "../utils/test-utils";
 import {
   chatLinks,
   chatSessionAbort,
@@ -35,6 +36,7 @@ import {
   server,
   sidebarSubscribe,
 } from "../utils/mockServer";
+import { appBus } from "./appBusFixture";
 
 vi.hoisted(() => {
   vi.resetModules();
@@ -107,18 +109,6 @@ const appHandlers = [
       },
     }),
   ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/chats/:chatId/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
-  ),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
       project_hash: "test",
@@ -146,29 +136,13 @@ const browserTab = {
   last_used_ms: 1,
 };
 
-const browserHandlers = [
-  http.post("*/v1/browser/project/status", () =>
-    HttpResponse.json({
-      project_id: "refact-test",
-      running: true,
-      connected: true,
-      runtime_id: "runtime-a",
-      active_tab: "tab-1",
-      tabs: [browserTab],
-    }),
-  ),
-  http.post("*/v1/browser/project/resize", () =>
-    HttpResponse.json({ applied: true }),
-  ),
-  http.post("*/v1/browser/project/frames/subscribe", () =>
-    frameStreamResponse({
-      runtime_id: "runtime-a",
-      tab_id: "tab-1",
-      url: "https://example.test/",
-      title: "Example",
-    }),
-  ),
-];
+const browserStatus = {
+  running: true,
+  connected: true,
+  runtime_id: "runtime-a",
+  active_tab: "tab-1",
+  tabs: [browserTab],
+};
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -180,7 +154,26 @@ afterEach(() => {
 describe("App project browser auto-open", () => {
   it("opens a chat's browser view while another page is shown, without changing the page", async () => {
     mockFrameDecoder();
-    server.use(...appHandlers, ...browserHandlers);
+    const frame = browserFrame({
+      tab_id: browserTab.tab_id,
+      url: browserTab.url,
+      title: browserTab.title,
+      spatial_input: false,
+      spatial_revision: "",
+    });
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(
+      frame.viewport.width,
+    );
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(
+      frame.viewport.height,
+    );
+    server.use(
+      ...appHandlers,
+      http.post("*/v1/browser/project/resize", () =>
+        HttpResponse.json({ applied: true }),
+      ),
+    );
+    const bus = appBus();
     setProjectStorageNamespaceFromProjectInfo({
       workspaceRoots: ["/tmp/refact-test"],
       projectName: "refact-test",
@@ -211,7 +204,6 @@ describe("App project browser auto-open", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -226,8 +218,22 @@ describe("App project browser auto-open", () => {
         background_agents: [],
       }),
     );
+    bus.start(store);
     render(<InnerApp />, { store });
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) =>
+            control.replace?.some(({ topic }) => topic === "browser.status"),
+        ),
+      ).toBe(true),
+    );
+    bus.push({ topic: "browser.status", payload: browserStatus });
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.tabs).toEqual([
+        browserTab,
+      ]),
+    );
     const pagesBefore = store.getState().pages;
     expect(pagesBefore.at(-1)).toEqual({ name: "history" });
     const focusedBefore = selectWorkspaceFocusedChatId(store.getState());
@@ -270,5 +276,27 @@ describe("App project browser auto-open", () => {
         document.querySelector('[data-browser-tab-id="tab-1"]'),
       ).toBeInTheDocument(),
     );
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) =>
+            control.replace?.some(
+              ({ topic, scope }) =>
+                topic === "browser.frame" &&
+                scope.kind === "project" &&
+                scope.resource_id === browserTab.tab_id,
+            ),
+        ),
+      ).toBe(true),
+    );
+    bus.push({
+      topic: "browser.frame",
+      resource_id: browserTab.tab_id,
+      payload: frame,
+    });
+    expect(
+      await screen.findByRole("img", { name: "Browser page" }),
+    ).toBeVisible();
+    expect(bus.requests).toHaveLength(1);
   });
 });

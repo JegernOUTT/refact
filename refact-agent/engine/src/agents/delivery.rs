@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 
 use crate::app_state::AppState;
@@ -124,73 +126,99 @@ pub async fn update_runner_delivery(
 }
 
 pub async fn publish_runner_queue(app: &AppState, agent_id: &str) {
-    let Ok(record) = app.agents.get_any(agent_id).await else {
-        return;
-    };
-    let Some(chat_id) = record.child_chat_id else {
-        return;
-    };
-    let session = app.chat.sessions.read().await.get(&chat_id).cloned();
-    if let Some(session) = session {
-        let mut session = session.lock().await;
-        session.set_runner_pending_deliveries(app.agents.pending_deliveries(agent_id).await);
+    loop {
+        let revision = app.agents.revision();
+        let Ok(record) = app.agents.get_any(agent_id).await else {
+            return;
+        };
+        let Some(chat_id) = record.child_chat_id else {
+            return;
+        };
+        let session = app.chat.sessions.read().await.get(&chat_id).cloned();
+        let Some(session) = session else {
+            return;
+        };
+        let mut state = session.lock().await;
+        let Ok(sessions) = app.chat.sessions.try_read() else {
+            drop(state);
+            drop(app.chat.sessions.read().await);
+            continue;
+        };
+        if !sessions
+            .get(&chat_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &session))
+        {
+            continue;
+        }
+        if state.closed {
+            return;
+        }
+        if app.agents.revision() == revision {
+            state.set_runner_pending_deliveries(record.pending_deliveries);
+            return;
+        }
     }
 }
 
-pub async fn recover_runner_deliveries(app: &AppState, chat_id: &str) -> Result<usize, String> {
-    let Some(agent_id) = app.agents.find_agent_id_by_child_chat_id(chat_id).await else {
-        return Ok(0);
-    };
-    if app.agents.has_runtime(&agent_id).await {
-        return Ok(0);
-    }
-    let session = app.chat.sessions.read().await.get(chat_id).cloned();
-    if let Some(session) = session {
-        session
-            .lock()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::types::{BgAgentKind, CreateAgentRequest};
+    use crate::call_validation::ChatMessage;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn runner_publication_does_not_mirror_a_cancelled_snapshot() {
+        let chat_id = "runner-mirror-order";
+        let (_gcx, app, session, _workspace) =
+            super::super::tests::app_with_parent_session(chat_id).await;
+        let (record, _, _) = app
+            .agents
+            .create(CreateAgentRequest {
+                parent_chat_id: "parent".into(),
+                parent_root_chat_id: Some("parent".into()),
+                parent_tool_call_id: None,
+                kind: BgAgentKind::Subagent,
+                config_name: "test".into(),
+                title: "runner".into(),
+                prompt: "test".into(),
+                target_files: vec![],
+                model: "model".into(),
+                model_type: None,
+                goal_summary: None,
+                plan_present: false,
+                worktree_id: None,
+                worktree_branch: None,
+            })
             .await
-            .set_runner_pending_deliveries(Vec::new());
+            .unwrap();
+        let id = &record.agent_id;
+        app.agents.mark_running(id, chat_id.into()).await.unwrap();
+        app.agents
+            .enqueue_delivery(
+                id,
+                PendingDelivery::with_id(
+                    "staged-then-cancelled",
+                    vec![ChatMessage::new("user".into(), "queued text".into())],
+                    PushMode::Append,
+                    "test",
+                    false,
+                ),
+            )
+            .await
+            .unwrap();
+
+        publish_runner_queue(&app, id).await;
+        let locked = session.lock().await;
+        assert_eq!(locked.runner_pending_deliveries.len(), 1);
+        let mut publish = Box::pin(publish_runner_queue(&app, id));
+        assert!(futures::poll!(publish.as_mut()).is_pending());
+        app.agents
+            .update_pending_delivery(id, "staged-then-cancelled", None, true)
+            .await
+            .unwrap();
+        drop(locked);
+        publish.await;
+
+        assert!(session.lock().await.runner_pending_deliveries.is_empty());
     }
-    let mut recovered = 0;
-    for mut delivery in retain_authorized(
-        app,
-        &agent_id,
-        app.agents.pending_deliveries(&agent_id).await,
-    )
-    .await
-    {
-        let id = delivery.id.clone();
-        delivery.wake = false;
-        let outcome = Box::pin(crate::chat::delivery::deliver_to_chat(
-            app.clone(),
-            chat_id,
-            delivery,
-        ))
-        .await?;
-        match outcome {
-            DeliveryOutcome::Queued | DeliveryOutcome::Delivered | DeliveryOutcome::Duplicate => {
-                app.agents.consume_delivery(&agent_id, &id).await?;
-                recovered += 1;
-            }
-            DeliveryOutcome::Expired => {
-                app.agents
-                    .record_delivery_status(
-                        &agent_id,
-                        &id,
-                        refact_chat_api::DeliveryStatus::Expired,
-                    )
-                    .await?;
-            }
-            DeliveryOutcome::Superseded => {
-                return Err("recovered delivery was superseded inconsistently".to_string());
-            }
-            DeliveryOutcome::Sealed => {
-                app.agents
-                    .record_delivery_status(&agent_id, &id, refact_chat_api::DeliveryStatus::Sealed)
-                    .await?;
-            }
-        }
-    }
-    publish_runner_queue(app, &agent_id).await;
-    Ok(recovered)
 }

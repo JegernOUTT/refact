@@ -42,7 +42,7 @@ pub enum Command {
         channel: String,
         data: Value,
     },
-    ViewHeartbeat {
+    ViewPresence {
         view_id: Uuid,
         view_token: String,
         #[serde(default)]
@@ -134,6 +134,7 @@ pub enum Command {
         value: Value,
     },
     ViewRegister {
+        view_id: Uuid,
         app_id: Uuid,
         chat_id: Option<String>,
         binding_id: Option<Uuid>,
@@ -357,8 +358,11 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             super::validate_binding(app, &runtime, app_id, chat_id.as_deref(), binding_id).await?;
             let record = runtime.store.get_by_id(app_id).await?;
             runtime.store.published(&record.slug).await?;
+            let _activation = runtime.activation.lock().await;
             let request_id = Uuid::new_v4();
-            runtime.events.emit("view_request",json!({"request_id":request_id,"app_id":app_id,"chat_id":chat_id,"binding_id":binding_id,"method":"open"}));
+            let host_chat = chat_id.as_deref();
+            let event = runtime.events.emit("view_request", json!({"request_id":request_id,"app_id":app_id,"chat_id":chat_id,"binding_id":binding_id,"method":"open"}));
+            crate::event_bus::apps_topics::publish_open(app, &runtime, host_chat, &event).await;
             return Ok(json!({"status":"requested","request_id":request_id}));
         }
         Command::ToolEventEmit {
@@ -381,11 +385,11 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             refact_apps_core::validate_identifier(&channel)?;
             runtime.events.emit(
                 "app_event",
-                json!({"app_id":app_id,"binding_id":binding_id,"channel":channel,"data":data}),
+                json!({"app_id":app_id,"binding_id":binding_id,"chat_id":chat_id,"channel":channel,"data":data}),
             );
             return Ok(json!({"accepted":true}));
         }
-        Command::ViewHeartbeat {
+        Command::ViewPresence {
             view_id,
             view_token,
             visible,
@@ -393,7 +397,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             ready,
         } => {
             checked_view(app, &runtime, view_id, Some(&view_token)).await?;
-            runtime.views.lock().await.heartbeat(
+            runtime.views.lock().await.presence(
                 view_id,
                 Some(&view_token),
                 super::views::ViewPresence {
@@ -402,7 +406,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                     ready,
                 },
             )?;
-            return Ok(json!({"alive":true,"lease_ms":super::views::LEASE_MS}));
+            return Ok(json!({"accepted":true}));
         }
         Command::ViewList {} => {
             return Ok(runtime.views.lock().await.list(match &caller {
@@ -476,18 +480,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                     .ok_or("source unavailable")?,
             );
         }
-        Command::List {} => {
-            let (listing, mut artwork) = runtime.store.list_projected(super::icon::project).await?;
-            let mut result = serial(&listing)?;
-            if let Some(apps) = result["apps"].as_array_mut() {
-                for (value, record) in apps.iter_mut().zip(&listing.apps) {
-                    if let Some(Some(icon)) = artwork.remove(&record.slug) {
-                        value["icon_artwork"] = serial(icon)?;
-                    }
-                }
-            }
-            return Ok(result);
-        }
+        Command::List {} => return super::catalog(&runtime).await,
         Command::Get {
             app_id,
         } => return serial(runtime.store.get_by_id(app_id).await?),
@@ -682,26 +675,54 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
                 .await?;
             runtime.events.emit(
                 "state_changed",
-                json!({"app_id":app_id,"scope":scope,"revision":state.revision}),
+                json!({"app_id":app_id,"scope":scope,"chat_id":chat_id,"revision":state.revision}),
             );
             return serial(state);
         }
         Command::ViewRegister {
+            view_id,
             app_id,
             chat_id,
             binding_id,
         } => {
-            if !matches!(caller, Caller::Host | Caller::HostChat { .. }) {
-                return Err("view registration is host-only".into());
+            let host_chat = match &caller {
+                Caller::Host => None,
+                Caller::HostChat {
+                    chat_id,
+                } => Some(chat_id.as_str()),
+                Caller::Tool {
+                    ..
+                } => return Err("view registration is host-only".into()),
+            };
+            if chat_id
+                .as_deref()
+                .is_some_and(|chat| Some(chat) != host_chat)
+            {
+                return Err("view binding must belong to its host chat".into());
             }
+            let key = crate::event_bus::apps_topics::view_key(
+                &app.gcx, host_chat, view_id, app_id, binding_id,
+            );
+            crate::event_bus::apps_topics::validate(&key).map_err(|_| "invalid view scope")?;
+            let _activation = runtime.activation.lock().await;
             super::validate_binding(app, &runtime, app_id, chat_id.as_deref(), binding_id).await?;
             let record = runtime.store.get_by_id(app_id).await?;
             let bundle = runtime.store.published(&record.slug).await?;
             return runtime.views.lock().await.register(
+                view_id,
                 app_id,
                 chat_id,
                 binding_id,
                 bundle.revision,
+                key,
+                bundle
+                    .manifest
+                    .sources
+                    .iter()
+                    .map(|source| source.source_id.clone())
+                    .collect(),
+                runtime.events.watermark(),
+                &app.gcx.event_bus,
             );
         }
         Command::ViewUnregister {
@@ -849,7 +870,7 @@ pub async fn execute(app: &AppState, caller: Caller, command: Command) -> Result
             )
         }
     };
-    runtime.events.emit("catalog_changed", json!({}));
+    crate::event_bus::apps_topics::store_changed();
     Ok(output)
 }
 fn validate_capture(data_url: &str) -> Result<(), String> {

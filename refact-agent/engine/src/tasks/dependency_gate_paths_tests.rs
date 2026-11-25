@@ -206,9 +206,7 @@ async fn spawn_agent_refuses_card_with_unmet_dependency_before_side_effects() {
         .unwrap()
         .as_secs();
     {
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = now;
+        crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now).await;
     }
 
     let mut app = AppState::from_gcx(gcx.clone()).await;

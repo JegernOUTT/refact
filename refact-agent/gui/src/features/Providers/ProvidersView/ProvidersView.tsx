@@ -119,7 +119,11 @@ export const ProvidersView: React.FC<ProvidersViewProps> = ({
       ) : null}
       {currentProvider ? (
         <ProviderPreview
-          currentProvider={currentProvider}
+          currentProvider={
+            configuredProviders.find(
+              (provider) => provider.name === currentProvider.name,
+            ) ?? currentProvider
+          }
           configuredProviders={configuredProviders}
           handleSetCurrentProvider={handleSetCurrentProvider}
           onDuplicateProvider={handleDuplicateProvider}

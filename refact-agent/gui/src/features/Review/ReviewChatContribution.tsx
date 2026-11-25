@@ -1,5 +1,10 @@
-import type { ReactNode } from "react";
-import { useGetReviewQuery } from "../../services/refact/review";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { Button } from "../../components/ui";
+import {
+  useGetReviewQuery,
+  useGetReviewStackByChatQuery,
+  type Review,
+} from "../../services/refact/review";
 import {
   ReviewDocumentState,
   ReviewRichBlocks,
@@ -7,6 +12,15 @@ import {
   RichFileNavigationContext,
 } from "./ReviewRichBlocks";
 import { revealReview } from "./reviewNavigation";
+import { useBusConnection } from "../../services/refact/eventBus/store";
+import {
+  ReviewAuthorityContext,
+  ReviewCacheOwnerContext,
+  ReviewReadOnlyContext,
+  usePinReviewCut,
+  useReviewCacheOwner,
+  useReviewNativeTargetBlocked,
+} from "./readOnly";
 
 type ReviewReference = {
   id: string;
@@ -60,69 +74,178 @@ export function ReviewChatContribution({
   onOpenDiscussion?: (threadId: string) => void;
 }) {
   const ref = reference(extra);
+  const { status } = useBusConnection();
+  const targetBlocked = useReviewNativeTargetBlocked();
+  const owner = chatId ?? "";
+  const stack = useGetReviewStackByChatQuery(
+    { chatId: owner },
+    { skip: !ref || !owner || targetBlocked },
+  );
+  const manifest =
+    !stack.isError &&
+    (stack.data === null || stack.data?.owner_chat_id === owner)
+      ? stack.data
+      : undefined;
+  const members =
+    manifest?.members.filter((member) => member.review_id === ref?.id) ?? [];
+  const member = members.at(0);
+  const binding =
+    ref &&
+    manifest !== undefined &&
+    members.length <= 1 &&
+    (!member ||
+      (member.state === "ready" &&
+        (manifest?.scope_choice.scope === "whole" ||
+          manifest?.scope_choice.selected_member_id === member.id)))
+      ? JSON.stringify([
+          owner,
+          ref.id,
+          ref.thread_id,
+          ref.contribution_id,
+          manifest?.id,
+          member?.id,
+        ])
+      : undefined;
+  const admitted = useRef<{ binding: string; review: Review }>();
+  const fresh = status === "connected" && !stack.isFetching;
+  const observeReview =
+    !targetBlocked &&
+    binding !== undefined &&
+    (fresh || admitted.current?.binding === binding);
   const {
     currentData: review,
     isFetching,
     error,
-  } = useGetReviewQuery(
-    { reviewId: ref?.id ?? "" },
-    { skip: !ref || !chatId, refetchOnMountOrArgChange: true },
+    refetch,
+  } = useGetReviewQuery({ reviewId: ref?.id ?? "" }, { skip: !observeReview });
+  const exact =
+    review?.id === ref?.id && review?.owner_chat_id === owner
+      ? review
+      : undefined;
+  const exactThread = exact?.threads.find((item) => item.id === ref?.thread_id);
+  const exactContribution = exactThread?.contributions.find(
+    (item) =>
+      item.id === ref?.contribution_id && item.thread_id === exactThread.id,
   );
-  const thread = review?.threads.find((item) => item.id === ref?.thread_id);
+  const admittedReview =
+    admitted.current?.binding === binding
+      ? admitted.current?.review
+      : undefined;
+  const displayReview = exactContribution?.blocks?.length
+    ? fresh && !isFetching
+      ? exact
+      : admittedReview
+    : undefined;
+  const thread = displayReview?.threads.find(
+    (item) => item.id === ref?.thread_id,
+  );
   const contribution = thread?.contributions.find(
     (item) => item.id === ref?.contribution_id && item.thread_id === thread.id,
   );
+  const canonical =
+    observeReview && !error && contribution?.blocks?.length
+      ? displayReview
+      : undefined;
+  useLayoutEffect(() => {
+    if (fresh && !isFetching && canonical && binding !== undefined)
+      admitted.current = { binding, review: canonical };
+    else if (!canonical) admitted.current = undefined;
+  }, [binding, canonical, fresh, isFetching]);
+  const stackPin = usePinReviewCut(owner, "stack", owner, manifest, false);
+  const pin = usePinReviewCut(
+    owner,
+    undefined,
+    ref?.id ?? "",
+    canonical,
+    false,
+    stackPin,
+  );
+  const cacheOwner = useReviewCacheOwner(
+    ref?.id ?? "",
+    undefined,
+    owner,
+    canonical?.id,
+    manifest === null ? null : manifest?.id,
+    member?.id,
+    ref?.thread_id,
+    ref?.contribution_id,
+  );
   if (!ref || !chatId) return <>{fallback}</>;
-  if (
-    !review ||
-    error != null ||
-    review.id !== ref.id ||
-    review.owner_chat_id !== chatId ||
-    !thread ||
-    !contribution?.blocks?.length
-  )
+  if (!canonical || !thread || !contribution?.blocks?.length)
     return (
       <>
         {fallback}
         {isFetching && <span role="status">Loading Review contribution…</span>}
+        {stack.isError && !targetBlocked ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            loading={stack.isFetching}
+            onClick={stack.refetch}
+          >
+            Retry Review stack
+          </Button>
+        ) : error && observeReview ? (
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={!fresh}
+            loading={isFetching}
+            onClick={() => {
+              if (stackPin()) refetch();
+            }}
+          >
+            Retry Review contribution
+          </Button>
+        ) : null}
       </>
     );
   const candidateId = contribution.context?.candidate_id;
   const historical =
-    candidateId != null && candidateId !== review.current_candidate_id;
+    candidateId != null && candidateId !== canonical.current_candidate_id;
   const applicability = contribution.context?.applicability;
   const noncurrent = applicability != null && applicability !== "current";
   const openDiscussion = () => {
     if (onOpenDiscussion) onOpenDiscussion(thread.id);
-    else revealReview({ reviewId: review.id, threadId: thread.id });
+    else revealReview({ reviewId: canonical.id, threadId: thread.id });
   };
   return (
-    <ReviewDocumentState>
-      <RichNavigationContext.Provider
-        value={(anchor) => revealReview({ reviewId: review.id, anchor })}
-      >
-        <RichFileNavigationContext.Provider
-          value={(candidateId, path) =>
-            revealReview({ reviewId: review.id, candidateId, path })
-          }
-        >
-          {(historical || noncurrent) && (
-            <p role="status">
-              {historical ? "Historical candidate" : "Review contribution"}
-              {noncurrent ? ` · ${applicability.replace(/_/g, " ")}` : ""}
-            </p>
-          )}
-          <button type="button" onClick={openDiscussion}>
-            Open discussion
-          </button>
-          <ReviewRichBlocks
-            review={review}
-            blocks={contribution.blocks}
-            body={contribution.body}
-            bindingKey={`${review.id}:${contribution.id}`}
-          />
-        </RichFileNavigationContext.Provider>
-      </RichNavigationContext.Provider>
-    </ReviewDocumentState>
+    <ReviewAuthorityContext.Provider value={pin}>
+      <ReviewCacheOwnerContext.Provider value={cacheOwner}>
+        <ReviewReadOnlyContext.Provider value={!fresh || isFetching}>
+          <ReviewDocumentState key={binding}>
+            <RichNavigationContext.Provider
+              value={(anchor) =>
+                revealReview({ reviewId: canonical.id, anchor })
+              }
+            >
+              <RichFileNavigationContext.Provider
+                value={(candidateId, path) =>
+                  revealReview({ reviewId: canonical.id, candidateId, path })
+                }
+              >
+                {(historical || noncurrent) && (
+                  <p role="status">
+                    {historical
+                      ? "Historical candidate"
+                      : "Review contribution"}
+                    {noncurrent ? ` · ${applicability.replace(/_/g, " ")}` : ""}
+                  </p>
+                )}
+                <button type="button" onClick={openDiscussion}>
+                  Open discussion
+                </button>
+                <ReviewRichBlocks
+                  review={canonical}
+                  blocks={contribution.blocks}
+                  body={contribution.body}
+                  bindingKey={`${canonical.id}:${contribution.id}`}
+                />
+              </RichFileNavigationContext.Provider>
+            </RichNavigationContext.Provider>
+          </ReviewDocumentState>
+        </ReviewReadOnlyContext.Provider>
+      </ReviewCacheOwnerContext.Provider>
+    </ReviewAuthorityContext.Provider>
   );
 }

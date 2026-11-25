@@ -87,7 +87,17 @@ pub struct BrowserInner {
     tabs: Arc<Mutex<Vec<Arc<Tab>>>>,
     loop_shutdown_tx: mpsc::SyncSender<()>,
     close_on_drop: std::sync::atomic::AtomicBool,
+    target_listeners: Arc<Mutex<Vec<Arc<TargetListener>>>>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TargetChange {
+    Created { target_id: String },
+    InfoChanged { target_id: String },
+    Destroyed { target_id: String },
+}
+
+pub type TargetListener = dyn Fn(&TargetChange) + Send + Sync;
 
 impl Browser {
     /// Launch a new Chrome browser.
@@ -171,6 +181,7 @@ impl Browser {
                 transport,
                 loop_shutdown_tx: shutdown_tx,
                 close_on_drop: std::sync::atomic::AtomicBool::new(close_on_drop),
+                target_listeners: Arc::new(Mutex::new(Vec::new())),
             }),
             default_timeout: Arc::new(RwLock::new(Duration::from_secs(20))),
         };
@@ -253,6 +264,14 @@ impl Browser {
     /// (including the one that handles incoming protocol events about new or changed tabs).
     pub fn get_tabs(&self) -> &Arc<Mutex<Vec<Arc<Tab>>>> {
         &self.inner.tabs
+    }
+
+    pub fn add_target_listener(&self, listener: Arc<TargetListener>) {
+        self.inner
+            .target_listeners
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(listener);
     }
 
     /// Set default timeout for the browser
@@ -411,6 +430,7 @@ impl Browser {
     ) {
         let tabs = Arc::clone(&self.inner.tabs);
         let transport = Arc::clone(&self.inner.transport);
+        let target_listeners = Arc::clone(&self.inner.target_listeners);
 
         std::thread::spawn(move || {
             trace!("Starting browser's event handling loop");
@@ -440,6 +460,7 @@ impl Browser {
                         break;
                     }
                     Ok(event) => {
+                        let change = target_change(&event);
                         match event {
                             Event::TargetCreated(ev) => {
                                 let target_info = ev.params.target_info;
@@ -514,6 +535,9 @@ impl Browser {
                                 );
                             }
                         }
+                        if let Some(change) = change {
+                            notify_target_listeners(&target_listeners, &change);
+                        }
                     }
                 }
             }
@@ -536,6 +560,40 @@ impl Browser {
     pub(crate) fn process(&self) -> Option<&Process> {
         #[allow(clippy::used_underscore_binding)]
         self.inner.process.as_ref()
+    }
+}
+
+fn target_change(event: &Event) -> Option<TargetChange> {
+    match event {
+        Event::TargetCreated(ev) if ev.params.target_info.Type == "page" => {
+            Some(TargetChange::Created {
+                target_id: ev.params.target_info.target_id.clone(),
+            })
+        }
+        Event::TargetInfoChanged(ev)
+            if ev.params.target_info.Type == "page"
+                && !ev.params.target_info.url.starts_with("devtools://") =>
+        {
+            Some(TargetChange::InfoChanged {
+                target_id: ev.params.target_info.target_id.clone(),
+            })
+        }
+        Event::TargetDestroyed(ev) => Some(TargetChange::Destroyed {
+            target_id: ev.params.target_id.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn notify_target_listeners(listeners: &Mutex<Vec<Arc<TargetListener>>>, change: &TargetChange) {
+    let listeners = listeners
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    for listener in listeners {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listener(change))).is_err() {
+            error!("A browser target listener panicked");
+        }
     }
 }
 

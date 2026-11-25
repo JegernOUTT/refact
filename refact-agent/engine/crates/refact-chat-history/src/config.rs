@@ -29,8 +29,6 @@ pub struct ChatTimeouts {
     pub stream_total: Duration,
     pub stream_heartbeat: Duration,
     pub watcher_debounce: Duration,
-    pub watcher_idle: Duration,
-    pub watcher_poll: Duration,
 }
 
 impl Default for ChatTimeouts {
@@ -42,8 +40,6 @@ impl Default for ChatTimeouts {
             stream_total: Duration::from_secs(30 * 60),
             stream_heartbeat: Duration::from_secs(2),
             watcher_debounce: Duration::from_millis(200),
-            watcher_idle: Duration::from_secs(60),
-            watcher_poll: Duration::from_millis(50),
         }
     }
 }

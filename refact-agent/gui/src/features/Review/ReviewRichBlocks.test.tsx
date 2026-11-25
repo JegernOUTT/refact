@@ -3,7 +3,7 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { act } from "react-dom/test-utils";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { server } from "../../utils/mockServer";
 import {
   BlockQuestion,

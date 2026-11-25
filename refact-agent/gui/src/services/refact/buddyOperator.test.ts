@@ -1,12 +1,11 @@
+import { parseBuddySnapshotEnvelope } from "../../features/Buddy/bus/envelope";
+import { parseBuddyOperatorBody } from "../../features/Buddy/bus/operatorStatus";
+import { operatorStatus } from "../../features/Buddy/__tests__/buddyHomeFixtures";
 import { configureStore } from "@reduxjs/toolkit";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, it, test, vi } from "vitest";
 
 import { buddyApi } from "./buddy";
-import {
-  buddyOperatorApi,
-  buddyOperatorIdentity,
-  parseOperatorStatus,
-} from "./buddyOperator";
+import { buddyOperatorApi, buddyOperatorIdentity } from "./buddyOperator";
 import type { EngineApiConfig } from "./apiUrl";
 
 type FetchLike = (
@@ -297,7 +296,7 @@ describe("Buddy operator read API", () => {
   });
 });
 
-describe("operator status runtime contract", () => {
+describe("Buddy operator bus status contract", () => {
   const enabled = {
     schema_version: 1,
     mode: "enabled",
@@ -311,8 +310,15 @@ describe("operator status runtime contract", () => {
     project: { project_id: "p", canonical_root: "/p" },
     worker: { worker_id: "w", engine_instance_id: "e", epoch: 0 },
   };
+  function readStatus(status: unknown) {
+    return parseBuddySnapshotEnvelope(
+      { schema_version: 1, revision: 1, status },
+      parseBuddyOperatorBody,
+    ).body.status;
+  }
+
   test("accepts the additive unavailable reason and old status shape", () => {
-    expect(parseOperatorStatus(enabled)).toEqual(enabled);
+    expect(readStatus(enabled)).toEqual(enabled);
     for (const mode of ["disabled", "unavailable"]) {
       const value = {
         ...enabled,
@@ -321,7 +327,7 @@ describe("operator status runtime contract", () => {
         project: null,
         worker: null,
       };
-      expect(parseOperatorStatus(value)).toEqual(value);
+      expect(readStatus(value)).toEqual(value);
     }
     const unavailable = {
       ...enabled,
@@ -335,7 +341,7 @@ describe("operator status runtime contract", () => {
         retry_in_seconds: 900,
       },
     };
-    expect(parseOperatorStatus(unavailable)).toEqual(unavailable);
+    expect(readStatus(unavailable)).toEqual(unavailable);
   });
   test.each([
     null,
@@ -387,7 +393,7 @@ describe("operator status runtime contract", () => {
       },
     },
   ])("rejects malformed status %#", (value) =>
-    expect(() => parseOperatorStatus(value)).toThrow(),
+    expect(() => readStatus(value)).toThrow(),
   );
 });
 
@@ -470,5 +476,69 @@ describe("Desk actions batch response contract", () => {
   ])("rejects %s", async (_name, data) => {
     const result = await query(data);
     expect(result.error).toMatchObject({ status: "PARSING_ERROR" });
+  });
+});
+
+describe("Buddy operator projection envelope", () => {
+  const status = operatorStatus("enabled");
+  const page = { schema_version: 1, project: status.project, data: [] };
+  const frame = {
+    schema_version: 1,
+    revision: 2,
+    status,
+    home: { needs_you: page, delivered: page },
+    home_failed: false,
+    change_seq: 8,
+    changes_floor: 6,
+    recent_changes: [
+      { change_seq: 7, work_id: "a" },
+      { change_seq: 8, work_id: null },
+    ],
+  };
+  it("validates both Home pages with the operator query parser and exposes the change journal", () => {
+    const { body } = parseBuddySnapshotEnvelope(frame, parseBuddyOperatorBody);
+    expect(body.home).toEqual({
+      needs_you: { ...page, next_cursor: null },
+      delivered: { ...page, next_cursor: null },
+    });
+    expect(body).toMatchObject({
+      home_failed: false,
+      change_seq: 8,
+      changes_floor: 6,
+      recent_changes: frame.recent_changes,
+    });
+  });
+  it("accepts a status-only frame without fabricating a journal watermark", () => {
+    const { body } = parseBuddySnapshotEnvelope(
+      { schema_version: 1, revision: 1, status },
+      parseBuddyOperatorBody,
+    );
+    expect(body).toMatchObject({
+      status,
+      home: null,
+      home_failed: false,
+      change_seq: undefined,
+      changes_floor: undefined,
+      recent_changes: [],
+    });
+  });
+  it.each([
+    { schema_version: 2 },
+    { revision: undefined },
+    { home: [] },
+    { home: { needs_you: page, delivered: { ...page, data: [false] } } },
+    { home_failed: "true" },
+    { change_seq: "8" },
+    { changes_floor: -1 },
+    { recent_changes: null },
+    { recent_changes: [{ change_seq: 7, work_id: false }] },
+    { recent_changes: [{ change_seq: "7", work_id: null }] },
+  ])("rejects an invalid operator frame %j", (overrides) => {
+    expect(() =>
+      parseBuddySnapshotEnvelope(
+        { ...frame, ...overrides },
+        parseBuddyOperatorBody,
+      ),
+    ).toThrow();
   });
 });

@@ -784,12 +784,55 @@ fn find_instruction_files_recursive(
     }
 }
 
+pub(crate) struct WorkspaceInstructionDiscovery {
+    roots: Vec<PathBuf>,
+    files: Vec<InstructionFile>,
+}
+
+impl WorkspaceInstructionDiscovery {
+    pub(crate) async fn collect(cache_dir: PathBuf, workspace: Vec<PathBuf>) -> Result<Self, String> {
+        tokio::task::spawn_blocking(move || {
+            let roots = crate::files_correction::project_dirs_for_unscoped_paths(&cache_dir, &workspace);
+            let files = discover_workspace_instruction_files(&roots);
+            Self { roots, files }
+        }).await.map_err(|error| error.to_string())
+    }
+}
+
+fn discover_workspace_instruction_files(project_dirs: &[PathBuf]) -> Vec<InstructionFile> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for project in project_dirs {
+        find_instruction_files_recursive(project, 0, &mut seen, &mut files);
+    }
+    files
+}
+
 pub async fn find_instruction_files(project_dirs: &[PathBuf]) -> Vec<InstructionFile> {
+    let roots = project_dirs.to_vec();
+    let discovered = tokio::task::spawn_blocking(move || discover_workspace_instruction_files(&roots))
+        .await.unwrap_or_default();
+    complete_instruction_files(project_dirs, &discovered).await
+}
+
+async fn complete_instruction_files(project_dirs: &[PathBuf], discovered: &[InstructionFile]) -> Vec<InstructionFile> {
+    let roots = project_dirs.to_vec();
+    let discovered = discovered.to_vec();
+    tokio::task::spawn_blocking(move || complete_instruction_files_blocking(&roots, discovered))
+        .await.unwrap_or_default()
+}
+
+fn complete_instruction_files_blocking(project_dirs: &[PathBuf], discovered: Vec<InstructionFile>) -> Vec<InstructionFile> {
     let mut files = Vec::new();
     let mut seen_paths = HashSet::new();
-
+    let mut discovered = discovered.into_iter().peekable();
     for project_dir in project_dirs {
-        find_instruction_files_recursive(project_dir, 0, &mut seen_paths, &mut files);
+        while discovered.peek().is_some_and(|f| Path::new(&f.file_path).starts_with(project_dir)) {
+            let file = discovered.next().unwrap();
+            if seen_paths.insert(file.file_path.clone()) {
+                files.push(file);
+            }
+        }
 
         for (dir_pattern, file_patterns) in INSTRUCTION_DIR_PATTERNS {
             let dir_path = project_dir.join(dir_pattern);
@@ -1530,34 +1573,7 @@ pub async fn gather_system_context(
         vec![]
     };
 
-    let instruction_files = if config.sections.instruction_files.enabled {
-        let overrides = &config.sections.instruction_files.overrides;
-        let default_max_chars = config
-            .sections
-            .instruction_files
-            .max_chars_per_item
-            .unwrap_or(8000);
-
-        find_instruction_files(&project_dirs)
-            .await
-            .into_iter()
-            .filter_map(|mut f| {
-                let file_override = overrides.get(&override_key(&f.file_path, &project_dirs));
-                let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
-                if !enabled {
-                    return None;
-                }
-                f.max_chars = Some(
-                    file_override
-                        .and_then(|o| o.max_chars)
-                        .unwrap_or(default_max_chars),
-                );
-                Some(f)
-            })
-            .collect()
-    } else {
-        vec![]
-    };
+    let instruction_files = gather_context_instruction_files(&config, &project_dirs, None).await;
 
     let project_configs = if config.sections.project_configs.enabled {
         let max_items = config.sections.project_configs.max_items.unwrap_or(30);
@@ -1610,7 +1626,81 @@ pub async fn gather_system_context(
         String::new()
     };
 
-    let memories = if config.sections.memories.enabled {
+    let memories = gather_context_memories(gcx, &config, &project_dirs).await;
+
+    Ok(SystemContext {
+        system_info,
+        detected_environments,
+        instruction_files,
+        project_configs,
+        project_tree,
+        environment_instructions,
+        git_info,
+        memories,
+    })
+}
+
+pub(crate) async fn gather_preamble_context(
+    gcx: Arc<GlobalContext>,
+    discovery: Option<&WorkspaceInstructionDiscovery>,
+) -> (Vec<InstructionFile>, Vec<MemoRecord>) {
+    let config = load_project_information_config(gcx.clone()).await;
+    if !config.enabled {
+        return (vec![], vec![]);
+    }
+    let project_dirs = match discovery {
+        Some(discovery) => discovery.roots.clone(),
+        None => get_unscoped_project_dirs(gcx.clone()).await,
+    };
+    tokio::join!(
+        gather_context_instruction_files(&config, &project_dirs, discovery),
+        gather_context_memories(gcx, &config, &project_dirs),
+    )
+}
+
+async fn gather_context_instruction_files(
+    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
+    project_dirs: &[PathBuf],
+    discovery: Option<&WorkspaceInstructionDiscovery>,
+) -> Vec<InstructionFile> {
+    if config.sections.instruction_files.enabled {
+        let overrides = &config.sections.instruction_files.overrides;
+        let default_max_chars = config
+            .sections
+            .instruction_files
+            .max_chars_per_item
+            .unwrap_or(8000);
+
+        let files = match discovery {
+            Some(discovery) => complete_instruction_files(&project_dirs, &discovery.files).await,
+            None => find_instruction_files(&project_dirs).await,
+        };
+        files.into_iter()
+            .filter_map(|mut f| {
+                let file_override = overrides.get(&override_key(&f.file_path, &project_dirs));
+                let enabled = file_override.and_then(|o| o.enabled).unwrap_or(true);
+                if !enabled {
+                    return None;
+                }
+                f.max_chars = Some(
+                    file_override
+                        .and_then(|o| o.max_chars)
+                        .unwrap_or(default_max_chars),
+                );
+                Some(f)
+            })
+            .collect()
+    } else {
+        vec![]
+    }
+}
+
+async fn gather_context_memories(
+    gcx: Arc<GlobalContext>,
+    config: &crate::yaml_configs::project_information::ProjectInformationConfig,
+    project_dirs: &[PathBuf],
+) -> Vec<MemoRecord> {
+    if config.sections.memories.enabled {
         let max_items = config
             .sections
             .memories
@@ -1643,18 +1733,7 @@ pub async fn gather_system_context(
             .collect()
     } else {
         vec![]
-    };
-
-    Ok(SystemContext {
-        system_info,
-        detected_environments,
-        instruction_files,
-        project_configs,
-        project_tree,
-        environment_instructions,
-        git_info,
-        memories,
-    })
+    }
 }
 
 pub const MEMORIES_CONTEXT_MARKER: &str = "memories_context";

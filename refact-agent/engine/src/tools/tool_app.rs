@@ -1344,7 +1344,6 @@ pub(super) mod tests {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         *gcx.documents_state.workspace_folders.lock().unwrap() =
             vec![dir.path().canonicalize().unwrap()];
-        let (root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),
@@ -1357,10 +1356,12 @@ pub(super) mod tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(root);
-            state.last_attempted_ts = chrono::Utc::now().timestamp() as u64;
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                chrono::Utc::now().timestamp() as u64,
+            )
+            .await;
         }
         let app = crate::app_state::AppState::from_gcx(gcx).await;
         let mut session = crate::chat::types::ChatSession::new("app-approval".into());

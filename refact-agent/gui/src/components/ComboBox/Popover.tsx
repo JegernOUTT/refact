@@ -9,7 +9,6 @@ import styles from "./ComboBox.module.css";
 export const Popover: React.FC<
   React.PropsWithChildren & {
     store: ComboboxStore;
-    hidden: boolean;
     getAnchorRect: (anchor: HTMLElement | null) => AnchorRect | null;
     maxWidth?: number | null;
     title: string;

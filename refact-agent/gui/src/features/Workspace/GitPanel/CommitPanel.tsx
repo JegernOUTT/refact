@@ -1,3 +1,4 @@
+import { useAppDispatch } from "../../../hooks";
 import { useId, useRef, useState, type KeyboardEvent, type Ref } from "react";
 import { Sparkles } from "lucide-react";
 
@@ -11,7 +12,7 @@ import {
 import {
   useCommitGitPathsMutation,
   useGenerateCommitMessageMutation,
-  useLazyGetGitDiffQuery,
+  readGitDiff,
   useLazyGetGitLogQuery,
   type GitSkippedPath,
 } from "../../../services/refact/gitRead";
@@ -40,7 +41,7 @@ export type CommitPanelProps = {
   canPush: boolean;
   messageRef?: Ref<HTMLTextAreaElement>;
   onCommitted: () => void;
-  onPushRequested: () => void | Promise<void>;
+  onPushRequested: (oid: string) => void;
 };
 
 type CommitResult = {
@@ -68,9 +69,10 @@ export function CommitPanel({
   const [result, setResult] = useState<CommitResult | null>(null);
   const [commit, commitState] = useCommitGitPathsMutation();
   const [generate, generateState] = useGenerateCommitMessageMutation();
-  const [fetchDiff, diffState] = useLazyGetGitDiffQuery();
+  const dispatch = useAppDispatch();
+  const [readingDiff, setReadingDiff] = useState(false);
   const [fetchLog, logState] = useLazyGetGitLogQuery();
-  const generating = generateState.isLoading || diffState.isFetching;
+  const generating = generateState.isLoading || readingDiff;
   const busy = commitState.isLoading || generating;
   const canCommit =
     message.trim().length > 0 && (includedCount > 0 || amend) && !busy;
@@ -101,8 +103,13 @@ export function CommitPanel({
 
   const handleGenerate = async () => {
     setError(null);
+    setReadingDiff(true);
     try {
-      const diff = await fetchDiff({ root, paths, against: "head" }).unwrap();
+      const diff = await readGitDiff(dispatch, {
+        root,
+        paths,
+        against: "head",
+      });
       const patch = diff.roots[0]?.patch ?? "";
       if (!patch.trim()) throw new Error("The included changes have no diff.");
       const steering = message.trim();
@@ -113,6 +120,8 @@ export function CommitPanel({
       setMessage(generated);
     } catch (generateError) {
       setError(gitErrorText(generateError));
+    } finally {
+      setReadingDiff(false);
     }
   };
 
@@ -135,7 +144,7 @@ export function CommitPanel({
         skipped: response.skipped,
       });
       onCommitted();
-      if (pushAfter) await onPushRequested();
+      if (pushAfter) onPushRequested(response.oid);
     } catch (commitError) {
       setError(gitErrorText(commitError));
     }

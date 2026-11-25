@@ -411,7 +411,8 @@ async fn resume_queues_one_continuation_for_a_parked_tool_batch() {
 async fn loaded_agent_restores_planner_pause_from_the_card() {
     let f = fixture(SessionState::Idle).await;
     pause(&f).await;
-    crate::chat::trajectories::maybe_save_trajectory(f.app.clone(), f.agent.clone()).await;
+    crate::chat::trajectories::maybe_save_trajectory_background(f.app.clone(), f.agent.clone());
+    crate::chat::trajectories::wait_live_writer_for_test(&f.app, &f.agent).await;
     f.app.chat.sessions.write().await.remove(&f.agent_chat_id);
 
     let restored = crate::chat::get_or_create_session_with_trajectory(

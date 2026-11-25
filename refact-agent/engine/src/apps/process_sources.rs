@@ -64,6 +64,16 @@ pub struct ProcessSourceAdapter {
     started: std::sync::atomic::AtomicBool,
     store: tokio::sync::OnceCell<AppStore>,
 }
+async fn recv_update<T: Clone>(source: &mut Option<tokio::sync::broadcast::Receiver<T>>) -> bool {
+    match source {
+        Some(source) => !matches!(
+            source.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        None => std::future::pending().await,
+    }
+}
+
 impl ProcessSourceAdapter {
     pub fn new(
         gcx: Arc<GlobalContext>,
@@ -94,12 +104,14 @@ impl ProcessSourceAdapter {
         let mut output = gcx.exec_registry.subscribe_output();
         let mut completion = gcx.exec_registry.subscribe_completion();
         let mut spawn = gcx.exec_registry.subscribe_spawn();
+        let mut workspace = gcx.workspace_changed_tx.as_ref().map(|tx| tx.subscribe());
+        let mut trajectory = gcx.trajectory_events_tx.as_ref().map(|tx| tx.subscribe());
+        let mut sources = this.service.subscribe();
         let already_started = this.started.swap(true, std::sync::atomic::Ordering::AcqRel);
         tokio::spawn(async move {
             if already_started {
                 return;
             }
-            let mut sweep = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 if *cancel.borrow() {
                     break;
@@ -123,7 +135,14 @@ impl ProcessSourceAdapter {
                         Err(_) => break,
                     },
                     _ = this.wake.notified() => this.pump(None, false).await,
-                    _ = sweep.tick() => this.pump(None, false).await,
+                    event = recv_update(&mut workspace) => if event { this.pump(None, false).await; } else { break; },
+                    event = recv_update(&mut trajectory) => if event { this.pump(None, false).await; } else { break; },
+                    event = sources.recv() => match event {
+                        Ok(event) if matches!(event.status, refact_scheduler_core::sources::SourceStatus::Running) => this.pump(None, false).await,
+                        Ok(_) => {},
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => this.pump(None, true).await,
+                        Err(_) => break,
+                    },
                 }
             }
         })
@@ -583,7 +602,8 @@ impl ProcessSourceAdapter {
             provenance.failure = Some("process observation unavailable".into());
         }
         self.persist_marker(&target.app, provenance).await?;
-        let mut cursor = target.cursor;
+        let original_cursor = target.cursor;
+        let mut cursor = original_cursor;
         for chunk in read.chunks {
             let gap = lagged || chunk.seq != cursor;
             let (text, truncated) = bounded_text(&chunk.text);
@@ -607,6 +627,9 @@ impl ProcessSourceAdapter {
             }
             cursor = chunk.seq.saturating_add(1);
             target.cursor = cursor;
+        }
+        if target.cursor > original_cursor && target.cursor < read.latest_seq {
+            self.wake.notify_one();
         }
         if snapshot.status.is_terminal()
             && target.cursor >= read.latest_seq

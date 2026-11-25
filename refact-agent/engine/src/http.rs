@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 use axum::{
     Extension,
@@ -238,7 +237,6 @@ pub async fn start_server(
     if port == 0 {
         return None;
     }
-    let shutdown_flag: Arc<AtomicBool> = gcx.shutdown_flag.clone();
     let app_searchable_id = gcx.app_searchable_id.lock().unwrap().clone();
     Some(tokio::spawn(async move {
         let addr = match resolve_http_bind_addr(http_host.as_deref(), is_inside_container, port) {
@@ -269,12 +267,17 @@ pub async fn start_server(
                 let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
                 let gui_origins = gui_public_origin_candidates(port);
                 let router = make_refact_http_server(app_state).layer(Extension(gui_origins));
+                gcx.http_listening.send_replace(true);
                 let gcx_for_shutdown = gcx.clone();
                 let (stop_listener, listener_stopped) = tokio::sync::oneshot::channel();
                 let (drained, drain_completed) = tokio::sync::oneshot::channel();
                 let shutdown = tokio::spawn(async move {
-                    crate::global_context::block_until_signal(ask_shutdown_receiver, shutdown_flag)
+                    crate::global_context::block_until_signal(ask_shutdown_receiver, &gcx_for_shutdown)
                         .await;
+                    gcx_for_shutdown.client_state.close();
+                    gcx_for_shutdown.event_bus.close();
+                    gcx_for_shutdown.http_listening.send_replace(false);
+                    gcx_for_shutdown.chat_sessions.1.activity.close();
                     let _ = stop_listener.send(());
                     if let Some(mdns) = mdns {
                         mdns.shutdown();
@@ -284,14 +287,7 @@ pub async fn start_server(
                         .tool_jobs
                         .scopes
                         .begin_shutdown_requested("signal");
-                    if let Err(errors) =
-                        crate::chat::trajectories::flush_all_trajectories(app.clone()).await
-                    {
-                        for error in errors {
-                            error!("graceful shutdown trajectory flush failed: {}", error);
-                        }
-                    }
-                    if let Err(error) = crate::chat::close_all_chat_sessions(app).await {
+                    if let Err(error) = crate::chat::close_all_chat_sessions(app.clone()).await {
                         error!(
                             ?error,
                             "graceful shutdown blocked: job effects remain unresolved; tool admission is closed, restart the engine"
@@ -301,7 +297,16 @@ pub async fn start_server(
                         // exit externally, but that is not a successful drain.
                         std::future::pending::<()>().await;
                     }
-                    let _ = drained.send(());
+                    let saved = match crate::chat::trajectories::flush_all_trajectories(app).await {
+                        Ok(()) => true,
+                        Err(errors) => {
+                            for error in errors {
+                                error!("graceful shutdown trajectory flush failed: {}", error);
+                            }
+                            false
+                        }
+                    };
+                    let _ = drained.send(saved);
                 });
                 let server = builder
                     .serve(router.into_make_service_with_connect_info::<SocketAddr>())
@@ -316,11 +321,12 @@ pub async fn start_server(
                     shutdown.abort();
                     let _ = shutdown.await;
                 } else {
-                    let confirmed = drain_completed.await.is_ok();
-                    match shutdown.await {
-                        Ok(()) if confirmed => info!("clean shutdown"),
-                        Ok(()) => error!("shutdown worker exited without confirming its drain"),
-                        Err(error) => {
+                    let confirmed = drain_completed.await;
+                    match (shutdown.await, confirmed) {
+                        (Ok(()), Ok(true)) => info!("clean shutdown"),
+                        (Ok(()), Ok(false)) => tracing::warn!("shutdown completed with unsaved chats"),
+                        (Ok(()), Err(_)) => error!("shutdown worker exited without confirming its drain"),
+                        (Err(error), _) => {
                             error!(%error, "shutdown worker failed before drain completed")
                         }
                     }

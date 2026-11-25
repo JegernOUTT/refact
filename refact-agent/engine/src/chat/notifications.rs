@@ -1,6 +1,5 @@
 #[cfg(test)]
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::json;
@@ -22,7 +21,6 @@ use crate::exec::{
 };
 use crate::global_context::SharedGlobalContext;
 
-const SEALED_PROCESS_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 const SEALED_PROCESS_KILL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Stable, restart-safe dedupe key for a process completion notice. The exec
@@ -35,17 +33,31 @@ pub(crate) fn process_completion_delivery_id(event: &ProcessCompletionEvent) -> 
 pub fn spawn_notification_subscriber(gcx: SharedGlobalContext) -> JoinHandle<()> {
     let mut completion_rx = gcx.exec_registry.subscribe_completion();
     let mut spawn_rx = gcx.exec_registry.subscribe_spawn();
+    let mut agents = gcx.agents.subscribe_revisions();
+    let mut tasks = gcx.task_events_tx.as_ref().map(|tx| tx.subscribe());
     tokio::spawn(async move {
         let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-        let mut cleanup = tokio::time::interval_at(
-            tokio::time::Instant::now() + SEALED_PROCESS_SWEEP_INTERVAL,
-            SEALED_PROCESS_SWEEP_INTERVAL,
-        );
-        cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        stop_sealed_chat_processes(&app).await;
         loop {
             tokio::select! {
-                _ = wait_for_shutdown(gcx.clone()) => break,
-                _ = cleanup.tick() => stop_sealed_chat_processes(&app).await,
+                _ = gcx.shutdown.cancelled() => break,
+                revision = agents.changed() => {
+                    if revision.is_err() { break; }
+                    stop_sealed_chat_processes(&app).await;
+                }
+                event = async {
+                    match tasks.as_mut() {
+                        Some(tasks) => tasks.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match event {
+                    Ok(event) if matches!(event.event, crate::tasks::events::TaskEvent::BoardChanged { .. } | crate::tasks::events::TaskEvent::TaskDeleted { .. }) => {
+                        stop_sealed_chat_processes(&app).await;
+                    }
+                    Ok(_) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => stop_sealed_chat_processes(&app).await,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => tasks = None,
+                },
                 event = completion_rx.recv() => match event {
                     Ok(event) => handle_process_completion(gcx.clone(), event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
@@ -57,6 +69,7 @@ pub fn spawn_notification_subscriber(gcx: SharedGlobalContext) -> JoinHandle<()>
                     Ok(event) => handle_process_spawn(gcx.clone(), event).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                         tracing::warn!("process spawn notification subscriber lagged by {count} event(s)");
+                        stop_sealed_chat_processes(&app).await;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -227,12 +240,6 @@ pub(crate) async fn stop_chat_processes(gcx: &SharedGlobalContext, cleanup: Chat
     }
 }
 
-async fn wait_for_shutdown(gcx: SharedGlobalContext) {
-    while !gcx.shutdown_flag.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 pub(crate) async fn handle_process_spawn(gcx: SharedGlobalContext, event: ProcessSpawnEvent) {
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     if let Some(cleanup) =
@@ -251,10 +258,7 @@ pub(crate) async fn handle_process_spawn(gcx: SharedGlobalContext, event: Proces
     if session.closed {
         return;
     }
-    let seq = session.event_seq.saturating_add(1);
     session.emit(ChatEvent::ExecProcessSpawned {
-        chat_id: event.chat_id,
-        seq,
         process: refact_chat_api::ExecProcessSpawn {
             process_id: event.process_id.to_string(),
             command_preview: event.command_preview,
@@ -503,7 +507,7 @@ mod tests {
         }
 
         async fn shutdown(mut self) {
-            self.gcx.shutdown_flag.store(true, Ordering::SeqCst);
+            self.gcx.request_shutdown();
             let mut handle = self.handle.take().expect("subscriber already stopped");
             match tokio::time::timeout(SUBSCRIBER_JOIN_TIMEOUT, &mut handle).await {
                 Ok(joined) => joined.expect("notification subscriber task failed"),
@@ -519,7 +523,7 @@ mod tests {
     impl Drop for SubscriberGuard {
         fn drop(&mut self) {
             if let Some(handle) = self.handle.take() {
-                self.gcx.shutdown_flag.store(true, Ordering::SeqCst);
+                self.gcx.request_shutdown();
                 handle.abort();
             }
         }
@@ -565,6 +569,7 @@ mod tests {
 
     fn notification_test_snapshot(chat_id: &str) -> TrajectorySnapshot {
         TrajectorySnapshot {
+            persistence: None,
             recovery: None,
             recovery_policy: None,
             pending_browser_decision: None,
@@ -578,8 +583,7 @@ mod tests {
             tool_use: "agent".to_string(),
             messages: vec![ChatMessage::new("user".to_string(), "hello".to_string())],
             created_at: "2024-01-01T00:00:00Z".to_string(),
-            boost_reasoning: false,
-            checkpoints_enabled: true,
+            boost_reasoning: Some(false),
             context_tokens_cap: None,
             auto_compression_cap: None,
             auto_compression_cap_pending: true,
@@ -767,6 +771,30 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn agent_seal_revision_cleans_up_owned_process_without_a_sweep() {
+        use crate::agents::types::{AgentCompletion, BgAgentKind, CreateAgentRequest};
+        let (gcx, _workspace) = test_gcx_with_workspace().await;
+        let chat_id = "seal-notification-fixture";
+        let (agent, _, _) = gcx.agents.create(CreateAgentRequest {
+            parent_chat_id: "parent".into(), parent_root_chat_id: None, parent_tool_call_id: None,
+            kind: BgAgentKind::Subagent, config_name: "test".into(), title: "seal".into(),
+            prompt: "test".into(), target_files: vec![], model: "test".into(), model_type: None,
+            goal_summary: None, plan_present: false, worktree_id: None, worktree_branch: None,
+        }).await.unwrap();
+        gcx.agents.mark_running(&agent.agent_id, chat_id.into()).await.unwrap();
+        let mut process = gcx.exec_registry.register_test_process(
+            crate::exec::ExecProcessMeta::new(ExecMode::Background, "fake".into()).with_owner(owner(chat_id)),
+        ).await;
+        let subscriber = SubscriberGuard::spawn(&gcx);
+        gcx.agents.mark_completed(&agent.agent_id, AgentCompletion {
+            result_summary: "done".into(), edited_files: vec![], diff_summary: None,
+            conflict_summary: None, child_chat_id: Some(chat_id.into()), deliverable_status: None, handoff: None,
+        }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), process.acknowledge_kill()).await.unwrap();
+        subscriber.shutdown().await;
+    }
+
     #[tokio::test]
     async fn chat_owned_process_spawn_emits_sse_event() {
         let (gcx, _workspace) = test_gcx_with_workspace().await;
@@ -793,14 +821,17 @@ mod tests {
                 let raw = events.recv().await.unwrap();
                 let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
                 if value["type"] == "exec_process_spawned" {
-                    return value;
+                    let envelope: refact_chat_api::EventEnvelope = serde_json::from_str(&raw).unwrap();
+                    return (value, envelope);
                 }
             }
         })
         .await
         .expect("process spawn event was not emitted");
-        assert_eq!(raw["chat_id"], chat_id);
-        assert!(raw["seq"].is_number());
+        let (raw, envelope) = raw;
+        assert_eq!(envelope.chat_id, chat_id);
+        assert_eq!(raw["seq"], envelope.seq.to_string());
+        assert_eq!(raw, serde_json::to_value(&envelope).unwrap());
         assert_eq!(
             raw["process"]["processId"],
             result.snapshot.meta.process_id.to_string()

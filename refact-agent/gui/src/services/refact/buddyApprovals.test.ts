@@ -1,8 +1,16 @@
-import { configureStore } from "@reduxjs/toolkit";
+import { waitFor } from "@testing-library/react";
+import { updateConfig } from "../../features/Config/configSlice";
+import { useBuddyNativeApprovals } from "../../features/Buddy/bus/native";
+import {
+  act,
+  installNativeBuddyBus,
+  nativeBuddySnapshot,
+  renderNativeBuddyHook,
+} from "../../features/Buddy/__tests__/nativeBuddyBusFixture";
+import { setUpStore } from "../../app/store";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buddyApi } from "./buddy";
 import { buddyApprovalsApi, parseNativeApprovals } from "./buddyApprovals";
-import { buddyOperatorIdentity } from "./buddyOperator";
 
 const session = {
   chat_id: "chat",
@@ -20,26 +28,6 @@ const snapshot = {
   warnings: [],
   sessions: [session],
 };
-function store() {
-  return configureStore({
-    reducer: {
-      config: () => ({ host: "ide" as const, lspPort: 8123, apiKey: null }),
-      current_project: (
-        state: { name: string; workspaceRoots: string[] } = {
-          name: "a",
-          workspaceRoots: ["/repo"],
-        },
-        action: { type: string },
-      ) =>
-        action.type === "switch"
-          ? { name: "b", workspaceRoots: ["/other"] }
-          : state,
-      [buddyApi.reducerPath]: buddyApi.reducer,
-    },
-    middleware: (getDefaultMiddleware) =>
-      getDefaultMiddleware().concat(buddyApi.middleware),
-  });
-}
 afterEach(() => vi.unstubAllGlobals());
 
 describe("native approval transport", () => {
@@ -77,16 +65,11 @@ describe("native approval transport", () => {
       expect(() => parseNativeApprovals({ ...snapshot, ...change })).toThrow();
   });
 
-  it("does not send stale endpoint reads or mutations", async () => {
+  it("does not send an approval response for a stale endpoint", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
-    const testStore = store();
-    const query = await testStore.dispatch(
-      buddyApprovalsApi.endpoints.getBuddyNativeApprovals.initiate({
-        endpoint_identity: "stale",
-      }),
-    );
-    const mutation = await testStore.dispatch(
+    const store = setUpStore();
+    const mutation = await store.dispatch(
       buddyApprovalsApi.endpoints.respondBuddyNativeApproval.initiate({
         endpoint_identity: "stale",
         chat_id: "chat",
@@ -97,33 +80,43 @@ describe("native approval transport", () => {
         response: { kind: "tool", tool_call_id: "tool", accepted: false },
       }),
     );
-    expect(query.error).toBeTruthy();
-    expect(mutation.error).toBeTruthy();
+    expect(mutation.error).toMatchObject({ status: "CUSTOM_ERROR" });
     expect(fetch).not.toHaveBeenCalled();
-    testStore.dispatch(buddyApi.util.resetApiState());
+    store.dispatch(buddyApi.util.resetApiState());
   });
 
-  it("discards a snapshot received after the project changes", async () => {
-    const testStore = store();
-    const identity = buddyOperatorIdentity(testStore.getState());
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(() => {
-        testStore.dispatch({ type: "switch" });
-        return Promise.resolve(
-          new Response(JSON.stringify(snapshot), {
-            headers: { "Content-Type": "application/json" },
-          }),
-        );
+  it("clears the old approval projection when the endpoint changes", async () => {
+    const bus = installNativeBuddyBus([
+      nativeBuddySnapshot("buddy.approvals", snapshot),
+    ]);
+    const { result, store } = renderNativeBuddyHook(useBuddyNativeApprovals);
+    await waitFor(() =>
+      expect(result.current.currentData?.body.project_root).toBe("/repo"),
+    );
+    bus.setSnapshot(
+      nativeBuddySnapshot("buddy.approvals", {
+        ...snapshot,
+        project_root: "/other",
+        engine_identity: "new-engine",
+        sessions: [],
       }),
     );
-    const result = await testStore.dispatch(
-      buddyApprovalsApi.endpoints.getBuddyNativeApprovals.initiate({
-        endpoint_identity: identity,
+    act(() => {
+      store.dispatch(updateConfig({ lspUrl: "http://127.0.0.1:8124" }));
+    });
+    expect(result.current.currentData).toBeUndefined();
+    await waitFor(() =>
+      expect(result.current.currentData?.body).toMatchObject({
+        project_root: "/other",
+        engine_identity: "new-engine",
+        sessions: [],
       }),
     );
-    expect(result.error).toBeTruthy();
-    expect(result.data).toBeUndefined();
-    testStore.dispatch(buddyApi.util.resetApiState());
+    expect(bus.requests.map(({ url }) => new URL(url).port)).toEqual([
+      "8001",
+      "8124",
+    ]);
+    expect(bus.controls.at(-1)?.replace?.[0].cursor).toBeUndefined();
+    expect(bus.buddyRequests).toEqual([]);
   });
 });

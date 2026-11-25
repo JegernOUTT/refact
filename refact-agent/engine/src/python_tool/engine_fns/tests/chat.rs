@@ -38,7 +38,6 @@ async fn chat_get_reports_parameters_without_pause_commands() {
     assert_eq!(out["model"], "zone/model-a", "{out}");
     assert_eq!(out["mode"], "agent");
     assert_eq!(out["flags"]["include_project_info"], true);
-    assert_eq!(out["flags"]["checkpoints_enabled"], true);
     assert_eq!(out["sampling"]["temperature"], 0.5);
     assert_eq!(out["pause_reasons"][0]["tool_name"], "shell");
     assert!(out["pause_reasons"][0].get("command").is_none(), "{out}");
@@ -129,10 +128,10 @@ async fn chat_queue_lists_commands_and_deliveries_with_scrubbed_previews() {
     {
         let session = session(&app).await;
         let mut s = session.lock().await;
-        s.command_queue.push_back(
-            serde_json::from_value(json!({"client_request_id":"queued-1","type":"user_message","content":"use api_key=sk-abcdefghijklmnopqrstuvwx please"}))
-                .unwrap(),
-        );
+        s.command_queue.push_back(crate::chat::queued_user_message(
+            "queued-1",
+            json!({"content":"use api_key=sk-abcdefghijklmnopqrstuvwx please"}),
+        ));
         let mut delivered = message("user", "agent result");
         crate::privacy::records::attach_record(&mut delivered, zone_record(&dir, "zone_secret"));
         s.pending_deliveries

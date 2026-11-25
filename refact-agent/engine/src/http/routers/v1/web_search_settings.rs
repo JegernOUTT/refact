@@ -14,6 +14,7 @@ fn bad_request(message: impl Into<String>) -> ScratchError {
     ScratchError::new(StatusCode::BAD_REQUEST, message.into())
 }
 
+#[cfg(test)]
 pub async fn get_settings(State(app): State<AppState>) -> Json<Value> {
     Json(load_web_search_settings(app.gcx).await.response())
 }
@@ -30,11 +31,9 @@ pub async fn post_settings(
 ) -> Result<Json<Value>, ScratchError> {
     let post: SettingsPost = serde_json::from_slice(&body)
         .map_err(|e| bad_request(format!("invalid settings payload: {e}")))?;
-    Ok(Json(
-        save_web_search_settings(app.gcx, post.config)
-            .await?
-            .response(),
-    ))
+    let result = save_web_search_settings(app.gcx.clone(), post.config).await?;
+    crate::event_bus::metadata::changed(&app.gcx);
+    Ok(Json(result.response()))
 }
 
 #[derive(Deserialize)]

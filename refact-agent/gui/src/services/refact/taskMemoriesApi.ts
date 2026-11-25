@@ -1,5 +1,6 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { RootState } from "../../app/store";
+import type { AppDispatch, RootState } from "../../app/store";
+import { resolveProjectRoot } from "../../features/Chat/currentProject";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
 
 export type TaskMemoryKind =
@@ -168,7 +169,8 @@ export const taskMemoriesApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["TaskMemories"],
+  refetchOnFocus: false,
+  refetchOnReconnect: false,
   endpoints: (builder) => ({
     listTaskMemories: builder.query<TaskMemoriesResponse, TaskMemoriesQuery>({
       queryFn: async (args, api, _opts, baseQuery) => {
@@ -189,9 +191,6 @@ export const taskMemoriesApi = createApi({
         }
         return { data: result.data };
       },
-      providesTags: (_result, _error, { taskId }) => [
-        { type: "TaskMemories", id: taskId },
-      ],
     }),
 
     getTaskMemoryFacets: builder.query<
@@ -219,9 +218,6 @@ export const taskMemoriesApi = createApi({
         }
         return { data: result.data };
       },
-      providesTags: (_result, _error, { taskId }) => [
-        { type: "TaskMemories", id: `${taskId}:facets` },
-      ],
     }),
 
     pinTaskMemory: builder.mutation<
@@ -241,79 +237,29 @@ export const taskMemoriesApi = createApi({
           body: { pinned },
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as PinTaskMemoryResponse };
-      },
-      async onQueryStarted(
-        { taskId, filename, pinned },
-        { dispatch, queryFulfilled, getState },
-      ) {
-        const initial = (getState() as RootState).config;
-        const endpoint = getEngineEndpointIdentity(initial);
-        const sameScope = () => {
-          const current = (getState() as RootState).config;
-          return (
-            getEngineEndpointIdentity(current) === endpoint &&
-            current.apiKey === initial.apiKey
-          );
-        };
-        const invalidated = taskMemoriesApi.util.selectInvalidatedBy(
-          getState() as RootState,
-          [{ type: "TaskMemories", id: taskId }],
-        );
-        const patches = invalidated
-          .filter((entry) => entry.endpointName === "listTaskMemories")
-          .map((entry) => {
-            const args = entry.originalArgs as TaskMemoriesQuery;
-            const patch = dispatch(
-              taskMemoriesApi.util.updateQueryData(
-                "listTaskMemories",
-                args,
-                (draft) => {
-                  const memory = draft.memories.find(
-                    (m) => m.filename === filename,
-                  );
-                  if (memory) memory.pinned = pinned;
-                },
-              ),
-            );
-            const optimistic =
-              taskMemoriesApi.endpoints.listTaskMemories.select(args)(
-                getState() as RootState,
-              );
-            return {
-              args,
-              patch,
-              data: optimistic.data,
-              requestId: optimistic.requestId,
-            };
-          });
-        try {
-          await queryFulfilled;
-        } catch {
-          if (sameScope()) {
-            for (const entry of patches) {
-              const current = taskMemoriesApi.endpoints.listTaskMemories.select(
-                entry.args,
-              )(getState() as RootState);
-              if (
-                current.data !== undefined &&
-                current.data === entry.data &&
-                current.requestId === entry.requestId
-              ) {
-                entry.patch.undo();
-              }
-            }
-          }
-        } finally {
-          if (sameScope()) {
-            dispatch(
-              taskMemoriesApi.util.invalidateTags([
-                { type: "TaskMemories", id: taskId },
-                { type: "TaskMemories", id: `${taskId}:facets` },
-              ]),
-            );
-          }
+        const data = result.data as PinTaskMemoryResponse | undefined;
+        if (
+          data?.ok !== true ||
+          data.filename !== filename ||
+          data.pinned !== pinned
+        ) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error: "Pin response was not confirmed",
+            },
+          };
         }
+        return { data };
+      },
+      onQueryStarted({ taskId, filename, pinned }, lifecycle): Promise<void> {
+        const patch = (draft: TaskMemoriesResponse) => {
+          const memory = draft.memories.find(
+            (entry) => entry.filename === filename,
+          );
+          if (memory) memory.pinned = pinned;
+        };
+        return patchConfirmedTaskMemories(taskId, lifecycle, () => patch);
       },
     }),
 
@@ -333,79 +279,30 @@ export const taskMemoriesApi = createApi({
           method: "POST",
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as ArchiveTaskMemoryResponse };
-      },
-      async onQueryStarted(
-        { taskId, filename },
-        { dispatch, queryFulfilled, getState },
-      ) {
-        const initial = (getState() as RootState).config;
-        const endpoint = getEngineEndpointIdentity(initial);
-        const sameScope = () => {
-          const current = (getState() as RootState).config;
-          return (
-            getEngineEndpointIdentity(current) === endpoint &&
-            current.apiKey === initial.apiKey
-          );
-        };
-        const invalidated = taskMemoriesApi.util.selectInvalidatedBy(
-          getState() as RootState,
-          [{ type: "TaskMemories", id: taskId }],
-        );
-        const patches = invalidated
-          .filter((entry) => entry.endpointName === "listTaskMemories")
-          .map((entry) => {
-            const args = entry.originalArgs as TaskMemoriesQuery;
-            const patch = dispatch(
-              taskMemoriesApi.util.updateQueryData(
-                "listTaskMemories",
-                args,
-                (draft) => {
-                  const idx = draft.memories.findIndex(
-                    (m) => m.filename === filename,
-                  );
-                  if (idx !== -1) draft.memories.splice(idx, 1);
-                },
-              ),
-            );
-            const optimistic =
-              taskMemoriesApi.endpoints.listTaskMemories.select(args)(
-                getState() as RootState,
-              );
-            return {
-              args,
-              patch,
-              data: optimistic.data,
-              requestId: optimistic.requestId,
-            };
-          });
-        try {
-          await queryFulfilled;
-        } catch {
-          if (sameScope()) {
-            for (const entry of patches) {
-              const current = taskMemoriesApi.endpoints.listTaskMemories.select(
-                entry.args,
-              )(getState() as RootState);
-              if (
-                current.data !== undefined &&
-                current.data === entry.data &&
-                current.requestId === entry.requestId
-              ) {
-                entry.patch.undo();
-              }
-            }
-          }
-        } finally {
-          if (sameScope()) {
-            dispatch(
-              taskMemoriesApi.util.invalidateTags([
-                { type: "TaskMemories", id: taskId },
-                { type: "TaskMemories", id: `${taskId}:facets` },
-              ]),
-            );
-          }
+        const data = result.data as ArchiveTaskMemoryResponse | undefined;
+        if (
+          data?.ok !== true ||
+          data.filename !== filename ||
+          typeof data.archived_filename !== "string" ||
+          !data.archived_filename
+        ) {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error: "Archive response was not confirmed",
+            },
+          };
         }
+        return { data };
+      },
+      onQueryStarted({ taskId, filename }, lifecycle): Promise<void> {
+        const patch = (draft: TaskMemoriesResponse) => {
+          const index = draft.memories.findIndex(
+            (entry) => entry.filename === filename,
+          );
+          if (index !== -1) draft.memories.splice(index, 1);
+        };
+        return patchConfirmedTaskMemories(taskId, lifecycle, () => patch);
       },
     }),
 
@@ -424,20 +321,93 @@ export const taskMemoriesApi = createApi({
           body: { cursor },
         });
         if (result.error) return { error: result.error };
-        return { data: result.data as TriageTaskMemoriesResponse };
+        const data = result.data as TriageTaskMemoriesResponse | undefined;
+        if (data?.ok !== true || typeof data.cursor !== "string") {
+          return {
+            error: {
+              status: "CUSTOM_ERROR",
+              error: "Triage response was not confirmed",
+            },
+          };
+        }
+        return { data };
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "TaskMemories", id: taskId },
-        { type: "TaskMemories", id: `${taskId}:facets` },
-      ],
+      onQueryStarted({ taskId }, lifecycle): Promise<void> {
+        const patchCursor =
+          (since: string) => (draft: TaskMemoriesResponse) => {
+            draft.since = since;
+            draft.new_count = 0;
+          };
+        return patchConfirmedTaskMemories(
+          taskId,
+          lifecycle,
+          (response) => patchCursor(response.cursor),
+          (args) => args.since === undefined,
+        );
+      },
     }),
   }),
 });
 
 export const {
-  useListTaskMemoriesQuery,
-  useGetTaskMemoryFacetsQuery,
+  useLazyListTaskMemoriesQuery,
+  useLazyGetTaskMemoryFacetsQuery,
   usePinTaskMemoryMutation,
   useArchiveTaskMemoryMutation,
   useTriageTaskMemoriesMutation,
 } = taskMemoriesApi;
+
+type MemoryPatch = (draft: TaskMemoriesResponse) => void;
+
+async function patchConfirmedTaskMemories<T>(
+  taskId: string,
+  {
+    dispatch,
+    getState,
+    queryFulfilled,
+  }: {
+    dispatch: AppDispatch;
+    getState: () => unknown;
+    queryFulfilled: Promise<{ data: T }>;
+  },
+  confirmed: (response: T) => MemoryPatch,
+  include = (_args: TaskMemoriesQuery) => true,
+) {
+  const scope = () => {
+    const { config, current_project } = getState() as {
+      config: RootState["config"];
+      current_project?: RootState["current_project"];
+    };
+    return JSON.stringify([
+      getEngineEndpointIdentity(config),
+      config.apiKey,
+      resolveProjectRoot(
+        current_project?.projectRoot,
+        current_project?.workspaceRoots,
+      ),
+    ]);
+  };
+  const originalScope = scope();
+  try {
+    const { data } = await queryFulfilled;
+    if (scope() !== originalScope) return;
+    const patch = confirmed(data);
+    const args = taskMemoriesApi.util.selectCachedArgsForQuery(
+      getState() as RootState,
+      "listTaskMemories",
+    );
+    for (const query of args) {
+      if (query.taskId === taskId && include(query)) {
+        dispatch(
+          taskMemoriesApi.util.updateQueryData(
+            "listTaskMemories",
+            query,
+            patch,
+          ),
+        );
+      }
+    }
+  } catch {
+    return;
+  }
+}

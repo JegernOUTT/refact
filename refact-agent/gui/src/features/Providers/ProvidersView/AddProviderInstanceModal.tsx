@@ -11,7 +11,6 @@ import { Checkbox } from "../../../components/Checkbox";
 import type { ProviderListItem } from "../../../services/refact";
 import {
   type CreateProviderInstanceRequest,
-  providersApi,
   useUpdateProviderMutation,
 } from "../../../services/refact";
 import {
@@ -19,7 +18,6 @@ import {
   useGetPrivacyPolicyQuery,
   useUpdatePrivacyPolicyMutation,
 } from "../../../services/refact/privacy";
-import { useAppDispatch } from "../../../hooks";
 import {
   nextInstanceId,
   providerBaseOptions,
@@ -95,7 +93,6 @@ export const AddProviderInstanceModal: React.FC<
   onOpenChange,
   onCreated,
 }) => {
-  const dispatch = useAppDispatch();
   const [updateProvider, { isLoading }] = useUpdateProviderMutation();
   const privacyPolicyQuery = useGetPrivacyPolicyQuery(undefined, {
     skip: !isOpen,
@@ -254,14 +251,6 @@ export const AddProviderInstanceModal: React.FC<
           ],
         ),
       ).unwrap();
-      dispatch(
-        providersApi.util.invalidateTags([
-          { type: "PROVIDERS", id: "LIST" },
-          { type: "PROVIDER", id: trimmedInstanceId },
-          { type: "PROVIDER_MODELS", id: trimmedInstanceId },
-          { type: "AVAILABLE_MODELS", id: trimmedInstanceId },
-        ]),
-      );
       onOpenChange(false);
       onCreated({
         name: trimmedInstanceId,
@@ -279,7 +268,6 @@ export const AddProviderInstanceModal: React.FC<
   }, [
     baseProvider,
     configuredProviders,
-    dispatch,
     displayName,
     instanceId,
     initialBaseProvider,

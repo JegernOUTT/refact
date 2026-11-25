@@ -35,7 +35,7 @@ class AsyncConnectionErrorTest : BasePlatformTestCase() {
                     .build()
             )
 
-            val future = connection.post(URI(server.url("/v1/customization").toString()), "{}").get()
+            val future = connection.post(URI(server.url("/v1/lsp-initialize").toString()), "{}").get()
 
             try {
                 future.get()

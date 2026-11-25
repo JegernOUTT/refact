@@ -1290,7 +1290,8 @@ async fn run_permit_is_never_written_to_disk_or_to_saved_parameters() {
             ));
             session.increment_version();
         }
-        crate::chat::trajectories::maybe_save_trajectory(app.clone(), session.clone()).await;
+        crate::chat::trajectories::maybe_save_trajectory_background(app.clone(), session.clone());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved =
             crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "permit-chat")
                 .await

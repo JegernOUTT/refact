@@ -2,6 +2,8 @@ import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
 import type {
   BlastReport,
   CodeIntelCommunity,
@@ -62,107 +64,6 @@ export const codeIntelApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getCodeIntelOverview: builder.query<
-      CodeIntelResponse<CodeIntelOverview>,
-      undefined
-    >({
-      queryFn: async (_args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/overview");
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return {
-          data: result.data as CodeIntelResponse<CodeIntelOverview>,
-        };
-      },
-    }),
-    getCodeIntelGraph: builder.query<
-      CodeIntelResponse<CodeIntelGraph>,
-      CodeIntelGraphQuery
-    >({
-      queryFn: async (args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/graph", {
-          limit: args?.limit,
-        });
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return { data: result.data as CodeIntelResponse<CodeIntelGraph> };
-      },
-    }),
-    getCodeIntelCommunities: builder.query<
-      CodeIntelResponse<CodeIntelCommunity[]>,
-      undefined
-    >({
-      queryFn: async (_args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/communities");
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return {
-          data: result.data as CodeIntelResponse<CodeIntelCommunity[]>,
-        };
-      },
-    }),
-    getCodeIntelDeadCode: builder.query<
-      CodeIntelResponse<CodeIntelDeadCodeReport>,
-      undefined
-    >({
-      queryFn: async (_args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/dead-code");
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return {
-          data: result.data as CodeIntelResponse<CodeIntelDeadCodeReport>,
-        };
-      },
-    }),
-    getCodeIntelHealth: builder.query<
-      CodeIntelResponse<CodeIntelHealth>,
-      CodeIntelListQuery
-    >({
-      queryFn: async (args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/health", {
-          path: args?.path,
-          limit: args?.limit,
-        });
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return { data: result.data as CodeIntelResponse<CodeIntelHealth> };
-      },
-    }),
-    getCodeIntelGitRisk: builder.query<
-      CodeIntelResponse<CodeIntelGitRisk>,
-      CodeIntelListQuery
-    >({
-      queryFn: async (args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/git-risk", {
-          path: args?.path,
-          limit: args?.limit,
-        });
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return { data: result.data as CodeIntelResponse<CodeIntelGitRisk> };
-      },
-    }),
-    getCodeIntelDuplication: builder.query<
-      CodeIntelResponse<CodeIntelDuplication>,
-      CodeIntelListQuery
-    >({
-      queryFn: async (args, api, _extraOptions, baseQuery) => {
-        const state = (api.getState as () => RootState)();
-        const url = buildApiUrlFromState(state, "/v1/code-intel/duplication", {
-          path: args?.path,
-          limit: args?.limit,
-        });
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return { data: result.data as CodeIntelResponse<CodeIntelDuplication> };
-      },
-    }),
     prBlast: builder.mutation<CodeIntelResponse<BlastReport>, PrBlastRequest>({
       queryFn: async (args, api, _extraOptions, baseQuery) => {
         const state = (api.getState as () => RootState)();
@@ -193,17 +94,58 @@ export const codeIntelApi = createApi({
       },
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
-export const {
-  useGetCodeIntelOverviewQuery,
-  useGetCodeIntelGraphQuery,
-  useGetCodeIntelCommunitiesQuery,
-  useGetCodeIntelDeadCodeQuery,
-  useGetCodeIntelHealthQuery,
-  useGetCodeIntelGitRiskQuery,
-  useGetCodeIntelDuplicationQuery,
-  usePrBlastMutation,
-  useSecurityScanMutation,
-} = codeIntelApi;
+export const { usePrBlastMutation, useSecurityScanMutation } = codeIntelApi;
+
+function useCodeIntelProjection<T>(kind: string, params: object) {
+  const variant = encodeVariant(kind, params);
+  return useBusProjection<CodeIntelResponse<T>>(
+    variant ? { topic: "codeintel.status", variant } : undefined,
+  );
+}
+
+export function useGetCodeIntelOverviewQuery(_args?: undefined) {
+  return useCodeIntelProjection<CodeIntelOverview>("overview", {});
+}
+
+export function useGetCodeIntelGraphQuery(args?: CodeIntelGraphQuery) {
+  return useCodeIntelProjection<CodeIntelGraph>("graph", {
+    limit: args?.limit,
+  });
+}
+
+export function useGetCodeIntelCommunitiesQuery(_args?: undefined) {
+  return useCodeIntelProjection<CodeIntelCommunity[]>("communities", {});
+}
+
+export function useGetCodeIntelDeadCodeQuery(
+  args?: NonNullable<CodeIntelListQuery> & { min_confidence?: number },
+) {
+  return useCodeIntelProjection<CodeIntelDeadCodeReport>("dead-code", {
+    path: args?.path,
+    limit: args?.limit,
+    min_confidence: args?.min_confidence,
+  });
+}
+
+export function useGetCodeIntelHealthQuery(args?: CodeIntelListQuery) {
+  return useCodeIntelProjection<CodeIntelHealth>("health", {
+    path: args?.path,
+    limit: args?.limit,
+  });
+}
+
+export function useGetCodeIntelGitRiskQuery(args?: CodeIntelListQuery) {
+  return useCodeIntelProjection<CodeIntelGitRisk>("git-risk", {
+    path: args?.path,
+    limit: args?.limit,
+  });
+}
+
+export function useGetCodeIntelDuplicationQuery(args?: CodeIntelListQuery) {
+  return useCodeIntelProjection<CodeIntelDuplication>("duplication", {
+    path: args?.path,
+    limit: args?.limit,
+  });
+}

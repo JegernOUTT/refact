@@ -8,31 +8,19 @@ import {
 import type {
   BuddySnapshot,
   BuddySettings,
-  BuddyActivityEntry,
   BuddyConversationMeta,
-  BuddyConversationEntry,
-  BuddyConversationsList,
-  BuddyLedgerDiagnostics,
   BuddyCareRequest,
   BuddyCareResponse,
   BuddyQuestAcceptResponse,
   BuddyPersonalityRerollResponse,
-  BuddyOpportunity,
-  OpportunityStatus,
-  BuddyPulse,
   BuddyDraft,
   BuddyOpportunityAcceptResponse,
   BuddyReceipt,
-  BuddyBriefing,
-  SpeechDecisionRecord,
 } from "../../features/Buddy/types";
 import {
-  addDraft,
   beginBuddySettingsRequest,
   failBuddySettingsRequest,
   finishBuddySettingsRequest,
-  removeDraft,
-  replaceOpportunities,
   selectBuddySettings,
   type BuddySettingsResponse,
   type BuddySettingsPatchKey,
@@ -194,13 +182,6 @@ export interface FrontendErrorReport {
   chat_id?: string;
 }
 
-export type UserActionEntry = { type: string; ts: string };
-
-export type UserActivityResponse = {
-  actions: UserActionEntry[];
-  time_of_day_pattern: string;
-};
-
 export type UserActionPayload =
   | { type: "file_opened"; path: string; ts: string }
   | {
@@ -248,8 +229,6 @@ export interface BuddyInvestigationContextResponse {
   repo_owner: string;
   repo_name: string;
 }
-
-type BuddySnapshotResponse = Partial<BuddySnapshot> & { enabled?: boolean };
 
 function makeHeaders(apiKey: string | undefined, includeJson = true): Headers {
   const headers = new Headers();
@@ -358,50 +337,9 @@ export async function fetchBuddyInvestigationContextRequest(
   return parseBuddyResponse<BuddyInvestigationContextResponse>(response);
 }
 
-function isLedgerDiagnostics(value: unknown): value is BuddyLedgerDiagnostics {
-  if (!value || typeof value !== "object") return false;
-  const record = value as Record<string, unknown>;
-  return (
-    typeof record.invalid_json === "number" &&
-    typeof record.missing_id === "number" &&
-    typeof record.quarantined === "number"
-  );
-}
-
-export function normalizeConversationsPayload(
-  data: unknown,
-): BuddyConversationsList {
-  if (Array.isArray(data)) {
-    return {
-      entries: data as BuddyConversationEntry[],
-      diagnostics: null,
-    };
-  }
-  if (data && typeof data === "object") {
-    const record = data as Record<string, unknown>;
-    if (Array.isArray(record.entries)) {
-      return {
-        entries: record.entries as BuddyConversationEntry[],
-        diagnostics: isLedgerDiagnostics(record.diagnostics)
-          ? record.diagnostics
-          : null,
-      };
-    }
-  }
-  return { entries: [], diagnostics: null };
-}
-
 export const buddyApi = createApi({
   reducerPath: "buddyApi",
-  tagTypes: [
-    "BuddySnapshot",
-    "BuddyDeskActions",
-    "BuddyOpportunities",
-    "BuddyPulse",
-    "BuddyDrafts",
-    "BuddyReceipts",
-    "BuddyBriefing",
-  ],
+  tagTypes: ["BuddyDrafts"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, { getState }) => {
       const token = (getState() as BuddyApiState).config.apiKey;
@@ -412,26 +350,6 @@ export const buddyApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getBuddySnapshot: builder.query<BuddySnapshot, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(buddyUrlFromState(state, "/v1/buddy"));
-        if (result.error) return { error: result.error };
-        return { data: result.data as BuddySnapshotResponse as BuddySnapshot };
-      },
-      providesTags: ["BuddySnapshot"],
-    }),
-    getBuddySettings: builder.query<BuddySettings, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/settings"),
-        );
-        if (result.error) return { error: result.error };
-        return { data: result.data as BuddySettings };
-      },
-      providesTags: ["BuddySnapshot"],
-    }),
     updateBuddySettings: builder.mutation<
       BuddySettingsResponse,
       BuddySettingsUpdateRequest
@@ -446,7 +364,6 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddySettingsResponse };
       },
-      invalidatesTags: ["BuddySnapshot"],
       async onQueryStarted(arg, { dispatch, getState, queryFulfilled }) {
         const previousSettings = selectBuddySettings(
           getState() as unknown as { buddy: BuddySliceState },
@@ -512,33 +429,6 @@ export const buddyApi = createApi({
         });
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyPersonalityRerollResponse };
-      },
-    }),
-    getBuddyActivities: builder.query<BuddyActivityEntry[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/activities"),
-        );
-        if (result.error) return { error: result.error };
-        return { data: result.data as BuddyActivityEntry[] };
-      },
-    }),
-    getBuddyConversations: builder.query<
-      BuddyConversationsList,
-      { kind?: string } | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const kind = args?.kind;
-        const url = buddyUrlFromState(
-          state,
-          "/v1/buddy/conversations",
-          kind ? { kind } : undefined,
-        );
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        return { data: normalizeConversationsPayload(result.data) };
       },
     }),
     createBuddyConversation: builder.mutation<
@@ -643,32 +533,6 @@ export const buddyApi = createApi({
         }
       },
     }),
-    getOpportunities: builder.query<
-      BuddyOpportunity[],
-      { status?: OpportunityStatus } | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const url = buddyUrlFromState(
-          state,
-          "/v1/buddy/opportunities",
-          args?.status ? { status: args.status } : undefined,
-        );
-        const result = await baseQuery(url);
-        if (result.error) return { error: result.error };
-        const data = result.data as { opportunities: BuddyOpportunity[] };
-        return { data: data.opportunities };
-      },
-      providesTags: ["BuddyOpportunities"],
-      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
-        try {
-          const { data } = await queryFulfilled;
-          dispatch(replaceOpportunities(data));
-        } catch {
-          return;
-        }
-      },
-    }),
     acceptOpportunity: builder.mutation<
       BuddyOpportunityAcceptResponse,
       { id: string; action_index: number }
@@ -686,7 +550,6 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyOpportunityAcceptResponse };
       },
-      invalidatesTags: ["BuddyOpportunities", "BuddySnapshot"],
     }),
     dismissOpportunity: builder.mutation<
       BuddyOpportunityDismissResponse,
@@ -707,18 +570,6 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyOpportunityDismissResponse };
       },
-      invalidatesTags: ["BuddyOpportunities", "BuddySnapshot"],
-    }),
-    getPulse: builder.query<BuddyPulse, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/pulse"),
-        );
-        if (result.error) return { error: result.error };
-        return { data: result.data as BuddyPulse };
-      },
-      providesTags: ["BuddyPulse"],
     }),
     createSkillDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -731,7 +582,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createCommandDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -744,7 +595,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createSubagentDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -757,7 +608,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createModeDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -770,7 +621,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createAgentsMdDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -783,7 +634,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createDefaultsDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -796,7 +647,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createHookDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -809,15 +660,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
-      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
-        try {
-          const { data } = await queryFulfilled;
-          dispatch(addDraft(data));
-        } catch {
-          return;
-        }
-      },
+      invalidatesTags: ["BuddyDrafts"],
     }),
     createPulseReportDraft: builder.mutation<BuddyDraft, CreateDraftRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -830,15 +673,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as BuddyDraft };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
-      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
-        try {
-          const { data } = await queryFulfilled;
-          dispatch(addDraft(data));
-        } catch {
-          return;
-        }
-      },
+      invalidatesTags: ["BuddyDrafts"],
     }),
     getDraft: builder.query<BuddyDraft, string>({
       queryFn: async (id, api, _opts, baseQuery) => {
@@ -867,15 +702,7 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: undefined };
       },
-      invalidatesTags: ["BuddyDrafts", "BuddySnapshot"],
-      async onQueryStarted(id, { dispatch, queryFulfilled }) {
-        try {
-          await queryFulfilled;
-          dispatch(removeDraft(id));
-        } catch {
-          return;
-        }
-      },
+      invalidatesTags: ["BuddyDrafts"],
     }),
     postUserAction: builder.mutation<undefined, UserActionPayload>({
       queryFn: async (action, api, _opts, baseQuery) => {
@@ -887,18 +714,6 @@ export const buddyApi = createApi({
         });
         if (result.error) return { error: result.error };
         return { data: undefined };
-      },
-    }),
-    getUserActivity: builder.query<UserActivityResponse, { hours?: number }>({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/user_activity", {
-            hours: args.hours ?? 24,
-          }),
-        );
-        if (result.error) return { error: result.error };
-        return { data: result.data as UserActivityResponse };
       },
     }),
     reportFrontendError: builder.mutation<null, FrontendErrorReport>({
@@ -936,48 +751,6 @@ export const buddyApi = createApi({
         }
       },
     }),
-    getBuddyBriefing: builder.query<
-      BuddyBriefing | null,
-      { date?: string } | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(
-            state,
-            "/v1/buddy/briefing",
-            args?.date ? { date: args.date } : undefined,
-          ),
-        );
-        if (result.error) return { error: result.error };
-        const data = result.data as { briefing: BuddyBriefing | null };
-        return { data: data.briefing };
-      },
-      providesTags: ["BuddyBriefing"],
-    }),
-    getSpeechDecisions: builder.query<SpeechDecisionRecord[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/speech-decisions"),
-        );
-        if (result.error) return { error: result.error };
-        const data = result.data as { decisions: SpeechDecisionRecord[] };
-        return { data: data.decisions };
-      },
-    }),
-    getBuddyReceipts: builder.query<BuddyReceipt[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyApiState;
-        const result = await baseQuery(
-          buddyUrlFromState(state, "/v1/buddy/receipts"),
-        );
-        if (result.error) return { error: result.error };
-        const data = result.data as { receipts: BuddyReceipt[] };
-        return { data: data.receipts };
-      },
-      providesTags: ["BuddyReceipts"],
-    }),
     undoBuddyAction: builder.mutation<
       { receipt: BuddyReceipt },
       { receipt_id: string }
@@ -992,7 +765,6 @@ export const buddyApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as { receipt: BuddyReceipt } };
       },
-      invalidatesTags: ["BuddyReceipts", "BuddySnapshot"],
     }),
     unmuteBuddyRule: builder.mutation<
       { changed: boolean; snapshot: BuddySnapshot },
@@ -1010,29 +782,22 @@ export const buddyApi = createApi({
           data: result.data as { changed: boolean; snapshot: BuddySnapshot },
         };
       },
-      invalidatesTags: ["BuddySnapshot", "BuddyOpportunities"],
     }),
   }),
 });
 
 export const {
-  useGetBuddySnapshotQuery,
-  useGetBuddySettingsQuery,
   useUpdateBuddySettingsMutation,
   useCareBuddyMutation,
   useAcceptBuddyQuestMutation,
   useRerollBuddyPersonalityMutation,
-  useGetBuddyActivitiesQuery,
-  useGetBuddyConversationsQuery,
   useCreateBuddyConversationMutation,
   useCreateSetupConversationMutation,
   useDismissBuddySuggestionMutation,
   useDismissBuddyRuntimeEventMutation,
   useReportErrorMutation,
-  useGetOpportunitiesQuery,
   useAcceptOpportunityMutation,
   useDismissOpportunityMutation,
-  useGetPulseQuery,
   useCreateSkillDraftMutation,
   useCreateCommandDraftMutation,
   useCreateSubagentDraftMutation,
@@ -1044,11 +809,7 @@ export const {
   useGetDraftQuery,
   useDeleteDraftMutation,
   usePostUserActionMutation,
-  useGetUserActivityQuery,
   useReportFrontendErrorMutation,
-  useGetBuddyReceiptsQuery,
   useUndoBuddyActionMutation,
   useUnmuteBuddyRuleMutation,
-  useGetBuddyBriefingQuery,
-  useGetSpeechDecisionsQuery,
 } = buddyApi;

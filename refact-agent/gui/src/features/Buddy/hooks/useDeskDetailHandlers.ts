@@ -11,8 +11,6 @@ export function useDeskDetailHandlers({
   setRefreshNotice,
   setDismissalNotice,
   cancelRefresh,
-  refetchList,
-  refetchUnread,
 }: {
   focus: DeskFocusRefs;
   selection: DeskSelection;
@@ -20,8 +18,6 @@ export function useDeskDetailHandlers({
   setRefreshNotice: Dispatch<SetStateAction<boolean>>;
   setDismissalNotice: Dispatch<SetStateAction<string | null>>;
   cancelRefresh: () => void;
-  refetchList: () => void;
-  refetchUnread: () => void;
 }) {
   const rowIndex = (id: string) =>
     visibleRows(focus.listRef.current).findIndex(
@@ -29,7 +25,6 @@ export function useDeskDetailHandlers({
     );
   const back = () => {
     selection.clearSelection();
-    refetchUnread();
     selection.setSelectedOverride(null);
     focus.snoozedSelectionId.current = null;
     selection.syncDeskLink(null);
@@ -71,7 +66,6 @@ export function useDeskDetailHandlers({
     selection.setSelectedOverride(selected);
     focus.snoozedSelectionId.current = selected.id;
     focus.snoozeFocusPending.current = true;
-    refetchList();
   };
   return {
     back,

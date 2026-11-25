@@ -14,7 +14,7 @@ use crate::ext::hooks_runner::{HookPayload, get_project_dir_string, run_observat
 
 use super::session::{SessionsMap, should_replace_background_agent};
 use super::types::*;
-use super::types::session_cleanup_interval;
+use super::types::session_idle_timeout;
 use super::trajectories::first_system_prompt;
 
 fn background_process_cleanup_modes(include_services: bool) -> Vec<ExecMode> {
@@ -133,39 +133,10 @@ async fn migrate_legacy_frozen_prefix_on_open(
         }
     };
     if installed {
-        super::trajectories::maybe_save_trajectory_with_intent(
+        super::trajectories::maybe_save_trajectory_background(
             app,
             session_arc,
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
-    }
-}
-
-async fn compact_reconstruction_privacy_on_open(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
-) {
-    let compacted = {
-        let mut session = session_arc.lock().await;
-        let compacted =
-            crate::privacy::records::compact_stored_reconstruction_privacy(&mut session.messages);
-        if compacted {
-            info!(
-                "Compacted reconstruction privacy records for chat {}",
-                session.chat_id
-            );
-            session.increment_version();
-        }
-        compacted
-    };
-    if compacted {
-        super::trajectories::maybe_save_trajectory_with_intent(
-            app,
-            session_arc,
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     }
 }
 
@@ -218,7 +189,6 @@ async fn reconcile_loaded_card_pause(app: &AppState, session_arc: &Arc<AMutex<Ch
 tokio::task_local! {
     static EXECUTION_SNAPSHOT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
     static OPERATION_WAIT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
-    static EXECUTION_FENCE_RETRY_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 pub(crate) async fn board_execution(
@@ -231,14 +201,11 @@ pub(crate) async fn board_execution(
     let result = board_execution_inner(app, session_arc).await;
     if let Err(reason) = result {
         if reason.persistent() {
-            let meta = session_arc.lock().await.thread.task_meta.clone();
-            let board = if let Some(meta) = &meta {
-                crate::tasks::storage::load_board(app.gcx.clone(), &meta.task_id)
-                    .await
-                    .ok()
-            } else {
-                None
+            let (meta, source) = {
+                let session = session_arc.lock().await;
+                (session.thread.task_meta.clone(), crate::coordination::scope::session_source_root(&session))
             };
+            let board = meta.as_ref().and_then(|meta| app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id));
             let owner = board.as_ref().and_then(|board| board.owner_chat_id.clone());
             let (expected, actual) = match reason {
                 crate::tasks::admission::ExecutionUnavailable::StaleBinding(
@@ -353,116 +320,69 @@ async fn board_execution_inner(
         entered.notify_one();
         resume.notified().await;
     }
-    let mut attempt = 0;
-    loop {
-        if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
-            return Err(ExecutionUnavailable::Held);
-        }
-        let validate = async {
-            if closed || meta.task_id.is_empty() {
-                return Err(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::SessionClosed,
-                ));
-            }
-            let source = source.as_ref().ok_or(ExecutionUnavailable::StaleBinding(
-                crate::tasks::admission::StaleReason::SourceRootMissing,
-            ))?;
-            let source = crate::coordination::roots::resolve_source_workspace_root(
-                app.gcx.clone(),
-                source.to_str(),
-            )
-            .await
-            .map_err(|_| {
-                ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::SourceRootUnresolved,
-                )
-            })?;
-            let (dir, guard) =
-                crate::tasks::storage::locked_task_dir(app.gcx.clone(), &meta.task_id)
-                    .await
-                    .map_err(|_| {
-                        ExecutionUnavailable::StaleBinding(
-                            crate::tasks::admission::StaleReason::TaskDirUnavailable,
-                        )
-                    })?;
-            let belongs = [
-                source.join(".refact/tasks").join(&meta.task_id),
-                app.gcx.config_dir.join("tasks").join(&meta.task_id),
-            ]
+    if closed || meta.task_id.is_empty() {
+        return Err(ExecutionUnavailable::StaleBinding(StaleReason::SessionClosed));
+    }
+    if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
+        return Err(ExecutionUnavailable::Held);
+    }
+    let board = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id)
+        .ok_or(ExecutionUnavailable::StaleBinding(StaleReason::BoardUnreadable))?;
+    let planner = meta
+        .planner_chat_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .ok_or(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::PlannerUnbound,
+        ))?;
+    if !board.planner_binding_is_current(planner) {
+        return Err(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::PlannerNotInCustody,
+        ));
+    }
+    let card = meta
+        .card_id
+        .as_deref()
+        .and_then(|id| board.get_card(id))
+        .filter(|card| card.column == "doing")
+        .ok_or(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::CardNotDoing,
+        ))?;
+    let agent = meta.agent_id.as_deref().filter(|id| !id.is_empty()).ok_or(
+        ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::AgentUnbound,
+        ),
+    )?;
+    let bound = if let Some(variants) = &card.ab_variants {
+        variants.winner.is_none()
+            && [&variants.a, &variants.b].iter().any(|variant| {
+                variant.chat_id == chat_id
+                    && variant.agent_id == agent
+                    && variant.finish.is_none()
+            })
+    } else if !card.team_members.is_empty() {
+        card.team_members
             .iter()
-            .any(|path| dunce::canonicalize(path).ok().as_ref() == Some(&dir));
-            if !belongs {
-                return Err(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::TaskDirForeign,
-                ));
-            }
-            let board =
-                crate::tasks::storage::load_board_locked(app.gcx.clone(), &meta.task_id, &guard)
-                    .await
-                    .map_err(|_| {
-                        ExecutionUnavailable::StaleBinding(
-                            crate::tasks::admission::StaleReason::BoardUnreadable,
-                        )
-                    })?;
-            let planner = meta
-                .planner_chat_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .ok_or(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::PlannerUnbound,
-                ))?;
-            if !board.planner_binding_is_current(planner) {
-                return Err(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::PlannerNotInCustody,
-                ));
-            }
-            let card = meta
-                .card_id
-                .as_deref()
-                .and_then(|id| board.get_card(id))
-                .filter(|card| card.column == "doing")
-                .ok_or(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::CardNotDoing,
-                ))?;
-            let agent = meta.agent_id.as_deref().filter(|id| !id.is_empty()).ok_or(
-                ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::AgentUnbound,
-                ),
-            )?;
-            let bound = if let Some(variants) = &card.ab_variants {
-                variants.winner.is_none()
-                    && [&variants.a, &variants.b].iter().any(|variant| {
-                        variant.chat_id == chat_id
-                            && variant.agent_id == agent
-                            && variant.finish.is_none()
-                    })
-            } else if !card.team_members.is_empty() {
-                card.team_members
-                    .iter()
-                    .any(|member| member.agent_chat_id.as_deref() == Some(chat_id.as_str()))
-            } else {
-                card.agent_chat_id.as_deref() == Some(chat_id.as_str())
-                    && card.assignee.as_deref() == Some(agent)
-            };
-            if !bound {
-                return Err(ExecutionUnavailable::StaleBinding(
-                    StaleReason::CardBindingMismatch,
-                ));
-            }
-            if card.ab_variants.is_none()
-                && card.team_members.is_empty()
-                && board
-                    .card_claim(&card.id)
-                    .is_some_and(|claim| claim.claimant_chat_id != chat_id)
-            {
-                return Err(ExecutionUnavailable::StaleBinding(
-                    crate::tasks::admission::StaleReason::ClaimHeldByOther,
-                ));
-            }
-            Ok((board, guard))
-        }
-        .await;
-        let (board, guard) = validate?;
+            .any(|member| member.agent_chat_id.as_deref() == Some(chat_id.as_str()))
+    } else {
+        card.agent_chat_id.as_deref() == Some(chat_id.as_str())
+            && card.assignee.as_deref() == Some(agent)
+    };
+    if !bound {
+        return Err(ExecutionUnavailable::StaleBinding(
+            StaleReason::CardBindingMismatch,
+        ));
+    }
+    if card.ab_variants.is_none()
+        && card.team_members.is_empty()
+        && board
+            .card_claim(&card.id)
+            .is_some_and(|claim| claim.claimant_chat_id != chat_id)
+    {
+        return Err(ExecutionUnavailable::StaleBinding(
+            crate::tasks::admission::StaleReason::ClaimHeldByOther,
+        ));
+    }
         let registered = app.chat.sessions.read().await.get(&chat_id).cloned();
         if !registered
             .as_ref()
@@ -472,28 +392,11 @@ async fn board_execution_inner(
                 crate::tasks::admission::StaleReason::SessionReplaced,
             ));
         }
-        let session = match session_arc.try_lock() {
-            Ok(session) => session,
-            Err(_) => {
-                drop(guard);
-                if attempt == 7 {
-                    return Err(ExecutionUnavailable::Held);
-                }
-                #[cfg(test)]
-                if let Ok((entered, resume)) = EXECUTION_FENCE_RETRY_GATE.try_with(Clone::clone) {
-                    entered.notify_one();
-                    resume.notified().await;
-                    attempt += 1;
-                    continue;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_millis((5u64 << attempt).min(320))) => {},
-                    _ = crate::background_tasks::wait_for_shutdown(app.gcx.clone()) => return Err(ExecutionUnavailable::Held),
-                }
-                attempt += 1;
-                continue;
-            }
-        };
+        let session = session_arc.lock().await;
+        let latest = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &meta.task_id);
+        if !latest.is_some_and(|current| current.rev == board.rev && current.owner_epoch == board.owner_epoch) {
+            return Err(ExecutionUnavailable::Held);
+        }
         if session.closed
             || session.chat_id != chat_id
             || !session
@@ -523,8 +426,7 @@ async fn board_execution_inner(
                 crate::tasks::admission::StaleReason::ExecutionReplaced,
             ));
         }
-        return Ok(Some(execution));
-    }
+        Ok(Some(execution))
 }
 
 fn custody_equivalent_meta(
@@ -640,28 +542,27 @@ async fn begin_board_operation_inner(
         let Some(execution) = board_execution(app, session_arc).await? else {
             return Ok(None);
         };
-        let abort = {
+        let (abort, cancellation) = {
             let session = session_arc.lock().await;
             if session.planner_paused() || (!confirmation && (session.runtime.paused || !session.runtime.pause_reasons.is_empty())) {
                 return Err(ExecutionUnavailable::Held);
             }
-            session.abort_flag.clone()
+            (session.abort_flag.clone(), session.execution_cancellation.clone())
         };
-        let acquisition = execution.begin_operation();
-        tokio::pin!(acquisition);
-        let operation = loop {
-            if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
-                return Err(ExecutionUnavailable::Held);
-            }
-            tokio::select! {
-                result = &mut acquisition => break result.map_err(|_| if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) { tracing::debug!("Local abort/shutdown interrupted operation permit wait"); ExecutionUnavailable::Held } else { ExecutionUnavailable::Cancelled })?,
-                _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-            }
-            #[cfg(test)]
-            if let Ok((entered, resume)) = OPERATION_WAIT_GATE.try_with(Clone::clone) {
-                entered.notify_one();
-                resume.notified().await;
-            }
+        #[cfg(test)]
+        if let Ok((entered, resume)) = OPERATION_WAIT_GATE.try_with(Clone::clone) {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        if abort.load(Ordering::SeqCst) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
+            return Err(ExecutionUnavailable::Held);
+        }
+        let shutdown = &app.gcx.shutdown;
+        let operation = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ExecutionUnavailable::Held),
+            _ = shutdown.cancelled() => return Err(ExecutionUnavailable::Held),
+            result = execution.begin_operation() => result.map_err(|_| if abort.load(Ordering::SeqCst) { ExecutionUnavailable::Held } else { ExecutionUnavailable::Cancelled })?,
         };
         let current = board_execution(app, session_arc).await?
             .ok_or(ExecutionUnavailable::StaleBinding(crate::tasks::admission::StaleReason::ExecutionReplaced))?;
@@ -680,6 +581,10 @@ async fn begin_board_operation_inner(
 pub enum SessionOpenError {
     Closed,
     Busy,
+    SeedConflict {
+        reason: &'static str,
+        revision: refact_chat_api::versioned_settings::SettingsRevision,
+    },
     Failed(String),
 }
 
@@ -691,7 +596,12 @@ impl SessionOpenError {
     pub fn status_code(&self) -> axum::http::StatusCode {
         match self {
             Self::Closed | Self::Busy => axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            Self::Failed(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            Self::SeedConflict {
+                ..
+            } => axum::http::StatusCode::CONFLICT,
+            Self::Failed(_) => {
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -707,6 +617,7 @@ impl std::fmt::Display for SessionOpenError {
         match self {
             Self::Closed => f.write_str("chat is closing or the engine is shutting down; retry"),
             Self::Busy => f.write_str("chat lifecycle change in progress; retry"),
+            Self::SeedConflict { reason, .. } => f.write_str(reason),
             Self::Failed(_) => f.write_str(SESSION_OPEN_FAILED_TEXT),
         }
     }
@@ -726,11 +637,100 @@ impl From<SessionOpenError> for crate::custom_error::ScratchError {
     }
 }
 
+pub(super) async fn lock_live_session_for_stop(
+    sessions: &SessionsMap,
+    chat_id: &str,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<
+    Option<(
+        Arc<AMutex<ChatSession>>,
+        tokio::sync::OwnedMutexGuard<ChatSession>,
+    )>,
+    SessionOpenError,
+> {
+    if reserved_for_delete(sessions, chat_id) {
+        return Err(SessionOpenError::Busy);
+    }
+    let deadline = tokio::time::Instant::now() + SESSION_OPEN_DRAIN_TIMEOUT;
+    let lock = async {
+        loop {
+            let existing = sessions.read().await.get(chat_id).cloned();
+            let Some(arc) = existing else {
+                return Ok(None);
+            };
+            let session = arc.clone().lock_owned().await;
+            let Ok(registered) = sessions.try_read() else {
+                // Never await the map while holding a session: removal can take the map first.
+                drop(session);
+                drop(sessions.read().await);
+                continue;
+            };
+            if reserved_for_delete(sessions, chat_id) {
+                return Err(SessionOpenError::Busy);
+            }
+            if !registered
+                .get(chat_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &arc))
+            {
+                continue;
+            }
+            if session.closed || session_restoring(sessions, &arc) {
+                return Ok(None);
+            }
+            // Admission sees the registered incarnation under its session lock; the map is not
+            // held through supervision revocation or cancellation.
+            return Ok(Some((arc, session)));
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(SessionOpenError::Closed),
+        _ = tokio::time::sleep_until(deadline) => Err(SessionOpenError::Busy),
+        result = lock => result,
+    }
+}
+
 pub async fn get_or_create_session_with_trajectory(
     app: AppState,
     sessions: &SessionsMap,
     chat_id: &str,
 ) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
+    Box::pin(get_or_create_session(
+        app,
+        sessions,
+        chat_id,
+        SessionOpen::Ordinary,
+    ))
+    .await
+    .map(|opened| opened.session)
+}
+
+pub(super) struct OpenedSession {
+    pub(super) session: Arc<AMutex<ChatSession>>,
+    pub(super) created: bool,
+}
+
+pub(super) async fn open_chat_session(
+    app: AppState,
+    chat_id: &str,
+    seed: Option<super::versioned_settings::OrdinaryPatch>,
+) -> Result<OpenedSession, SessionOpenError> {
+    let sessions = app.chat.sessions.clone();
+    Box::pin(get_or_create_session(
+        app,
+        &sessions,
+        chat_id,
+        SessionOpen::ClientOpen(seed),
+    ))
+    .await
+}
+
+async fn get_or_create_session(
+    app: AppState,
+    sessions: &SessionsMap,
+    chat_id: &str,
+    request: SessionOpen<'_>,
+) -> Result<OpenedSession, SessionOpenError> {
     if reserved_for_delete(sessions, chat_id) {
         return Err(SessionOpenError::Busy);
     }
@@ -739,22 +739,13 @@ pub async fn get_or_create_session_with_trajectory(
     let existing = sessions.read().await.get(chat_id).cloned();
     if let Some(session) = existing {
         if !session_restoring(sessions, &session) && !session.lock().await.closed {
-            super::trajectories::refresh_session_from_trajectory_if_stale(
-                app.clone(),
-                chat_id,
-                false,
-            )
-            .await;
-            return Ok(session);
+            return Ok(OpenedSession {
+                session,
+                created: false,
+            });
         }
     }
-    Box::pin(open_session_owned(
-        app,
-        sessions,
-        chat_id,
-        SessionOpen::Ordinary,
-    ))
-    .await
+    Box::pin(open_session_owned(app, sessions, chat_id, request)).await
 }
 
 pub(crate) async fn create_fresh_session_with_params(
@@ -776,10 +767,12 @@ pub(crate) async fn create_fresh_session_with_params(
         SessionOpen::FreshWithParams(params),
     ))
     .await
+    .map(|opened| opened.session)
 }
 
 enum SessionOpen<'a> {
     Ordinary,
+    ClientOpen(Option<super::versioned_settings::OrdinaryPatch>),
     Pinned(&'a super::trajectories::TrajectoryDiskPin),
     FreshWithParams(&'a serde_json::Value),
 }
@@ -793,7 +786,7 @@ async fn open_session_owned(
     sessions: &SessionsMap,
     chat_id: &str,
     request: SessionOpen<'_>,
-) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
+) -> Result<OpenedSession, SessionOpenError> {
     // The key is stable across replacement of the session Arc. Never await the
     // drain while holding the sessions map or a session lock: a job may need
     // either in order to finish. Dropping the pending transition reopens the
@@ -910,7 +903,7 @@ pub(crate) fn reserve_for_delete(
         })
 }
 
-fn reserved_for_delete(sessions: &SessionsMap, chat_id: &str) -> bool {
+pub(super) fn reserved_for_delete(sessions: &SessionsMap, chat_id: &str) -> bool {
     sessions
         .2
         .deleting
@@ -981,7 +974,10 @@ impl RestoreTasks {
     }
 }
 
-fn session_restoring(sessions: &SessionsMap, session: &Arc<AMutex<ChatSession>>) -> bool {
+pub(super) fn session_restoring(
+    sessions: &SessionsMap,
+    session: &Arc<AMutex<ChatSession>>,
+) -> bool {
     sessions
         .2
         .restoring
@@ -1024,12 +1020,14 @@ async fn get_or_create_session_under_transition(
     chat_id: &str,
     transition: crate::tool_jobs::ScopeChangeGuard,
     request: SessionOpen<'_>,
-) -> Result<Arc<AMutex<ChatSession>>, SessionOpenError> {
+) -> Result<OpenedSession, SessionOpenError> {
     let gcx = app.gcx.clone();
-    let (expected, fresh_params) = match request {
-        SessionOpen::Ordinary => (None, None),
-        SessionOpen::Pinned(pin) => (Some(pin), None),
-        SessionOpen::FreshWithParams(params) => (None, Some(params)),
+    let client_open = matches!(request, SessionOpen::ClientOpen(_));
+    let (expected, fresh_params, seed) = match request {
+        SessionOpen::Ordinary => (None, None, None),
+        SessionOpen::ClientOpen(seed) => (None, None, seed),
+        SessionOpen::Pinned(pin) => (Some(pin), None, None),
+        SessionOpen::FreshWithParams(params) => (None, Some(params), None),
     };
     let maybe_existing = {
         let sessions_read = sessions.read().await;
@@ -1045,13 +1043,10 @@ async fn get_or_create_session_under_transition(
             session.closed
         };
         if !is_closed {
-            super::trajectories::refresh_session_from_trajectory_if_stale(
-                app.clone(),
-                chat_id,
-                false,
-            )
-            .await;
-            return Ok(session_arc);
+            return Ok(OpenedSession {
+                session: session_arc,
+                created: false,
+            });
         }
         let mut sessions_write = sessions.write().await;
         if let Some(current) = sessions_write.get(chat_id) {
@@ -1074,24 +1069,18 @@ async fn get_or_create_session_under_transition(
             return Err(changed());
         }
     }
-    let loaded = if fresh_params.is_some() {
-        if Box::pin(super::trajectories::find_trajectory_or_buddy_path(
-            gcx.clone(),
-            chat_id,
-        ))
-        .await
-        .is_some()
-        {
-            return Err(fresh_session_id_taken(chat_id));
-        }
-        None
-    } else {
-        Box::pin(super::trajectories::load_trajectory_for_chat(
-            gcx.clone(),
-            chat_id,
-        ))
-        .await
-    };
+    let loaded = Box::pin(super::trajectories::load_trajectory_for_chat(gcx.clone(), chat_id)).await;
+    if fresh_params.is_some()
+        && (loaded.is_some()
+            || Box::pin(super::trajectories::find_trajectory_or_buddy_path(
+                gcx.clone(),
+                chat_id,
+            ))
+            .await
+            .is_some())
+    {
+        return Err(fresh_session_id_taken(chat_id));
+    }
     if let Some(pin) = expected {
         let from_pin = loaded
             .as_ref()
@@ -1101,6 +1090,9 @@ async fn get_or_create_session_under_transition(
         }
     }
     let (mut session, is_new, transition_repair_patch) = if let Some(mut loaded) = loaded {
+        if loaded.transition_inactive {
+            return Err(SessionOpenError::failed(chat_id, "Transition destination is inactive"));
+        }
         info!(
             "Loaded trajectory for chat {} with {} messages",
             chat_id,
@@ -1117,6 +1109,17 @@ async fn get_or_create_session_under_transition(
         let transition_repair_patch = transition_identity_repaired.then(|| loaded.repair_patch());
         let work_project_root =
             crate::coordination::scope::restored_source_root(&app, &loaded.source_path).await;
+        let persistence_binding = (loaded.source_path.clone(), loaded.source_pin);
+        let mut messages = std::mem::take(&mut loaded.messages);
+        let (compacted, messages) = tokio::task::spawn_blocking(move || {
+            let changed = crate::privacy::records::compact_stored_reconstruction_privacy(&mut messages);
+            (changed, messages)
+        }).await.map_err(|_| SessionOpenError::failed(chat_id, "could not prepare restored history"))?;
+        loaded.messages = messages;
+        let persistence = loaded.persistence.take();
+        if let Some(draft) = persistence.as_ref().and_then(|metadata| metadata.interrupted_draft.as_ref()).and_then(super::trajectories::interrupted_draft_view) {
+            loaded.messages.push(draft);
+        }
         let restored_planner_path =
             crate::tasks::custody::is_saved_legacy_owner_candidate(chat_id, &loaded)
                 .then_some(loaded.source_path);
@@ -1125,24 +1128,25 @@ async fn get_or_create_session_under_transition(
             loaded.messages,
             loaded.thread,
             loaded.created_at,
-            loaded.wake_up_at,
-            loaded.waiting_for_card_ids,
+            None,
+            Vec::new(),
             loaded.goal,
         );
+        session.persistence_binding = Some(persistence_binding);
+        if let Some(persistence) = persistence {
+            session.trajectory_version = persistence.version;
+            session.trajectory_committed_version = persistence.version;
+            session.settings.get_mut().unwrap().sends.restore(persistence.send_receipts);
+        }
         session.work_project_root = work_project_root;
         session.restored_planner_path = restored_planner_path;
-        let dropped_deliveries = loaded.dropped_deliveries.clone();
-        if let Some(agent_id) = app.agents.find_agent_id_by_child_chat_id(chat_id).await {
-            if app.agents.has_runtime(&agent_id).await {
-                session.restore_pending_deliveries(Vec::new());
-                session.runner_pending_deliveries = app.agents.pending_deliveries(&agent_id).await;
-            } else {
-                session.restore_pending_deliveries(loaded.pending_deliveries);
+        session.restore_pending_deliveries(Vec::new());
+        session.merge_dropped_deliveries(loaded.dropped_deliveries);
+        for delivery in loaded.pending_deliveries {
+            if !session.knows_delivery_id(&delivery.id) {
+                session.record_dropped_delivery(delivery.id, refact_core::chat_types::DeliveryStatus::Unknown);
             }
-        } else {
-            session.restore_pending_deliveries(loaded.pending_deliveries);
         }
-        session.merge_dropped_deliveries(dropped_deliveries);
         session.runtime.recovery = loaded.recovery;
         session.set_goal_ledger(loaded.goal_ledger);
         session.pending_questions = loaded.pending_questions;
@@ -1166,7 +1170,7 @@ async fn get_or_create_session_under_transition(
         {
             session.board_restored_pending_tools = session.has_pending_tool_result_window();
         }
-        if transition_identity_repaired {
+        if transition_identity_repaired || compacted {
             session.increment_version();
         }
         (session, false, transition_repair_patch)
@@ -1200,9 +1204,6 @@ async fn get_or_create_session_under_transition(
             let defaults = &mode_config.thread_defaults;
             if let Some(v) = defaults.include_project_info {
                 session.thread.include_project_info = v;
-            }
-            if let Some(v) = defaults.checkpoints_enabled {
-                session.thread.checkpoints_enabled = v;
             }
             if let Some(v) = defaults.auto_approve_editing_tools {
                 session.thread.auto_approve_editing_tools = v;
@@ -1241,15 +1242,31 @@ async fn get_or_create_session_under_transition(
         }
     }
     session.trajectory_events_tx = Some(trajectory_events_tx.clone());
+    session.task_monitor_changed = Some(gcx.task_monitor_changed.clone());
 
     #[cfg(test)]
     super::planner_pause_load_race_tests::before_session_insert(&session).await;
 
-    let (session_arc, inserted, restoring) = {
+    // A failed load of a disk-only trajectory does not make its ID eligible for a seed.
+    let fresh_for_client = client_open
+        && is_new
+        && super::trajectories::find_trajectory_or_buddy_path(gcx.clone(), chat_id)
+            .await
+            .is_none();
+    let candidate = Arc::new(AMutex::new(session));
+    // Apply to the unpublished candidate under the lifecycle transition. Concurrent opens
+    // and commands cannot observe it until the seed and its revision are both installed.
+    if let Some(seed) = seed.filter(|_| fresh_for_client) {
+        Box::pin(super::handlers::apply_open_seed(&app, &candidate, seed)).await?;
+    }
+    let thread = candidate.lock().await.thread.clone();
+    let code_mode = super::generation::compute_code_mode_status(&app, &thread, Vec::new(), None).await;
+    candidate.lock().await.runtime.code_mode = code_mode;
+    let insert = async move {
         let mut sessions_write = sessions.write().await;
-        match sessions_write.entry(chat_id.to_string()) {
+        Ok(match sessions_write.entry(chat_id.to_string()) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                let arc = Arc::new(AMutex::new(session));
+                let arc = candidate;
                 let restoring = RestoringMark::new(sessions, &arc);
                 e.insert(arc.clone());
                 (arc, true, Some(restoring))
@@ -1258,9 +1275,43 @@ async fn get_or_create_session_under_transition(
                 return Err(fresh_session_id_taken(chat_id));
             }
             std::collections::hash_map::Entry::Occupied(e) => (e.get().clone(), false, None),
-        }
+        })
+    };
+    let (session_arc, inserted, restoring) = if let Some(pin) = expected {
+        super::trajectory_archive::with_trajectory_mutation_lock(async {
+            if pin.path().is_none() || pin.refreshed().await != *pin {
+                return Err(changed());
+            }
+            insert.await
+        })
+        .await?
+    } else if fresh_for_client {
+        super::trajectory_archive::with_trajectory_mutation_lock(async {
+            // Staging can await model discovery. Do not publish a seeded candidate if a
+            // trajectory was committed while it was still private; a retry can restore it.
+            if super::trajectories::find_trajectory_or_buddy_path(gcx.clone(), chat_id)
+                .await
+                .is_some()
+            {
+                return Err(SessionOpenError::Busy);
+            }
+            insert.await
+        })
+        .await?
+    } else {
+        insert.await?
     };
 
+    if inserted {
+        session_arc.lock().await.signal_task_monitor();
+        let app = app.clone();
+        let target = session_arc.clone();
+        tokio::spawn(async move {
+            if let Err(error) = super::trajectories::bind_live_writer(&app, &target).await {
+                warn!(%error, "Could not bind the live trajectory writer");
+            }
+        });
+    }
     if inserted && is_new {
         let app_hook = AppState::from_gcx(gcx.clone()).await;
         let chat_id_clone = chat_id.to_string();
@@ -1282,9 +1333,14 @@ async fn get_or_create_session_under_transition(
             restoring,
         );
         FinishOnDrop(Some(init), sessions.clone()).await;
+        let _ = app.runtime.tool_jobs.delivery_destinations.send(chat_id.to_owned());
+        schedule_idle_session(&app, chat_id.to_owned(), &session_arc).await;
     }
 
-    Ok(session_arc)
+    Ok(OpenedSession {
+        session: session_arc,
+        created: inserted && fresh_for_client,
+    })
 }
 
 #[cfg(test)]
@@ -1394,25 +1450,8 @@ async fn finish_restored_open(
         ))
         .await;
     }
-    if let Some(repair_patch) = transition_repair_patch {
-        let repaired_version = {
-            let session = session_arc.lock().await;
-            session.trajectory_version
-        };
-        if let Err(e) = Box::pin(super::trajectories::persist_loaded_trajectory_repair_raw(
-            gcx.clone(),
-            &repair_patch,
-        ))
-        .await
-        {
-            warn!(
-                "Failed to persist repaired trajectory for {}: {}",
-                chat_id, e
-            );
-        } else {
-            let mut session = session_arc.lock().await;
-            session.complete_trajectory_commit(repaired_version);
-        }
+    if transition_repair_patch.is_some() {
+        session_arc.lock().await.increment_version();
     }
     let version = session_arc.lock().await.trajectory_version;
     match Box::pin(crate::tasks::goal::hydrate_session_task_goal(
@@ -1422,21 +1461,14 @@ async fn finish_restored_open(
     .await
     {
         Ok(()) if session_arc.lock().await.trajectory_version != version => {
-            Box::pin(super::trajectories::maybe_save_trajectory_with_intent(
+            Box::pin(super::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            ))
-            .await;
+            ));
         }
         Ok(()) => {}
         Err(error) => warn!(%chat_id, %error, "Task goal hydration on open refused"),
     }
-    Box::pin(compact_reconstruction_privacy_on_open(
-        app.clone(),
-        session_arc.clone(),
-    ))
-    .await;
     Box::pin(super::tool_job_delivery::report_orphan_receipts(
         &app,
         &session_arc,
@@ -1463,9 +1495,9 @@ pub async fn try_restore_session_if_trajectory_exists(
     restore_session_if_trajectory_exists(app, sessions, chat_id).await == SessionRestore::Open
 }
 
-/// Restores a saved chat only from exactly the file `pin` saw when a change was planned: the file
-/// is compared before it is read and again after, before the session is inserted or migrated. A
-/// chat that is open already is left to the caller's own checks.
+/// Restores a saved chat only from the exact file `pin` saw when a change was planned. Before
+/// insertion, the file must still match and include any journaled prompt. A chat already open
+/// is left to the caller's own checks.
 pub(crate) async fn restore_session_if_unchanged(
     app: AppState,
     sessions: &SessionsMap,
@@ -1518,13 +1550,7 @@ pub async fn restore_session_if_trajectory_exists(
         }
     }
 
-    if Box::pin(super::trajectories::load_trajectory_for_chat(
-        app.gcx.clone(),
-        chat_id,
-    ))
-    .await
-    .is_none()
-    {
+    if Box::pin(super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)).await.is_none() {
         return SessionRestore::NoTrajectory;
     }
 
@@ -1579,20 +1605,6 @@ pub async fn close_all_chat_sessions(
         let sessions_read = sessions.read().await;
         sessions_read.values().cloned().collect()
     };
-    let flushes = futures::future::join_all(session_arcs.iter().cloned().map(|session_arc| {
-        super::trajectories::flush_trajectory_for_session(app.clone(), session_arc)
-    }));
-    match tokio::time::timeout(std::time::Duration::from_secs(5), flushes).await {
-        Ok(results) => {
-            for error in results.into_iter().filter_map(Result::err) {
-                warn!(
-                    "close_all_chat_sessions: trajectory flush failed: {}",
-                    error
-                );
-            }
-        }
-        Err(_) => warn!("close_all_chat_sessions: trajectory flush timed out"),
-    }
     for session_arc in session_arcs {
         let lock_result =
             tokio::time::timeout(std::time::Duration::from_millis(500), session_arc.lock()).await;
@@ -1654,7 +1666,7 @@ async fn close_session_when(
     session_arc: Arc<AMutex<ChatSession>>,
     idle: fn(&ChatSession) -> bool,
 ) -> bool {
-    if !save_idle_session_for_cleanup(app.clone(), session_arc.clone()).await {
+    if session_arc.lock().await.trajectory_dirty {
         return false;
     }
     let key = app.runtime.tool_jobs.chat_scope_key(chat_id);
@@ -1672,25 +1684,6 @@ async fn close_session_when(
         }
     };
     remove_session_if_safe(sessions, chat_id, session_arc, idle).await
-}
-
-async fn save_idle_session_for_cleanup(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
-) -> bool {
-    match super::trajectories::try_save_trajectory_with_intent(
-        app,
-        session_arc,
-        TrajectoryCommitIntent::Required,
-    )
-    .await
-    {
-        Ok(saved) => saved,
-        Err(error) => {
-            warn!("{}", error);
-            false
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1740,10 +1733,16 @@ async fn remove_session_if_safe(
     };
 
     let safe_to_remove = {
-        let Ok(session) = session_arc.try_lock() else {
+        let Ok(mut session) = session_arc.try_lock() else {
             return false;
         };
-        removal_snapshot.still_matches_when(&session, idle)
+        let safe = !session.trajectory_dirty && removal_snapshot.still_matches_when(&session, idle);
+        if safe {
+            if let Some(source) = session.persistence_source.take() {
+                sessions.3.unbind(&source);
+            }
+        }
+        safe
     };
     if safe_to_remove {
         sessions_write.remove(chat_id);
@@ -1831,68 +1830,66 @@ fn close_session_if(session: &mut ChatSession, idle: fn(&ChatSession) -> bool) -
 pub fn start_session_cleanup_task(app: AppState) {
     super::tool_job_delivery::ensure_bridge(&app);
     tokio::spawn(async move {
-        let shutdown_flag = app.runtime.shutdown_flag.clone();
-        let mut run_immediately = true;
+        let sessions: Vec<_> = app.chat.sessions.read().await.iter()
+            .map(|(id, session)| (id.clone(), session.clone())).collect();
+        for (chat_id, session) in sessions {
+            schedule_idle_session(&app, chat_id, &session).await;
+        }
+    });
+}
+
+async fn schedule_idle_session(app: &AppState, chat_id: String, session: &Arc<AMutex<ChatSession>>) {
+    let changes = {
+        let mut session = session.lock().await;
+        if session.idle_cleanup_scheduled {
+            return;
+        }
+        session.idle_cleanup_scheduled = true;
+        session.state_changed.clone()
+    };
+    let session = Arc::downgrade(session);
+    let app = app.clone();
+    tokio::spawn(async move {
         loop {
-            if !run_immediately {
-                tokio::select! {
-                    _ = tokio::time::sleep(session_cleanup_interval()) => {}
-                    _ = async {
-                        while !shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                        }
-                    } => {
-                        tracing::info!("Session cleanup: shutdown detected, stopping");
-                        return;
-                    }
+            let changed = changes.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let Some(live) = session.upgrade() else { return; };
+            let deadline = {
+                let live = live.lock().await;
+                if live.closed { return; }
+                if live.is_pending_wake_up() {
+                    let until = live.wake_up_at.as_ref().and_then(|at| (*at - chrono::Utc::now()).to_std().ok());
+                    until.map(|duration| tokio::time::Instant::now() + duration)
+                } else {
+                    live.is_idle_to_close().then(|| (live.last_activity + session_idle_timeout()).into())
                 }
-            }
-            run_immediately = false;
-
-            let sessions = app.chat.sessions.clone();
-
-            let candidates: Vec<(String, Arc<AMutex<ChatSession>>)> = {
-                let sessions_read = sessions.read().await;
-                sessions_read
-                    .iter()
-                    .map(|(chat_id, session_arc)| (chat_id.clone(), session_arc.clone()))
-                    .collect()
             };
-
-            let mut to_cleanup = Vec::new();
-            for (chat_id, session_arc) in candidates {
-                let session = session_arc.lock().await;
-                if session.is_pending_wake_up() {
-                    continue;
+            drop(live);
+            let due = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-                if session.is_idle_for_cleanup() {
-                    drop(session);
-                    to_cleanup.push((chat_id, session_arc));
-                }
+            };
+            tokio::select! {
+                _ = app.gcx.shutdown.cancelled() => return,
+                _ = &mut changed => continue,
+                _ = due => {},
             }
-
-            if to_cleanup.is_empty() {
+            let Some(live) = session.upgrade() else { return; };
+            if !live.lock().await.is_idle_for_cleanup() {
                 continue;
             }
-
-            info!("Cleaning up {} idle sessions", to_cleanup.len());
-
-            for (chat_id, session_arc) in &to_cleanup {
-                if !cleanup_idle_session(app.clone(), &sessions, chat_id, session_arc.clone()).await
-                {
-                    continue;
-                }
-
-                let app_hook = app.clone();
-                let chat_id_hook = chat_id.clone();
-                tokio::spawn(async move {
-                    let project_dir = get_project_dir_string(app_hook.clone()).await;
-                    let payload =
-                        HookPayload::new(&HookEvent::SessionEnd, chat_id_hook, project_dir);
-                    run_observation_hooks(app_hook, HookEvent::SessionEnd, payload).await;
-                });
-
-                info!("Saved trajectory for closed session {}", chat_id);
+            if cleanup_idle_session(app.clone(), &app.chat.sessions, &chat_id, live).await {
+                let project_dir = get_project_dir_string(app.clone()).await;
+                let payload = HookPayload::new(&HookEvent::SessionEnd, chat_id, project_dir);
+                run_observation_hooks(app, HookEvent::SessionEnd, payload).await;
+                return;
+            }
+            tokio::select! {
+                _ = &mut changed => {},
+                _ = app.gcx.shutdown.cancelled() => return,
             }
         }
     });
@@ -1969,63 +1966,10 @@ mod tests {
         assert_eq!(live.runtime.state, SessionState::Generating);
         assert!(live.runtime.interruption.is_none());
         drop(live);
-        for release_after_retry in [true, false] {
-            let before = serde_json::to_value(
-                crate::tasks::storage::load_board(app.gcx.clone(), &task)
-                    .await
-                    .unwrap(),
-            )
-            .unwrap();
-            let snapshot = Arc::new(tokio::sync::Notify::new());
-            let start_fence = Arc::new(tokio::sync::Notify::new());
-            let retry = Arc::new(tokio::sync::Notify::new());
-            let resume_retry = Arc::new(tokio::sync::Notify::new());
-            let pending_app = app.clone();
-            let pending_session = session.clone();
-            let pending = tokio::spawn(
-                EXECUTION_SNAPSHOT_GATE.scope(
-                    (snapshot.clone(), start_fence.clone()),
-                    EXECUTION_FENCE_RETRY_GATE
-                        .scope((retry.clone(), resume_retry.clone()), async move {
-                            board_execution(&pending_app, &pending_session).await
-                        }),
-                ),
-            );
-            snapshot.notified().await;
-            let holder = session.lock().await;
-            start_fence.notify_one();
-            retry.notified().await;
-            if release_after_retry {
-                drop(holder);
-                resume_retry.notify_one();
-                assert!(pending.await.unwrap().unwrap().is_some());
-            } else {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                    for _ in 0..6 {
-                        resume_retry.notify_one();
-                        retry.notified().await;
-                    }
-                    resume_retry.notify_one();
-                    assert!(matches!(
-                        pending.await.unwrap(),
-                        Err(crate::tasks::admission::ExecutionUnavailable::Held)
-                    ));
-                })
-                .await
-                .expect("execution fence retries must remain bounded");
-                drop(holder);
-            }
-            assert!(session.lock().await.runtime.interruption.is_none());
-            assert_eq!(
-                serde_json::to_value(
-                    crate::tasks::storage::load_board(app.gcx.clone(), &task)
-                        .await
-                        .unwrap()
-                )
-                .unwrap(),
-                before
-            );
-        }
+        let task_dir = crate::tasks::storage::find_task_dir(app.gcx.clone(), &task).await.unwrap();
+        let held = crate::tasks::board_lock::acquire_board(&task_dir).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(2), board_execution(&app, &session)).await.unwrap().unwrap().is_some());
+        drop(held);
         let execution = crate::tasks::admission::current_execution(&app, &chat).unwrap();
         let wait = execution.begin_wait();
         let entered = Arc::new(tokio::sync::Notify::new());
@@ -2488,6 +2432,7 @@ mod tests {
         };
         assert_eq!(loaded_roles, vec!["user"]);
 
+        super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let rewritten = serde_json::from_str::<serde_json::Value>(
             &tokio::fs::read_to_string(&path).await.unwrap(),
         )
@@ -2531,6 +2476,7 @@ mod tests {
         };
         assert_eq!(loaded_roles, vec!["user"]);
 
+        super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let rewritten = serde_json::from_str::<serde_json::Value>(
             &tokio::fs::read_to_string(&path).await.unwrap(),
         )
@@ -2544,7 +2490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_saves_before_session_removal() {
+    async fn cleanup_retains_dirty_session_then_evicts_saved_session() {
         let workspace = tempfile::tempdir().unwrap();
         let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
         let chat_id = "cleanup-saves-before-removal";
@@ -2561,6 +2507,14 @@ mod tests {
             .await
             .insert(chat_id.to_string(), session_arc.clone());
 
+        let (writer, path) = super::super::trajectories::hold_live_writer_for_test(&app, chat_id).await;
+        assert!(!cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc.clone()).await);
+        let reattached = get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id).await.unwrap();
+        assert!(Arc::ptr_eq(&session_arc, &reattached));
+        assert!(!path.exists());
+        drop(reattached);
+        drop(writer);
+        super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         assert!(
             cleanup_idle_session(
                 app.clone(),
@@ -2579,23 +2533,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn close_and_cleanup_retain_required_commit_boundaries() {
-        let mut session = make_session();
-        session.last_activity =
-            Instant::now() - session_idle_timeout() - std::time::Duration::from_secs(1);
-
-        assert_eq!(
-            super::super::trajectories::trajectory_commit_contract_for_test("close"),
-            TrajectoryCommitIntent::Required
-        );
-        assert_eq!(
-            super::super::trajectories::trajectory_commit_contract_for_test("graceful shutdown"),
-            TrajectoryCommitIntent::Required
-        );
-        assert!(close_idle_session_for_cleanup(&mut session));
-        assert!(session.closed);
-    }
 
     #[tokio::test]
     async fn cleanup_save_failure_keeps_session_mapped_and_open() {
@@ -2659,12 +2596,10 @@ mod tests {
             .await
             .insert(chat_id.to_string(), session_arc.clone());
 
-        super::super::trajectories::maybe_save_trajectory_with_intent(
+        super::super::trajectories::maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
         let process_id = app
             .runtime
             .exec_registry
@@ -2734,13 +2669,7 @@ mod tests {
         let chat_id = session.chat_id.clone();
         let session_arc = Arc::new(AMutex::new(session));
         session_arc.lock().await.increment_version();
-        super::super::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session_arc,
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         assert!(app.chat.sessions.read().await.get(&chat_id).is_none());
     }
 
@@ -2851,6 +2780,7 @@ mod tests {
             .await
             .queue_processor_running
             .load(Ordering::SeqCst));
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &opened).await;
         let persisted =
             super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
                 .await
@@ -3082,7 +3012,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_persists_pending_deliveries_before_removal() {
+    async fn saved_pending_delivery_is_inert_on_cold_reopen() {
         let workspace = tempfile::tempdir().unwrap();
         let (app, _config_dir) = test_app_with_workspace(workspace.path()).await;
         let chat_id = "cleanup-pending-deliveries";
@@ -3106,6 +3036,8 @@ mod tests {
             .write()
             .await
             .insert(chat_id.into(), session_arc.clone());
+        assert!(!cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc.clone()).await);
+        super::super::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         assert!(cleanup_idle_session(app.clone(), &app.chat.sessions, chat_id, session_arc).await);
         let loaded = super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
             .await
@@ -3115,24 +3047,12 @@ mod tests {
             get_or_create_session_with_trajectory(app.clone(), &app.chat.sessions, chat_id)
                 .await
                 .unwrap();
-        let restored = restored.lock().await.pending_deliveries_for_snapshot();
-        assert_eq!(restored.len(), 1);
-        assert_eq!(restored[0].id, delivery.id);
-        assert_eq!(
-            restored[0]
-                .messages
-                .iter()
-                .map(|message| message.content.content_text_only())
-                .collect::<Vec<_>>(),
-            delivery
-                .messages
-                .iter()
-                .map(|message| message.content.content_text_only())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(restored[0].push, delivery.push);
-        assert_eq!(restored[0].enqueued_at_ms, delivery.enqueued_at_ms);
-        assert!(restored[0].expires_at_ms.is_some());
+        let restored = restored.lock().await;
+        assert!(restored.pending_deliveries_for_snapshot().is_empty());
+        assert!(restored.command_queue.is_empty());
+        assert!(restored.dropped_deliveries_for_snapshot().iter().any(|row| {
+            row.id == delivery.id && row.status == refact_core::chat_types::DeliveryStatus::Unknown
+        }));
     }
 
     #[test]

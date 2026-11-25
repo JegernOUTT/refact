@@ -1,5 +1,8 @@
-import { RootState } from "../../app/store";
+import { useMemo } from "react";
+import { createSelector } from "@reduxjs/toolkit";
+import type { RootState } from "../../app/store";
 import { hasProperty } from "../../utils";
+import { isRecord } from "../../utils/isRecord";
 import { isDetailMessage } from "./commands";
 import {
   PROVIDERS_URL,
@@ -13,7 +16,12 @@ import type {
   FetchBaseQueryError,
   FetchBaseQueryMeta,
 } from "@reduxjs/toolkit/query";
-import { capsApi } from "./caps";
+import { selectBusProjection, useBusProjection } from "./eventBus/store";
+import {
+  invalidateProviderUsageScope,
+  providerUsageConnection,
+  providerUsageScope,
+} from "./providerUsageScope";
 
 type MaybePromise<T> = T | PromiseLike<T>;
 
@@ -73,6 +81,7 @@ export type ProviderListItem = {
   has_credentials: boolean;
   status: ProviderStatus;
   model_count: number;
+  revision?: number | null;
 };
 
 export type ProviderListResponse = {
@@ -91,6 +100,7 @@ export type ProviderDetailResponse = {
   readonly: boolean;
   has_credentials: boolean;
   selected_models_count: number;
+  revision?: number | null;
   status: ProviderStatus;
   settings: Record<string, unknown>;
   runtime: ProviderRuntime | null;
@@ -208,6 +218,7 @@ export type AvailableModel = {
 export type AvailableModelsResponse = {
   models: AvailableModel[];
   source: "model_caps" | "api" | "local" | "manual";
+  revision?: number | null;
   error?: string | null;
 };
 
@@ -240,6 +251,10 @@ export type ProviderQuotaSnapshot = {
   source: ProviderQuotaSource;
   available: boolean;
   fetched_at: string;
+  revision?: number | null;
+  observed_at?: string | null;
+  stale_after?: string | null;
+  reason?: "not_observed" | "unsupported" | "refresh_failed" | "unavailable";
   stale: boolean;
   windows: ProviderQuotaWindow[];
   facts: ProviderQuotaFact[];
@@ -252,6 +267,7 @@ export type ProviderQuotaResponse = {
 
 export type ProviderQuotaListResponse = {
   quotas: ProviderQuotaSnapshot[];
+  truncated?: boolean;
 };
 
 export type LiteLLMFeatureState =
@@ -397,6 +413,7 @@ export type LiteLLMUsageResponse = {
 
 export type LiteLLMUsageArgs = {
   providerName: string;
+  usageScope?: number;
   start: string;
   end: string;
   scope: LiteLLMScope;
@@ -734,11 +751,6 @@ export type OpenRouterModelEndpointsResponse = {
   available_providers: string[];
 };
 
-export type ProviderScopedQueryArg = {
-  providerName?: string;
-  useInstanceRoute?: boolean;
-};
-
 export type ProviderScopedQueryRequiredArg = {
   providerName: string;
   useInstanceRoute?: boolean;
@@ -831,6 +843,7 @@ export type OAuthStartRequestMode = "max" | "console";
 
 export type OAuthStartResponse = {
   session_id: string;
+  attempt_id?: string;
   authorize_url: string;
   user_code?: string;
   instructions?: string;
@@ -871,19 +884,6 @@ function providerBaseName(provider: { name: string; base_provider?: string }) {
     : baseProvider;
 }
 
-function providerScopedPath(
-  singletonPath: string,
-  defaultProviderName: string,
-  args: ProviderScopedQueryArg | undefined,
-  suffix: string,
-) {
-  if (!args?.useInstanceRoute) return singletonPath;
-  const providerName = args.providerName?.trim();
-  if (!providerName || providerName === defaultProviderName)
-    return singletonPath;
-  return `${PROVIDERS_URL}/${encodeURIComponent(providerName)}${suffix}`;
-}
-
 function withRefreshQuery(path: string, refresh: boolean | undefined): string {
   if (refresh === undefined) return path;
   const query = new URLSearchParams({ refresh: String(refresh) });
@@ -899,7 +899,7 @@ export function providerIdentitySettings(
   };
 }
 
-type LiteLLMQueryResult<T> =
+export type ProviderQueryResult<T> =
   | { data: T; error?: undefined; meta?: FetchBaseQueryMeta }
   | { data?: undefined; error: FetchBaseQueryError; meta?: FetchBaseQueryMeta };
 
@@ -911,6 +911,22 @@ type LiteLLMBaseQuery = (arg: FetchArgs) => MaybePromise<{
 
 const LITELLM_TIMEOUT_MS = 15_000;
 
+const scopeChangedMessage = "Provider usage connection changed";
+export const providerUsageScopeChanged = {
+  error: { status: "CUSTOM_ERROR", error: scopeChangedMessage },
+} as const;
+
+export function isCurrentProviderUsageScope(
+  getState: () => RootState,
+  providerName: string,
+  usageScope: number,
+): boolean {
+  return (
+    getProviderUsageScope(getState, getState(), providerName).revision ===
+    usageScope
+  );
+}
+
 async function litellmFetch<T>(
   providerName: string,
   suffix: string,
@@ -919,7 +935,7 @@ async function litellmFetch<T>(
   extraOptions: object,
   baseQuery: LiteLLMBaseQuery,
   guard: (data: unknown) => data is T,
-): Promise<LiteLLMQueryResult<T>> {
+): Promise<ProviderQueryResult<T>> {
   const state = api.getState() as RootState;
   const path = `${PROVIDERS_URL}/${encodeURIComponent(
     providerName,
@@ -954,12 +970,10 @@ export const providersApi = createApi({
     "PROVIDER_SCHEMA",
     "PROVIDER_MODELS",
     "AVAILABLE_MODELS",
-    "QUOTA",
+
     "LITELLM_ACCOUNT",
     "LITELLM_USAGE",
     "LITELLM_MCP",
-    "DEFAULTS",
-    "PROJECT_DEFAULTS",
   ],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, { getState }) => {
@@ -1061,15 +1075,6 @@ export const providersApi = createApi({
         context_1m: boolean;
       }
     >({
-      invalidatesTags: (result, _error, { providerName }) =>
-        result?.success
-          ? [
-              { type: "PROVIDER", id: providerName },
-              { type: "AVAILABLE_MODELS", id: providerName },
-              { type: "PROVIDER_MODELS", id: providerName },
-              { type: "PROVIDERS", id: "LIST" },
-            ]
-          : [],
       queryFn: async (
         { providerName, ...body },
         api,
@@ -1089,60 +1094,32 @@ export const providersApi = createApi({
           credentials: "same-origin",
         });
         if (result.error) return { error: result.error };
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
+
         return {
           data: result.data as { success: boolean; model_ids: string[] },
         };
       },
     }),
-    getConfiguredProviders: builder.query<
-      ConfiguredProvidersResponse,
-      undefined
-    >({
-      queryFn: async (_arg, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, PROVIDERS_URL);
-
-        const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-        if (result.error) {
-          return { error: result.error };
-        }
-        if (!isProviderListResponseWire(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: "Invalid response from /v1/providers",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return {
-          data: {
-            providers: normalizeProviderListResponse(result.data).providers,
-            error_log: [],
-          },
-        };
-      },
-      providesTags: [{ type: "PROVIDERS", id: "LIST" }],
-    }),
-
     getProvider: builder.query<
       ProviderDetailResponse,
       { providerName: string }
     >({
+      keepUnusedDataFor: 0,
       providesTags: (_result, _error, { providerName }) => [
         { type: "PROVIDER", id: providerName },
       ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<ProviderDetailResponse>> => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const connection = providerUsageConnection(getState, state.config);
+        const revision = selectProviderCatalog(state)?.providers.find(
+          ({ name }) => name === args.providerName,
+        )?.revision;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}`,
@@ -1155,6 +1132,9 @@ export const providersApi = createApi({
           credentials: "same-origin",
           redirect: "follow",
         });
+
+        if (providerUsageConnection(getState, getState().config) !== connection)
+          return providerUsageScopeChanged;
 
         if (result.error) {
           return { error: result.error };
@@ -1172,7 +1152,10 @@ export const providersApi = createApi({
         }
 
         return {
-          data: normalizeProviderDetailResponse(result.data),
+          data: {
+            ...normalizeProviderDetailResponse(result.data),
+            revision: result.data.revision ?? revision,
+          },
         };
       },
     }),
@@ -1181,6 +1164,7 @@ export const providersApi = createApi({
       ProviderSchemaResponse,
       { providerName: string }
     >({
+      keepUnusedDataFor: 0,
       providesTags: (_result, _error, { providerName }) => [
         { type: "PROVIDER_SCHEMA", id: providerName },
       ],
@@ -1267,8 +1251,18 @@ export const providersApi = createApi({
       providesTags: (_result, _error, { providerName }) => [
         { type: "AVAILABLE_MODELS", id: providerName },
       ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<AvailableModelsResponse>> => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const connection = providerUsageConnection(getState, state.config);
+        const revision = selectProviderCatalog(state)?.providers.find(
+          ({ name }) => name === args.providerName,
+        )?.revision;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}/available-models`,
@@ -1281,6 +1275,9 @@ export const providersApi = createApi({
           credentials: "same-origin",
           redirect: "follow",
         });
+
+        if (providerUsageConnection(getState, getState().config) !== connection)
+          return providerUsageScopeChanged;
 
         if (result.error) {
           return { error: result.error };
@@ -1297,7 +1294,7 @@ export const providersApi = createApi({
           };
         }
 
-        return { data: result.data };
+        return { data: { ...result.data, revision } };
       },
     }),
 
@@ -1343,181 +1340,98 @@ export const providersApi = createApi({
       },
     }),
 
-    getOpenRouterAccountInfo: builder.query<
-      OpenRouterAccountInfoResponse,
-      ProviderScopedQueryArg | undefined
+    refreshProviderQuota: builder.mutation<
+      { accepted: true },
+      { providerName?: string }
     >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const path = providerScopedPath(
-          "/v1/openrouter/account-info",
-          "openrouter",
-          args,
-          "/account-info",
-        );
-        const url = buildApiUrlFromState(state, path);
-
+      queryFn: async ({ providerName }, api, _options, baseQuery) => {
+        const path = `${PROVIDERS_URL}/quotas/refresh`;
         const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
+          method: "POST",
+          url: buildApiUrlFromState(api.getState() as RootState, path),
           credentials: "same-origin",
-          redirect: "follow",
+          redirect: "error",
+          timeout: 10_000,
+          body: providerName ? { provider_name: providerName } : {},
         });
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        return { data: result.data as OpenRouterAccountInfoResponse };
-      },
-    }),
-
-    getOpenRouterHealth: builder.query<
-      OpenRouterHealthResponse,
-      ProviderScopedQueryArg | undefined
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const path = providerScopedPath(
-          "/v1/openrouter/health",
-          "openrouter",
-          args,
-          "/health",
-        );
-        const url = buildApiUrlFromState(state, path);
-
-        const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        return { data: result.data as OpenRouterHealthResponse };
-      },
-    }),
-
-    getProviderQuota: builder.query<
-      ProviderQuotaResponse,
-      { providerName: string; refresh?: boolean }
-    >({
-      providesTags: (_result, _error, { providerName }) => [
-        { type: "QUOTA", id: providerName },
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const path = withRefreshQuery(
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/quota`,
-          args.refresh,
-        );
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url: buildApiUrlFromState(state, path),
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
         if (result.error) return { error: result.error };
-        if (!isProviderQuotaResponse(result.data)) {
+        if (
+          result.meta?.response?.status !== 202 ||
+          !isRecord(result.data) ||
+          result.data.accepted !== true
+        ) {
           return {
-            meta: result.meta,
             error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/quota`,
-              data: result.data,
               status: "CUSTOM_ERROR",
+              error: "Quota refresh was not accepted",
             },
           };
         }
-
-        return { data: result.data };
-      },
-    }),
-
-    getProviderQuotas: builder.query<
-      ProviderQuotaListResponse,
-      { refresh?: boolean } | undefined
-    >({
-      providesTags: (result) => [
-        { type: "QUOTA", id: "LIST" },
-        ...(result?.quotas.map((quota) => ({
-          type: "QUOTA" as const,
-          id: quota.provider_name,
-        })) ?? []),
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const path = withRefreshQuery(`${PROVIDERS_URL}/quotas`, args?.refresh);
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url: buildApiUrlFromState(state, path),
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) return { error: result.error };
-        if (!isProviderQuotaListResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: "Invalid response from /v1/providers/quotas",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data };
+        return { data: { accepted: true } };
       },
     }),
 
     getLiteLLMAccount: builder.query<
       LiteLLMAccountResponse,
-      { providerName: string }
+      { providerName: string; usageScope?: number }
     >({
       providesTags: (_result, _error, { providerName }) => [
         { type: "LITELLM_ACCOUNT", id: providerName },
       ],
-      queryFn: (args, api, extraOptions, baseQuery) =>
-        litellmFetch(
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<LiteLLMAccountResponse>> => {
+        const getState = api.getState as () => RootState;
+        const scope = getProviderUsageScope(
+          getState,
+          getState(),
           args.providerName,
-          "account",
+        );
+        if (args.usageScope !== undefined && args.usageScope !== scope.revision)
+          return providerUsageScopeChanged;
+        const result = await litellmFetch(
+          args.providerName,
+          withRefreshQuery(
+            "account",
+            scope.changed || api.forced ? true : undefined,
+          ),
           "GET",
           api,
           extraOptions,
           baseQuery,
           isLiteLLMAccountResponse,
-        ),
+        );
+        return isCurrentProviderUsageScope(
+          getState,
+          args.providerName,
+          scope.revision,
+        )
+          ? result
+          : providerUsageScopeChanged;
+      },
     }),
 
     getLiteLLMUsage: builder.query<LiteLLMUsageResponse, LiteLLMUsageArgs>({
       providesTags: (_result, _error, { providerName }) => [
         { type: "LITELLM_USAGE", id: providerName },
       ],
-      queryFn: (args, api, extraOptions, baseQuery) => {
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<LiteLLMUsageResponse>> => {
+        const getState = api.getState as () => RootState;
+        const scope = getProviderUsageScope(
+          getState,
+          getState(),
+          args.providerName,
+        );
+        if (args.usageScope !== undefined && args.usageScope !== scope.revision)
+          return providerUsageScopeChanged;
         const query = new URLSearchParams({
           start: args.start,
           end: args.end,
@@ -1525,7 +1439,7 @@ export const providersApi = createApi({
           page: String(args.page),
           page_size: String(args.pageSize),
         });
-        return litellmFetch(
+        const result = await litellmFetch(
           args.providerName,
           `usage?${query.toString()}`,
           "GET",
@@ -1534,10 +1448,18 @@ export const providersApi = createApi({
           baseQuery,
           isLiteLLMUsageResponse,
         );
+        return isCurrentProviderUsageScope(
+          getState,
+          args.providerName,
+          scope.revision,
+        )
+          ? result
+          : providerUsageScopeChanged;
       },
     }),
 
     getLiteLLMMcp: builder.query<LiteLLMMcpResponse, { providerName: string }>({
+      keepUnusedDataFor: 0,
       providesTags: (_result, _error, { providerName }) => [
         { type: "LITELLM_MCP", id: providerName },
       ],
@@ -1593,242 +1515,24 @@ export const providersApi = createApi({
         ),
     }),
 
-    getClaudeCodeUsage: builder.query<
-      ClaudeCodeUsageResponse,
-      ProviderScopedQueryRequiredArg
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/usage`,
-        );
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url,
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        if (!isUsageResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/usage`,
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data };
-      },
-    }),
-
-    getOpenAICodexUsage: builder.query<
-      OpenAICodexUsageResponse,
-      ProviderScopedQueryRequiredArg
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/usage`,
-        );
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url,
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        if (!isUsageResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/usage`,
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data as OpenAICodexUsageResponse };
-      },
-    }),
-
-    getOpenCodeUsage: builder.query<
-      OpenCodeUsageResponse,
-      ProviderScopedQueryRequiredArg
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/usage`,
-        );
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url,
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        if (!isUsageResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/usage`,
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data as OpenCodeUsageResponse };
-      },
-    }),
-
-    getGoogleAntigravityUsage: builder.query<
-      GoogleAntigravityUsageResponse,
-      ProviderScopedQueryRequiredArg
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/usage`,
-        );
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url,
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) return { error: result.error };
-
-        if (!isUsageResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/usage`,
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data as GoogleAntigravityUsageResponse };
-      },
-    }),
-
-    getXAIOAuthUsage: builder.query<
-      XAIOAuthUsageResponse,
-      ProviderScopedQueryRequiredArg
-    >({
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(
-          state,
-          `${PROVIDERS_URL}/${encodeURIComponent(args.providerName)}/usage`,
-        );
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 10_000);
-        let result: Awaited<ReturnType<typeof baseQuery>>;
-        try {
-          result = await baseQuery({
-            ...extraOptions,
-            method: "GET",
-            url,
-            credentials: "same-origin",
-            redirect: "follow",
-            signal: controller.signal,
-          });
-        } finally {
-          clearTimeout(timeoutId);
-        }
-
-        if (result.error) return { error: result.error };
-
-        if (!isUsageResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: `Invalid response from /v1/providers/${args.providerName}/usage`,
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data as XAIOAuthUsageResponse };
-      },
-    }),
-
     redeemOpenAICodexResetCredit: builder.mutation<
       OpenAICodexResetRedeemResponse,
-      ProviderScopedQueryRequiredArg & { redeemRequestId: string }
+      ProviderScopedQueryRequiredArg & {
+        redeemRequestId: string;
+        usageScope?: number;
+      }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<OpenAICodexResetRedeemResponse>> => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const scope = getProviderUsageScope(getState, state, args.providerName);
+        if (args.usageScope !== undefined && args.usageScope !== scope.revision)
+          return providerUsageScopeChanged;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${encodeURIComponent(
@@ -1853,6 +1557,14 @@ export const providersApi = createApi({
           clearTimeout(timeoutId);
         }
 
+        if (
+          !isCurrentProviderUsageScope(
+            getState,
+            args.providerName,
+            scope.revision,
+          )
+        )
+          return providerUsageScopeChanged;
         if (result.error) {
           return { error: result.error };
         }
@@ -1877,10 +1589,6 @@ export const providersApi = createApi({
       { success: boolean; model_id: string; enabled: boolean },
       { providerName: string; modelId: string; enabled: boolean }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "PROVIDER", id: providerName },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(
@@ -1915,8 +1623,6 @@ export const providersApi = createApi({
           };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return {
           data: {
             success: true,
@@ -1939,10 +1645,6 @@ export const providersApi = createApi({
         selectedProvider?: string | null;
       }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "PROVIDER", id: providerName },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(
@@ -1966,8 +1668,6 @@ export const providersApi = createApi({
           return { error: result.error };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return {
           data: {
             success: true,
@@ -1983,10 +1683,6 @@ export const providersApi = createApi({
       { success: boolean; model_id: string },
       { providerName: string; model: AddCustomModelRequest }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "PROVIDER", id: providerName },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(
@@ -2021,8 +1717,6 @@ export const providersApi = createApi({
           };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return { data: { success: true, model_id: args.model.id } };
       },
     }),
@@ -2032,10 +1726,6 @@ export const providersApi = createApi({
       { success: boolean; model_id: string },
       { providerName: string; modelId: string }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "PROVIDER", id: providerName },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(
@@ -2070,29 +1760,28 @@ export const providersApi = createApi({
           };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return { data: { success: true, model_id: args.modelId } };
       },
     }),
 
     updateProvider: builder.mutation<
-      { success: boolean },
+      { success: boolean; provider?: ProviderDetailResponse },
       { providerName: string; settings: Record<string, unknown> }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "PROVIDER", id: providerName },
-        { type: "PROVIDER_MODELS", id: providerName },
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "PROVIDERS", id: "LIST" },
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-        { type: "LITELLM_ACCOUNT", id: providerName },
-        { type: "LITELLM_USAGE", id: providerName },
-        { type: "LITELLM_MCP", id: providerName },
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<
+        ProviderQueryResult<{
+          success: boolean;
+          provider?: ProviderDetailResponse;
+        }>
+      > => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const quotaConnection = providerUsageConnection(getState, state.config);
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}`,
@@ -2120,8 +1809,26 @@ export const providersApi = createApi({
           };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
+        invalidateProviderUsageScope(
+          getState,
+          quotaConnection,
+          args.providerName,
+        );
 
+        if (
+          providerUsageConnection(getState, getState().config) !==
+          quotaConnection
+        ) {
+          return providerUsageScopeChanged;
+        }
+        const detail = isRecord(result.data) ? result.data.provider : undefined;
+        if (
+          isProviderDetailResponseWire(detail) &&
+          detail.name === args.providerName
+        ) {
+          const provider = normalizeProviderDetailResponse(detail);
+          return { data: { success: true, provider } };
+        }
         return { data: { success: true } };
       },
     }),
@@ -2130,10 +1837,6 @@ export const providersApi = createApi({
       OAuthStartResponse,
       { providerName: string; mode?: OAuthStartRequestMode }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(
@@ -2170,18 +1873,10 @@ export const providersApi = createApi({
       OAuthExchangeResponse,
       { providerName: string; session_id: string; code: string }
     >({
-      invalidatesTags: (result, _error, { providerName }) =>
-        result?.success
-          ? [
-              { type: "PROVIDER", id: providerName },
-              { type: "PROVIDERS", id: "LIST" },
-              { type: "AVAILABLE_MODELS", id: providerName },
-              { type: "QUOTA", id: providerName },
-              { type: "QUOTA", id: "LIST" },
-            ]
-          : [],
       queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const quotaConnection = providerUsageConnection(getState, state.config);
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}/oauth/exchange`,
@@ -2209,7 +1904,11 @@ export const providersApi = createApi({
           };
         }
         if (result.data.success) {
-          api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
+          invalidateProviderUsageScope(
+            getState,
+            quotaConnection,
+            args.providerName,
+          );
         }
         return { data: result.data };
       },
@@ -2219,15 +1918,10 @@ export const providersApi = createApi({
       { success: boolean },
       { providerName: string; session_id?: string }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "PROVIDER", id: providerName },
-        { type: "PROVIDERS", id: "LIST" },
-        { type: "AVAILABLE_MODELS", id: providerName },
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-      ],
       queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const quotaConnection = providerUsageConnection(getState, state.config);
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${args.providerName}/oauth/logout`,
@@ -2244,21 +1938,23 @@ export const providersApi = createApi({
         if (result.error) {
           return { error: result.error };
         }
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
+        if (!args.session_id) {
+          invalidateProviderUsageScope(
+            getState,
+            quotaConnection,
+            args.providerName,
+          );
+        }
+
         return { data: { success: true } };
       },
     }),
 
     deleteProvider: builder.mutation<{ success: boolean }, string>({
-      invalidatesTags: (_result, _error, providerName) => [
-        { type: "PROVIDER", id: providerName },
-        { type: "PROVIDER_MODELS", id: providerName },
-        { type: "PROVIDERS", id: "LIST" },
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-      ],
       queryFn: async (providerName, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const quotaConnection = providerUsageConnection(getState, state.config);
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${providerName}`,
@@ -2285,42 +1981,9 @@ export const providersApi = createApi({
           };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
+        invalidateProviderUsageScope(getState, quotaConnection, providerName);
 
         return { data: { success: true } };
-      },
-    }),
-
-    getDefaults: builder.query<ProviderDefaults, undefined>({
-      providesTags: ["DEFAULTS"],
-      queryFn: async (_args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, PROVIDER_DEFAULTS_URL);
-
-        const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        if (!isProviderDefaults(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: "Invalid response from /v1/defaults",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data };
       },
     }),
 
@@ -2328,7 +1991,6 @@ export const providersApi = createApi({
       { success: boolean },
       ProviderDefaultsUpdateRequest
     >({
-      invalidatesTags: ["DEFAULTS"],
       queryFn: async (defaults, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, PROVIDER_DEFAULTS_URL);
@@ -2346,42 +2008,7 @@ export const providersApi = createApi({
           return { error: result.error };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return { data: { success: true } };
-      },
-    }),
-
-    getProjectDefaults: builder.query<ProjectModelDefaultsResponse, undefined>({
-      providesTags: ["PROJECT_DEFAULTS"],
-      queryFn: async (_args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, PROJECT_MODEL_DEFAULTS_URL);
-
-        const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        if (!isProjectModelDefaultsResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: "Invalid response from /v1/project-defaults",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data };
       },
     }),
 
@@ -2389,7 +2016,6 @@ export const providersApi = createApi({
       { success: boolean },
       ProjectModelDefaults
     >({
-      invalidatesTags: ["PROJECT_DEFAULTS"],
       queryFn: async (defaults, api, extraOptions, baseQuery) => {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, PROJECT_MODEL_DEFAULTS_URL);
@@ -2407,13 +2033,10 @@ export const providersApi = createApi({
           return { error: result.error };
         }
 
-        api.dispatch(capsApi.util.invalidateTags(["CAPS"]));
-
         return { data: { success: true } };
       },
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
 type ProviderListItemWire = Omit<ProviderListItem, "base_provider"> & {
@@ -2435,6 +2058,20 @@ type ProviderDetailResponseWire = Omit<
   base_provider?: string;
   runtime?: ProviderRuntimeWire | null;
 };
+
+export function readProviderCatalog(
+  payload: unknown,
+): ConfiguredProvidersResponse | undefined {
+  if (!isRecord(payload) || !Array.isArray(payload.providers)) return undefined;
+  const providers = (payload.providers as unknown[]).map((provider) =>
+    isRecord(provider) && provider.status === "connected"
+      ? { ...provider, status: "active" }
+      : provider,
+  );
+  const normalized = { providers };
+  if (!isProviderListResponseWire(normalized)) return undefined;
+  return normalizeProviderListResponse(normalized);
+}
 
 function isProviderListResponseWire(
   data: unknown,
@@ -2472,6 +2109,14 @@ function isProviderListItem(data: unknown): data is ProviderListItemWire {
     return false;
   if (!hasProperty(data, "model_count") || typeof data.model_count !== "number")
     return false;
+  if (
+    hasProperty(data, "revision") &&
+    data.revision !== null &&
+    (typeof data.revision !== "number" ||
+      !Number.isSafeInteger(data.revision) ||
+      data.revision < 0)
+  )
+    return false;
   if (!hasProperty(data, "has_credentials")) return false;
   if (typeof data.has_credentials !== "boolean") return false;
   if (!hasProperty(data, "status")) return false;
@@ -2506,6 +2151,14 @@ function isProviderDetailResponseWire(
 ): data is ProviderDetailResponseWire {
   if (typeof data !== "object" || data === null) return false;
   if (!hasProperty(data, "name") || typeof data.name !== "string") return false;
+  if (
+    hasProperty(data, "revision") &&
+    data.revision !== null &&
+    (typeof data.revision !== "number" ||
+      !Number.isSafeInteger(data.revision) ||
+      data.revision < 0)
+  )
+    return false;
   if (!isOptionalBaseProviderField(data)) return false;
   if (
     !hasProperty(data, "display_name") ||
@@ -2640,6 +2293,16 @@ function isProviderQuotaSnapshot(data: unknown): data is ProviderQuotaSnapshot {
   if (!hasProperty(data, "stale") || typeof data.stale !== "boolean")
     return false;
   if (!isOptionalNullableString(data, "plan")) return false;
+  if (!isOptionalNullableString(data, "observed_at")) return false;
+  if (!isOptionalNullableString(data, "stale_after")) return false;
+  if (
+    hasProperty(data, "reason") &&
+    data.reason !== "not_observed" &&
+    data.reason !== "unsupported" &&
+    data.reason !== "refresh_failed" &&
+    data.reason !== "unavailable"
+  )
+    return false;
   if (!hasProperty(data, "windows") || !Array.isArray(data.windows))
     return false;
   if (!hasProperty(data, "facts") || !Array.isArray(data.facts)) return false;
@@ -2710,12 +2373,7 @@ function isProviderQuotaFact(data: unknown): data is ProviderQuotaFact {
   return isOptionalNullableString(data, "unit");
 }
 
-function isProviderQuotaResponse(data: unknown): data is ProviderQuotaResponse {
-  if (typeof data !== "object" || data === null) return false;
-  return hasProperty(data, "quota") && isProviderQuotaSnapshot(data.quota);
-}
-
-function isProviderQuotaListResponse(
+export function isProviderQuotaListResponse(
   data: unknown,
 ): data is ProviderQuotaListResponse {
   if (typeof data !== "object" || data === null) return false;
@@ -2823,6 +2481,7 @@ function isOAuthStartResponse(data: unknown): data is OAuthStartResponse {
     typeof data.authorize_url !== "string"
   )
     return false;
+  if (!isOptionalStringField(data, "attempt_id")) return false;
   if (!isOptionalStringField(data, "user_code")) return false;
   if (!isOptionalStringField(data, "instructions")) return false;
   if (!isOptionalNumberField(data, "poll_interval")) return false;
@@ -2893,30 +2552,89 @@ function isProjectModelDefaultsResponse(
   return true;
 }
 
+export const providerCatalogInterest = { topic: "provider.catalog" };
+const defaultsInterest = { topic: "settings.defaults" };
+const projectDefaultsInterest = { topic: "settings.project-defaults" };
+
+export const selectProviderCatalog = createSelector(
+  [
+    (state: Parameters<typeof selectBusProjection>[0]): unknown =>
+      state.eventBus.error
+        ? undefined
+        : selectBusProjection<unknown>(state, providerCatalogInterest),
+  ],
+  readProviderCatalog,
+);
+
+function useModelDefaultsProjection<T>(
+  interest: { topic: string },
+  validate: (value: unknown) => value is T,
+) {
+  const query = useBusProjection<unknown>(interest);
+  const parsed = useMemo(
+    () => (validate(query.data) ? query.data : undefined),
+    [query.data, validate],
+  );
+  const invalid = query.data !== undefined && parsed === undefined;
+  return {
+    ...query,
+    data: query.isError ? undefined : parsed,
+    isSuccess: !query.isError && parsed !== undefined,
+    isError: query.isError || invalid,
+    error: invalid
+      ? {
+          code: "invalid_projection",
+          message: `Invalid ${interest.topic} projection.`,
+        }
+      : query.error,
+  };
+}
+
+export function useGetDefaultsQuery(_arg?: undefined) {
+  return useModelDefaultsProjection(defaultsInterest, isProviderDefaults);
+}
+
+export function useGetProjectDefaultsQuery(_arg?: undefined) {
+  return useModelDefaultsProjection(
+    projectDefaultsInterest,
+    isProjectModelDefaultsResponse,
+  );
+}
+
+export function getProviderUsageScope(
+  getState: () => RootState,
+  state: RootState,
+  providerName: string,
+): ReturnType<typeof providerUsageScope> {
+  const data = selectProviderCatalog(state);
+  const provider = data?.providers.find(({ name }) => name === providerName);
+  const signature = provider
+    ? JSON.stringify([
+        provider.base_provider,
+        provider.has_credentials,
+        provider.enabled,
+        provider.revision,
+      ])
+    : data
+      ? "missing"
+      : undefined;
+  return providerUsageScope(getState, state.config, providerName, signature);
+}
+
 export const providersEndpoints: typeof providersApi.endpoints =
   providersApi.endpoints;
 
 export const {
-  useGetConfiguredProvidersQuery,
   useGetProviderQuery,
   useGetProviderSchemaQuery,
   useGetProviderModelsQuery,
-  useGetAvailableModelsQuery,
   useGetOpenRouterModelEndpointsQuery,
-  useGetOpenRouterAccountInfoQuery,
-  useGetOpenRouterHealthQuery,
-  useGetProviderQuotaQuery,
-  useGetProviderQuotasQuery,
+  useRefreshProviderQuotaMutation,
   useGetLiteLLMAccountQuery,
   useGetLiteLLMUsageQuery,
   useGetLiteLLMMcpQuery,
   useRescanLiteLLMMcpMutation,
   useSetLiteLLMMcpServerEnabledMutation,
-  useGetClaudeCodeUsageQuery,
-  useGetOpenAICodexUsageQuery,
-  useGetOpenCodeUsageQuery,
-  useGetGoogleAntigravityUsageQuery,
-  useGetXAIOAuthUsageQuery,
   useRedeemOpenAICodexResetCreditMutation,
   useToggleModelMutation,
   useSetModelProviderMutation,
@@ -2924,9 +2642,7 @@ export const {
   useRemoveCustomModelMutation,
   useUpdateProviderMutation,
   useDeleteProviderMutation,
-  useGetDefaultsQuery,
   useUpdateDefaultsMutation,
-  useGetProjectDefaultsQuery,
   useUpdateProjectDefaultsMutation,
   useOauthStartMutation,
   useOauthExchangeMutation,

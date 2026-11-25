@@ -144,7 +144,7 @@ type CommitToolWindowProps = {
   status: NormalizedGitStatus;
   refreshing: boolean;
   onRefresh: () => void;
-  refreshStatus: () => Promise<unknown>;
+  onPushAfterCommit: (oid: string) => void;
   actions: GitActionsController;
   messageRef: RefObject<HTMLTextAreaElement>;
 };
@@ -154,7 +154,7 @@ function CommitToolWindow({
   status,
   refreshing,
   onRefresh,
-  refreshStatus,
+  onPushAfterCommit,
   actions,
   messageRef,
 }: CommitToolWindowProps) {
@@ -530,15 +530,7 @@ function CommitToolWindow({
         key={root}
         messageRef={messageRef}
         onCommitted={() => setFeedback(null)}
-        onPushRequested={async () => {
-          // The commit changed the outgoing count; open Push on fresh status.
-          try {
-            await refreshStatus();
-          } catch {
-            // A failed refresh still opens the dialog with the last status.
-          }
-          actions.openPush();
-        }}
+        onPushRequested={onPushAfterCommit}
         paths={paths}
         root={root}
         totalCount={checkableCount(status)}
@@ -591,6 +583,20 @@ export function GitDock() {
     root: activeStatus?.root ?? "",
     status: activeStatus ?? null,
   });
+  const [pushAfterCommit, setPushAfterCommit] = useState<{
+    root: string;
+    oid: string;
+  } | null>(null);
+  const openPush = actions.openPush;
+  useEffect(() => {
+    if (!pushAfterCommit || !activeStatus) return;
+    if (activeStatus.root !== pushAfterCommit.root) {
+      setPushAfterCommit(null);
+    } else if (activeStatus.headOid === pushAfterCommit.oid) {
+      setPushAfterCommit(null);
+      openPush();
+    }
+  }, [activeStatus, openPush, pushAfterCommit]);
   const focusCommitMessage = useCallback(() => {
     // The closing popover restores focus to its trigger on a timer; queue behind it.
     window.setTimeout(() =>
@@ -645,8 +651,10 @@ export function GitDock() {
           chatId={chatId}
           messageRef={messageRef}
           key={activeStatus.root}
-          onRefresh={() => void statusQuery.refetch()}
-          refreshStatus={() => statusQuery.refetch()}
+          onRefresh={statusQuery.refetch}
+          onPushAfterCommit={(oid) =>
+            setPushAfterCommit({ root: activeStatus.root, oid })
+          }
           refreshing={statusQuery.isFetching}
           status={activeStatus}
         />

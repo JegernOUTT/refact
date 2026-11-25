@@ -282,25 +282,27 @@ async fn a_user_answer_leaves_the_budget_and_never_becomes_a_timeout_default() {
 async fn a_new_user_message_also_releases_its_cancelled_questions() {
     let mut fixture = Fixture::new().await;
     let id = fixture.ask(0, None).await;
-    fixture.sessions[0]
-        .lock()
-        .await
-        .user_interrupt_flag
-        .store(true, Ordering::SeqCst);
-    fixture
-        .command(
-            0,
-            ChatCommand::UserMessage {
-                content: serde_json::json!("Never mind the question"),
-                attachments: vec![],
-                context_files: vec![],
-                suppress_auto_enrichment: true,
-                client_message_id: None,
-                app_context_ids: Vec::new(),
-            },
-            "new-user-message",
-        )
-        .await;
+    crate::chat::install_test_send_caps(&fixture.app).await;
+    let (chat_id, revision, window) = {
+        let session = fixture.sessions[0].lock().await;
+        session.user_interrupt_flag.store(true, Ordering::SeqCst);
+        (session.chat_id.clone(), session.settings_revision(), session.send_admission_window())
+    };
+    let body = serde_json::json!({
+        "type": "user_message_versioned",
+        "client_request_id": format!("{window}.new-user-message"),
+        "content": "Never mind the question",
+        "suppress_auto_enrichment": true,
+        "settings": {"revision": revision},
+    });
+    let response = crate::chat::handle_v1_chat_command(
+        axum::extract::State(fixture.app.clone()),
+        axum::extract::Path(chat_id),
+        body.to_string().into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
     fixture.barrier(0).await;
 
     assert_eq!(
@@ -317,18 +319,20 @@ async fn a_new_user_message_also_releases_its_cancelled_questions() {
 }
 
 #[tokio::test]
-async fn a_rolled_back_user_answer_keeps_its_attention_waiter() {
+async fn a_valid_user_answer_releases_its_waiter_despite_writer_failure() {
     let fixture = Fixture::new().await;
     let id = fixture.ask(0, Some("no")).await;
-    let trajectories = fixture.workspace.path().join(".refact/trajectories");
-    std::fs::remove_dir_all(&trajectories).unwrap();
-    std::fs::write(&trajectories, "not a directory").unwrap();
-    let (asked_at_ms, mut events) = {
-        let session = fixture.sessions[0].lock().await;
-        (
-            session.pending_questions[0].asked_at_ms,
-            session.subscribe(),
-        )
+    let session = &fixture.sessions[0];
+    crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, session).await;
+    let chat_id = session.lock().await.chat_id.clone();
+    let path = crate::chat::trajectories::find_trajectory_path(fixture.app.gcx.clone(), &chat_id)
+        .await.unwrap();
+    let foreign = b"external edit";
+    std::fs::write(&path, foreign).unwrap();
+    let asked_at_ms = {
+        let live = session.lock().await;
+        live.user_interrupt_flag.store(true, Ordering::SeqCst);
+        live.pending_questions[0].asked_at_ms
     };
     fixture
         .command(
@@ -344,30 +348,16 @@ async fn a_rolled_back_user_answer_keeps_its_attention_waiter() {
             "failed-user-answer",
         )
         .await;
-    tokio::time::timeout(WAIT_BOUND, async {
-        loop {
-            let event: serde_json::Value =
-                serde_json::from_str(&events.recv().await.unwrap()).unwrap();
-            if event["client_request_id"] == "failed-user-answer" && event["accepted"] == false {
-                assert!(event["result"]["error"]
-                    .as_str()
-                    .unwrap()
-                    .contains("failed to persist question answers"));
-                break;
-            }
-        }
-    })
-    .await
-    .expect("failed persistence did not reject the answer");
-
-    assert_eq!(
-        fixture.sessions[0].lock().await.pending_questions[0].status,
-        PendingQuestionStatus::Pending
-    );
-    assert_eq!(
-        fixture.app.questions().get(&id).unwrap().state,
-        QuestionState::Pending
-    );
-    assert_eq!(fixture.app.attention().blocked_runs(&id), 1);
+    fixture.barrier(0).await;
+    let failure = crate::chat::trajectories::wait_live_writer_failure_for_test(&fixture.app, session).await;
+    assert_eq!(failure, refact_runtime_api::event_bus::payload::ChatPersistenceFailure::SourceConflict);
+    let live = session.lock().await;
+    assert_eq!(live.pending_questions[0].status, PendingQuestionStatus::Answered);
+    assert_eq!(live.pending_questions[0].answers[0].answer, serde_json::json!("yes"));
+    assert_eq!(live.pending_questions[0].resolution_id.as_deref(), Some("failed-user-answer"));
+    drop(live);
+    assert_ne!(fixture.app.questions().get(&id).unwrap().state, QuestionState::Pending);
+    assert_eq!(fixture.app.attention().blocked_runs(&id), 0);
+    assert_eq!(std::fs::read(path).unwrap(), foreign);
     fixture.close().await;
 }

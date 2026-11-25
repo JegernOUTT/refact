@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::files_correction::{registered_worktree_path_mappings, WorktreePathMappings};
@@ -58,22 +58,128 @@ pub fn privacy_key(gcx: &GlobalContext) -> Result<PrivacyKey, String> {
 }
 
 pub fn invalidate(gcx: &GlobalContext) {
+    let _write = gcx
+        .privacy_classification
+        .publication
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     gcx.privacy_classification
         .epoch
         .fetch_add(1, Ordering::SeqCst);
+    request_warm(gcx);
+}
+
+pub(crate) fn request_warm(gcx: &GlobalContext) {
+    gcx.privacy_classification.warming.notify_one();
+}
+
+fn warm_current(gcx: &Arc<GlobalContext>) -> Result<(), String> {
+    let snapshot = snapshot(gcx)?;
+    for path in snapshot.key.workspaces.iter().chain(snapshot.mappings.iter().flat_map(|mapping| [&mapping.root, &mapping.source_root])).take(64) {
+        snapshot.classify(gcx, path);
+    }
+    snapshot.finish(gcx)
+}
+
+pub(crate) fn start_warming(gcx: &Arc<GlobalContext>) {
+    let weak = Arc::downgrade(gcx);
+    let shutdown = gcx.shutdown.clone();
+    let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+    let mut mappings = registry.changes();
+    let warming = gcx.privacy_classification.warming.clone();
+    request_warm(gcx);
+    tokio::spawn(async move {
+        let _registry = registry;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = warming.notified() => {},
+                result = mappings.changed() => if result.is_err() { break },
+            }
+            let Some(gcx) = weak.upgrade() else { break };
+            let _ = tokio::task::spawn_blocking(move || warm_current(&gcx)).await;
+        }
+    });
 }
 
 #[derive(Default)]
 pub struct ClassificationCache {
     epoch: AtomicU64,
+    publication: RwLock<()>,
     state: Mutex<Option<Arc<Snapshot>>>,
     initialize: Mutex<()>,
+    warming: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     pub(crate) compiles: AtomicU64,
     #[cfg(test)]
     pub(crate) classifications: AtomicU64,
     #[cfg(test)]
     pub(crate) observer: Mutex<Option<Box<dyn FnMut(&GlobalContext, &'static str) + Send>>>,
+}
+
+/// Capture before doing the blocking audit, then fence its synchronous consumer.
+pub(crate) struct ClearanceStamp {
+    key: PrivacyKey,
+    registry: refact_worktrees::service::RegistryRevision,
+}
+
+pub(crate) struct ClearanceScope<'a> {
+    _policy: RwLockReadGuard<'a, refact_privacy::PolicyLoad>,
+    _workspaces: MutexGuard<'a, Vec<PathBuf>>,
+    _epoch: RwLockReadGuard<'a, ()>,
+    _registry: tokio::sync::RwLockReadGuard<'a, ()>,
+}
+
+impl ClearanceStamp {
+    pub(crate) fn capture(gcx: &GlobalContext) -> Result<Self, String> {
+        let registry = refact_worktrees::service::registry_revision(&gcx.cache_dir);
+        let key = privacy_key(gcx)?;
+        if registry.try_read_current().is_none() {
+            return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
+        }
+        Ok(Self {
+            key,
+            registry,
+        })
+    }
+
+    pub(crate) fn workspaces(&self) -> &[PathBuf] {
+        &self.key.workspaces
+    }
+
+    pub(crate) fn matches_snapshot(&self, snapshot: &Snapshot) -> bool {
+        self.key == snapshot.key
+    }
+
+    pub(crate) fn finish_audit(&self, gcx: &GlobalContext) -> Result<(), String> {
+        if privacy_key(gcx)? != self.key || self.try_commit_scope(gcx).is_none() {
+            return Err(refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn try_commit_scope<'a>(
+        &'a self,
+        gcx: &'a GlobalContext,
+    ) -> Option<ClearanceScope<'a>> {
+        let policy = gcx.privacy_policy_load.try_read().ok()?;
+        let workspaces = gcx.documents_state.workspace_folders.try_lock().ok()?;
+        let epoch = gcx.privacy_classification.publication.try_read().ok()?;
+        let registry = self.registry.try_read_current()?;
+        if policy.error.is_some()
+            || !Arc::ptr_eq(&policy.policy, &self.key.policy)
+            || *workspaces != self.key.workspaces
+            || gcx.privacy_classification.epoch.load(Ordering::SeqCst) != self.key.epoch
+        {
+            return None;
+        }
+        Some(ClearanceScope {
+            _policy: policy,
+            _workspaces: workspaces,
+            _epoch: epoch,
+            _registry: registry,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -279,6 +385,21 @@ impl Snapshot {
 mod tests {
     use super::*;
     use crate::privacy::records::{declared_file_record, declared_file_records};
+
+    #[tokio::test]
+    async fn warm_input_compiles_once_and_preclassifies_workspace_roots() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let workspace = tempfile::tempdir().unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().to_owned()];
+        warm_current(&gcx).unwrap();
+        let prepared = gcx.privacy_classification.classifications.load(Ordering::SeqCst);
+        assert_eq!(prepared, 1);
+        snapshot(&gcx).unwrap().classify(&gcx, workspace.path());
+        assert_eq!(gcx.privacy_classification.classifications.load(Ordering::SeqCst), prepared);
+        invalidate(&gcx);
+        warm_current(&gcx).unwrap();
+        assert_eq!(gcx.privacy_classification.classifications.load(Ordering::SeqCst), prepared + 1);
+    }
 
     #[tokio::test]
     async fn repeated_operations_share_static_work_and_logical_changes_invalidate() {

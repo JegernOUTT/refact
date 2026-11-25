@@ -261,17 +261,6 @@ export const mcpMarketplaceApi = createApi({
       },
     }),
 
-    getProjectMcpConfig: builder.query<ProjectConfigResponse, undefined>({
-      queryFn: async (_arg, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/mcp/project-config"),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as ProjectConfigResponse };
-      },
-    }),
-
     getInstalledServers: builder.query<InstalledResponse, undefined>({
       queryFn: async (_arg, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -399,7 +388,6 @@ export const {
   useUpdateServerMutation,
   useUninstallServerMutation,
   useWizardProbeMutation,
-  useGetProjectMcpConfigQuery,
   useGetInstalledServersQuery,
   useGetAutoNameMutation,
   useGetMarketplaceSourcesQuery,

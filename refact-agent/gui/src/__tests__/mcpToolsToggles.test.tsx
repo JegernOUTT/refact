@@ -3,6 +3,7 @@ import { render, screen, waitFor } from "../utils/test-utils";
 import { http, HttpResponse } from "msw";
 import { server } from "../utils/mockServer";
 import { MCPToolsList } from "../components/IntegrationsView/MCPServerView/MCPToolsList";
+import type { IntegrationFieldValue } from "../services/refact/integrations";
 import type { MCPToolInfo } from "../services/refact/mcpServerInfo";
 
 const CONFIG_PATH =
@@ -38,45 +39,20 @@ const baseValues = {
   keep_me: "unchanged",
 };
 
-function integrationResponse(
-  integrValues: Record<string, unknown> = {},
-): Record<string, unknown> {
-  return {
-    project_path: "/home/user/project",
-    integr_name: "mcp_test",
-    integr_config_path: CONFIG_PATH,
-    integr_schema: {
-      fields: {},
-      available: { on_your_laptop: true, when_isolated: true },
-      confirmation: { ask_user_default: [], deny_default: [] },
-    },
-    integr_values: {
-      ...baseValues,
-      ...integrValues,
-    },
-    error_log: [],
-  };
-}
-
-function mockIntegration(values: Record<string, unknown>) {
-  server.use(
-    http.post("*/v1/integration-get", () => {
-      return HttpResponse.json(integrationResponse(values));
-    }),
+function renderList(values: Record<string, IntegrationFieldValue>) {
+  return render(
+    <MCPToolsList
+      tools={TOOLS}
+      configPath={CONFIG_PATH}
+      integrationValues={{ ...baseValues, ...values }}
+    />,
+    { preloadedState: PRELOADED_STATE },
   );
-}
-
-function renderList() {
-  return render(<MCPToolsList tools={TOOLS} configPath={CONFIG_PATH} />, {
-    preloadedState: PRELOADED_STATE,
-  });
 }
 
 describe("MCPToolsList tool toggles", () => {
   test("tools render with both switches and disabled_tools turns Enabled off with dimmed row content", async () => {
-    mockIntegration({ disabled_tools: "Tool Two" });
-
-    renderList();
+    renderList({ disabled_tools: "Tool Two" });
 
     expect(
       await screen.findByRole("switch", { name: "Tool One Enabled" }),
@@ -100,10 +76,6 @@ describe("MCPToolsList tool toggles", () => {
 
   test("toggling Enabled off posts save with updated comma-separated disabled_tools", async () => {
     let savedBody: unknown;
-    mockIntegration({
-      disabled_tools: "Tool Two",
-      auto_approve_tools: "Tool Two",
-    });
     server.use(
       http.post("*/v1/integration-save", async ({ request }) => {
         savedBody = await request.json();
@@ -111,7 +83,10 @@ describe("MCPToolsList tool toggles", () => {
       }),
     );
 
-    const { user } = renderList();
+    const { user } = renderList({
+      disabled_tools: "Tool Two",
+      auto_approve_tools: "Tool Two",
+    });
 
     const enabledSwitch = await screen.findByRole("switch", {
       name: "Tool One Enabled",
@@ -131,9 +106,7 @@ describe("MCPToolsList tool toggles", () => {
   });
 
   test("auto-approve toggle is disabled when tool is disabled", async () => {
-    mockIntegration({ disabled_tools: ["Tool Two"] });
-
-    renderList();
+    renderList({ disabled_tools: ["Tool Two"] });
 
     await waitFor(() => {
       expect(
@@ -144,7 +117,6 @@ describe("MCPToolsList tool toggles", () => {
 
   test("toggling Auto-approve on posts save with updated auto_approve_tools", async () => {
     let savedBody: unknown;
-    mockIntegration({ disabled_tools: "", auto_approve_tools: "Tool Two" });
     server.use(
       http.post("*/v1/integration-save", async ({ request }) => {
         savedBody = await request.json();
@@ -152,7 +124,10 @@ describe("MCPToolsList tool toggles", () => {
       }),
     );
 
-    const { user } = renderList();
+    const { user } = renderList({
+      disabled_tools: "",
+      auto_approve_tools: "Tool Two",
+    });
 
     const autoApproveSwitch = await screen.findByRole("switch", {
       name: "Tool One Auto-approve",

@@ -3,7 +3,7 @@ import { EditorView } from "@codemirror/view";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { server } from "../../utils/mockServer";
 import { ReviewFileDiff } from "./ReviewFileDiff";
 import { bytes, makeReview } from "./reviewFixtures";

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import { render, screen, waitFor } from "../../utils/test-utils";
+import { screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import type {
   MergeWorktreeResponse,
@@ -13,9 +13,21 @@ import type {
 import { MergeWorktreeModal } from "./MergeWorktreeModal";
 import { useWorktreeSync } from "../../hooks/useWorktreeActions";
 
+import { encodeVariant } from "../../services/refact/eventBus/variant";
+import {
+  variantParams,
+  workspaceBusUnavailable,
+} from "../Workspace/FilesPanel/workspaceBusFixture";
+import {
+  installWorktreeBus,
+  inventorySnapshot,
+  renderOnWorktreeBus as render,
+} from "./worktreeBusTestFixture";
+
 const configState = () => ({
   host: "web" as const,
   lspPort: 8001,
+  lspUrl: "http://127.0.0.1:8001",
   apiKey: null,
   themeProps: { appearance: "dark" as const },
   features: { images: true, statistics: true, ast: true },
@@ -106,9 +118,16 @@ function syncResponse(
 
 type SyncServer = {
   calls: WorktreeSyncRequest[];
-  urls: string[];
   state: { current: WorktreeSyncResponse };
 };
+
+type StatusResolver = (
+  id: string,
+  targetBranch: string | null,
+) => WorktreeSyncResponse | typeof workspaceBusUnavailable;
+
+let bus: ReturnType<typeof installWorktreeBus>;
+let resolveStatus: StatusResolver;
 
 function installSyncServer(
   initial: WorktreeSyncResponse,
@@ -116,21 +135,33 @@ function installSyncServer(
     request: WorktreeSyncRequest,
     state: SyncServer["state"],
   ) => Response | WorktreeSyncResponse | undefined,
-  log?: string[],
 ): SyncServer {
   const context: SyncServer = {
     calls: [],
-    urls: [],
     state: { current: initial },
   };
+  resolveStatus = (id, targetBranch) => ({
+    ...context.state.current,
+    id,
+    target_branch: targetBranch ?? context.state.current.target_branch,
+  });
   server.use(
-    http.post("*/v1/worktrees/:id/sync", async ({ request }) => {
+    http.post("*/v1/worktrees/:id/sync", async ({ request, params }) => {
       const body = (await request.json()) as WorktreeSyncRequest;
       context.calls.push(body);
-      context.urls.push(request.url);
-      log?.push(`sync:${body.action}`);
       const custom = respond?.(body, context.state);
       if (custom instanceof Response) return custom;
+      if (body.action === "status") {
+        const status =
+          custom ??
+          resolveStatus(String(params.id), body.target_branch ?? null);
+        return status === workspaceBusUnavailable
+          ? HttpResponse.json(
+              { error: "Sync journal unreadable" },
+              { status: 500 },
+            )
+          : HttpResponse.json(status);
+      }
       if (custom) context.state.current = custom;
       return HttpResponse.json(context.state.current);
     }),
@@ -155,15 +186,22 @@ function renderModal(
 }
 
 beforeEach(() => {
-  server.use(
-    http.get("*/v1/worktrees", () =>
-      HttpResponse.json({
+  resolveStatus = (id, targetBranch) =>
+    syncResponse({ id, target_branch: targetBranch ?? "main" });
+  bus = installWorktreeBus(({ topic, scope }) => {
+    if (topic !== "workspace.worktrees") return undefined;
+    const { kind, params } = variantParams(scope.variant);
+    if (kind === "sync")
+      return resolveStatus(params.get("id") ?? "", params.get("target_branch"));
+    if (kind === "" || kind === "list") {
+      return inventorySnapshot({
         project_hash: "p",
         source_workspace_root: "/repo",
         worktrees: [],
-      }),
-    ),
-  );
+      });
+    }
+    return undefined;
+  });
 });
 
 async function openConflict(user: ReturnType<typeof renderModal>["user"]) {
@@ -181,9 +219,11 @@ describe("native worktree synchronization", () => {
     const releases: (() => void)[] = [];
     let completed = 0;
     server.use(
-      http.post("*/v1/worktrees/:id/sync", async () => {
+      http.post("*/v1/worktrees/:id/sync", async ({ params, request }) => {
+        const body = (await request.json()) as WorktreeSyncRequest;
+        expect(body.action).toBe("status");
         await new Promise<void>((resolve) => releases.push(resolve));
-        return HttpResponse.json(syncResponse());
+        return HttpResponse.json(syncResponse({ id: String(params.id) }));
       }),
     );
     function Harness({ id }: { id: string }) {
@@ -236,11 +276,14 @@ describe("native worktree synchronization", () => {
       let statusCalls = 0;
       const sync = installSyncServer(syncResponse());
       server.use(
-        http.post("*/v1/worktrees/:id/sync", async ({ request }) => {
+        http.post("*/v1/worktrees/:id/sync", async ({ request, params }) => {
           const body = (await request.json()) as WorktreeSyncRequest;
           sync.calls.push(body);
-          if (body.action === "status" && ++statusCalls === 2) await gate;
-          return HttpResponse.json(syncResponse());
+          if (body.action === "status") {
+            statusCalls += 1;
+            await gate;
+          }
+          return HttpResponse.json(syncResponse({ id: String(params.id) }));
         }),
       );
       const element = (id = "wt-1", open = true) => (
@@ -257,7 +300,7 @@ describe("native worktree synchronization", () => {
       await user.click(
         await screen.findByRole("button", { name: "Synchronize with target" }),
       );
-      await waitFor(() => expect(statusCalls).toBe(2));
+      await waitFor(() => expect(statusCalls).toBe(1));
       rerender(
         transition === "worktree round trip"
           ? element("wt-2")
@@ -274,7 +317,7 @@ describe("native worktree synchronization", () => {
     },
   );
 
-  test("writer blockers stay separate from Git phase and refresh enables synchronization", async () => {
+  test("writer blockers stay separate from Git phase and a live snapshot enables synchronization", async () => {
     const sync = installSyncServer(
       syncResponse({
         writer_readiness: {
@@ -316,12 +359,20 @@ describe("native worktree synchronization", () => {
     expect(screen.getByRole("button", { name: "Merge" })).toBeEnabled();
     expect(screen.getByLabelText("Target branch")).toBeEnabled();
     expect(screen.getAllByText("No synchronization").length).toBeGreaterThan(0);
-    expect(sync.calls.every((call) => call.action === "status")).toBe(true);
+    expect(sync.calls).toEqual([]);
 
     sync.state.current = syncResponse({
       writer_readiness: { ready: true, blockers: [], truncated: false },
     });
-    await user.click(screen.getByRole("button", { name: "Refresh status" }));
+    bus.push(
+      "workspace.worktrees",
+      encodeVariant("sync", {
+        id: "wt-1",
+        source_workspace_root: "/repo",
+        target_branch: "main",
+      }),
+      sync.state.current,
+    );
     expect(await screen.findByText("Writers ready")).toBeVisible();
     expect(screen.queryByText(/Agent agent-writing/)).not.toBeInTheDocument();
     await waitFor(() => expect(start).toBeEnabled());
@@ -358,12 +409,6 @@ describe("native worktree synchronization", () => {
 
   test("pins fresh status for the selected target branch", async () => {
     const sync = installSyncServer(syncResponse(), (request) => {
-      if (request.action === "status")
-        return syncResponse({
-          target_branch: request.target_branch ?? "main",
-          target_head:
-            request.target_branch === "release" ? "release-head" : "main-head",
-        });
       if (request.action === "start")
         return syncResponse({
           status: "ready",
@@ -374,16 +419,21 @@ describe("native worktree synchronization", () => {
         });
       return undefined;
     });
+    resolveStatus = (id, targetBranch) =>
+      syncResponse({
+        id,
+        target_branch: targetBranch ?? "main",
+        target_head: targetBranch === "release" ? "release-head" : "main-head",
+      });
     const { user } = renderModal();
     await screen.findByRole("button", { name: "Synchronize with target" });
     const target = screen.getByLabelText("Target branch");
     await user.clear(target);
     await user.type(target, "release");
     await waitFor(() =>
-      expect(sync.calls).toContainEqual({
-        action: "status",
-        target_branch: "release",
-      }),
+      expect(
+        screen.getByRole("button", { name: "Synchronize with target" }),
+      ).toBeEnabled(),
     );
     await user.click(
       await screen.findByRole("button", { name: "Synchronize with target" }),
@@ -423,7 +473,7 @@ describe("native worktree synchronization", () => {
         screen.getByRole("button", { name: "Ask Refact to resolve conflicts" }),
       );
       await waitFor(() => expect(askRefact).toHaveBeenCalledOnce());
-      expect(sync.calls.filter((call) => call.action !== "status")).toEqual([]);
+      expect(sync.calls).toEqual([]);
       expect(askRefact.mock.calls[0][0]).toEqual(["src/conflict.ts"]);
       expect(askRefact.mock.calls[0][1]).toMatchObject({
         target_branch: "release",
@@ -475,7 +525,7 @@ describe("native worktree synchronization", () => {
       target_branch: "main",
     });
 
-    expect(sync.calls.filter((call) => call.action !== "status")).toEqual([]);
+    expect(sync.calls).toEqual([]);
   });
 
   test("keeps native controls without a model sync tool", async () => {
@@ -781,6 +831,7 @@ describe("native worktree synchronization", () => {
   });
 
   test("ignores a pending start that finishes after the worktree changed", async () => {
+    const calls: WorktreeSyncRequest[] = [];
     let releaseStart: () => void = () => undefined;
     const startGate = new Promise<void>((resolve) => {
       releaseStart = resolve;
@@ -788,15 +839,22 @@ describe("native worktree synchronization", () => {
     server.use(
       http.post("*/v1/worktrees/:id/sync", async ({ request, params }) => {
         const body = (await request.json()) as WorktreeSyncRequest;
-        if (body.action === "start") await startGate;
+        if (body.action === "status")
+          return HttpResponse.json(
+            syncResponse({
+              id: String(params.id),
+              target_branch: body.target_branch ?? "main",
+            }),
+          );
+        calls.push(body);
+        await startGate;
         return HttpResponse.json(
           syncResponse({
             id: String(params.id),
-            status: body.action === "start" ? "ready" : "idle",
-            operation:
-              body.action === "start"
-                ? operation({ operation_id: `op-for-${String(params.id)}` })
-                : null,
+            status: "ready",
+            operation: operation({
+              operation_id: `op-for-${String(params.id)}`,
+            }),
           }),
         );
       }),
@@ -821,6 +879,9 @@ describe("native worktree synchronization", () => {
       screen.getByRole("button", { name: "Synchronize with target" }),
     );
 
+    await waitFor(() =>
+      expect(calls).toEqual([expect.objectContaining({ action: "start" })]),
+    );
     rerender(element(second));
     releaseStart();
 
@@ -831,18 +892,11 @@ describe("native worktree synchronization", () => {
   });
 
   test("a failed status query shows the error instead of an invented idle state", async () => {
-    installSyncServer(
-      syncResponse(),
-      () =>
-        HttpResponse.json(
-          { error: "Sync journal unreadable" },
-          { status: 500 },
-        ) as unknown as Response,
-    );
+    resolveStatus = () => workspaceBusUnavailable;
 
     renderModal();
 
-    expect(await screen.findByText("Sync journal unreadable")).toBeVisible();
+    expect(await screen.findByRole("alert")).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Synchronize with target" }),
     ).not.toBeInTheDocument();

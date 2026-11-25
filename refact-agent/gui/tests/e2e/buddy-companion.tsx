@@ -5,6 +5,7 @@ import { setUpStore } from "../../src/app/store";
 import { Theme } from "../../src/components/Theme";
 import { AbortControllerProvider } from "../../src/contexts/AbortControllers";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
+import { makeClientStateFixture } from "../../src/__fixtures__/msw";
 import { BuddyCompanion } from "../../src/features/Buddy/Companion/BuddyCompanion";
 import {
   applyChatEvent,
@@ -17,7 +18,9 @@ import type {
   AttentionRow,
   AttentionSnapshot,
 } from "../../src/services/refact/buddyCompanion";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
 import styles from "./buddy-companion.module.css";
+import { createBuddyFixtureBus } from "./buddy-event-bus-fixture";
 
 const root = document.getElementById("refact-chat");
 if (!root) throw new Error("Buddy fixture root missing");
@@ -58,6 +61,9 @@ const snapshot: AttentionSnapshot = {
   busy_chat_ids: [],
   rows: Array.from({ length: rowCount }, (_, index) => row(index + 1)),
 };
+const buddyBus = createBuddyFixtureBus("buddy-companion", {
+  "buddy.attention": snapshot,
+});
 
 const posts: string[] = [];
 const commands: { chatId: string; type: unknown }[] = [];
@@ -76,6 +82,8 @@ window.fetch = async (input, init) => {
   if (!path.startsWith("/v1/")) return nativeFetch(input, init);
   const method =
     init?.method ?? (input instanceof Request ? input.method : "GET");
+  const busResponse = buddyBus(path, init);
+  if (busResponse) return busResponse;
   if (method === "POST") posts.push(path);
   const commandPath = /^\/v1\/chats\/([^/]+)\/commands$/.exec(path);
   if (method === "POST" && commandPath) {
@@ -86,10 +94,29 @@ window.fetch = async (input, init) => {
       type:
         body && typeof body === "object" && "type" in body ? body.type : null,
     });
-    return Response.json({ accepted: true }, { status: 202 });
+    const type =
+      body && typeof body === "object" && "type" in body
+        ? body.type
+        : undefined;
+    const requestId =
+      body && typeof body === "object" && "client_request_id" in body
+        ? body.client_request_id
+        : undefined;
+    const incarnation = "12345678123442348223123456789abc";
+    const settings_revision = `${incarnation}.0000000000000000`;
+    return type === "open_chat"
+      ? Response.json({
+          status: "existing",
+          client_request_id: requestId,
+          settings_revision,
+          incarnation,
+        })
+      : Response.json(
+          { status: "queued", client_request_id: requestId, settings_revision },
+          { status: 202 },
+        );
   }
   if (path === "/v1/ping") return new Response("pong");
-  if (path === "/v1/buddy/attention") return Response.json(snapshot);
   if (path.startsWith("/v1/buddy/companion/"))
     return Response.json({
       chat_id: companionId,
@@ -98,8 +125,10 @@ window.fetch = async (input, init) => {
       kind: "companion",
       created_at: "2026-11-03T00:00:00Z",
     });
-  if (path === "/v1/caps")
-    return Response.json({ ...STUB_CAPS_RESPONSE, chat_default_model: model });
+  const caps = { ...STUB_CAPS_RESPONSE, chat_default_model: model };
+  if (path === "/v1/client-state/subscribe")
+    return makeClientStateFixture(caps, { modes: [] }).response;
+  if (path === "/v1/caps") return Response.json(caps);
   if (path === "/v1/chat-modes")
     return Response.json({ modes: [], errors: [] });
   if (path === "/v1/at-command-completion")
@@ -126,6 +155,7 @@ const store = setUpStore({
     },
   },
 });
+store.dispatch(startEventBus());
 store.dispatch(
   createChatWithId({
     id: "source-a",
@@ -158,7 +188,6 @@ store.dispatch(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: false,
-      checkpoints_enabled: false,
       is_title_generated: true,
       buddy_meta: {
         is_buddy_chat: true,

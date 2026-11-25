@@ -2770,7 +2770,6 @@ pub(crate) async fn run_candidate_assessment(
 ) -> Result<String, String> {
     use crate::buddy::outcome_runtime::{WorkflowOutcomeCheckpoint, WorkflowTerminal};
     use crate::buddy::supervision::validate_candidate_assessment;
-    use crate::buddy::workflow_deliverables::{attach_local_proposal, parse_local_proposal};
 
     let binding = spec
         .candidate_binding
@@ -2785,16 +2784,6 @@ pub(crate) async fn run_candidate_assessment(
         return Err("candidate assessment does not match its native binding".into());
     }
     let retained = validate_candidate_assessment(&app, &runtime, binding).await?;
-    let proposal_json = serde_json::json!({
-        "family": "isolated_candidate_checkpoint",
-        "worktree_id": binding.worktree_id,
-        "chat_id": binding.candidate_chat_id,
-    });
-    let report = format!(
-        "Retained native evidence only. No new model, tool, security, dependency, documentation or code investigation was run; no new tests or verification were performed. This proposal requests review of the existing isolated candidate. It grants no consent and applies, checkpoints, merges and publishes nothing.\n\n```json\n{proposal_json}\n```"
-    );
-    let proposal = parse_local_proposal(&spec.workflow_id, &report)
-        .ok_or("native candidate proposal is unavailable for this workflow")?;
     let mut start =
         autonomous_outcome_start(&runtime, &spec, &binding.run_id, &binding.admitted_at);
     start.origin = "native_candidate_evidence_delivery".into();
@@ -2815,10 +2804,9 @@ pub(crate) async fn run_candidate_assessment(
         .await
         .map_err(|e| e.to_string())?;
     let body = format!(
-        "## Retained native candidate evidence\n\n### Scope and limitations\n{}\n\n### Retained verification evidence\n{}\n\n### Local checkpoint proposal (requires confirmation)\n{}",
+        "## Retained native candidate evidence\n\n### Scope and limitations\n{}\n\n### Retained verification evidence\n{}\n\n### Review\nNo new tests or verification were performed. Open the existing isolated worktree to review the candidate. This report authorizes no changes or landing.",
         start.coverage,
         redact_and_cap_text(&retained, 4_000),
-        report,
     );
     if let Err(error) = validate_candidate_assessment(&app, &runtime, binding).await {
         runtime
@@ -2826,7 +2814,7 @@ pub(crate) async fn run_candidate_assessment(
                 start,
                 format!("Retained candidate evidence — {}", spec.workflow_id),
                 format!(
-                    "{body}\n\n### Proposal unavailable\nThe native candidate or its authority changed before publication: {}. Retained evidence is historical only; no action was prepared.",
+                    "{body}\n\n### Candidate unavailable\nThe native candidate or its authority changed before publication: {}. Retained evidence is historical only; no action was prepared.",
                     redact_and_cap_text(&error, 240),
                 ),
                 evidence,
@@ -2837,7 +2825,7 @@ pub(crate) async fn run_candidate_assessment(
             .await?;
         return Ok(binding.run_id.clone());
     }
-    let work = runtime
+    runtime
         .publish_assessment(
             start,
             format!("Retained candidate evidence — {}", spec.workflow_id),
@@ -2845,11 +2833,6 @@ pub(crate) async fn run_candidate_assessment(
             evidence,
         )
         .await?;
-    if let Err(error) =
-        attach_local_proposal(app, &runtime, work, &binding.run_id, &report, proposal).await
-    {
-        tracing::warn!(workflow_id = %spec.workflow_id, error = %error, "native candidate evidence retained without a prepared action");
-    }
     Ok(binding.run_id.clone())
 }
 
@@ -3030,14 +3013,8 @@ async fn build_autonomous_messages(
             contract.kind, contract.local_proposal, contract.coverage_limit,
         ));
     }
-    // The candidate vocabulary is offered only when a native isolated checkout is already
-    // registered to this exact report chat. Nothing is created here: an absent candidate simply
-    // leaves the deliverable an honest read-only assessment.
-    let native_candidate =
-        registered_candidate_for_report_chat(gcx.clone(), &spec.project_root, run_chat_id).await;
     if let Some(protocol) = crate::buddy::workflow_deliverables::local_proposal_protocol_instruction(
         &spec.workflow_id,
-        native_candidate.as_deref(),
     ) {
         system_prompt.push('\n');
         system_prompt.push_str(&protocol);
@@ -3181,46 +3158,6 @@ fn select_memory_operation_evidence(
         })
         .collect();
     (evidence, remaining, invalid)
-}
-
-/// Id of an isolated worktree that is *already registered* to this exact report chat, if any.
-///
-/// This never creates, registers, or adopts a worktree: it only reports what the native worktree
-/// service already records for this chat. When nothing is registered the caller must not offer the
-/// candidate vocabulary, so the deliverable stays an honest read-only assessment.
-#[cfg_attr(not(test), allow(dead_code))]
-async fn registered_candidate_for_report_chat(
-    gcx: AppState,
-    project_root: &str,
-    run_chat_id: &str,
-) -> Option<String> {
-    let project_root = PathBuf::from(project_root);
-    if project_root.as_os_str().is_empty()
-        || !crate::files_correction::get_project_dirs(gcx.gcx.clone())
-            .await
-            .iter()
-            .any(|root| root == &project_root)
-    {
-        return None;
-    }
-    let service = crate::worktrees::service::WorktreeService::new_async(
-        gcx.paths.cache_dir.clone(),
-        project_root,
-    )
-    .await
-    .ok()?;
-    let listed = service.list_worktrees().await.ok()?;
-    listed
-        .worktrees
-        .into_iter()
-        .find(|view| {
-            view.meta.source_workspace_root == *service.source_workspace_root()
-                && view
-                    .references
-                    .iter()
-                    .any(|reference| reference.chat_id.as_deref() == Some(run_chat_id))
-        })
-        .map(|view| view.meta.id)
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -5539,15 +5476,18 @@ mod tests {
         caps.chat_models
             .insert(alternate.base.id.clone(), std::sync::Arc::new(alternate));
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(std::sync::Arc::new(caps));
             // Keep the isolated fixture from refreshing its deliberately missing
             // model out of local provider configuration during preflight.
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                .saturating_add(60);
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                std::sync::Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    .saturating_add(60),
+            )
+            .await;
         }
         let spec = AutonomousBuddyChatSpec::new(
             MEMORY_GARDENER_WORKFLOW_ID,

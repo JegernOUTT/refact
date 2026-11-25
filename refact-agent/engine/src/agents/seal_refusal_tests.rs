@@ -62,10 +62,10 @@ async fn persist_result(
         .get(&child_id)
         .cloned()
         .unwrap();
-    let thread = child.lock().await.thread.clone();
     messages.push(ChatMessage::new("assistant".into(), "done".into()));
-    crate::chat::trajectories::save_trajectory_as(gcx, &thread, &messages).await;
     crate::subchat::mirror_subchat_messages_into_session(&app, &child_id, &messages).await;
+    child.lock().await.increment_version();
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &child).await;
     crate::subchat::finish_stateful_subchat_session(&app, &child_id, &config).await;
     Ok(SubchatResult {
         messages,
@@ -150,7 +150,6 @@ async fn sealed_child_refuses_user_messages() {
     let reason = seal_reason(&fixture.app, child_id).await.unwrap().message();
     let (count, state, mut events) = {
         let mut session = session.lock().await;
-        session.thread.checkpoints_enabled = false;
         (
             session.messages.len(),
             session.runtime.state,
@@ -158,11 +157,12 @@ async fn sealed_child_refuses_user_messages() {
         )
     };
 
+    let revision = session.lock().await.settings_revision();
     command(
         &fixture.app,
         child_id,
         "sealed-user-message",
-        json!({"type": "user_message", "content": "do not restart this child"}),
+        json!({"type": "user_message_versioned", "content": "do not restart this child", "settings": {"revision": revision}}),
     )
     .await;
     let event = tokio::time::timeout(Duration::from_secs(20), async {
@@ -231,16 +231,29 @@ async fn sealed_child_refuses_worktree_unbinding() {
         assert_eq!(session.lock().await.thread.worktree, worktree);
     }
 
+    // Opening a passive child view refreshes it from disk; an unchanged reload must not
+    // invalidate the revision a client just observed.
+    let opened = command(&fixture.app, child_id, "open", json!({"type": "open_chat"})).await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let opened: Value =
+        serde_json::from_slice(&hyper::body::to_bytes(opened.into_body()).await.unwrap()).unwrap();
     let response = command(
         &fixture.app,
         child_id,
-        "model-only",
-        json!({"type": "set_params", "patch": {"model": "openai/updated-model"}}),
+        "ordinary-only",
+        json!({"type": "set_params_versioned", "mutation": {
+            "expected_revision": opened["settings_revision"],
+            "mutation_id": uuid::Uuid::new_v4(),
+            "patch": {"temperature": 0.5},
+        }}),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = response.status();
+    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let session = child(&fixture, child_id).await;
     let session = session.lock().await;
-    assert_eq!(session.thread.model, "openai/updated-model");
+    assert_eq!(session.thread.temperature, Some(0.5));
     assert_eq!(session.thread.worktree, worktree);
 }
 
@@ -294,6 +307,7 @@ async fn wake_delivery_into_sealed_child_does_not_start_generation() {
         .unwrap(),
         DeliveryOutcome::Duplicate
     );
+    crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, &session).await;
     let saved =
         crate::chat::trajectories::load_trajectory_for_chat(fixture.app.gcx.clone(), child_id)
             .await

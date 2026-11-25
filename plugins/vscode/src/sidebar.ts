@@ -61,6 +61,7 @@ import { webviewEndpointConfig } from "./sidebarConfig";
 import { getIdeLogSnapshot } from "./ideLogBuffer";
 import { HostDecisionNotifications } from "./hostDecisions";
 import { emptyRuntimeVersions, type RuntimeVersions } from "./runtimeVersions";
+import { BUS_CANCEL_OPEN_MESSAGE, BUS_CONTROL_MESSAGE, BUS_DISPOSE_MESSAGE, BUS_FRAME_MESSAGE, BUS_OPENED_MESSAGE, BUS_ATTACHMENT_MESSAGE, BUS_READY_MESSAGE, isBusRequest, type ViewRelay } from "./eventBus/relay";
 
 const OPEN_CHAT_IN_BROWSER_EVENT = "ide/openChatInBrowser";
 
@@ -123,6 +124,8 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         notify: message => vscode.window.showInformationMessage(message, "Open Chat"),
         openChat: chatId => this.switchToChat(chatId),
     });
+    private busRelay?: ViewRelay;
+    private busViewGeneration?: number;
     private chatReadyGeneration: number = 0;
     private isChatReady: boolean = false;
     private queuedWebviewMessages: QueuedWebviewMessage[] = [];
@@ -190,6 +193,24 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         this.queuedWebviewMessages = this.queuedWebviewMessages
             .filter(item => item.generation === 0 || item.durable)
             .map(item => ({ ...item, generation: nextGeneration }));
+        this.clearBusRelay();
+        return nextGeneration;
+    }
+
+    private clearBusRelay() {
+        this.busRelay?.dispose();
+        this.busRelay = undefined;
+        this.busViewGeneration = undefined;
+    }
+
+    private async renderWebview(view: vscode.WebviewView, chatThread?: ChatThread) {
+        const generation = this.nextWebviewGeneration();
+        const html = await this.html_main_screen(view.webview, generation, chatThread);
+        if (view !== this._view || generation !== this.chatReadyGeneration) { return; }
+        const blob = global.rust_binary_blob;
+        this.busViewGeneration = generation;
+        this.busRelay = blob?.open_bus_view(message => view.webview.postMessage({ ...message, viewGeneration: generation }));
+        view.webview.html = html;
     }
 
     private async flushQueuedWebviewMessages() {
@@ -445,7 +466,6 @@ export class PanelWebview implements vscode.WebviewViewProvider {
     ) {
         this._view = webviewView;
         this.cancel_token = cancel_token;
-        this.nextWebviewGeneration();
         this.bindDecisionScope();
         this.decisionNotifications.reconnect();
 
@@ -457,22 +477,26 @@ export class PanelWebview implements vscode.WebviewViewProvider {
             // do nothing
         });
 
-        this.goto_main();
-
         vscode.commands.registerCommand('workbench.action.focusSideBar', () => {
             webviewView.webview.postMessage({ command: "focus" });
         });
 
         webviewView.webview.onDidReceiveMessage(async (data) => {
             if (this._view !== webviewView) { return; }
+            if (isBusRequest(data?.type)) {
+                if (data.viewGeneration === this.busViewGeneration) { this.busRelay?.handleMessage(data); }
+                return;
+            }
             this.handleEvents(data);
         });
         webviewView.onDidDispose(() => {
             if (this._view === webviewView) {
                 this._view = undefined;
+                this.clearBusRelay();
                 this.decisionNotifications.reconnect();
             }
         });
+        void this.goto_main();
     }
 
     public async goto_main()
@@ -481,8 +505,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         if (!this._view) {
             return;
         }
-        this.nextWebviewGeneration();
-        this._view.webview.html = await this.html_main_screen(this._view.webview);
+        await this.renderWebview(this._view);
     }
 
     // can change this to
@@ -493,16 +516,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         if (!this._view) {
             return;
         }
-        // this._view.webview.html = chat.get_html_for_chat(
-        //     this._view.webview,
-        //     this.context.extensionUri
-        // );
-
-        // Could throw?
-        this.nextWebviewGeneration();
-        const html = await this.html_main_screen(this._view.webview, chat_thread);
-        this._view.webview.html = html;
-        // this.update_webview();
+        await this.renderWebview(this._view, chat_thread);
     }
 
     public async newChat()
@@ -1229,7 +1243,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         return state;
     }
 
-    private async html_main_screen(webview: vscode.Webview, chat_thread?: ChatThread, tabbed?: boolean)
+    private async html_main_screen(webview: vscode.Webview, generation: number, chat_thread?: ChatThread)
     {
         // TODO: add send immediately flag for context menu and toolbar
         const extensionUri = this.context.extensionUri;
@@ -1246,7 +1260,7 @@ export class PanelWebview implements vscode.WebviewViewProvider {
         );
 
         const nonce = this.getNonce();
-        const initialState = await this.createInitialState(chat_thread, tabbed);
+        const initialState = await this.createInitialState(chat_thread);
         let stringifiedInitialState = JSON.stringify(initialState);
         stringifiedInitialState = stringifiedInitialState.replace(/\<\/script>/gi, "</scr\"+\"ipt>");
 
@@ -1273,6 +1287,27 @@ export class PanelWebview implements vscode.WebviewViewProvider {
                 <div id="refact-chat"></div>
 
                 <script nonce="${nonce}">
+                (() => {
+                    const viewGeneration = ${generation};
+                    const acquireApi = window.acquireVsCodeApi;
+                    let api;
+                    window.acquireVsCodeApi = () => {
+                        if (api) return api;
+                        const vscode = acquireApi();
+                        api = { ...vscode, postMessage: message => {
+                            const type = message?.type;
+                            vscode.postMessage(type === "${BUS_CONTROL_MESSAGE}" || type === "${BUS_READY_MESSAGE}" || type === "${BUS_DISPOSE_MESSAGE}" || type === "${BUS_CANCEL_OPEN_MESSAGE}"
+                                ? { ...message, viewGeneration } : message);
+                        } };
+                        return api;
+                    };
+                    window.addEventListener("message", event => {
+                        const type = event.data?.type;
+                        if ((type === "${BUS_FRAME_MESSAGE}" || type === "${BUS_OPENED_MESSAGE}" || type === "${BUS_ATTACHMENT_MESSAGE}") && event.data.viewGeneration !== viewGeneration) {
+                            event.stopImmediatePropagation();
+                        }
+                    }, true);
+                })();
                 const initialState = ${stringifiedInitialState};
                 window.__INITIAL_STATE__ = initialState;
                 window.onload = function() {
@@ -1297,6 +1332,8 @@ export class PanelWebview implements vscode.WebviewViewProvider {
     }
 
     dispose() {
+        this._view = undefined;
+        this.clearBusRelay();
         this.decisionNotifications.dispose();
         vscode.commands.executeCommand("setContext", "refactai.chat_page", "");
         this._disposables.forEach(d => d.dispose());

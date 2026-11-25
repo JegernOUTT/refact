@@ -32,7 +32,6 @@ import { installErrorMessage, installedKey } from "./installError";
 import styles from "./MCPMarketplace.module.css";
 import type { Config } from "../Config/configSlice";
 import { useAppDispatch } from "../../hooks";
-import { integrationsApi } from "../../services/refact/integrations";
 import { change } from "../Pages/pagesSlice";
 
 const PAGE_SIZE = 20;
@@ -128,7 +127,6 @@ export const MCPMarketplace: React.FC<MCPMarketplaceProps> = ({
   );
 
   const handleConfigure = (configPath: string) => {
-    dispatch(integrationsApi.util.invalidateTags(["INTEGRATIONS"]));
     dispatch(
       change({ name: "integrations page", integrationPath: configPath }),
     );
@@ -180,7 +178,6 @@ export const MCPMarketplace: React.FC<MCPMarketplaceProps> = ({
     setInstallError(null);
     try {
       await updateServer({ config_path: configPath }).unwrap();
-      dispatch(integrationsApi.util.invalidateTags(["INTEGRATIONS"]));
     } catch (err) {
       setInstallError(installErrorMessage(err));
     }
@@ -190,7 +187,6 @@ export const MCPMarketplace: React.FC<MCPMarketplaceProps> = ({
     setInstallError(null);
     try {
       await uninstallServer({ config_path: configPath }).unwrap();
-      dispatch(integrationsApi.util.invalidateTags(["INTEGRATIONS"]));
     } catch (err) {
       setInstallError(installErrorMessage(err));
     }
@@ -216,7 +212,7 @@ export const MCPMarketplace: React.FC<MCPMarketplaceProps> = ({
         server_id: server.id,
         source_id: server.source_id,
       }).unwrap();
-      dispatch(integrationsApi.util.invalidateTags(["INTEGRATIONS"]));
+
       dispatch(
         change({
           name: "integrations page",

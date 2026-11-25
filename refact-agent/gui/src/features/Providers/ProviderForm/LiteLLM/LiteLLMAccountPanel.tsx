@@ -1,4 +1,5 @@
 import React from "react";
+import { skipToken } from "@reduxjs/toolkit/query";
 
 import {
   Badge,
@@ -11,6 +12,7 @@ import {
   type LiteLLMAccountSubject,
   type LiteLLMObservedHeadroom,
 } from "../../../../services/refact/providers";
+import { useProviderUsageScope } from "../../../../services/refact/providerUsage";
 import {
   FEATURE_STATE_LABEL,
   SCOPE_LABEL,
@@ -22,8 +24,6 @@ import {
   formatWhen,
 } from "./litellmFormat";
 import styles from "./LiteLLM.module.css";
-
-const ACCOUNT_POLL_MS = 60_000;
 
 function Fact({ label, value }: { label: string; value: React.ReactNode }) {
   return (
@@ -270,10 +270,10 @@ const HeadroomCard: React.FC<{ headroom: LiteLLMObservedHeadroom }> = ({
 export const LiteLLMAccountPanel: React.FC<{ providerName: string }> = ({
   providerName,
 }) => {
+  const scope = useProviderUsageScope(providerName);
   const { currentData, isError, isFetching, isLoading, refetch } =
     useGetLiteLLMAccountQuery(
-      { providerName },
-      { pollingInterval: ACCOUNT_POLL_MS, skipPollingIfUnfocused: true },
+      scope ? { providerName, usageScope: scope.revision } : skipToken,
     );
   const fetchedAt = formatWhen(currentData?.fetched_at);
 
@@ -302,7 +302,7 @@ export const LiteLLMAccountPanel: React.FC<{ providerName: string }> = ({
           <Button
             size="1"
             variant="ghost"
-            disabled={isFetching}
+            disabled={isFetching || !scope}
             onClick={() => void refetch()}
           >
             Refresh

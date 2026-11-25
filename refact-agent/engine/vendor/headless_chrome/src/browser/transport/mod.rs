@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use log::{error, info, trace, warn};
 use url::Url;
-use waiting_call_registry::WaitingCallRegistry;
+use waiting_call_registry::{ReplyWaker, WaitingCallRegistry};
 use web_socket_connection::WebSocketConnection;
 
 use crate::protocol::cdp::{Target, types::Event, types::Method};
@@ -116,11 +116,20 @@ struct PendingResponse {
 }
 
 impl PendingResponse {
+    #[cfg(test)]
     fn new(registry: &Arc<WaitingCallRegistry>, call_id: CallId) -> Self {
+        Self::with_waker(registry, call_id, None)
+    }
+
+    fn with_waker(
+        registry: &Arc<WaitingCallRegistry>,
+        call_id: CallId,
+        wake: Option<ReplyWaker>,
+    ) -> Self {
         Self {
             registry: registry.clone(),
             call_id,
-            receiver: registry.register_call(call_id),
+            receiver: registry.register_call_with_waker(call_id, wake),
         }
     }
 
@@ -623,6 +632,18 @@ impl Transport {
     where
         C: Method + serde::Serialize,
     {
+        self.send_method_on_target_with_waker(session_id, method, None)
+    }
+
+    pub(super) fn send_method_on_target_with_waker<C>(
+        &self,
+        session_id: &SessionId,
+        method: C,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<PendingTargetCall<C>>
+    where
+        C: Method + serde::Serialize,
+    {
         let deadline = self.command_deadline();
         let _profile = ProfileCommand::new(C::NAME);
         if !self.open.load(Ordering::SeqCst) {
@@ -646,8 +667,9 @@ impl Transport {
             }
             .to_method_call(outer_id),
         )?;
-        let inner = PendingResponse::new(&self.waiting_call_registry, inner_id);
-        let outer = PendingResponse::new(&self.waiting_call_registry, outer_id);
+        let inner =
+            PendingResponse::with_waker(&self.waiting_call_registry, inner_id, wake.clone());
+        let outer = PendingResponse::with_waker(&self.waiting_call_registry, outer_id, wake);
         if !self.open.load(Ordering::SeqCst) {
             return Err(ConnectionClosed {}.into());
         }
@@ -807,7 +829,8 @@ impl Transport {
                                     Err(e) => {
                                         trace!(
                                             "Message from target isn't recognised: {:?} - {}",
-                                            &raw_message, e,
+                                            &raw_message,
+                                            e,
                                         );
                                     }
                                 }
@@ -1463,11 +1486,9 @@ mod deadline_tests {
         let error = transport
             .call_method_on_browser(GetVersion(None))
             .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("CDP command deadline exceeded:")
-        );
+        assert!(error
+            .to_string()
+            .starts_with("CDP command deadline exceeded:"));
         assert!(
             !error
                 .downcast_ref::<CommandTimeout>()

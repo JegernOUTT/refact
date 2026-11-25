@@ -178,7 +178,7 @@ async fn create_fresh_session_does_not_reuse_an_existing_chat() {
     use crate::chat::session_runtime::{
         create_fresh_session_with_params, get_or_create_session_with_trajectory,
     };
-    use crate::chat::trajectories::{load_trajectory_for_chat, try_save_trajectory};
+    use crate::chat::trajectories::{load_trajectory_for_chat, wait_live_writer_for_test};
 
     let (_dir, app, _) = fixture().await;
     let sessions = &app.chat.sessions;
@@ -192,10 +192,7 @@ async fn create_fresh_session_does_not_reuse_an_existing_chat() {
         assert!(s.thread.auto_approve_editing_tools);
         s.set_title("zone original".into(), false);
     }
-    assert_eq!(
-        try_save_trajectory(app.clone(), existing.clone()).await,
-        Ok(true)
-    );
+    wait_live_writer_for_test(&app, &existing).await;
 
     assert!(
         create_fresh_session_with_params(app.clone(), sessions, id, &params)
@@ -367,7 +364,7 @@ async fn create_carries_run_records_and_checks_egress_for_the_new_chat_model() {
 }
 
 #[tokio::test]
-async fn a_save_that_fails_after_creation_discards_the_new_chat() {
+async fn a_save_that_fails_after_creation_leaves_the_chat_open_and_reports_failure() {
     let (dir, app, _) = fixture().await;
     install(&app).await;
     let hook: fn(&mut ChatSession) = |s| {
@@ -379,22 +376,24 @@ async fn a_save_that_fails_after_creation_discards_the_new_chat() {
         .lock()
         .unwrap()
         .push(("create:zone doomed".into(), hook));
-    let mut before: Vec<String> = app.chat.sessions.read().await.keys().cloned().collect();
+    let before = app.chat.sessions.read().await.len();
     let files = trajectory_files(&dir);
     let (_, out) = approve(
         &app,
-        "r = await engine('chats.create', title='zone doomed', messages=[{'role':'user','text':'zone q'}])\n[r['ok'], r.get('error')]",
+        "await engine('chats.create', title='zone doomed', messages=[{'role':'user','text':'zone q'}])",
     )
     .await;
-    assert_eq!(out[0], false, "{out}");
-    assert!(
-        out[1].as_str().unwrap().contains("nothing was created"),
-        "{out}"
-    );
-    let mut after: Vec<String> = app.chat.sessions.read().await.keys().cloned().collect();
-    before.sort();
-    after.sort();
-    assert_eq!(before, after, "the new chat stayed open");
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["data"]["persisted"], false, "{out}");
+    assert_eq!(out["data"]["started"], false, "{out}");
+    let session = new_session(&app, &out).await;
+    assert_eq!(app.chat.sessions.read().await.len(), before + 1);
+    let failure = crate::chat::trajectories::wait_live_writer_failure_for_test(&app, &session).await;
+    assert_eq!(failure, refact_runtime_api::event_bus::payload::ChatPersistenceFailure::Encode);
+    let live = session.lock().await;
+    assert_eq!(live.messages[0].content.content_text_only(), "zone q");
+    assert!(live.command_queue.is_empty());
+    drop(live);
     assert_eq!(files, trajectory_files(&dir), "the new chat left a file");
     crate::python_tool::engine_fns::chats::TEST_HOOKS
         .lock()

@@ -1,6 +1,17 @@
+import { act } from "react-dom/test-utils";
+import { selectBuddyOperatorStatus } from "../../bus/operatorStatus";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+import type { AppStore } from "../../../../app/store";
+import {
+  buddyBusConfig,
+  installBuddyBus,
+  operatorFrame,
+  startBuddyBus,
+  stopBuddyBuses,
+} from "../../__tests__/buddyBusFixture";
 import { render, screen, waitFor, within } from "../../../../utils/test-utils";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { server } from "../../../../utils/mockServer";
 import { setUpStore } from "../../../../app/store";
 import {
@@ -26,14 +37,21 @@ import {
 } from "../../__tests__/buddyHomeFixtures";
 import { makeSuggestion } from "../../__tests__/buddyHomeFixtures";
 
-// Existing legacy tests explicitly exercise the disabled compatibility contract.
-beforeEach(() => {
-  server.use(
-    http.get("*/v1/buddy/operator/status", () =>
-      HttpResponse.json(operatorStatus("disabled")),
-    ),
-  );
-});
+function BuddyStateBridge() {
+  useBuddyStateBridge(true);
+  return null;
+}
+
+const config = { config: { ...CONFIG_STATE.config, ...buddyBusConfig } };
+afterEach(stopBuddyBuses);
+function startOperator(
+  store: AppStore,
+  status = operatorStatus("disabled"),
+  home?: Record<string, unknown>,
+) {
+  installBuddyBus([operatorFrame(status, home ? { home } : {})]);
+  act(() => startBuddyBus(store));
+}
 
 vi.mock("../../BuddyCharacter", async () => {
   const { mockBuddyCharacterModule } = await import(
@@ -72,9 +90,6 @@ describe("BuddyHome single work authority", () => {
     let legacyRequests = 0;
     let resolved = 0;
     server.use(
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/operator/legacy-drafts/expired/work", () => {
         resolved++;
         return HttpResponse.json(envelope(record(work)));
@@ -128,7 +143,7 @@ describe("BuddyHome single work authority", () => {
         return new HttpResponse(null, { status: 404 });
       }),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
+    const store = setUpStore(config);
     store.dispatch(setBuddySnapshot(makeSnapshot()));
     store.dispatch(push({ name: "buddy", draftId: "expired" }));
     await Promise.all([
@@ -152,6 +167,10 @@ describe("BuddyHome single work authority", () => {
         )
         .unwrap(),
     ]);
+    startOperator(store, operatorStatus("enabled"), {
+      needs_you: envelope([]),
+      delivered: envelope([]),
+    });
     render(<BuddyHome />, { store });
     expect(
       await screen.findByText("Retained proposal report"),
@@ -173,17 +192,11 @@ describe("BuddyHome single work authority", () => {
 describe("BuddyPulseCard_renders_pulse", () => {
   it("shows pulse counts from store", async () => {
     const pulse = makePulse();
-    const store = setUpStore({ ...CONFIG_STATE });
+    const store = setUpStore(config);
     store.dispatch(setPulse(pulse));
 
-    server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-    );
-
     render(<BuddyPulseCard />, {
-      preloadedState: { ...CONFIG_STATE, buddy: store.getState().buddy },
+      preloadedState: { ...config, buddy: store.getState().buddy },
     });
 
     await waitFor(() => {
@@ -201,9 +214,6 @@ describe("BuddyOpportunityCard_dismiss_calls_mutation", () => {
   it("clicking Dismiss calls dismiss mutation", async () => {
     let dismissed = false;
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
       http.post("*/v1/buddy/opportunities/:id/dismiss", () => {
         dismissed = true;
         return HttpResponse.json({ snapshot: makeSnapshot() });
@@ -215,9 +225,20 @@ describe("BuddyOpportunityCard_dismiss_calls_mutation", () => {
       proposed_actions: [{ kind: "dismiss" }],
     });
 
-    const { user } = render(<BuddyOpportunityCard opportunity={opp} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const store = setUpStore(config);
+    startOperator(store);
+    const { user } = render(
+      <>
+        <BuddyStateBridge />
+        <BuddyOpportunityCard opportunity={opp} />
+      </>,
+      { store },
+    );
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
+      ),
+    );
 
     const dismissBtn = screen.getByText("Dismiss");
     await user.click(dismissBtn);
@@ -230,7 +251,6 @@ describe("BuddyOpportunityCard_dismiss_calls_mutation", () => {
 
 describe("BuddyHome_layout_contract", () => {
   const layoutHandlers = [
-    http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -242,36 +262,43 @@ describe("BuddyHome_layout_contract", () => {
   ];
   it("shows the opportunity list exactly once", async () => {
     const opportunity = makeOpportunity({ id: "single-surface" });
-    server.use(
-      ...layoutHandlers,
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [opportunity] }),
-      ),
-      http.get("*/v1/buddy/briefing", () =>
-        HttpResponse.json({
-          date: "2024-01-01",
-          top_cards: [
-            {
-              id: opportunity.id,
-              priority: "high",
-              summary: opportunity.summary,
-            },
-          ],
-          receipts: [],
-          job_runs: [],
-          spend: { tokens_in: 1, tokens_out: 1 },
-          pulse: { diagnostics_last_hour: 0 },
-        }),
-      ),
+    server.use(...layoutHandlers);
+    const store = setUpStore(config);
+    installBuddyBus([
+      operatorFrame(operatorStatus("disabled")),
+      {
+        topic: "buddy.state",
+        payload: {
+          schema_version: 1,
+          revision: 1,
+          enabled: true,
+          service: "ready",
+          snapshot: makeSnapshot(makePulse(), {
+            active_drafts: [],
+            opportunities: [opportunity],
+          }),
+          speech_decisions: [],
+          activities: [],
+          conversations: { entries: [], diagnostics: null },
+          receipts: { receipts: [], next_after: null, authority: "legacy" },
+          briefing: { briefing: null, authority: "legacy" },
+          opportunities: {
+            opportunities: [opportunity],
+            next_after: null,
+            authority: "legacy",
+          },
+          truncated: false,
+        },
+      },
+    ]);
+    act(() => startBuddyBus(store));
+    const { user } = render(
+      <>
+        <BuddyStateBridge />
+        <BuddyHome />
+      </>,
+      { store },
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
-        makeSnapshot(makePulse(), { opportunities: [opportunity] }),
-      ),
-    );
-
-    const { user } = render(<BuddyHome />, { store });
 
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Reports" }));
@@ -279,7 +306,7 @@ describe("BuddyHome_layout_contract", () => {
     const feeds = await screen.findAllByTestId("buddy-opportunities-feed");
     expect(feeds).toHaveLength(1);
     expect(
-      within(feeds[0]).getByText("Model config is broken"),
+      await within(feeds[0]).findByText("Model config is broken"),
     ).toBeInTheDocument();
     expect(screen.queryByTestId("buddy-briefing-card")).toBeNull();
   });
@@ -287,19 +314,12 @@ describe("BuddyHome_layout_contract", () => {
 
 describe("BuddyOpportunitiesFeed_suggestions", () => {
   it("shows active Buddy suggestions when detector opportunities are empty", async () => {
-    server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-    );
-
-    const store = setUpStore({ ...CONFIG_STATE });
+    const store = setUpStore(config);
     store.dispatch(setBuddySnapshot(makeSnapshot()));
     store.dispatch(addBuddySuggestion(makeSuggestion()));
 
-    render(<BuddyOpportunitiesFeed />, {
-      preloadedState: { ...CONFIG_STATE, buddy: store.getState().buddy },
-    });
+    startOperator(store);
+    render(<BuddyOpportunitiesFeed />, { store });
 
     await waitFor(() => {
       expect(screen.getByText("Warm up this workspace")).toBeInTheDocument();

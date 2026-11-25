@@ -46,9 +46,7 @@ async fn set_caps(gcx: &Arc<crate::global_context::GlobalContext>) {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    let mut state = gcx.caps_state.write().await;
-    state.caps = Some(Arc::new(caps));
-    state.last_attempted_ts = now;
+    crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now).await;
 }
 
 async fn planner_context(

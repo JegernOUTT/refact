@@ -11,10 +11,8 @@ import {
 } from "../../features/Connection";
 import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { useAppSelector } from "../../hooks/useAppSelector";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { useOpenUrl } from "../../hooks/useOpenUrl";
-import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
 import type { CodeGraphState } from "../../services/refact/types";
 import { Button, Popover, StatusDot, Tooltip } from "../ui";
 import type { StatusDotProps } from "../ui";
@@ -22,8 +20,6 @@ import { ConnectionStatusIndicator } from "./ConnectionStatusIndicator";
 import { RagStatusIndicators } from "./RagStatusIndicators";
 import { formatEngineHost, resolveBrowserEngineUrl } from "./engineUrl";
 import styles from "./EngineStatusChip.module.css";
-
-const RAG_POLLING_INTERVAL_MS = 5000;
 
 type DotStatus = NonNullable<StatusDotProps["status"]>;
 
@@ -36,22 +32,11 @@ function connectionDotStatus(
   return "error";
 }
 
-function indexDotStatusFromAlive(alive: string): DotStatus {
-  if (alive === "working") return "success";
-  if (alive === "indexing") return "running";
-  if (alive === "turned_off" || alive === "") return "idle";
-  return "error";
-}
-
-function indexDotStatus(
-  alive: string | undefined,
-  state: CodeGraphState | null,
-): DotStatus {
+function indexDotStatus(state?: CodeGraphState): DotStatus {
   if (state === "indexing") return "running";
   if (state === "working") return "success";
-  if (state === "turned_off") return "idle";
   if (state === "error") return "error";
-  return indexDotStatusFromAlive(alive ?? "");
+  return "idle";
 }
 
 export const EngineStatusChip: React.FC<{ compact?: boolean }> = ({
@@ -60,24 +45,24 @@ export const EngineStatusChip: React.FC<{ compact?: boolean }> = ({
   const dispatch = useAppDispatch();
   const config = useAppSelector(selectConfig);
   const openUrl = useOpenUrl();
-  const visible = useIsDocumentVisible();
   const isConnected = useAppSelector(selectIsFullyConnected);
   const backendStatus = useAppSelector(selectBackendStatus);
   const sseStatus = useAppSelector(selectCurrentChatSseStatus);
-  const ragEnabled = hasUsableEngineEndpoint(config);
-  const { data, isError } = useGetRagStatusQuery(undefined, {
-    skip: !ragEnabled,
-    pollingInterval: visible ? RAG_POLLING_INTERVAL_MS : 0,
-  });
+  const indexing = useIndexingStatus();
 
   const engineUrl = useMemo(() => resolveBrowserEngineUrl(config), [config]);
   const engineHost = useMemo(() => formatEngineHost(engineUrl), [engineUrl]);
   const isReconnecting =
     sseStatus === "connecting" || backendStatus === "unknown";
   const connectionStatus = connectionDotStatus(isConnected, isReconnecting);
-  const indexStatus = isError
-    ? "error"
-    : indexDotStatus(data?.codegraph_alive, data?.codegraph?.state ?? null);
+  const indexState =
+    indexing.status === "ready" ? indexing.data.state : indexing.status;
+  const indexStatus =
+    indexing.status === "unavailable"
+      ? "warning"
+      : indexDotStatus(
+          indexing.status === "ready" ? indexing.data.state : undefined,
+        );
 
   const onOpenEngineUrl = useCallback(
     (event: React.MouseEvent<HTMLAnchorElement>) => {
@@ -106,7 +91,11 @@ export const EngineStatusChip: React.FC<{ compact?: boolean }> = ({
               )}
             >
               <StatusDot status={connectionStatus} size="small" />
-              <StatusDot status={indexStatus} size="small" />
+              <StatusDot
+                aria-label={`Indexing: ${indexState}`}
+                status={indexStatus}
+                size="small"
+              />
               <span data-engine-label className={styles.chipLabel}>
                 {engineHost}
               </span>

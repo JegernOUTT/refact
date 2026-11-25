@@ -1,30 +1,63 @@
-import { integrationsApi } from "../services/refact/integrations";
-import { useGetPing } from "./useGetPing";
+import { skipToken } from "@reduxjs/toolkit/query";
+import { useStore } from "react-redux";
+import type { RootState } from "../app/store";
+import {
+  getIntegrationScope,
+  integrationsApi,
+  useIntegrationCatalog,
+} from "../services/refact/integrations";
+import { selectBackendStatus } from "../features/Connection";
 import { addToCacheOnMiss } from "../features/Integrations/integrationsSlice";
 import { useAppDispatch } from "./useAppDispatch";
+import { useAppSelector } from "./useAppSelector";
 import { useEffect } from "react";
 
-export const useGetIntegrationDataByPathQuery = (integrationPath: string) => {
-  const ping = useGetPing();
-  const skip = !ping.data;
-  const dispatch = useAppDispatch();
+export function useIntegrationScope(enabled = true) {
+  const store: { getState: () => RootState } = useStore<RootState>();
+  const { getState } = store;
+  return useAppSelector(() => (enabled ? getIntegrationScope(getState) : null));
+}
 
-  const integration = integrationsApi.useGetIntegrationByPathQuery(
-    integrationPath,
-    {
-      skip,
-    },
-  );
+export const useGetIntegrationDataByPathQuery = (
+  integrationPath: string,
+  scopeToAttachment = false,
+) => {
+  const connected = useAppSelector(selectBackendStatus) === "online";
+  const catalog = useIntegrationCatalog(scopeToAttachment);
+  const dispatch = useAppDispatch();
+  const scope = useIntegrationScope(scopeToAttachment);
+
+  const args = !scopeToAttachment
+    ? integrationPath
+    : scope === null || !integrationPath
+      ? skipToken
+      : { configPath: integrationPath, scope };
+  const integration = integrationsApi.useGetIntegrationByPathQuery(args, {
+    skip: !integrationPath || (!scopeToAttachment && !connected),
+  });
+  const resolved = scopeToAttachment
+    ? integration.currentData
+    : integration.data;
 
   useEffect(() => {
-    if (integration.data) {
-      dispatch(addToCacheOnMiss(integration.data));
+    if (resolved) {
+      dispatch(addToCacheOnMiss(resolved));
     }
-  }, [dispatch, integration.data]);
+  }, [dispatch, resolved]);
 
-  // TBD: add other methods for checking values here or else where?
+  const current = catalog.data?.integrations.find(
+    (row) =>
+      row.integr_config_path === integrationPath ||
+      row.integr_config_path === resolved?.integr_config_path,
+  );
+  const revision = current?.revision ?? null;
+  const isStale = Boolean(
+    scopeToAttachment &&
+      resolved &&
+      catalog.data &&
+      resolved.catalog_revision !== undefined &&
+      revision !== resolved.catalog_revision,
+  );
 
-  return {
-    integration,
-  };
+  return { integration, scope, isStale };
 };

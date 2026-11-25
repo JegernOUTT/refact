@@ -1,4 +1,4 @@
-import React, { useState, useCallback, useRef, useEffect } from "react";
+import React, { useState, useCallback, useRef, useEffect, useId } from "react";
 import {
   ArrowLeft,
   Plus,
@@ -25,9 +25,9 @@ import {
   Tabs,
   VirtualizedGrid,
 } from "../../components/ui";
+import { useCustomizationRegistry } from "./useCustomizationRegistry";
 import { SettingsSection } from "../Settings/SettingsSection";
 import {
-  useGetRegistryQuery,
   useGetConfigQuery,
   useSaveConfigMutation,
   useCreateConfigMutation,
@@ -95,7 +95,7 @@ const ConfigList: React.FC<{
   items: ConfigItem[];
   selectedId: string | null;
   onSelect: (id: string) => void;
-  onDelete: (id: string, scope: "global" | "local") => void;
+  onDelete: (item: ConfigItem) => void;
 }> = ({ items, selectedId, onSelect, onDelete }) => {
   if (items.length === 0) {
     return <span className={styles.emptyText}>No configs found</span>;
@@ -141,9 +141,10 @@ const ConfigList: React.FC<{
             variant="ghost"
             size="sm"
             className={styles.deleteBtn}
+            disabled={revisionAt(item, item.scope) === null}
             onClick={(e) => {
               e.stopPropagation();
-              onDelete(item.id, item.scope);
+              onDelete(item);
             }}
           />
         </div>
@@ -167,14 +168,49 @@ async function parseYamlConfig(
   return sanitizeObject(parsed) as Record<string, unknown>;
 }
 
+function revisionAt(item: ConfigItem, scope: "global" | "local") {
+  return scope === "local" ? item.local_revision : item.global_revision;
+}
+
 export const ConfigEditor: React.FC<{
   kind: ConfigKind;
   configId: string;
   configItem: ConfigItem;
   onSaved: () => void;
+  projectRevision: string | null;
   draftId?: string;
-}> = ({ kind, configId, configItem, onSaved, draftId }) => {
-  const { data, isLoading, error } = useGetConfigQuery({ kind, id: configId });
+}> = ({ kind, configId, configItem, onSaved, projectRevision, draftId }) => {
+  const editorId = useId();
+  const [readIntent, setReadIntent] = useState({
+    attempt: 0,
+    item: configItem,
+    projectRevision,
+  });
+  const openedRevision = revisionAt(readIntent.item, readIntent.item.scope);
+  const {
+    currentData: data,
+    isFetching,
+    error,
+  } = useGetConfigQuery(
+    openedRevision
+      ? {
+          kind,
+          id: configId,
+          editorId: `${editorId}:${readIntent.attempt}`,
+          scope: readIntent.item.scope,
+          revision: openedRevision,
+          project_revision: readIntent.projectRevision,
+        }
+      : skipToken,
+  );
+  const reload = () => {
+    setReadIntent((previous) => ({
+      attempt: previous.attempt + 1,
+      item: configItem,
+      projectRevision,
+    }));
+    setTargetScope(configItem.scope);
+  };
   const {
     data: draft,
     isLoading: draftLoading,
@@ -194,6 +230,13 @@ export const ConfigEditor: React.FC<{
   const [yamlParseError, setYamlParseError] = useState<string | null>(null);
   const yamlSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncVersionRef = useRef(0);
+  const destinationRevision = revisionAt(readIntent.item, targetScope);
+  const stale = Boolean(
+    data &&
+      (data.scope !== configItem.scope ||
+        data.revision !== revisionAt(configItem, configItem.scope) ||
+        destinationRevision !== revisionAt(configItem, targetScope)),
+  );
 
   useEffect(() => {
     if (draftError) {
@@ -240,10 +283,6 @@ export const ConfigEditor: React.FC<{
       versionRef.current++;
     };
   }, []);
-
-  useEffect(() => {
-    setTargetScope(configItem.scope);
-  }, [configItem.scope]);
 
   const syncYamlToJson = useCallback(
     async (yamlStr: string, version: number) => {
@@ -310,6 +349,7 @@ export const ConfigEditor: React.FC<{
   );
 
   const handleSave = useCallback(async () => {
+    if (stale) return;
     setSaveError(null);
     if (yamlSyncTimeoutRef.current) {
       clearTimeout(yamlSyncTimeoutRef.current);
@@ -342,6 +382,10 @@ export const ConfigEditor: React.FC<{
         config: configToSave,
         scope: targetScope,
         draft_id: draftId,
+        expected_version:
+          targetScope === data?.scope ? data.version : undefined,
+        destination: { revision: destinationRevision },
+        project_revision: projectRevision,
       }).unwrap();
       if (!result.ok && result.errors.length > 0) {
         setSaveError(result.errors.map((e) => e.error).join(", "));
@@ -359,16 +403,27 @@ export const ConfigEditor: React.FC<{
     saveConfig,
     onSaved,
     targetScope,
+    destinationRevision,
+    projectRevision,
+    stale,
+    data,
     draftId,
     yaml,
   ]);
 
-  if (isLoading || draftLoading) return <Spinner />;
-  if (error)
-    return <span className={styles.errorText}>Error loading config</span>;
+  if (isFetching || draftLoading) return <Spinner />;
+  if (error !== undefined || (!openedRevision && !draft))
+    return (
+      <div className={styles.callout}>
+        <span className={styles.errorText}>Error loading config</span>
+        <Button size="sm" onClick={reload}>
+          Retry
+        </Button>
+      </div>
+    );
   if (!configJson) return <span className={styles.mutedText}>Loading...</span>;
 
-  const canSaveToLocal = configItem.local_path !== "";
+  const canSaveToLocal = projectRevision !== null;
   const scopeChanged = targetScope !== configItem.scope;
 
   return (
@@ -380,6 +435,16 @@ export const ConfigEditor: React.FC<{
         </div>
       )}
       {draft && <BuddyDraftPreview draft={draft} />}
+      {stale && (
+        <div className={styles.callout} role="status">
+          <span>
+            This file changed. Reload it to discard your edits and continue.
+          </span>
+          <Button size="sm" onClick={reload}>
+            Reload file
+          </Button>
+        </div>
+      )}
       <div className={styles.editorHeader}>
         <span className={styles.configTitle}>{configId}</span>
         <div className={styles.editorActions}>
@@ -407,7 +472,7 @@ export const ConfigEditor: React.FC<{
           <Button
             size="sm"
             onClick={() => void handleSave()}
-            disabled={isSaving}
+            disabled={isSaving || stale}
           >
             {isSaving ? "..." : "Save"}
           </Button>
@@ -488,9 +553,9 @@ const CreateConfigDialog: React.FC<{
   kind: ConfigKind;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  onCreated: (id: string) => void;
-  hasProjectRoot: boolean;
-}> = ({ kind, open, onOpenChange, onCreated, hasProjectRoot }) => {
+  projectRevision: string | null;
+}> = ({ kind, open, onOpenChange, projectRevision }) => {
+  const hasProjectRoot = projectRevision !== null;
   const [id, setId] = useState("");
   const [scope, setScope] = useState<"global" | "local">(
     hasProjectRoot ? "local" : "global",
@@ -516,18 +581,18 @@ const CreateConfigDialog: React.FC<{
         id,
         config: defaultConfig,
         scope,
+        project_revision: projectRevision,
       }).unwrap();
       if (!result.ok && result.errors.length > 0) {
         setError(result.errors.map((e) => e.error).join(", "));
       } else {
         setId("");
         onOpenChange(false);
-        onCreated(id);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
-  }, [kind, id, scope, createConfig, onOpenChange, onCreated]);
+  }, [kind, id, scope, projectRevision, createConfig, onOpenChange]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -653,13 +718,34 @@ export const Customization: React.FC<CustomizationProps> = ({
     initialConfigId ?? null,
   );
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
-  const [deleteTarget, setDeleteTarget] = useState<{
-    id: string;
-    scope: "global" | "local";
-  } | null>(null);
-
-  const { data: registry, isLoading, refetch } = useGetRegistryQuery(undefined);
+  const [deleteTarget, setDeleteTarget] = useState<ConfigItem | null>(null);
+  const [deleteError, setDeleteError] = useState(false);
+  const {
+    data: registry,
+    continuity,
+    isLoading,
+    isError,
+  } = useCustomizationRegistry();
   const [deleteConfig] = useDeleteConfigMutation();
+  const [catalogOwner, setCatalogOwner] = useState<string>();
+  if (registry && continuity && catalogOwner === undefined) {
+    setCatalogOwner(continuity);
+  } else if (
+    catalogOwner !== undefined &&
+    (!registry || continuity !== catalogOwner)
+  ) {
+    setCatalogOwner(registry ? continuity : undefined);
+    setSelectedConfigId(null);
+    setDeleteTarget(null);
+    setCreateDialogOpen(false);
+  } else if (
+    registry &&
+    catalogOwner !== undefined &&
+    selectedConfigId &&
+    !registry[activeKind].some((item) => item.id === selectedConfigId)
+  ) {
+    setSelectedConfigId(null);
+  }
 
   const getItemsForKind = (kind: ConfigKind): ConfigItem[] => {
     if (!registry) return [];
@@ -675,26 +761,33 @@ export const Customization: React.FC<CustomizationProps> = ({
     }
   };
 
-  const getAllItems = (): ConfigItem[] => {
-    if (!registry) return [];
-    return [
-      ...registry.modes,
-      ...registry.subagents,
-      ...registry.toolbox_commands,
-      ...registry.code_lens,
-    ];
+  const handleDelete = async (item: ConfigItem) => {
+    const revision = revisionAt(item, item.scope);
+    if (!revision || !registry) return;
+    const current = getItemsForKind(activeKind).find(
+      (entry) => entry.id === item.id,
+    );
+    if (
+      !current ||
+      current.scope !== item.scope ||
+      revisionAt(current, item.scope) !== revision
+    ) {
+      setDeleteError(true);
+      return;
+    }
+    const result = await deleteConfig({
+      kind: activeKind,
+      id: item.id,
+      scope: item.scope,
+      revision,
+      project_revision: registry.project_revision,
+    });
+    if (result.data?.ok) {
+      if (selectedConfigId === item.id) setSelectedConfigId(null);
+    } else {
+      setDeleteError(true);
+    }
   };
-
-  const handleDelete = useCallback(
-    async (id: string, scope: "global" | "local") => {
-      await deleteConfig({ kind: activeKind, id, scope });
-      if (selectedConfigId === id) {
-        setSelectedConfigId(null);
-      }
-      await refetch();
-    },
-    [activeKind, selectedConfigId, deleteConfig, refetch],
-  );
 
   const handleTabChange = useCallback((value: string) => {
     setActiveKind(value as ConfigKind);
@@ -750,6 +843,7 @@ export const Customization: React.FC<CustomizationProps> = ({
         size="sm"
         variant="soft"
         leftIcon={Plus}
+        disabled={!registry}
         onClick={() => setCreateDialogOpen(true)}
       >
         New {KIND_SINGULAR_LABELS[activeKind]}
@@ -780,15 +874,24 @@ export const Customization: React.FC<CustomizationProps> = ({
     <div className={`${styles.pageShell} rf-enter`}>
       {backButton}
 
-      {registry?.errors && registry.errors.length > 0 && (
-        <div className={styles.errorBanner}>
+      {(isError || Boolean(registry?.error_count)) && (
+        <div className={styles.errorBanner} role="alert">
           <span className={styles.errorText}>
-            {registry.errors.length} config error(s):{" "}
-            {registry.errors.map((e) => e.error).join(", ")}
+            {isError
+              ? "Customization catalog unavailable"
+              : `${
+                  registry?.error_count ?? 0
+                } configuration files could not be loaded.`}
           </span>
         </div>
       )}
 
+      {deleteError && (
+        <div className={styles.errorBanner} role="alert">
+          Could not delete the configuration. Check that the file has not
+          changed and try again.
+        </div>
+      )}
       <Tabs value={activeKind} onValueChange={handleTabChange}>
         <SettingsSection
           title="Customization"
@@ -809,10 +912,12 @@ export const Customization: React.FC<CustomizationProps> = ({
                 Back to list
               </Button>
               <ConfigEditor
+                key={`${activeKind}:${selectedConfigId}`}
                 kind={activeKind}
                 configId={selectedConfigId}
                 configItem={selectedItem}
-                onSaved={() => void refetch()}
+                projectRevision={registry?.project_revision ?? null}
+                onSaved={() => setSelectedConfigId(null)}
                 draftId={draftId}
               />
             </div>
@@ -822,7 +927,10 @@ export const Customization: React.FC<CustomizationProps> = ({
                 items={activeItems}
                 selectedId={selectedConfigId}
                 onSelect={setSelectedConfigId}
-                onDelete={(id, scope) => setDeleteTarget({ id, scope })}
+                onDelete={(item) => {
+                  setDeleteError(false);
+                  setDeleteTarget(item);
+                }}
               />
             </div>
           )}
@@ -833,14 +941,10 @@ export const Customization: React.FC<CustomizationProps> = ({
         kind={activeKind}
         open={createDialogOpen}
         onOpenChange={setCreateDialogOpen}
-        onCreated={(id) => setSelectedConfigId(id)}
-        hasProjectRoot={
-          registry?.has_project_root ??
-          getAllItems().some((i) => i.local_path !== "")
-        }
+        projectRevision={registry?.project_revision ?? null}
       />
       <Dialog
-        open={deleteTarget !== null}
+        open={registry !== undefined && deleteTarget !== null}
         onOpenChange={(open) => {
           if (!open) setDeleteTarget(null);
         }}
@@ -860,9 +964,8 @@ export const Customization: React.FC<CustomizationProps> = ({
               variant="danger"
               onClick={() => {
                 if (!deleteTarget) return;
-                const { id, scope } = deleteTarget;
                 setDeleteTarget(null);
-                void handleDelete(id, scope);
+                void handleDelete(deleteTarget);
               }}
             >
               Delete

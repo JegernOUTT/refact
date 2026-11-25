@@ -1,4 +1,4 @@
-schema_version: 20
+schema_version: 21
 id: ask
 title: Ask
 description: Quick Q&A with web research capability
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: false
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

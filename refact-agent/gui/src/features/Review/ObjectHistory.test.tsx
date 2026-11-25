@@ -3,7 +3,7 @@ import { screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import type { Annotation, ObjectRevision } from "../../services/refact/review";
 import { ObjectHistory } from "./ObjectHistory";
 import { anchor } from "./reviewFixtures";

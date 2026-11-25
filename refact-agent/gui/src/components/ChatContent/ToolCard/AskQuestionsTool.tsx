@@ -9,7 +9,6 @@ import { Box, Flex, Text } from "@radix-ui/themes";
 import { Button, FieldTextarea, SegmentedControl, Switch } from "../../ui";
 import { Markdown } from "../../Markdown";
 import { useAppSelector } from "../../../hooks/useAppSelector";
-import { useAppDispatch } from "../../../hooks/useAppDispatch";
 import { useChatActions } from "../../../hooks/useChatActions";
 import {
   selectToolResultByThreadAndId,
@@ -20,7 +19,6 @@ import {
   selectCommandCancelledByThreadAndId,
 } from "../../../features/Chat/Thread/selectors";
 import { useThreadId } from "../../../features/Chat/Thread";
-import { requestSseRefresh } from "../../../features/Chat/Thread/actions";
 import {
   selectApiKey,
   selectConfig,
@@ -267,7 +265,6 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
   );
   const threadId = useThreadId();
   const { submit } = useChatActions(threadId);
-  const dispatch = useAppDispatch();
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -486,8 +483,7 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     setSubmissionSent(false);
     setSubmissionRequestId(null);
     setSubmitError("The server rejected these answers. Please try again.");
-    dispatch(requestSseRefresh({ chatId: threadId }));
-  }, [dispatch, questionInstance, submissionAck, threadId]);
+  }, [questionInstance, submissionAck]);
 
   useEffect(() => {
     if (!submissionCancelled || submissionInstance.current !== questionInstance)
@@ -496,25 +492,6 @@ export const AskQuestionsTool: React.FC<AskQuestionsToolProps> = ({
     setSubmissionRequestId(null);
     setSubmitError(null);
   }, [questionInstance, submissionCancelled]);
-
-  const syncRefreshRequestedRef = useRef(false);
-  useEffect(() => {
-    if (nativeQuestionSet) {
-      syncRefreshRequestedRef.current = false;
-      return;
-    }
-    if (!hasNativeQuestionCapability || !data || hasNextMessage) return;
-    if (syncRefreshRequestedRef.current) return;
-    syncRefreshRequestedRef.current = true;
-    dispatch(requestSseRefresh({ chatId: threadId }));
-  }, [
-    dispatch,
-    hasNativeQuestionCapability,
-    data,
-    hasNextMessage,
-    nativeQuestionSet,
-    threadId,
-  ]);
 
   if (nativeQuestionSet?.response_protocol_version === 2) {
     return (

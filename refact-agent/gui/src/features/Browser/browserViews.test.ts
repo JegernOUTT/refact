@@ -1,5 +1,11 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import {
+  browserEventBus,
+  browserStatusKey,
+  browserTestProjectId,
+} from "../../__fixtures__/browserEventBus";
+import { subscribeToBus } from "../../services/refact/eventBus/store";
 import { setUpStore } from "../../app/store";
 import { browserApi } from "../../services/refact/browser";
 import { server } from "../../utils/mockServer";
@@ -112,31 +118,24 @@ describe("browser workspace middleware", () => {
     const store = setUpStore({ chat });
     store.dispatch(openTab(`chat:${chatId}`));
     store.dispatch(showBrowserTabForChat({ chatId, tabId: "gone" }));
-    server.use(
-      http.post("*/v1/browser/project/status", () =>
-        HttpResponse.json({
-          project_id: "p",
-          running: true,
-          connected: true,
-          runtime_id: "r",
-          tabs: [tab("other")],
-        }),
-      ),
-    );
-    const poll = () =>
-      store
-        .dispatch(
-          browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-            forceRefetch: true,
-          }),
-        )
-        .unwrap();
-    await poll();
+    const missing = {
+      running: true,
+      connected: true,
+      runtime_id: "r",
+      tabs: [tab("other")],
+    };
+    const bus = browserEventBus(missing);
+    const first = vi.fn();
+    store.dispatch(subscribeToBus({ topic: "browser.status" }, first));
+    bus.start(store);
+    await vi.waitFor(() => expect(first).toHaveBeenCalledTimes(1));
     expect(selectBrowserViewOwners(store.getState())).toEqual({
       gone: chatId,
     });
-    await poll();
-    expect(selectBrowserViewOwners(store.getState())).toEqual({});
+    bus.snapshot(browserStatusKey, missing);
+    await vi.waitFor(() =>
+      expect(selectBrowserViewOwners(store.getState())).toEqual({}),
+    );
   });
 
   it("opens next to the focused chat when no chat is given", () => {
@@ -163,7 +162,7 @@ describe("browser workspace middleware", () => {
 
 describe("browser workspace middleware: busy and conflict statuses", () => {
   const live = (tabs: ReturnType<typeof tab>[], fields = {}) => ({
-    project_id: "p",
+    project_id: browserTestProjectId,
     running: true,
     connected: true,
     runtime_id: "r",
@@ -179,41 +178,39 @@ describe("browser workspace middleware: busy and conflict statuses", () => {
     store.dispatch(openTab(`chat:${chatId}`));
     for (const tabId of tabIds)
       store.dispatch(showBrowserTabForChat({ chatId, tabId }));
-    const poll = () =>
-      store
-        .dispatch(
-          browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-            forceRefetch: true,
-          }),
-        )
-        .unwrap();
-    return { store, chatId, poll };
+    const bus = browserEventBus(live(tabIds.map((id) => tab(id))));
+    const onStatus = vi.fn();
+    store.dispatch(subscribeToBus({ topic: "browser.status" }, onStatus));
+    bus.start(store);
+    return { store, chatId, bus, onStatus };
   }
 
   it("never prunes views on busy statuses and keeps the last live tab list", async () => {
-    const { store, chatId, poll } = storeWithViews(["t1"]);
-    let body: Record<string, unknown> = live([tab("t1", { title: "Docs" })]);
-    server.use(
-      http.post("*/v1/browser/project/status", () => HttpResponse.json(body)),
-    );
-    await poll();
-    body = live([], { busy: true });
-    await poll();
-    await poll();
-    await poll();
+    const { store, chatId, bus, onStatus } = storeWithViews(["t1"]);
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(1));
+    for (let i = 0; i < 3; ++i) bus.status(live([], { busy: true }));
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(4));
     expect(selectBrowserViewOwners(store.getState())).toEqual({ t1: chatId });
     const status = selectProjectBrowserStatus(store.getState());
     expect(status?.busy).toBe(true);
     expect(status?.tabs.map((item) => item.tab_id)).toEqual(["t1"]);
   });
 
-  it("counts a mutation's status response as a single miss", async () => {
-    const { store, chatId, poll } = storeWithViews(["t1", "t2"]);
+  it("does not accept a status naming a different project", async () => {
+    const { store, chatId, bus, onStatus } = storeWithViews(["t1"]);
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(1));
+    bus.status(live([], { project_id: "other-project" }));
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(2));
+    expect(selectProjectBrowserStatus(store.getState())).toBeUndefined();
+    expect(selectBrowserViewOwners(store.getState())).toEqual({ t1: chatId });
+  });
+
+  it("ignores status-shaped command responses and prunes when a live tab disappears from the bus", async () => {
+    const { store, chatId, bus, onStatus } = storeWithViews(["t1", "t2"]);
+    await vi.waitFor(() => expect(onStatus).toHaveBeenCalledTimes(1));
+    const before = bus.controls.length;
     server.use(
       http.post("*/v1/browser/project/navigate", () =>
-        HttpResponse.json(live([tab("t1")])),
-      ),
-      http.post("*/v1/browser/project/status", () =>
         HttpResponse.json(live([tab("t1")])),
       ),
     );
@@ -225,13 +222,16 @@ describe("browser workspace middleware: busy and conflict statuses", () => {
         }),
       )
       .unwrap();
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(selectProjectBrowserStatus(store.getState())?.tabs).toHaveLength(2);
     expect(selectBrowserViewOwners(store.getState())).toEqual({
       t1: chatId,
       t2: chatId,
     });
-    await poll();
-    expect(selectBrowserViewOwners(store.getState())).toEqual({ t1: chatId });
+    expect(bus.controls).toHaveLength(before);
+    bus.status(live([tab("t1")]));
+    await vi.waitFor(() =>
+      expect(selectBrowserViewOwners(store.getState())).toEqual({ t1: chatId }),
+    );
   });
 
   it("opens a deferred view once the chat snapshot arrives", () => {
@@ -256,7 +256,6 @@ describe("browser workspace middleware: busy and conflict statuses", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {

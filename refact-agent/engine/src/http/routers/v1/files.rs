@@ -26,12 +26,13 @@ const MAX_CONTENT_BYTES: usize = 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const BINARY_PROBE_BYTES: usize = 8 * 1024;
 
-#[derive(Debug, Deserialize)]
-pub struct TreeQuery {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    max_entries: Option<usize>,
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TreeQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -231,6 +232,48 @@ impl TreePrivacyResolver {
             policy: compiled,
             workspace_roots: get_unscoped_project_dirs(gcx.clone()).await,
             worktree_mappings: registered_worktree_path_mappings(gcx.cache_dir.as_path()),
+        })
+    }
+
+    pub(super) async fn fresh(gcx: Arc<GlobalContext>) -> Result<Self, ScratchError> {
+        let workspace_roots = get_unscoped_project_dirs(gcx.clone()).await;
+        let global = if gcx.cmdline.privacy_yaml.is_empty() {
+            gcx.config_dir.join("privacy.yaml")
+        } else {
+            crate::files_correction::canonical_path(gcx.cmdline.privacy_yaml.clone())
+        };
+        let project = workspace_roots
+            .iter()
+            .map(|root| root.join(".refact/privacy.yaml"))
+            .collect::<Vec<_>>();
+        let load = refact_privacy::load_policy(&global, &project, None).await;
+        if load.error.is_some() {
+            return Err(ScratchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Privacy policy unavailable".into(),
+            ));
+        }
+        let policy = load.policy.compile().map_err(|_| {
+            ScratchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Privacy policy unavailable".into(),
+            )
+        })?;
+        let cache = gcx.cache_dir.clone();
+        let worktree_mappings = tokio::task::spawn_blocking(move || {
+            Arc::new(crate::files_correction::registered_worktree_path_mappings_uncached(&cache))
+        })
+        .await
+        .map_err(|_| {
+            ScratchError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Worktree registry unavailable".into(),
+            )
+        })?;
+        Ok(Self {
+            policy,
+            workspace_roots,
+            worktree_mappings,
         })
     }
 
@@ -700,38 +743,38 @@ async fn read_file_core(
     })
 }
 
-pub async fn handle_v1_files_tree(
-    State(app): State<AppState>,
-    Query(query): Query<TreeQuery>,
-) -> Result<Json<TreeResponse>, ScratchError> {
-    let gcx = app.gcx.clone();
+pub(crate) async fn project_files_tree(
+    gcx: Arc<GlobalContext>,
+    query: TreeQuery,
+) -> Result<TreeResponse, ScratchError> {
     let limit = clamped_tree_limit(query.max_entries);
     let raw_path = query.path.unwrap_or_default();
-    let privacy = TreePrivacyResolver::new(gcx.clone()).await?;
     if raw_path.is_empty() {
+        let privacy = TreePrivacyResolver::fresh(gcx.clone()).await?;
         let entries = workspace_root_entries(&privacy.workspace_roots, &privacy).await?;
         let (entries, truncated) = truncate_entries(entries, limit);
-        return Ok(Json(TreeResponse {
+        return Ok(TreeResponse {
             path: String::new(),
             entries,
             truncated,
-        }));
+        });
     }
-    let path = validated_existing_path(gcx.clone(), Path::new(&raw_path)).await?;
+    let path = crate::event_bus::workspace_topics::listing_path(&gcx, Path::new(&raw_path)).await?;
     if !path.is_dir() {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
             format!("Path '{}' is not a directory", path.display()),
         ));
     }
-    let indexing = crate::files_blocklist::reload_indexing_everywhere_if_needed(gcx).await;
+    let privacy = TreePrivacyResolver::fresh(gcx.clone()).await?;
+    let indexing = crate::files_blocklist::reload_indexing_everywhere_now(gcx).await;
     let entries = list_dir_core(&path, &indexing, &privacy).await?;
     let (entries, truncated) = truncate_entries(entries, limit);
-    Ok(Json(TreeResponse {
+    Ok(TreeResponse {
         path: path.to_string_lossy().to_string(),
         entries,
         truncated,
-    }))
+    })
 }
 
 pub async fn handle_v1_files_read(
@@ -740,7 +783,11 @@ pub async fn handle_v1_files_read(
 ) -> Result<Json<ReadResponse>, ScratchError> {
     validate_line_range(query.line_start, query.line_end)?;
     let requested = PathBuf::from(&query.path);
+    check_if_its_inside_a_workspace_worktree_or_config(app.gcx.clone(), &requested)
+        .await.map_err(|error| ScratchError::new(StatusCode::FORBIDDEN, error))?;
+    await_python_output(&app, &requested).await?;
     let path = validated_existing_path(app.gcx.clone(), &requested).await?;
+    await_python_output(&app, &path).await?;
     privacy_checked_path(app.gcx.clone(), &requested).await?;
     privacy_checked_path(app.gcx, &path).await?;
     Ok(Json(
@@ -892,13 +939,22 @@ pub async fn handle_v1_files_open(
     Json(request): Json<OpenRequest>,
 ) -> Result<Json<ReadResponse>, ScratchError> {
     let requested = PathBuf::from(&request.path);
+    if trusted_open_origin(&headers) && requested.is_absolute() {
+        await_python_output(&app, &requested).await?;
+    }
     let canonical = explicit_browse_path(app.gcx.clone(), &headers, &requested).await?;
+    await_python_output(&app, &canonical).await?;
     let can_edit = validated_existing_path(app.gcx.clone(), &requested)
         .await
         .is_ok_and(|validated| validated == canonical);
     Ok(Json(
         read_file_core(&canonical, None, None, can_edit).await?,
     ))
+}
+
+async fn await_python_output(app: &AppState, path: &Path) -> Result<(), ScratchError> {
+    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, path)
+        .await.map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))
 }
 
 pub async fn handle_v1_files_write(
@@ -998,6 +1054,8 @@ pub async fn handle_v1_files_write(
             error,
         )
     })?;
+    crate::event_bus::workspace_topics::git_changed();
+    crate::event_bus::workspace_topics::file_inventory_changed();
     Ok(Json(WriteResponse {
         path: path.to_string_lossy().to_string(),
         size: metadata.len(),
@@ -1081,7 +1139,7 @@ mod tests {
         let workspace = tempfile::tempdir().unwrap();
         let secret = workspace.path().join(".env");
         tokio::fs::write(&secret, "TOKEN=secret").await.unwrap();
-        let (gcx, router) = test_router(&[workspace.path()]).await;
+        let (gcx, _) = test_router(&[workspace.path()]).await;
         *gcx.privacy_settings.write().unwrap() = Arc::new(PrivacySettings {
             privacy_rules: FilePrivacySettings {
                 only_send_to_servers_I_control: Vec::new(),
@@ -1089,8 +1147,8 @@ mod tests {
             },
             loaded_ts: u64::MAX / 2,
         });
-        set_privacy_policy(
-            &gcx,
+        crate::privacy::save_privacy_policy(
+            gcx.clone(),
             PrivacyPolicy {
                 blocked: Vec::new(),
                 zones: vec![
@@ -1110,18 +1168,22 @@ mod tests {
                 subagents: SubagentPolicy::default(),
                 ..Default::default()
             },
-        );
-
-        let (status, response) = get_json(
-            router,
-            query_uri(
-                "/v1/files/tree",
-                &[("path", workspace.path().to_string_lossy().to_string())],
-            ),
         )
-        .await;
+        .await
+        .unwrap();
 
-        assert_eq!(status, StatusCode::OK);
+        let response = serde_json::to_value(
+            super::project_files_tree(
+                gcx,
+                super::TreeQuery {
+                    path: Some(workspace.path().to_string_lossy().into_owned()),
+                    max_entries: None,
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
         let secret = response["entries"]
             .as_array()
             .unwrap()
@@ -1136,18 +1198,18 @@ mod tests {
     async fn tree_rejects_path_outside_workspace() {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        let (_gcx, router) = test_router(&[workspace.path()]).await;
+        let (gcx, _) = test_router(&[workspace.path()]).await;
 
-        let (status, _) = get_json(
-            router,
-            query_uri(
-                "/v1/files/tree",
-                &[("path", outside.path().to_string_lossy().to_string())],
-            ),
+        let error = super::project_files_tree(
+            gcx,
+            super::TreeQuery {
+                path: Some(outside.path().to_string_lossy().into_owned()),
+                max_entries: None,
+            },
         )
-        .await;
-
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code, StatusCode::FORBIDDEN);
     }
 
     async fn worktree_router(
@@ -1620,7 +1682,7 @@ mod tests {
         tokio::fs::write(outside.path().join("note.txt"), "outside")
             .await
             .unwrap();
-        let (_gcx, router) = test_router(&[workspace.path()]).await;
+        let (gcx, router) = test_router(&[workspace.path()]).await;
         let (status, listed) = post_json(
             router.clone(),
             "/v1/files/browse",
@@ -1638,15 +1700,16 @@ mod tests {
         assert_eq!(listed["entries"][0]["kind"], "dir");
         assert_eq!(listed["entries"][0]["privacy_zone"]["name"], "normal");
         assert_eq!(listed["truncated"], true);
-        let (status, _) = get_json(
-            router,
-            query_uri(
-                "/v1/files/tree",
-                &[("path", outside.path().to_string_lossy().to_string())],
-            ),
+        let error = super::project_files_tree(
+            gcx,
+            super::TreeQuery {
+                path: Some(outside.path().to_string_lossy().into_owned()),
+                max_entries: None,
+            },
         )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        .await
+        .unwrap_err();
+        assert_eq!(error.status_code, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

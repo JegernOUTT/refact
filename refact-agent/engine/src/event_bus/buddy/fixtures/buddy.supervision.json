@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "privileged": true,
+  "context": {
+    "schema_version": 1,
+    "features": {
+      "storage": true,
+      "actions": true,
+      "supervision": true,
+      "improvement": true,
+      "editorial": true
+    },
+    "project": {
+      "project_id": "ac8782a1358381b05b91fe1e203ea8917f4d62c2884efa9f9283df68cba263d2",
+      "canonical_root": "/workspace/project"
+    },
+    "worker": {
+      "worker_id": "engine-buddy-actor",
+      "engine_instance_id": "engine:4242:1795348023899",
+      "epoch": 1795348022029
+    },
+    "authenticated_owner": {
+      "source_kind": "external",
+      "source_id": "authenticated-user",
+      "source_version": "operator-http-v1"
+    }
+  },
+  "mandates": [
+    {
+      "mandate_id": "m-50",
+      "status": null
+    },
+    {
+      "mandate_id": "m-49",
+      "status": null
+    }
+  ],
+  "truncated": true
+}

@@ -1189,12 +1189,15 @@ mod tests {
                 .insert(model_id.into(), Arc::new(model.clone()));
             let app = AppState::from_gcx(gcx.clone()).await;
             {
-                let mut state = app.model.caps.write().await;
-                state.caps = Some(Arc::new(caps));
-                state.last_attempted_ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                crate::global_context::tests::install_stamped_caps(
+                    &app.gcx,
+                    Arc::new(caps),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .await;
             }
             crate::web_search_settings::save_web_search_settings(
                 gcx.clone(),
@@ -1381,14 +1384,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_secs();
-        }
+                .as_secs(),
+        )
+        .await;
         let tools = vec![crate::tools::tool_python::ToolPython::default().tool_description()];
         let tokenizer = HasTokenizerAndEot::new(
             crate::tokens::cached_tokenizer(gcx.clone(), &base)
@@ -1568,12 +1572,15 @@ mod tests {
         );
         {
             let app = AppState::from_gcx(gcx.clone()).await;
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
 
         let mut seed = 0x9e37_79b9u32;

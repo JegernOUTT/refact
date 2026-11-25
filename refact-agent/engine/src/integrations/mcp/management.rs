@@ -64,7 +64,7 @@ pub async fn reconnect_mcp_server(
 }
 
 async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(), ScratchError> {
-    let session = {
+    let (session, epoch) = {
         let _lifecycle = mcp_lifecycle_lock(config_path).await;
         let session = gcx
             .integration_sessions
@@ -73,7 +73,7 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
             .get(config_path)
             .cloned()
             .ok_or_else(|| ScratchError::new(StatusCode::NOT_FOUND, "no MCP session".into()))?;
-        let (client, logs, tasks, startup_abort) = {
+        let (epoch, client, logs, tasks, startup_abort, oauth_abort) = {
             let mut locked = session.lock().await;
             let mcp = locked
                 .as_any_mut()
@@ -89,19 +89,21 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
             {
                 return Err(busy());
             }
-            mcp.connection_status = MCPConnectionStatus::Reconnecting {
-                attempt: 0,
-            };
             mcp.launched_cfg = serde_json::Value::Null;
-            mcp.lifecycle_epoch = mcp.lifecycle_epoch.wrapping_add(1);
+            let epoch = mcp.begin_lifecycle(MCPConnectionStatus::Reconnecting { attempt: 0 });
             (
+                epoch,
                 mcp.mcp_client.take(),
                 mcp.logs.clone(),
                 [mcp.health_task_handle.take(), mcp.recovery_task.take()],
                 mcp.startup_task_handles.take().map(|(_, abort)| abort),
+                mcp.oauth_refresh_task_handle.take(),
             )
         };
         if let Some(abort) = startup_abort {
+            abort.abort();
+        }
+        if let Some(abort) = oauth_abort {
             abort.abort();
         }
         for task in tasks {
@@ -112,15 +114,20 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
         }
         {
             let mut locked = session.lock().await;
-            if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
+            if let Some(mcp) = locked
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .filter(|mcp| mcp.accepts_status_epoch(epoch))
+            {
                 mcp.mcp_tools.clear();
                 mcp.mcp_resources.clear();
                 mcp.mcp_prompts.clear();
                 mcp.server_info = None;
-                mcp.connection_status = MCPConnectionStatus::Connecting;
+                mcp.set_status(epoch, Some(MCPConnectionStatus::Connecting), None);
+                mcp.publish_event_state(true);
             }
         }
-        session
+        (session, epoch)
     };
     // Setup takes the lifecycle lock itself, so it must be released before this call.
     let filename = Path::new(config_path)
@@ -134,14 +141,14 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
     )
     .await;
 
+    let _lifecycle = mcp_lifecycle_lock(config_path).await;
     let current = gcx
         .integration_sessions
         .lock()
         .await
         .get(config_path)
-        .cloned()
-        .unwrap_or(session);
-    let mut locked = current.lock().await;
+        .cloned();
+    let mut locked = current.as_ref().unwrap_or(&session).lock().await;
     let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -159,9 +166,18 @@ async fn reconnect_owned(gcx: Arc<GlobalContext>, config_path: &str) -> Result<(
         .map(|e| e.error_msg.clone())
         .unwrap_or_else(|| "config is invalid, disabled or not loadable".into());
     let message = format!("MCP server could not be restarted: {reason}");
-    mcp.connection_status = MCPConnectionStatus::Failed {
-        message: message.clone(),
-    };
+    if current
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, &session))
+    {
+        mcp.set_status(
+            epoch,
+            Some(MCPConnectionStatus::Failed {
+                message: message.clone(),
+            }),
+            None,
+        );
+    }
     Err(ScratchError::new(StatusCode::UNPROCESSABLE_ENTITY, message))
 }
 

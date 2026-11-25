@@ -12,31 +12,44 @@ fn default_mime() -> String {
     "audio/webm".to_string()
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct StreamingStartRequest {
+    pub language: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct StreamingChunkRequest {
     pub audio_data: String,
     #[serde(default)]
     pub is_final: bool,
-    pub language: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct StreamingTranscriptEvent {
-    pub session_id: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscriptState {
+    Active,
+    Ended,
+    Error,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptProjection {
+    pub state: TranscriptState,
     pub text: String,
     pub is_final: bool,
     pub duration_ms: u64,
+    pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type")]
-pub enum VoiceStreamEvent {
-    #[serde(rename = "transcript")]
-    Transcript(StreamingTranscriptEvent),
-    #[serde(rename = "error")]
-    Error { message: String },
-    #[serde(rename = "ended")]
-    Ended,
+impl Default for TranscriptProjection {
+    fn default() -> Self {
+        Self {
+            state: TranscriptState::Active,
+            text: String::new(),
+            is_final: false,
+            duration_ms: 0,
+            error: None,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -63,7 +76,7 @@ fn default_model() -> String {
     "base.en".to_string()
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoiceStatusResponse {
     pub enabled: bool,
     pub model_loaded: bool,

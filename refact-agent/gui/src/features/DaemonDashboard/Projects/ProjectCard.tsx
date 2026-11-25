@@ -33,7 +33,6 @@ import styles from "./Projects.module.css";
 type ProjectCardProps = {
   daemonBase: string;
   worker: DaemonWorker;
-  onMutated: () => void;
 };
 
 function mutationError(error: unknown): string | null {
@@ -53,11 +52,7 @@ function mutationError(error: unknown): string | null {
   return "Project action failed.";
 }
 
-export function ProjectCard({
-  daemonBase,
-  worker,
-  onMutated,
-}: ProjectCardProps) {
+export function ProjectCard({ daemonBase, worker }: ProjectCardProps) {
   const dispatch = useAppDispatch();
   const [forgetOpen, setForgetOpen] = useState(false);
   const [restart, restartState] = useRestartProjectMutation();
@@ -85,7 +80,6 @@ export function ProjectCard({
   async function mutate(action: () => Promise<unknown>) {
     try {
       await action();
-      onMutated();
     } catch {
       return;
     }

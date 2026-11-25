@@ -235,21 +235,6 @@ static COORDINATION_FIELD_BOUNDS: &[CoordinationFieldBound] = &[
     coordination_integer("outbox_retention_secs", 1, 31_536_000),
     coordination_integer("outbox_prune_interval_secs", 1, 86_400),
     coordination_integer("run_intent_retention_secs", 1, 31_536_000),
-    coordination_bool("provider_pressure_enabled"),
-    coordination_integer("provider_max_concurrency", 1, 4_096),
-    coordination_integer("provider_min_concurrency", 1, 4_096),
-    coordination_integer("provider_initial_concurrency", 1, 4_096),
-    coordination_integer("provider_interactive_reserved_slots", 0, 4_095),
-    coordination_integer("provider_aimd_increase_after_successes", 1, 100_000),
-    coordination_integer("provider_aimd_decrease_cooldown_ms", 0, 3_600_000),
-    coordination_integer("provider_retry_max_attempts", 1, 100),
-    coordination_integer("provider_retry_base_backoff_ms", 1, 3_600_000),
-    coordination_integer("provider_retry_max_backoff_ms", 1, 86_400_000),
-    coordination_integer("provider_retry_jitter_per_mille", 0, 1_000),
-    coordination_integer("provider_breaker_failure_threshold", 1, 10_000),
-    coordination_integer("provider_breaker_cooldown_ms", 1, 86_400_000),
-    coordination_integer("provider_max_retry_after_ms", 1, 86_400_000),
-    coordination_integer("provider_pressure_max_buckets", 1, 1_000_000),
     coordination_bool("python_tool_enabled"),
     coordination_integer("python_max_run_ms", 1_000, 86_400_000),
     coordination_integer("python_max_compute_ms", 100, 7_200_000),
@@ -308,6 +293,21 @@ const RETIRED_COORDINATION_SETTINGS: &[&str] = &[
     "max_pending_questions",
     "delivery_max_pending",
     "agent_followup_max_count",
+    "provider_pressure_enabled",
+    "provider_max_concurrency",
+    "provider_min_concurrency",
+    "provider_initial_concurrency",
+    "provider_interactive_reserved_slots",
+    "provider_aimd_increase_after_successes",
+    "provider_aimd_decrease_cooldown_ms",
+    "provider_retry_max_attempts",
+    "provider_retry_base_backoff_ms",
+    "provider_retry_max_backoff_ms",
+    "provider_retry_jitter_per_mille",
+    "provider_breaker_failure_threshold",
+    "provider_breaker_cooldown_ms",
+    "provider_max_retry_after_ms",
+    "provider_pressure_max_buckets",
 ];
 
 pub const RETIRED_TRAJECTORY_SETTINGS: &[&str] = &[
@@ -341,7 +341,6 @@ pub struct TrajectoryRuntimeSettings {
     pub auto_enrichment_total_token_cap: usize,
     pub auto_enrichment_card_token_cap: usize,
     pub auto_enrichment_knowledge_top_n: usize,
-    pub trajectory_writer_enabled: bool,
     pub trajectory_index_coordinator_enabled: bool,
     pub trajectory_watcher_self_write_enabled: bool,
     pub tool_catalog_snapshots_enabled: bool,
@@ -411,7 +410,6 @@ impl Default for TrajectoryRuntimeSettings {
             auto_enrichment_total_token_cap: AUTO_ENRICHMENT_TOTAL_TOKEN_CAP_DEFAULT,
             auto_enrichment_card_token_cap: AUTO_ENRICHMENT_CARD_TOKEN_CAP_DEFAULT,
             auto_enrichment_knowledge_top_n: KNOWLEDGE_TOP_N_DEFAULT,
-            trajectory_writer_enabled: true,
             trajectory_index_coordinator_enabled: true,
             trajectory_watcher_self_write_enabled: true,
             tool_catalog_snapshots_enabled: true,
@@ -455,6 +453,24 @@ impl Default for TrajectoryRuntimeSettings {
 
 static ACTIVE_SETTINGS: LazyLock<RwLock<TrajectoryRuntimeSettings>> =
     LazyLock::new(|| RwLock::new(TrajectoryRuntimeSettings::default()));
+
+static STREAM_TIMEOUTS: LazyLock<tokio::sync::watch::Sender<(Duration, Duration)>> =
+    LazyLock::new(|| tokio::sync::watch::channel((
+        refact_chat_api::stream_total_timeout(), refact_chat_api::stream_idle_timeout(),
+    )).0);
+
+pub(crate) fn subscribe_stream_timeouts() -> tokio::sync::watch::Receiver<(Duration, Duration)> {
+    STREAM_TIMEOUTS.subscribe()
+}
+
+fn publish_stream_timeouts(settings: &TrajectoryRuntimeSettings) {
+    STREAM_TIMEOUTS.send_if_modified(|current| {
+        let new = (Duration::from_secs(settings.stream_total_timeout_secs), Duration::from_secs(settings.stream_idle_timeout_secs));
+        if *current == new { return false; }
+        *current = new;
+        true
+    });
+}
 
 pub fn settings_path(config_dir: &Path) -> PathBuf {
     config_dir.join("trajectory-settings.yaml")
@@ -536,9 +552,6 @@ fn install_crate_limits(settings: &TrajectoryRuntimeSettings) {
     {
         tracing::warn!("keeping previous coordination settings: {error}");
     }
-    if let Err(error) = crate::llm::pressure::install_provider_pressure(&settings.coordination) {
-        tracing::warn!("keeping previous provider pressure settings: {error}");
-    }
 }
 
 pub fn install_startup(settings: TrajectoryRuntimeSettings) {
@@ -560,6 +573,7 @@ pub fn install_startup(settings: TrajectoryRuntimeSettings) {
         stream_idle: Duration::from_secs(settings.stream_idle_timeout_secs),
         stream_total: Duration::from_secs(settings.stream_total_timeout_secs),
     });
+    publish_stream_timeouts(&settings);
     *ACTIVE_SETTINGS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
@@ -582,20 +596,19 @@ pub fn install_live(settings: &TrajectoryRuntimeSettings) {
         stream_idle: Duration::from_secs(settings.stream_idle_timeout_secs),
         stream_total: Duration::from_secs(settings.stream_total_timeout_secs),
     });
+    publish_stream_timeouts(settings);
     let mut active = ACTIVE_SETTINGS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let restart_required = (
         active.event_channel_capacity,
-        active.trajectory_writer_enabled,
         active.trajectory_index_coordinator_enabled,
         active.tool_catalog_snapshots_enabled,
     );
     *active = settings.clone();
     active.event_channel_capacity = restart_required.0;
-    active.trajectory_writer_enabled = restart_required.1;
-    active.trajectory_index_coordinator_enabled = restart_required.2;
-    active.tool_catalog_snapshots_enabled = restart_required.3;
+    active.trajectory_index_coordinator_enabled = restart_required.1;
+    active.tool_catalog_snapshots_enabled = restart_required.2;
 }
 
 #[cfg(test)]
@@ -1406,6 +1419,69 @@ mod tests {
         assert!(resolve_coordination(&CoordinationSettings::default(), &loaded).is_ok());
     }
 
+    const RETIRED_PROVIDER_PRESSURE_KEYS: [&str; 15] = [
+        "provider_pressure_enabled",
+        "provider_max_concurrency",
+        "provider_min_concurrency",
+        "provider_initial_concurrency",
+        "provider_interactive_reserved_slots",
+        "provider_aimd_increase_after_successes",
+        "provider_aimd_decrease_cooldown_ms",
+        "provider_retry_max_attempts",
+        "provider_retry_base_backoff_ms",
+        "provider_retry_max_backoff_ms",
+        "provider_retry_jitter_per_mille",
+        "provider_breaker_failure_threshold",
+        "provider_breaker_cooldown_ms",
+        "provider_max_retry_after_ms",
+        "provider_pressure_max_buckets",
+    ];
+
+    fn legacy_provider_pressure_yaml(indent: &str) -> String {
+        RETIRED_PROVIDER_PRESSURE_KEYS
+            .iter()
+            .map(|key| match *key {
+                "provider_pressure_enabled" => format!("{indent}{key}: true\n"),
+                _ => format!("{indent}{key}: 4\n"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn persisted_settings_with_retired_provider_pressure_keys_load_and_drop_them() {
+        let yaml = format!(
+            "coordination:\n  recovery_max_retries: 7\n{}",
+            legacy_provider_pressure_yaml("  ")
+        );
+        let loaded = parse_persisted(yaml.as_bytes()).unwrap();
+        assert_eq!(loaded.coordination.recovery_max_retries, 7);
+        let persisted = serde_json::to_value(&loaded.coordination).unwrap();
+        for key in RETIRED_PROVIDER_PRESSURE_KEYS {
+            assert!(persisted.get(key).is_none(), "{key} persisted");
+            assert!(
+                !coordination_field_bounds()
+                    .iter()
+                    .any(|bound| bound.name == key),
+                "{key} advertised"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn project_override_with_retired_provider_pressure_keys_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = project_coordination_path(dir.path());
+        tokio::fs::create_dir_all(path.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&path, legacy_provider_pressure_yaml(""))
+            .await
+            .unwrap();
+        let loaded = load_project_coordination_override(&path).await.unwrap();
+        assert!(loaded.is_empty());
+        assert!(resolve_coordination(&CoordinationSettings::default(), &loaded).is_ok());
+    }
+
     #[tokio::test]
     #[serial(runtime_settings)]
     async fn recovery_policy_uses_sparse_project_and_live_global_settings() {
@@ -1537,14 +1613,12 @@ mod tests {
 internal_traces_keep_per_folder: 25
 session_idle_timeout_secs: 120
 max_queue_size: 7
-trajectory_writer_enabled: false
 ";
         let loaded: TrajectoryRuntimeSettings = serde_yaml::from_str(legacy).unwrap();
         let defaults = TrajectoryRuntimeSettings::default();
         assert_eq!(loaded.internal_traces_keep_per_folder, 25);
         assert_eq!(loaded.session_idle_timeout_secs, 120);
         assert_eq!(loaded.max_queue_size, 7);
-        assert!(!loaded.trajectory_writer_enabled);
         assert_eq!(
             loaded.pp_max_tool_budget_tokens,
             defaults.pp_max_tool_budget_tokens

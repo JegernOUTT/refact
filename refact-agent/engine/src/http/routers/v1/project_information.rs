@@ -60,14 +60,6 @@ pub struct ProjectInformationPreviewResponse {
     pub warnings: Vec<String>,
 }
 
-pub async fn handle_v1_project_information_get(
-    State(app): State<AppState>,
-) -> Result<axum::Json<ProjectInformationConfig>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let config = load_project_information_config(gcx).await;
-    Ok(axum::Json(config))
-}
-
 pub async fn handle_v1_project_information_save(
     State(app): State<AppState>,
     axum::Json(mut config): axum::Json<ProjectInformationConfig>,
@@ -81,9 +73,10 @@ pub async fn handle_v1_project_information_save(
         sanitize_overrides(&config.sections.project_configs.overrides, &allowed_roots);
     config.sections.memories.overrides =
         sanitize_overrides(&config.sections.memories.overrides, &allowed_roots);
-    save_project_information_config(gcx, &config)
+    save_project_information_config(gcx.clone(), &config)
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    crate::event_bus::metadata::changed(&gcx);
     Ok(StatusCode::OK)
 }
 

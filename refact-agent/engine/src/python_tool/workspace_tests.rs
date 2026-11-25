@@ -528,12 +528,10 @@ async fn workspace_path_matches_later_saved_trajectory_folder() {
         .await
         .unwrap();
     let session = app.chat.sessions.read().await["python-test"].clone();
-    crate::chat::trajectories::maybe_save_trajectory_with_intent(
+    crate::chat::trajectories::maybe_save_trajectory_background(
         app.clone(),
         session,
-        crate::chat::types::TrajectoryCommitIntent::Required,
-    )
-    .await;
+    );
     let after = PythonWorkspace::for_chat(&app, "python-test")
         .await
         .unwrap();

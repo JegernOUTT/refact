@@ -1,13 +1,18 @@
 /* eslint-disable @typescript-eslint/no-non-null-assertion */
 import { expect, test, describe, beforeEach } from "vitest";
+import { setSseStatus } from "../../Connection";
 import { chatReducer } from "./reducer";
 import type { Chat } from "./types";
 import {
   newChatAction,
   applyChatEvent,
+  beginChatSettingsStream,
+  buildThreadParamsPatch,
+  observeChatSettingsHeader,
   restoreChat,
   createChatWithId,
 } from "./actions";
+import { settingsForSend } from "./versionedSettings";
 import {
   selectCodeModeEnabledById,
   selectCodeModeStatusById,
@@ -16,7 +21,9 @@ import { store } from "../../../app/store";
 import type {
   ChatEventEnvelope,
   DeltaOp,
+  TurnProgress,
 } from "../../../services/refact/chatSubscription";
+import { trajectoryDataToChatThread } from "../../../services/refact/trajectories";
 
 describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
   let initialState: Chat;
@@ -26,6 +33,419 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
     const emptyState = chatReducer(undefined, { type: "@@INIT" });
     initialState = chatReducer(emptyState, newChatAction(undefined));
     chatId = initialState.current_thread_id;
+  });
+
+  describe("inherited reasoning settings", () => {
+    function snapshot(
+      reasoning: Partial<
+        Pick<
+          Extract<ChatEventEnvelope, { type: "snapshot" }>["thread"],
+          "boost_reasoning"
+        >
+      > = {},
+    ): Extract<ChatEventEnvelope, { type: "snapshot" }> {
+      return {
+        chat_id: chatId,
+        type: "snapshot",
+        seq: "1",
+        versioned_send_supported: true,
+        settings_revision: "r0",
+        thread: {
+          id: chatId,
+          title: "Reasoning chat",
+          model: "some-model",
+          mode: "agent",
+          tool_use: "agent",
+          context_tokens_cap: null,
+          include_project_info: true,
+          is_title_generated: false,
+          auto_approve_editing_tools: false,
+          auto_approve_dangerous_commands: false,
+          ...reasoning,
+        },
+        runtime: {
+          state: "idle",
+          paused: false,
+          error: null,
+          queue_size: 0,
+          pause_reasons: [],
+          queued_items: [],
+        },
+        messages: [],
+        background_agents: [],
+      };
+    }
+
+    function delta(seq: string, fields: Record<string, unknown>) {
+      return applyChatEvent({
+        chat_id: chatId,
+        type: "thread_updated",
+        seq,
+        settings_revision: `r${seq}`,
+        ...fields,
+      });
+    }
+
+    test.each([
+      ["omitted", {}, undefined],
+      ["undefined", { boost_reasoning: undefined }, undefined],
+      ["explicit false", { boost_reasoning: false }, false],
+      ["explicit true", { boost_reasoning: true }, true],
+    ])(
+      "uses %s from the negotiated header and full snapshot",
+      (_label, fields, expected) => {
+        const event = snapshot(fields);
+        const headerState = chatReducer(
+          initialState,
+          observeChatSettingsHeader({
+            chatId,
+            supported: true,
+            revision: "r0",
+            thread: event.thread,
+          }),
+        );
+        const snapshotState = chatReducer(initialState, applyChatEvent(event));
+        for (const state of [headerState, snapshotState]) {
+          const runtime = state.threads[chatId];
+          expect(runtime?.thread.boost_reasoning).toBe(expected);
+          expect(runtime?.settings_intent).toBeUndefined();
+          expect(settingsForSend(runtime)).toEqual({ revision: "r0" });
+        }
+      },
+    );
+
+    test.each([null, "false", 0, {}])(
+      "rejects invalid full snapshot reasoning %j",
+      (invalid) => {
+        const event = snapshot({ boost_reasoning: invalid as boolean });
+        const headerState = chatReducer(
+          initialState,
+          observeChatSettingsHeader({
+            chatId,
+            supported: true,
+            revision: "r0",
+            thread: event.thread,
+          }),
+        );
+        const snapshotState = chatReducer(initialState, applyChatEvent(event));
+        for (const state of [headerState, snapshotState]) {
+          const runtime = state.threads[chatId];
+          expect(runtime?.thread.boost_reasoning).toBe(false);
+          expect(runtime?.settings_revision).toBeUndefined();
+          expect(() => settingsForSend(runtime)).toThrow(/still loading/);
+        }
+      },
+    );
+
+    test.each(["header", "snapshot"] as const)(
+      "a rejected full %s requires a new valid full baseline before Send",
+      (source) => {
+        const valid = snapshot({ boost_reasoning: true });
+        const bad = {
+          ...valid,
+          thread: {
+            ...valid.thread,
+            boost_reasoning: null as unknown as boolean,
+          },
+        };
+        const ready = chatReducer(initialState, applyChatEvent(valid));
+        let state = chatReducer(
+          ready,
+          source === "header"
+            ? observeChatSettingsHeader({
+                chatId,
+                supported: true,
+                revision: "r2",
+                thread: bad.thread,
+              })
+            : applyChatEvent({ ...bad, seq: "2", settings_revision: "r2" }),
+        );
+        expect(() => settingsForSend(state.threads[chatId])).toThrow(
+          /still loading/,
+        );
+
+        state = chatReducer(state, delta("3", { temperature: 0.6 }));
+        expect(state.threads[chatId]?.last_applied_seq).toBe("3");
+        expect(state.threads[chatId]?.thread.temperature).toBe(0.6);
+        expect(state.threads[chatId]?.thread.boost_reasoning).toBe(true);
+        expect(() => settingsForSend(state.threads[chatId])).toThrow(
+          /still loading/,
+        );
+
+        state = chatReducer(state, delta("4", { boost_reasoning: null }));
+        expect(() => settingsForSend(state.threads[chatId])).toThrow(
+          /still loading/,
+        );
+
+        const recovered = snapshot();
+        state = chatReducer(
+          state,
+          source === "header"
+            ? observeChatSettingsHeader({
+                chatId,
+                supported: true,
+                revision: "r5",
+                thread: recovered.thread,
+              })
+            : applyChatEvent({
+                ...recovered,
+                seq: "5",
+                settings_revision: "r5",
+              }),
+        );
+        expect(state.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
+        expect(state.threads[chatId]?.settings_intent).toBeUndefined();
+        expect(settingsForSend(state.threads[chatId])).toEqual({
+          revision: "r5",
+        });
+      },
+    );
+
+    test("applies booleans and clears in ordered deltas, not omission or stale events", () => {
+      let state = chatReducer(
+        initialState,
+        applyChatEvent(snapshot({ boost_reasoning: true })),
+      );
+      function update(seq: string, fields: Record<string, unknown>) {
+        state = chatReducer(state, delta(seq, fields));
+        return state.threads[chatId];
+      }
+
+      expect(update("2", {})?.thread.boost_reasoning).toBe(true);
+      expect(
+        update("3", { boost_reasoning: false })?.thread.boost_reasoning,
+      ).toBe(false);
+      const inherited = update("4", { boost_reasoning: null });
+      expect(inherited?.thread.boost_reasoning).toBeUndefined();
+      expect(settingsForSend(inherited)).toEqual({ revision: "r4" });
+      expect(update("3", { boost_reasoning: true })).toBe(inherited);
+
+      const malformed = update("5", { boost_reasoning: "false" });
+      expect(malformed?.thread.boost_reasoning).toBeUndefined();
+      expect(() => settingsForSend(malformed)).toThrow(/still loading/);
+      expect(update("4", { boost_reasoning: false })).toBe(malformed);
+
+      const unrelated = update("6", { temperature: 0.7 });
+      expect(unrelated?.thread.temperature).toBe(0.7);
+      expect(unrelated?.last_applied_seq).toBe("6");
+      expect(() => settingsForSend(unrelated)).toThrow(/still loading/);
+      expect(update("5", { boost_reasoning: false })).toBe(unrelated);
+
+      const recovered = update("7", { boost_reasoning: null });
+      expect(recovered?.thread.boost_reasoning).toBeUndefined();
+      expect(recovered?.settings_intent).toBeUndefined();
+      expect(settingsForSend(recovered)).toEqual({ revision: "r7" });
+    });
+
+    test("a new settings stream cannot repair the replaced stream's incomplete baseline with a sparse update", () => {
+      let state = chatReducer(
+        initialState,
+        beginChatSettingsStream({ chatId, streamId: "original" }),
+      );
+      state = chatReducer(
+        state,
+        applyChatEvent(snapshot({ boost_reasoning: true })),
+      );
+      state = chatReducer(state, delta("2", { boost_reasoning: "false" }));
+      state = chatReducer(
+        state,
+        setSseStatus({ chatId, status: "connecting" }),
+      );
+      state = chatReducer(
+        state,
+        beginChatSettingsStream({ chatId, streamId: "replacement" }),
+      );
+      state = chatReducer(state, delta("3", { boost_reasoning: false }));
+      expect(() => settingsForSend(state.threads[chatId])).toThrow(
+        /still loading/,
+      );
+
+      state = chatReducer(
+        state,
+        applyChatEvent({ ...snapshot(), settings_revision: "replacement-r0" }),
+      );
+      expect(state.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
+      expect(settingsForSend(state.threads[chatId])).toEqual({
+        revision: "replacement-r0",
+      });
+    });
+
+    test("metadata restores leave live reasoning alone; full restores can replace stale false with inheritance", () => {
+      const timestamp = "2026-01-01T00:00:00Z";
+      const { boost_reasoning, ...stub } = trajectoryDataToChatThread({
+        id: chatId,
+        title: "Archived chat",
+        model: "some-model",
+        mode: "agent",
+        tool_use: "agent",
+        created_at: timestamp,
+        updated_at: timestamp,
+        messages: [],
+      });
+      const metadata = {
+        ...stub,
+        title: "Archived chat",
+        createdAt: timestamp,
+        updatedAt: timestamp,
+      };
+      let state = chatReducer(initialState, restoreChat(metadata));
+      expect(state.threads[chatId]?.thread.boost_reasoning).toBe(false);
+      expect(
+        buildThreadParamsPatch(state.threads[chatId]!.thread, false),
+      ).toHaveProperty("boost_reasoning", false);
+      state = chatReducer(state, restoreChat({ ...metadata, boost_reasoning }));
+      const restored = state.threads[chatId]!.thread;
+      expect(restored.boost_reasoning).toBeUndefined();
+      expect(buildThreadParamsPatch(restored, false)).not.toHaveProperty(
+        "boost_reasoning",
+      );
+
+      state = chatReducer(
+        state,
+        applyChatEvent(snapshot({ boost_reasoning: true })),
+      );
+      state = chatReducer(state, restoreChat(metadata));
+      state = chatReducer(
+        state,
+        restoreChat({ ...metadata, boost_reasoning: false }),
+      );
+      expect(state.threads[chatId]?.thread.boost_reasoning).toBe(true);
+      expect(settingsForSend(state.threads[chatId])).toEqual({
+        revision: "r0",
+      });
+    });
+
+    test("cached reasoning does not authorize Send without a live revision", () => {
+      const cached = {
+        id: chatId,
+        title: "Archived chat",
+        model: "some-model",
+        mode: "agent" as const,
+        tool_use: "agent" as const,
+        createdAt: "2026-01-01T00:00:00Z",
+        updatedAt: "2026-01-02T00:00:00Z",
+        messages: [],
+        boost_reasoning: false,
+      };
+      const state = chatReducer(initialState, restoreChat(cached));
+      expect(
+        buildThreadParamsPatch(state.threads[chatId]!.thread, false),
+      ).toHaveProperty("boost_reasoning", false);
+
+      const live = chatReducer(
+        state,
+        applyChatEvent({
+          ...snapshot(),
+          versioned_send_supported: undefined,
+          settings_revision: undefined,
+        }),
+      );
+      expect(live.threads[chatId]?.settings_revision).toBeUndefined();
+      expect(live.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
+      const reopened = chatReducer(live, restoreChat(cached));
+      expect(() => settingsForSend(reopened.threads[chatId])).toThrow(
+        /still loading/,
+      );
+      expect(reopened.threads[chatId]?.thread.boost_reasoning).toBeUndefined();
+      expect(
+        buildThreadParamsPatch(reopened.threads[chatId]!.thread, false),
+      ).not.toHaveProperty("boost_reasoning");
+    });
+  });
+
+  describe("applyChatEvent - turn progress", () => {
+    const progress: TurnProgress = { version: 1, turn_id: 1, stage: "privacy" };
+
+    function snapshot(seq: string, turnProgress?: TurnProgress) {
+      return applyChatEvent({
+        chat_id: chatId,
+        seq,
+        type: "snapshot",
+        ...(turnProgress && { turn_progress: turnProgress }),
+        thread: {
+          id: chatId,
+          title: "Progress chat",
+          model: "gpt-4",
+          mode: "agent",
+          tool_use: "agent",
+          boost_reasoning: false,
+          context_tokens_cap: null,
+          include_project_info: true,
+          is_title_generated: false,
+        },
+        runtime: {
+          state: "idle",
+          paused: false,
+          error: null,
+          queue_size: 0,
+          pause_reasons: [],
+          queued_items: [],
+        },
+        background_agents: [],
+        messages: [],
+      });
+    }
+
+    function update(seq: string, turnProgress: TurnProgress) {
+      return applyChatEvent({
+        chat_id: chatId,
+        seq,
+        type: "turn_progress_updated",
+        turn_progress: turnProgress,
+      });
+    }
+
+    test("rejects stale and duplicate deltas using the shared chat sequence", () => {
+      const provider = { ...progress, stage: "provider" } as const;
+      const state = chatReducer(
+        initialState,
+        snapshot("9007199254740992", progress),
+      );
+      expect(state.threads[chatId]?.turn_progress).toEqual(progress);
+      expect(chatReducer(state, update("9007199254740991", provider))).toBe(
+        state,
+      );
+
+      const live = chatReducer(state, update("9007199254740993", provider));
+      expect(live.threads[chatId]?.turn_progress).toEqual(provider);
+      expect(live.threads[chatId]?.last_applied_seq).toBe("9007199254740993");
+      expect(chatReducer(live, update("9007199254740993", progress))).toBe(
+        live,
+      );
+      expect(chatReducer(live, update("9007199254740992", progress))).toBe(
+        live,
+      );
+
+      const later = chatReducer(
+        live,
+        applyChatEvent({
+          type: "thread_updated",
+          chat_id: chatId,
+          seq: "9007199254740994",
+          title: "New title",
+        }),
+      );
+      expect(chatReducer(later, update("9007199254740994", progress))).toBe(
+        later,
+      );
+    });
+
+    test("reconnect snapshots replace reused turn progress and clear omitted progress", () => {
+      const completed = { ...progress, stage: "completed" } as const;
+      const preparing = { ...progress, stage: "preparing" } as const;
+      let state = chatReducer(initialState, snapshot("10", completed));
+      expect(state.threads[chatId]?.turn_progress).toEqual(completed);
+
+      state = chatReducer(state, snapshot("1", preparing));
+      expect(state.threads[chatId]?.turn_progress).toEqual(preparing);
+
+      state = chatReducer(state, update("2", progress));
+      expect(state.threads[chatId]?.turn_progress).toEqual(progress);
+
+      state = chatReducer(state, snapshot("2"));
+      expect(state.threads[chatId]?.turn_progress).toBeUndefined();
+      expect(chatReducer(state, update("2", progress))).toBe(state);
+    });
   });
 
   describe("Code mode", () => {
@@ -49,7 +469,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {
@@ -229,7 +648,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
           app_workspace: workspace,
         },
@@ -366,7 +784,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: 8192,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -409,7 +826,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: 8192,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -470,7 +886,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -506,7 +921,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -541,7 +955,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -581,7 +994,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -639,7 +1051,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: true,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -701,7 +1112,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -747,7 +1157,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -819,7 +1228,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -937,7 +1345,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -993,7 +1400,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1053,7 +1459,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1105,7 +1510,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1163,7 +1567,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1211,7 +1614,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1257,7 +1659,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1308,7 +1709,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1355,7 +1755,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1405,7 +1804,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1468,7 +1866,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1535,7 +1932,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1582,7 +1978,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1642,7 +2037,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1705,7 +2099,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1767,7 +2160,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1836,7 +2228,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -1905,7 +2296,6 @@ describe("Chat Thread Reducer - Event-based (Stateless Trajectory UI)", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {

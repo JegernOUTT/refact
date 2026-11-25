@@ -1,10 +1,16 @@
-import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import type { ReactElement } from "react";
+import { act } from "react-dom/test-utils";
+import { afterEach, describe, expect, test, vi } from "vitest";
 
 import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import type { AppStore } from "../../app/store";
 import type { CapsResponse } from "../../services/refact";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import { enrichAndGroupModels } from "../../utils/enrichModels";
-import { server } from "../../utils/mockServer";
 import { render, screen, within } from "../../utils/test-utils";
 import { ModelSelector } from "./ModelSelector";
 
@@ -18,8 +24,6 @@ const config = {
   themeProps: {},
   lspPort: 8001,
 };
-
-const goodPing = http.get("*/v1/ping", () => HttpResponse.text("pong"));
 
 function capsWithModelRoles(): CapsResponse {
   return {
@@ -65,18 +69,24 @@ function capsWithModelRoles(): CapsResponse {
   };
 }
 
-function mockCaps(caps: CapsResponse) {
-  server.use(
-    goodPing,
-    http.get("*/v1/caps", () => HttpResponse.json(caps)),
-  );
+const stores: AppStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+});
+
+function renderWithCaps(ui: ReactElement, caps = capsWithModelRoles()) {
+  catalogEventBus({
+    "catalog.caps": { schema_version: 1, sections: { caps } },
+  });
+  const rendered = render(ui, { preloadedState: { config } });
+  stores.push(rendered.store);
+  act(() => {
+    rendered.store.dispatch(startEventBus());
+  });
+  return rendered;
 }
 
 describe("model selector caps pipeline", () => {
-  beforeEach(() => {
-    mockCaps(capsWithModelRoles());
-  });
-
   test("enrichAndGroupModels filters usable models, groups by provider, sorts role models first, and enriches metadata", () => {
     const caps = capsWithModelRoles();
     const usableModels = Object.keys(caps.chat_models)
@@ -126,14 +136,13 @@ describe("model selector caps pipeline", () => {
   test("renders badges, pricing, context window, unavailable selection, and allowUnset behavior", async () => {
     const onValueChange = vi.fn();
 
-    const { user } = render(
+    const { user } = renderWithCaps(
       <ModelSelector
         value="missing/model"
         onValueChange={onValueChange}
         compact={false}
         allowUnset
       />,
-      { preloadedState: { config } },
     );
 
     await user.click(
@@ -179,13 +188,12 @@ describe("model selector caps pipeline", () => {
   test("selecting an enabled model calls onValueChange, while unavailable selected model is disabled", async () => {
     const onValueChange = vi.fn();
 
-    const { user } = render(
+    const { user } = renderWithCaps(
       <ModelSelector
         value="missing/model"
         onValueChange={onValueChange}
         compact={false}
       />,
-      { preloadedState: { config } },
     );
 
     await user.click(
@@ -204,13 +212,12 @@ describe("model selector caps pipeline", () => {
   test("shows the model id even when caps provide a friendly display name", async () => {
     const onValueChange = vi.fn();
 
-    const { user } = render(
+    const { user } = renderWithCaps(
       <ModelSelector
         value="openai/gpt-4o"
         onValueChange={onValueChange}
         compact={false}
       />,
-      { preloadedState: { config } },
     );
 
     await user.click(
@@ -245,17 +252,16 @@ describe("model selector caps pipeline", () => {
         display_name: "GPT-6.1-Sol",
       };
     }
-    mockCaps(caps);
     const onValueChange = vi.fn();
 
-    const { user, rerender } = render(
+    const { user, rerender } = renderWithCaps(
       <ModelSelector
         value={selectedModel}
         onValueChange={onValueChange}
         compact={false}
         showLabel={false}
       />,
-      { preloadedState: { config } },
+      caps,
     );
 
     await user.click(

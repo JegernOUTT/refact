@@ -1,4 +1,3 @@
-import { organizationTestHandlers } from "./organizationTestHandlers";
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act } from "react-dom/test-utils";
@@ -90,8 +89,6 @@ describe("Dashboard composition", () => {
     expect(screen.queryByTestId("main-stream")).not.toBeInTheDocument();
   });
 });
-
-beforeEach(() => server.use(...organizationTestHandlers));
 
 beforeEach(() => {
   Element.prototype.hasPointerCapture = () => false;

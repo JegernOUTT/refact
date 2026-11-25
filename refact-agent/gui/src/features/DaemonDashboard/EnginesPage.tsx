@@ -6,11 +6,10 @@ import {
   useDetachEngineMutation,
   useGetEnginesQuery,
 } from "../../services/refact/daemon";
-import { useObservationPolling } from "./useObservationPolling";
 import styles from "./Console.module.css";
 
 export function EnginesPage() {
-  const query = useGetEnginesQuery(undefined, useObservationPolling());
+  const query = useGetEnginesQuery();
   const [attach, attaching] = useAttachEngineMutation();
   const [detach, detaching] = useDetachEngineMutation();
   const [open, setOpen] = useState(false);

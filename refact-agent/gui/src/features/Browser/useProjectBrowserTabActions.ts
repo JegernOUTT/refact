@@ -17,22 +17,44 @@ import { mostRecentChatTab } from "./browserTabTitle";
 import {
   browserShowFinished,
   browserShowStarted,
-  fetchBrowserStatusAfterNow,
+  selectBrowserStatusProjection,
   isBrowserViewUsable,
   openBrowserTabForChat,
   selectBrowserShowInProgress,
   selectChatBrowserViewTabIds,
   selectProjectBrowserStatus,
   selectUsableBrowserTabIds,
-  storeStatusWaiter,
 } from "./browserViews";
 
 export const NEW_TAB_MISSING_ID =
   "The browser did not report the new tab, so it could not be shown.";
-export const STATUS_REFRESH_FAILED =
-  "Could not check the browser status. Try again.";
+const STATUS_WAIT_FAILED = "Could not check the browser status. Try again.";
 
 const useAppStore = useStore.withTypes<AppStore>();
+const STATUS_WAIT_MS = 10_000;
+
+function waitForBrowserStatus(store: AppStore) {
+  const ready = () => {
+    const state = store.getState();
+    return Boolean(
+      selectProjectBrowserStatus(state) ??
+        selectBrowserStatusProjection(state)?.error ??
+        state.eventBus.error,
+    );
+  };
+  if (ready()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      window.clearTimeout(timer);
+      unsubscribe();
+      resolve();
+    };
+    const timer = window.setTimeout(finish, STATUS_WAIT_MS);
+    const unsubscribe = store.subscribe(() => {
+      if (ready()) finish();
+    });
+  });
+}
 
 export function useProjectBrowserTabActions() {
   const dispatch = useAppDispatch();
@@ -59,32 +81,17 @@ export function useProjectBrowserTabActions() {
       if (!status?.running) await start(undefined).unwrap();
       const next = await changeTab({ op: "new", chat_id: chatId }).unwrap();
       if (!next.new_tab_id) return NEW_TAB_MISSING_ID;
-      dispatch(openBrowserTabForChat({ chatId, tabId: next.new_tab_id }));
+      dispatch(
+        openBrowserTabForChat({
+          chatId,
+          tabId: next.new_tab_id,
+          awaitStatus: true,
+        }),
+      );
       return undefined;
     },
     [changeTab, dispatch, start],
   );
-
-  const refreshStatus = useCallback(
-    () =>
-      dispatch(
-        browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-          forceRefetch: true,
-          subscribe: false,
-        }),
-      ),
-    [dispatch],
-  );
-
-  const fetchFreshStatus = useCallback(async () => {
-    const fresh = await fetchBrowserStatusAfterNow(
-      dispatch,
-      () => store.getState(),
-      storeStatusWaiter(store),
-    );
-    if (!fresh.fetched) return STATUS_REFRESH_FAILED;
-    return fresh.error ? projectBrowserErrorMessage(fresh.error) : undefined;
-  }, [dispatch, store]);
 
   const createTabForChat = useCallback(
     (chatId: string, status: ProjectBrowserStatus | undefined) =>
@@ -92,19 +99,23 @@ export function useProjectBrowserTabActions() {
     [createTab, run],
   );
 
-  const showFresh = useCallback(
+  const show = useCallback(
     async (chatId: string) => {
-      const stale = await fetchFreshStatus();
-      if (stale) return stale;
+      await waitForBrowserStatus(store);
       const state = store.getState();
       const status = selectProjectBrowserStatus(state);
+      if (!status)
+        return (
+          (selectBrowserStatusProjection(state)?.error ?? state.eventBus.error)
+            ?.message ?? STATUS_WAIT_FAILED
+        );
       const usable = selectUsableBrowserTabIds(state);
       const dead = selectChatBrowserViewTabIds(state, chatId).filter(
         (tabId) =>
           isValidBrowserTabId(tabId) &&
           !isBrowserViewUsable(state, usable, tabId),
       );
-      const recent = status?.running
+      const recent = status.running
         ? mostRecentChatTab(status.tabs, chatId)
         : undefined;
       if (recent)
@@ -117,7 +128,7 @@ export function useProjectBrowserTabActions() {
         dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)));
       return undefined;
     },
-    [createTab, dispatch, fetchFreshStatus, store],
+    [createTab, dispatch, store],
   );
 
   const showBrowserForChat = useCallback(
@@ -126,13 +137,13 @@ export function useProjectBrowserTabActions() {
       dispatch(browserShowStarted(chatId));
       await run(async () => {
         try {
-          return await showFresh(chatId);
+          return await show(chatId);
         } finally {
           dispatch(browserShowFinished(chatId));
         }
       });
     },
-    [dispatch, run, showFresh, store],
+    [dispatch, run, show, store],
   );
 
   const closeBrowserTab = useCallback(
@@ -142,13 +153,12 @@ export function useProjectBrowserTabActions() {
           await changeTab({ op: "close", tab_id: tabId }).unwrap();
         } catch (cause) {
           if (!isProjectBrowserTabGone(cause)) throw cause;
-          void refreshStatus();
         }
         if (isValidBrowserTabId(tabId))
           dispatch(closeTab(makeBrowserTabSurfaceKey(tabId)));
         return undefined;
       }),
-    [changeTab, dispatch, refreshStatus, run],
+    [changeTab, dispatch, run],
   );
 
   return {

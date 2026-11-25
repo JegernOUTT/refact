@@ -32,7 +32,7 @@ async fn reads_report_resources_perf_setup_and_browser_settings() {
     assert_eq!(out[0]["pid"], std::process::id());
     assert!(out[0]["rss_bytes"].as_u64().unwrap() > 0);
     assert_eq!(out[1]["components"], json!([]));
-    assert!(out[1]["rollout_switches"]["trajectory_writer_enabled"].is_boolean());
+    assert!(out[1]["rollout_switches"].get("trajectory_writer_enabled").is_none());
     assert!(out[1]["queue_diagnostics"]["coverage"].is_object());
     assert_eq!(out[2]["configured"], false);
     let reasons = out[2]["reasons"].as_array().unwrap();

@@ -1,4 +1,4 @@
-schema_version: 29
+schema_version: 30
 id: plan
 title: Plan
 description: Turn approved designs or requirements into precise implementation plans
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

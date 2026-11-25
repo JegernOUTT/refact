@@ -1,4 +1,5 @@
 pub mod cg_highlev;
+mod cg_projection;
 pub mod cg_status;
 pub mod code_intel_api;
 

@@ -74,7 +74,7 @@ async fn native_sync_worker_retains_fence_and_invalidates_after_drop_and_panic()
         let active = Arc::new(AtomicBool::new(false));
         let service = service.with_effect_fence(Arc::new(RetainedSyncFence(active.clone())));
         let generation = registry_generation(&service.cache_dir);
-        let before = generation.load(Ordering::SeqCst);
+        let before = generation.value.load(Ordering::SeqCst);
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let started_tx = std::sync::Mutex::new(Some(started_tx));
         let barrier = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
@@ -96,7 +96,7 @@ async fn native_sync_worker_retains_fence_and_invalidates_after_drop_and_panic()
         task.abort();
         let _ = task.await;
         assert!(active.load(Ordering::Acquire));
-        assert_eq!(generation.load(Ordering::SeqCst), before);
+        assert_eq!(generation.value.load(Ordering::SeqCst), before);
         {
             let (lock, changed) = &*barrier;
             *lock.lock().unwrap() = true;
@@ -109,7 +109,7 @@ async fn native_sync_worker_retains_fence_and_invalidates_after_drop_and_panic()
         })
         .await
         .unwrap_or_else(|_| panic!("sync fence not released (panic_worker={panic_worker})"));
-        assert!(generation.load(Ordering::SeqCst) > before);
+        assert!(generation.value.load(Ordering::SeqCst) > before);
     }
 }
 

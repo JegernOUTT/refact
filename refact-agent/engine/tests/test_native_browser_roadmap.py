@@ -17,6 +17,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from event_bus_test_client import worker_bus_sync
 from test_native_browser_smoke import require, text_report, check_completion
 
 
@@ -195,20 +196,14 @@ class Qualification:
         (self.out / 'effects.json').write_text(json.dumps(self.results, indent=2), encoding='utf-8')
 
     def readiness(self):
-        deadline = time.monotonic() + 30
-        while True:
-            try:
-                groups = self.http_json('/v1/tools')
-                tools = [t for g in groups for t in g['tools'] if t['spec']['name'] == 'chrome']
-                require(len(tools) == 1 and tools[0]['enabled'], 'chrome unavailable')
-                spec = json.dumps(tools[0]['spec'])
-                for feature in ('create_session', 'search_snapshot', 'network_requests', 'expected_session_id'):
-                    require(feature in spec, 'candidate schema missing ' + feature)
-                return
-            except (OSError, urllib.error.URLError):
-                if time.monotonic() >= deadline:
-                    raise
-                time.sleep(.25)
+        with worker_bus_sync(self.args.url, opener=self.http, timeout=30) as bus:
+            bus.subscribe(('catalog.tools', None))
+            groups = bus.snapshot('catalog.tools')
+        tools = [t for g in groups for t in g['tools'] if t['spec']['name'] == 'chrome']
+        require(len(tools) == 1 and tools[0]['enabled'], 'chrome unavailable')
+        spec = json.dumps(tools[0]['spec'])
+        for feature in ('create_session', 'search_snapshot', 'network_requests', 'expected_session_id'):
+            require(feature in spec, 'candidate schema missing ' + feature)
 
     def fresh(self, prefix):
         name = prefix + '-' + uuid.uuid4().hex[:10]
@@ -391,9 +386,14 @@ class Qualification:
 
     def preflight_touch_case(self):
         probe = self.chat + '-preflight'
-        before = self.http_json('/v1/browser/status', {'chat_id': probe})
+        def status():
+            with worker_bus_sync(self.args.url, opener=self.http) as bus:
+                bus.subscribe(("browser.status", None))
+                return bus.snapshot("browser.status")
+
+        before = status()
         self.call([{'action': 'help', 'invalid_roadmap_field': True}], chat=probe, failure=True)
-        after = self.http_json('/v1/browser/status', {'chat_id': probe})
+        after = status()
         require(not before.get('connected') and not after.get('connected') and before == after, 'invalid help implicitly launched browser')
         name, _ = self.fresh('touch-clock')
         self.call([{'action': 'set_viewport', 'width': 800, 'height': 600, 'is_mobile': False, 'has_touch': True}], session=name)

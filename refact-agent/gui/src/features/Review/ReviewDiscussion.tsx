@@ -7,6 +7,7 @@ import { usePendingDeliveries } from "./diff/usePendingDeliveries";
 import { formatTime } from "./labels";
 import { ThreadCard } from "./ReviewObjects";
 import { ReviewRemoteContext } from "./ReviewRemote";
+import { useReviewReadOnly } from "./readOnly";
 import styles from "./ReviewRemote.module.css";
 
 function lastActivity(thread: ReviewThread): number {
@@ -24,6 +25,7 @@ export function ReviewDiscussion({
   onShow: (thread: ReviewThread) => void;
 }) {
   const remote = useContext(ReviewRemoteContext);
+  const readOnly = useReviewReadOnly();
   const pending = usePendingDeliveries(
     review.id,
     review.threads.some((thread) =>
@@ -37,10 +39,12 @@ export function ReviewDiscussion({
   );
   return (
     <div className={styles.pane}>
-      {remote?.pullRequest && (
+      {remote && (
         <div className={styles.bar}>
           <span className={styles.barIdentity}>
-            Pull request {remote.pullRequest}
+            {remote.pullRequest
+              ? `Pull request ${remote.pullRequest}`
+              : "Pull request"}
           </span>
           <span role="status">
             {remote.available
@@ -49,21 +53,24 @@ export function ReviewDiscussion({
                 : remote.syncedAt
                   ? `In sync · ${formatTime(remote.syncedAt)}`
                   : "In sync"
-              : `Automatic sync is off: ${remote.reason ?? "unavailable"}`}
+              : remote.reason ?? "Sync on demand"}
           </span>
-          <label className={styles.choice}>
-            <input
-              type="checkbox"
-              checked={remote.publish}
-              onChange={(event) => remote.setPublish(event.target.checked)}
-            />
-            Post my comments to the PR
-          </label>
+          {remote.pullRequest && (
+            <label className={styles.choice}>
+              <input
+                type="checkbox"
+                checked={remote.publish}
+                onChange={(event) => remote.setPublish(event.target.checked)}
+              />
+              Post my comments to the PR
+            </label>
+          )}
           <Button
             type="button"
             size="sm"
             variant="ghost"
             loading={remote.syncing}
+            disabled={readOnly}
             onClick={remote.syncNow}
           >
             <Icon icon={RefreshCw} size="sm" /> Sync now

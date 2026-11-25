@@ -661,6 +661,7 @@ describe("session_state handling", () => {
     );
 
     expect(result.chats.chat1).toBeDefined();
+    expect(result.chats.chat1).not.toHaveProperty("boost_reasoning");
     expect(result.chats.chat1.session_state).toBe("generating");
   });
 
@@ -704,4 +705,57 @@ describe("session_state handling", () => {
 
     expect(result.chats.chat1.session_state).toBe("executing_tools");
   });
+});
+
+describe("upsertChatStub", () => {
+  it("does not invent an explicit reasoning override", () => {
+    const state = historySlice.reducer(
+      undefined,
+      historySlice.actions.upsertChatStub({ id: "chat-without-settings" }),
+    );
+    expect(state.chats["chat-without-settings"]).not.toHaveProperty(
+      "boost_reasoning",
+    );
+  });
+});
+
+it("keeps an unsaved live row and title when a stale disk checkpoint arrives", () => {
+  const actions = historySlice.actions;
+  const reducer = historySlice.reducer;
+  const meta = {
+    id: "live-only",
+    title: "Live title",
+    created_at: "2024-01-01T00:00:00Z",
+    updated_at: "2024-01-01T00:00:00Z",
+    model: "gpt-4",
+    mode: "AGENT",
+    message_count: 2,
+    persistence_pending: true,
+    total_lines_added: 0,
+    total_lines_removed: 0,
+    tasks_total: 0,
+    tasks_done: 0,
+    tasks_failed: 0,
+  };
+  const state = reducer(undefined, actions.hydrateHistoryFromMeta([meta]));
+  const emptyCheckpoint = reducer(
+    state,
+    actions.replaceSnapshotHistory({ items: [] }),
+  );
+  expect(emptyCheckpoint.chats[meta.id].title).toBe("Live title");
+  const diskCheckpoint = reducer(
+    emptyCheckpoint,
+    actions.replaceSnapshotHistory({
+      items: [{ ...meta, persistence_pending: undefined, title: "Old title" }],
+    }),
+  );
+  expect(diskCheckpoint.chats[meta.id].title).toBe("Live title");
+  const saved = reducer(
+    diskCheckpoint,
+    actions.updateChatMetaById({ id: meta.id, persistence_pending: false }),
+  );
+  expect(saved.chats[meta.id].persistence_pending).toBe(false);
+  expect(
+    reducer(saved, actions.chatRemovedRemotely(meta.id)).chats[meta.id],
+  ).toBeUndefined();
 });

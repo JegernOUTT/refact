@@ -1,4 +1,3 @@
-import { EditorView } from "@codemirror/view";
 import {
   cleanup,
   fireEvent,
@@ -9,8 +8,13 @@ import {
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
-import { reviewApi, type StackManifest } from "../../services/refact/review";
+import { createDefaultChatState, render } from "../../utils/test-utils";
+import {
+  reviewApi,
+  useGetReviewStackByChatQuery,
+  type StackManifest,
+} from "../../services/refact/review";
+import { serveReviewBus, stopReviewBus } from "./reviewTestBus";
 import { ReviewStackSurface } from "./ReviewStackSurface";
 import { anchor, bytes, makeReview } from "./reviewFixtures";
 
@@ -49,17 +53,21 @@ const stack: StackManifest = {
 const a = makeReview({ id: "review-a" });
 const b = makeReview({ id: "review-b" });
 const stores: ReturnType<typeof render>["store"][] = [];
+let bus: ReturnType<typeof serveReviewBus>;
+let currentManifest = stack;
 afterEach(() => {
   cleanup();
-  stores
-    .splice(0)
-    .forEach((store) => store.dispatch(reviewApi.util.resetApiState()));
+  stores.splice(0).forEach((store) => {
+    stopReviewBus(store);
+    store.dispatch(reviewApi.util.resetApiState());
+  });
 });
 
 function setup(manifest: StackManifest = stack) {
   const calls: { method: string; path: string; query: string }[] = [];
   const comments: Record<string, unknown>[] = [];
-  let failMember = false;
+  currentManifest = manifest;
+  let second: typeof b | undefined = b;
   server.use(
     http.all("*/v1/*", async ({ request }) => {
       const url = new URL(request.url);
@@ -69,13 +77,6 @@ function setup(manifest: StackManifest = stack) {
         query: url.search,
       });
       const path = url.pathname;
-      if (path === "/v1/review-stacks/by-chat/chat-1")
-        return HttpResponse.json(manifest);
-      if (path.endsWith("/members/a"))
-        return failMember
-          ? HttpResponse.json({ detail: "offline" }, { status: 503 })
-          : HttpResponse.json(a);
-      if (path.endsWith("/members/b")) return HttpResponse.json(b);
       if (path.endsWith("/cumulative/a/files"))
         return HttpResponse.json({
           path: "src/a.ts",
@@ -100,7 +101,6 @@ function setup(manifest: StackManifest = stack) {
           head: bytes(`new ${path}\n`),
           diff: "",
         });
-      if (path.endsWith("/delivery-status")) return HttpResponse.json([]);
       if (path.endsWith("/anchors"))
         return HttpResponse.json(anchor("c1", "src/a.ts", "head", 1));
       if (path.endsWith("/comments")) {
@@ -112,22 +112,58 @@ function setup(manifest: StackManifest = stack) {
       return HttpResponse.json({ ok: true });
     }),
   );
+  bus = serveReviewBus(({ topic, scope }) => {
+    if (scope.kind !== "project") return;
+    if (topic === "review.deliveries") return [];
+    if (topic !== "review.status") return;
+    if (scope.resource_id === "chat-1" && scope.variant === "stack")
+      return currentManifest;
+    if (scope.resource_id === a.id) return a;
+    if (scope.resource_id === b.id) return second;
+  });
   return {
     calls,
     comments,
-    fail: () => {
-      failMember = true;
+    delaySecond: () => {
+      second = undefined;
+    },
+    publishSecond: (review: typeof b) => {
+      second = review;
+      bus.push();
+    },
+    publishManifest: (manifest: StackManifest) => {
+      currentManifest = manifest;
+      bus.push();
     },
   };
 }
+function StackHarness({ review }: { review: typeof a | null }) {
+  const query = useGetReviewStackByChatQuery({ chatId: "chat-1" });
+  return (
+    <ReviewStackSurface
+      chatId="chat-1"
+      stack={query.data ?? null}
+      review={review}
+      stale={query.isFetching || query.isError}
+    />
+  );
+}
 function mount(review: typeof a | null = a) {
+  const chat = createDefaultChatState();
+  const runtime = chat.threads[chat.current_thread_id];
+  runtime.thread.id = "chat-1";
+  chat.threads = { "chat-1": runtime };
+  chat.current_thread_id = "chat-1";
+  chat.open_thread_ids = ["chat-1"];
   const result = render(
     <>
       <textarea aria-label="Chat composer" />
-      <ReviewStackSurface chatId="chat-1" review={review} stale={false} />
+      <StackHarness review={review} />
     </>,
+    { preloadedState: { chat } },
   );
   stores.push(result.store);
+  bus.start(result.store);
   return result;
 }
 async function choose(user: ReturnType<typeof render>["user"], id: string) {
@@ -145,11 +181,8 @@ describe("ReviewStackSurface integration", () => {
   it.each([1, 2])(
     "retains an unvisited member thread reveal through delayed fetch (version %s)",
     async (version) => {
-      const { calls } = setup();
-      let release!: () => void;
-      const gate = new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      const { calls, delaySecond, publishSecond } = setup();
+      delaySecond();
       const historical = {
         version: 1,
         title: "Historical destination",
@@ -210,28 +243,30 @@ describe("ReviewStackSurface integration", () => {
           },
         ],
       });
-      let requested = false;
-      server.use(
-        http.get("*/v1/review-stacks/by-chat/chat-1/members/b", async () => {
-          requested = true;
-          await gate;
-          return HttpResponse.json(member);
-        }),
-      );
+      const requested = () =>
+        bus.controls.some(
+          (control) =>
+            control.replace?.some(
+              (key) =>
+                key.scope.kind === "project" &&
+                key.scope.resource_id === "review-b" &&
+                key.topic === "review.status",
+            ),
+        );
       mount();
       await screen.findByRole("combobox", { name: "Browse stack branch" });
-      expect(requested).toBe(false);
+      expect(requested()).toBe(false);
       fireEvent(
         window,
         new CustomEvent("refact:review-reveal", {
           detail: { reviewId: "review-b", threadId: "destination-thread" },
         }),
       );
-      await waitFor(() => expect(requested).toBe(true));
+      await waitFor(() => expect(requested()).toBe(true));
       expect(
         screen.queryByText("Exact delayed discussion"),
       ).not.toBeInTheDocument();
-      release();
+      publishSecond(member);
       expect(
         await screen.findByRole("heading", {
           name:
@@ -373,38 +408,81 @@ describe("ReviewStackSurface integration", () => {
     expect(calls.filter((c) => /context|activate/.test(c.path))).toEqual([]);
   });
 
-  it("retains cached member read-only on a failed refresh", async () => {
-    const state = setup();
-    const { store, user } = mount();
-    await screen.findByRole("combobox", { name: "Browse stack branch" });
-    await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
-    await screen.findByLabelText(/^Head/);
-    state.fail();
-    store.dispatch(
-      reviewApi.util.invalidateTags([{ type: "Review", id: "stack:chat-1" }]),
-    );
-    await screen.findByText(/Branch refresh failed/);
-    const head = screen.getByLabelText(/^Head/);
-    EditorView.findFromDOM(head)?.dispatch({
-      selection: { anchor: 0, head: 2 },
+  it("retires a member marked unauthorized without retiring healthy siblings", async () => {
+    const { calls, publishManifest } = setup();
+    const { user } = mount();
+    const browse = await screen.findByRole("combobox", {
+      name: "Browse stack branch",
     });
+    expect(browse).toHaveTextContent("branch-a");
+    const canvas = () => screen.findByRole("region", { name: "Review canvas" });
+    const visibleHead = async () =>
+      within(await canvas()).findByLabelText(/^Head/);
+    const openChanges = async () => {
+      const pane = await canvas();
+      await waitFor(() =>
+        expect(pane).toHaveAttribute("data-read-only", "false"),
+      );
+      const view = within(pane);
+      const tab = view.getByRole("radio", {
+        name: /^Changes/,
+        checked: false,
+      });
+      fireEvent.click(tab);
+      await view.findByRole("radio", { name: /^Changes/, checked: true });
+      return view.findByLabelText(/^Head/);
+    };
+    const first = await openChanges();
+    expect(first).toHaveTextContent("new /v1/reviews/review-a/files");
+    await choose(user, "b");
+    const healthy = await openChanges();
+    expect(healthy).toHaveTextContent("new /v1/reviews/review-b/files");
+    await choose(user, "a");
+    expect(await visibleHead()).toBe(first);
+    publishManifest({
+      ...stack,
+      revision: stack.revision + 1,
+      members: stack.members.map((member) =>
+        member.id === "a" ? { ...member, state: "unauthorized" } : member,
+      ),
+    });
+    await screen.findByText("This branch is not ready for review.");
+    expect(screen.queryByRole("region", { name: "Review canvas" })).toBeNull();
     expect(
-      screen.queryByRole("button", { name: /Comment on Head/ }),
-    ).not.toBeInTheDocument();
-    head.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "m",
-        code: "KeyM",
-        ctrlKey: true,
-        altKey: true,
-        bubbles: true,
-      }),
+      screen.getByRole("button", { name: "Refresh stack refs" }),
+    ).toBeEnabled();
+    await choose(user, "b");
+    expect(await visibleHead()).toBe(healthy);
+    expect(
+      calls.filter(({ path }) => path.endsWith("/reviews/review-b/files")),
+    ).toHaveLength(1);
+    expect(calls.filter(({ path }) => /anchors|comments/.test(path))).toEqual(
+      [],
     );
+  });
+
+  it("clears revoked member data and actions", async () => {
+    const state = setup();
+    const { user } = mount();
+    await screen.findByRole("combobox", { name: "Browse stack branch" });
+    await user.click(screen.getByRole("radio", { name: /^Changes/ }));
+    await screen.findByLabelText(/^Head/);
+    bus.revoke(a.id);
     expect(
-      screen.queryByLabelText("New comment on src/a.ts"),
+      await screen.findByText(/topic unavailable \(revoked\)/),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Review canvas" }),
     ).not.toBeInTheDocument();
     expect(state.calls.filter((c) => /anchors|comments/.test(c.path))).toEqual(
       [],
     );
+    expect(
+      screen.getByRole("button", { name: "Refresh stack refs" }),
+    ).toBeEnabled();
+    await choose(user, "b");
+    expect(
+      await screen.findByRole("region", { name: "Review canvas" }),
+    ).toHaveAttribute("data-read-only", "false");
   });
 });

@@ -6,18 +6,17 @@ import { TOOLS, CHAT_LINKS_URL } from "../services/refact/consts";
 import { STUB_TOOL_RESPONSE } from "./tools_response";
 import type { LinksForChatResponse } from "../services/refact/links";
 import { ToolConfirmationResponse } from "../services/refact";
-import type { ChatModesResponse } from "../services/refact/chatModes";
+import type { ChatModesMetadata } from "../services/refact/chatModes";
 
-const CHAT_MODES_RESPONSE: ChatModesResponse = {
+const CHAT_MODES_RESPONSE: ChatModesMetadata = {
   modes: [
     {
       id: "agent",
       title: "Agent",
-      description: "Autonomous coding with project tools and checkpoints",
+      description: "Autonomous coding with project tools",
       tools_count: 12,
       thread_defaults: {
         include_project_info: true,
-        checkpoints_enabled: true,
         auto_approve_editing_tools: false,
         auto_approve_dangerous_commands: false,
       },
@@ -30,32 +29,17 @@ const CHAT_MODES_RESPONSE: ChatModesResponse = {
       tools_count: 2,
       thread_defaults: {
         include_project_info: true,
-        checkpoints_enabled: false,
         auto_approve_editing_tools: false,
         auto_approve_dangerous_commands: false,
       },
       ui: { order: 2, tags: ["chat"] },
     },
   ],
-  errors: [],
 };
 
 export const goodPing: HttpHandler = http.get("*/v1/ping", () => {
   return HttpResponse.text("pong");
 });
-
-export const goodVoiceStatus: HttpHandler = http.get(
-  "*/v1/voice/status",
-  () => {
-    return HttpResponse.json({
-      enabled: false,
-      model_loaded: false,
-      model_name: "",
-      is_downloading: false,
-      download_progress: 0,
-    });
-  },
-);
 
 export const emptyWorktrees: HttpHandler = http.get("*/v1/worktrees", () => {
   return HttpResponse.json({
@@ -65,27 +49,70 @@ export const emptyWorktrees: HttpHandler = http.get("*/v1/worktrees", () => {
   });
 });
 
-export const goodCaps: HttpHandler = http.get("*/v1/caps", () => {
-  return HttpResponse.json(STUB_CAPS_RESPONSE);
+export function makeClientStateFixture(
+  caps: unknown = STUB_CAPS_RESPONSE,
+  modes: ChatModesMetadata = CHAT_MODES_RESPONSE,
+) {
+  let sink: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const send = (event: string, payload: unknown) => {
+    sink?.enqueue(
+      new TextEncoder().encode(
+        `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`,
+      ),
+    );
+  };
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      sink = controller;
+      send("snapshot", {
+        schema_version: 1,
+        sections: { indexing: null, modes, caps },
+      });
+    },
+    cancel() {
+      sink = undefined;
+    },
+  });
+  return {
+    response: new HttpResponse(body, {
+      headers: { "Content-Type": "text/event-stream" },
+    }),
+    pushCaps: (value: unknown) =>
+      send("change", { schema_version: 1, section: "caps", value }),
+    disconnect: () => {
+      sink?.close();
+      sink = undefined;
+    },
+  };
+}
+
+export function capsSnapshot(value: unknown = STUB_CAPS_RESPONSE): HttpHandler {
+  return http.get(
+    "*/v1/client-state/subscribe",
+    () => makeClientStateFixture(value).response,
+  );
+}
+
+export const goodCaps = capsSnapshot();
+
+export function chatModesSnapshotResponse(modes: ChatModesMetadata) {
+  return makeClientStateFixture(STUB_CAPS_RESPONSE, modes).response;
+}
+
+export function chatModesSnapshot(metadata: ChatModesMetadata): HttpHandler {
+  return http.get("*/v1/client-state/subscribe", () =>
+    chatModesSnapshotResponse(metadata),
+  );
+}
+
+export const goodChatModes = chatModesSnapshot(CHAT_MODES_RESPONSE);
+
+export const goodCapsWithKnowledgeFeature = capsSnapshot({
+  ...STUB_CAPS_RESPONSE,
+  metadata: { features: ["knowledge"] },
 });
 
-export const goodChatModes: HttpHandler = http.get("*/v1/chat-modes", () =>
-  HttpResponse.json(CHAT_MODES_RESPONSE),
-);
-
-export const goodCapsWithKnowledgeFeature: HttpHandler = http.get(
-  "*/v1/caps",
-  () => {
-    return HttpResponse.json({
-      ...STUB_CAPS_RESPONSE,
-      metadata: { features: ["knowledge"] },
-    });
-  },
-);
-
-export const emptyCaps: HttpHandler = http.get(`*/v1/caps`, () => {
-  return HttpResponse.json(EMPTY_CAPS_RESPONSE);
-});
+export const emptyCaps = capsSnapshot(EMPTY_CAPS_RESPONSE);
 
 export const noTools: HttpHandler = http.get("*/v1/tools", () => {
   return HttpResponse.json([]);

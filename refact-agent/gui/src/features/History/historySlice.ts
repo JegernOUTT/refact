@@ -51,6 +51,7 @@ export type ChatHistoryItem = Omit<ChatThread, "new_chat_suggested"> & {
     | "completed"
     | "error";
   message_count?: number;
+  persistence_pending?: boolean;
   root_chat_id?: string;
   total_lines_added?: number;
   total_lines_removed?: number;
@@ -298,7 +299,6 @@ function trajectoryMetaToHistoryItem(meta: TrajectoryMeta): ChatHistoryItem {
     mode: meta.mode as ChatHistoryItem["mode"],
     tool_use: "agent",
     messages: [],
-    boost_reasoning: false,
     context_tokens_cap: undefined,
     include_project_info: true,
     increase_max_tokens: false,
@@ -315,6 +315,7 @@ function trajectoryMetaToHistoryItem(meta: TrajectoryMeta): ChatHistoryItem {
     card_id: meta.card_id,
     session_state: meta.session_state,
     message_count: meta.message_count,
+    persistence_pending: meta.persistence_pending,
     root_chat_id: meta.root_chat_id,
     total_lines_added: meta.total_lines_added,
     total_lines_removed: meta.total_lines_removed,
@@ -395,6 +396,11 @@ export const historySlice = createSlice({
           state.chats[meta.id] = trajectoryMetaToHistoryItem(meta);
         } else {
           const existing = state.chats[meta.id];
+          if (
+            existing.persistence_pending &&
+            meta.persistence_pending === undefined
+          )
+            continue;
           existing.title = meta.title;
           existing.updatedAt = meta.updated_at;
           existing.model = meta.model;
@@ -408,6 +414,7 @@ export const historySlice = createSlice({
           existing.worktree = meta.worktree;
           existing.session_state = meta.session_state;
           existing.message_count = meta.message_count;
+          existing.persistence_pending = meta.persistence_pending;
           existing.root_chat_id = meta.root_chat_id;
           existing.total_lines_added = meta.total_lines_added;
           existing.total_lines_removed = meta.total_lines_removed;
@@ -441,7 +448,9 @@ export const historySlice = createSlice({
       const snapshotIds = new Set(items.map((m) => m.id));
       if (!append) {
         state.chats = Object.fromEntries(
-          Object.entries(state.chats).filter(([id]) => snapshotIds.has(id)),
+          Object.entries(state.chats).filter(
+            ([id, chat]) => snapshotIds.has(id) || chat.persistence_pending,
+          ),
         );
       }
       for (const meta of items) {
@@ -449,6 +458,11 @@ export const historySlice = createSlice({
           state.chats[meta.id] = trajectoryMetaToHistoryItem(meta);
         } else {
           const existing = state.chats[meta.id];
+          if (
+            existing.persistence_pending &&
+            meta.persistence_pending === undefined
+          )
+            continue;
           existing.title = meta.title;
           existing.updatedAt = meta.updated_at;
           existing.model = meta.model;
@@ -462,6 +476,7 @@ export const historySlice = createSlice({
           existing.worktree = meta.worktree;
           existing.session_state = meta.session_state;
           existing.message_count = meta.message_count;
+          existing.persistence_pending = meta.persistence_pending;
           existing.root_chat_id = meta.root_chat_id;
           existing.total_lines_added = meta.total_lines_added;
           existing.total_lines_removed = meta.total_lines_removed;
@@ -554,7 +569,6 @@ export const historySlice = createSlice({
         mode: "AGENT",
         tool_use: "agent",
         messages: [],
-        boost_reasoning: false,
         context_tokens_cap: undefined,
         include_project_info: true,
         increase_max_tokens: false,
@@ -588,6 +602,7 @@ export const historySlice = createSlice({
         updatedAt?: string;
         session_state?: ChatHistoryItem["session_state"];
         message_count?: number;
+        persistence_pending?: boolean;
         parent_id?: string;
         link_type?: string;
         root_chat_id?: string;
@@ -624,6 +639,9 @@ export const historySlice = createSlice({
       }
       if (action.payload.session_state !== undefined) {
         chat.session_state = action.payload.session_state;
+      }
+      if (action.payload.persistence_pending !== undefined) {
+        chat.persistence_pending = action.payload.persistence_pending;
       }
       if (action.payload.message_count !== undefined) {
         chat.message_count = action.payload.message_count;

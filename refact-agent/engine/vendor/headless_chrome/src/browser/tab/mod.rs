@@ -562,6 +562,18 @@ impl Tab {
             .send_method_on_target(&self.session_id, method)
     }
 
+    pub fn send_method_with_waker<C>(
+        &self,
+        method: C,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<PendingTargetCall<C>>
+    where
+        C: Method + serde::Serialize,
+    {
+        self.transport
+            .send_method_on_target_with_waker(&self.session_id, method, Some(wake))
+    }
+
     pub fn wait_until_navigated(&self) -> Result<&Self> {
         let navigating = Arc::clone(&self.navigating);
         let timeout = *self.default_timeout.read().unwrap();

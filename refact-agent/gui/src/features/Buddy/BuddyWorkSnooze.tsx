@@ -26,9 +26,7 @@ export function BuddyWorkSnooze({
     canonical_root: item.project.canonical_root,
     endpoint_identity: identity,
   };
-  const query = useGetBuddyWorkSnoozeQuery(args, {
-    refetchOnMountOrArgChange: true,
-  });
+  const query = useGetBuddyWorkSnoozeQuery(args);
   const [save, result] = useSnoozeBuddyWorkMutation();
   const [failed, setFailed] = useState(false);
   const [savedSnooze, setSavedSnooze] = useState<WorkSnooze | null>();

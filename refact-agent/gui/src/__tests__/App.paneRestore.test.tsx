@@ -5,6 +5,7 @@ import { setUpStore } from "../app/store";
 import { InnerApp } from "../features/App";
 import { setBackendStatus } from "../features/Connection";
 import type { PaneNode } from "../features/ChatPanes";
+import type { TaskMeta } from "../services/refact/tasks";
 import { selectFocusedWorkspaceChatId } from "../features/Workspace";
 import { makeSurfaceKey } from "../features/Workspace/surfaceKey";
 import {
@@ -21,18 +22,13 @@ import {
   chatLinks,
   chatSessionAbort,
   chatSessionCommand,
-  chatSessionSubscribe,
   emptyTasks,
-  goodCaps,
-  goodPing,
-  goodPrompts,
   goodTools,
-  goodUser,
   noCommandPreview,
   noCompletions,
   server,
-  sidebarSubscribe,
 } from "../utils/mockServer";
+import { appBus, taskMeta } from "./appBusFixture";
 
 vi.hoisted(() => {
   vi.resetModules();
@@ -64,21 +60,13 @@ vi.mock("../features/Buddy/BuddyHome", async () => {
 });
 
 const appHandlers = [
-  goodPing,
-  goodUser,
-  goodCaps,
   goodTools,
-  goodPrompts,
   chatLinks,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
   emptyTasks,
   noCommandPreview,
   noCompletions,
-  http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({ modes: [], errors: [] }),
-  ),
   http.get("*/v1/setup/status", () =>
     HttpResponse.json({
       configured: true,
@@ -90,18 +78,6 @@ const appHandlers = [
         has_trajectories: true,
       },
     }),
-  ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/chats/:chatId/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
   ),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
@@ -119,83 +95,13 @@ const baseConfig = {
   themeProps: {},
 };
 
-function createSidebarSnapshotHandler(
-  tasks: { id: string; name: string }[] = [],
-) {
-  return http.get("*/v1/sidebar/subscribe", () => {
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream({
-      start(controller) {
-        const events = [
-          {
-            protocol_version: 2,
-            seq: 0,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "workspace",
-              status: "ready",
-              snapshot: { workspace_roots: ["/tmp/refact-test"] },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 1,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "chats",
-              status: "ready",
-              snapshot: { trajectories: [] },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 2,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "tasks",
-              status: "ready",
-              snapshot: { tasks },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 3,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "buddy",
-              status: "ready",
-              snapshot: { buddy: null },
-            },
-          },
-        ];
-        for (const event of events) {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-          );
-        }
-      },
-    });
-
-    return new HttpResponse(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
-  });
-}
-
-const renderApp = () => {
+const renderApp = (tasks: TaskMeta[] = []) => {
   const store = setUpStore({
     config: baseConfig,
     pages: [{ name: "history" }],
   });
   store.dispatch(setBackendStatus({ status: "online" }));
+  appBus({ tasks }).start(store);
 
   const view = render(<InnerApp />, { store });
 
@@ -237,7 +143,7 @@ afterEach(() => {
 
 describe("App workspace restore", () => {
   it("restores persisted workspace structure and reconciles current thread to the focused pane", async () => {
-    server.use(...appHandlers, sidebarSubscribe);
+    server.use(...appHandlers);
     const chatA = makeSurfaceKey("chat", "chat-a");
     setProjectStorageNamespaceFromProjectInfo({
       workspaceRoots: ["/tmp/refact-test"],
@@ -284,7 +190,7 @@ describe("App workspace restore", () => {
   });
 
   it("prunes dangling workspace chats and degrades missing layouts to a single tab fallback", async () => {
-    server.use(...appHandlers, createSidebarSnapshotHandler());
+    server.use(...appHandlers);
     const chatA = makeSurfaceKey("chat", "chat-a");
     const missingLeft = makeSurfaceKey("chat", "missing-left");
     const missingRight = makeSurfaceKey("chat", "missing-right");
@@ -363,10 +269,7 @@ describe("App workspace restore", () => {
   });
 
   it("restores task navigation as an actual canonical pane surface", async () => {
-    server.use(
-      ...appHandlers,
-      createSidebarSnapshotHandler([{ id: "task-a", name: "Task Alpha" }]),
-    );
+    server.use(...appHandlers);
     const chatA = makeSurfaceKey("chat", "chat-a");
     setProjectStorageNamespaceFromProjectInfo({
       workspaceRoots: ["/tmp/refact-test"],
@@ -400,7 +303,7 @@ describe("App workspace restore", () => {
       namespace ?? "",
     );
 
-    const { store, user } = renderApp();
+    const { store, user } = renderApp([taskMeta("task-a", "Task Alpha")]);
 
     await waitFor(() => {
       expect(store.getState().workspace).toEqual({
@@ -462,7 +365,7 @@ describe("App workspace restore", () => {
   });
 
   it("falls back when the persisted active chat or task no longer resolves", async () => {
-    server.use(...appHandlers, createSidebarSnapshotHandler());
+    server.use(...appHandlers);
     const chatA = makeSurfaceKey("chat", "chat-a");
     setProjectStorageNamespaceFromProjectInfo({
       workspaceRoots: ["/tmp/refact-test"],

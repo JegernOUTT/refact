@@ -1,15 +1,12 @@
 import React, { useCallback } from "react";
 import { FileText, Inbox, MessageCircle } from "lucide-react";
 import { Button, Text } from "../../components/ui";
-import { useAppDispatch, useAppSelector } from "../../hooks";
+import { useAppDispatch } from "../../hooks";
 import { push } from "../Pages/pagesSlice";
 import { newBuddyChatAction, openBuddyChat } from "../Chat/Thread";
 import { useCreateBuddyConversationMutation } from "../../services/refact/buddy";
-import {
-  buddyOperatorIdentity,
-  useGetBuddyOperatorWorkQuery,
-  type OperatorRecord,
-} from "../../services/refact/buddyOperator";
+import type { OperatorRecord } from "../../services/refact/buddyOperator";
+import { useBuddyOperatorHome } from "./bus/operatorStatus";
 import type { ProjectIdentity, WorkItem, WorkItemState } from "./operatorTypes";
 import {
   BuddyEmptyState,
@@ -168,21 +165,10 @@ export const BuddyHomeSavedWork: React.FC<{
   onOpen: OpenWork;
   onShowReports: () => void;
 }> = ({ mode, project, onOpen, onShowReports }) => {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const query = useGetBuddyOperatorWorkQuery(
-    {
-      limit: HOME_SAVED_LIMIT,
-      endpoint_identity: identity,
-      view: "needs_you",
-      attention: "unsnoozed",
-    },
-    { skip: mode !== "enabled", refetchOnMountOrArgChange: true },
-  );
-  const rows = projectRecords(query.currentData, project).slice(
-    0,
-    HOME_SAVED_LIMIT,
-  );
-  const mismatch = hasProjectMismatch(query.currentData, project);
+  const projection = useBuddyOperatorHome(mode !== "enabled");
+  const page = projection.home?.needs_you;
+  const rows = projectRecords(page, project).slice(0, HOME_SAVED_LIMIT);
+  const mismatch = hasProjectMismatch(page, project);
   return (
     <BuddySection
       title="Worth your attention"
@@ -203,18 +189,20 @@ export const BuddyHomeSavedWork: React.FC<{
     >
       {mode !== "enabled" ? (
         <ModeNotice mode={mode} />
-      ) : Boolean(query.error) || mismatch ? (
+      ) : Boolean(projection.error) ||
+        projection.homeFailed === true ||
+        mismatch ? (
         <BuddyErrorCallout
           compact
           thing="reports"
-          error={query.error}
+          error={projection.error}
           details={
             mismatch ? "The reports belong to another project." : undefined
           }
-          retrying={query.isFetching}
-          onRetry={() => void query.refetch()}
+          retrying={projection.isFetching}
+          onRetry={projection.refetch}
         />
-      ) : !query.currentData ? (
+      ) : !page ? (
         <BuddyLoading variant="rows" count={2} label="Loading reports" />
       ) : rows.length === 0 ? (
         <BuddyEmptyState
@@ -244,25 +232,19 @@ export const BuddyHomeLatestReport: React.FC<{
   onOpen: OpenWork;
   onShowReports: () => void;
 }> = ({ mode, project, onOpen, onShowReports }) => {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const query = useGetBuddyOperatorWorkQuery(
-    {
-      limit: HOME_DELIVERED_SCAN,
-      endpoint_identity: identity,
-      view: "delivered",
-      attention: "all",
-    },
-    { skip: mode !== "enabled", refetchOnMountOrArgChange: true },
-  );
-  const latest = projectRecords(query.currentData, project).find(
-    ({ value }) =>
-      value.state === "delivered" &&
-      !(
-        value.subject.resource_kind === "workflow" &&
-        HOUSEKEEPING_WORKFLOWS.has(value.subject.resource_id)
-      ),
-  );
-  const mismatch = hasProjectMismatch(query.currentData, project);
+  const projection = useBuddyOperatorHome(mode !== "enabled");
+  const page = projection.home?.delivered;
+  const latest = projectRecords(page, project)
+    .slice(0, HOME_DELIVERED_SCAN)
+    .find(
+      ({ value }) =>
+        value.state === "delivered" &&
+        !(
+          value.subject.resource_kind === "workflow" &&
+          HOUSEKEEPING_WORKFLOWS.has(value.subject.resource_id)
+        ),
+    );
+  const mismatch = hasProjectMismatch(page, project);
   if (mode !== "enabled") return null;
   return (
     <BuddySection
@@ -280,18 +262,20 @@ export const BuddyHomeLatestReport: React.FC<{
         </Button>
       }
     >
-      {Boolean(query.error) || mismatch ? (
+      {Boolean(projection.error) ||
+      projection.homeFailed === true ||
+      mismatch ? (
         <BuddyErrorCallout
           compact
           thing="delivered reports"
-          error={query.error}
+          error={projection.error}
           details={
             mismatch ? "The reports belong to another project." : undefined
           }
-          retrying={query.isFetching}
-          onRetry={() => void query.refetch()}
+          retrying={projection.isFetching}
+          onRetry={projection.refetch}
         />
-      ) : !query.currentData ? (
+      ) : !page ? (
         <BuddyLoading variant="rows" count={1} label="Loading reports" />
       ) : latest ? (
         <ul className={styles.list} aria-label="Latest delivered report">

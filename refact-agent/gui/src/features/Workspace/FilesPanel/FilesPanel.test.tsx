@@ -3,7 +3,15 @@ import { readFileSync } from "node:fs";
 import { EditorView } from "@codemirror/view";
 import { act } from "react-dom/test-utils";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import {
   fireEvent,
@@ -13,13 +21,22 @@ import {
   within,
 } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { useAppSelector } from "../../../hooks";
 import { setProjectStorageNamespace } from "../../../utils/chatUiPersistence";
 import { filesApi, type FilesTreeEntry } from "../../../services/refact/files";
 import type { PrivacyPolicyResponse } from "../../../services/refact/privacy";
-import { applyChatEvent } from "../../Chat/Thread";
 import { setCurrentProjectInfo } from "../../Chat/currentProject";
 import { FilesPanel } from "./FilesPanel";
+import {
+  variantParams,
+  workspaceBusFixture,
+  workspaceBusUnavailable,
+} from "./workspaceBusFixture";
 import { FileViewer } from "./FileViewer";
 import {
   PaneHeaderActions,
@@ -82,38 +99,85 @@ const treeResponse = (path: string, entries: unknown[]) => ({
   truncated: false,
 });
 
-const rootHandler = () =>
-  http.get("*/v1/files/tree", ({ request }) => {
-    const path = new URL(request.url).searchParams.get("path") ?? "";
-    if (path === "") {
-      return HttpResponse.json(
-        treeResponse("", [
-          { name: "workspace", path: rootPath, kind: "dir", size: null },
-        ]),
-      );
-    }
-    if (path === rootPath) {
-      return HttpResponse.json(
-        treeResponse(rootPath, [
-          { name: "src", path: sourcePath, kind: "dir", size: null },
-          {
-            name: "README.md",
-            path: `${rootPath}/README.md`,
-            kind: "file",
-            size: 4,
-          },
-        ]),
-      );
-    }
-    if (path === sourcePath) {
-      return HttpResponse.json(
-        treeResponse(sourcePath, [
-          { name: "main.ts", path: filePath, kind: "file", size: 22 },
-        ]),
-      );
-    }
-    return HttpResponse.json(treeResponse(path, []));
+const rootTree = (path: string) => {
+  if (path === "") {
+    return treeResponse("", [
+      { name: "workspace", path: rootPath, kind: "dir", size: null },
+    ]);
+  }
+  if (path === rootPath) {
+    return treeResponse(rootPath, [
+      { name: "src", path: sourcePath, kind: "dir", size: null },
+      {
+        name: "README.md",
+        path: `${rootPath}/README.md`,
+        kind: "file",
+        size: 4,
+      },
+    ]);
+  }
+  if (path === sourcePath) {
+    return treeResponse(sourcePath, [
+      { name: "main.ts", path: filePath, kind: "file", size: 22 },
+    ]);
+  }
+  return treeResponse(path, []);
+};
+
+const filesTopic = "workspace.files";
+const filesBus = ({
+  tree = rootTree,
+  search,
+}: {
+  tree?: (path: string, variant: string | undefined) => unknown;
+  search?: (params: URLSearchParams, variant: string | undefined) => unknown;
+} = {}) =>
+  workspaceBusFixture(({ topic, scope }) => {
+    if (topic !== filesTopic) return undefined;
+    const { kind, params } = variantParams(scope.variant);
+    if (kind === "tree") return tree(params.get("path") ?? "", scope.variant);
+    if (kind === "search") return search?.(params, scope.variant);
+    return undefined;
   });
+
+const activeFilesVariants = (bus: ReturnType<typeof filesBus>, kind: string) =>
+  bus.controls
+    .filter((control) => control.replace !== undefined)
+    .at(-1)
+    ?.replace?.flatMap(({ topic, scope }) =>
+      topic === filesTopic &&
+      scope.kind === "project" &&
+      variantParams(scope.variant).kind === kind
+        ? [scope.variant]
+        : [],
+    ) ?? [];
+
+const busStores = new Set<AppStore>();
+const renderWithFilesBus = (
+  ui: Parameters<typeof render>[0],
+  options?: Parameters<typeof render>[1],
+  bus = filesBus(),
+) => {
+  server.use(...bus.handlers);
+  onTestFinished(() => bus.close());
+  const view = render(ui, {
+    ...options,
+    preloadedState: {
+      config: {
+        host: "web",
+        lspPort: 8123,
+        lspUrl: "http://127.0.0.1:8123",
+        themeProps: {},
+      },
+      ...options?.preloadedState,
+    },
+  });
+  busStores.add(view.store);
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return view;
+};
 
 const readResponse = (overrides: Record<string, unknown> = {}) => ({
   path: filePath,
@@ -159,6 +223,10 @@ describe("FilesPanel", () => {
   });
 
   afterEach(() => {
+    act(() => {
+      for (const store of busStores) store.dispatch(stopEventBus());
+    });
+    busStores.clear();
     localStorage.clear();
     setProjectStorageNamespace(undefined);
     vi.restoreAllMocks();
@@ -290,38 +358,37 @@ describe("FilesPanel", () => {
 
   it("debounces project-wide metadata search outside expanded folders and requires explicit activation", async () => {
     const searches: URLSearchParams[] = [];
-    server.use(
-      rootHandler(),
-      http.get("*/v1/files/search", ({ request }) => {
-        searches.push(new URL(request.url).searchParams);
-        return HttpResponse.json({
+    const bus = filesBus({
+      search: (params) => {
+        searches.push(params);
+        return {
           entries: [
             {
               name: "hidden.ts",
               path: "/workspace/unexpanded/hidden.ts",
               relative_path: "unexpanded/hidden.ts",
-              root: "/workspace",
+              root: rootPath,
               kind: "file",
               size: 12,
               ignored: false,
-              privacy_zone: {
-                name: "normal",
-                send_to: ["*"],
-                on_shell_read: "withhold",
-              },
+              privacy_zone: privacyResponse.policy.zones[0],
             },
           ],
           truncated: true,
           complete: false,
           index_state: "building",
-        });
-      }),
-    );
-    const { user, store } = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        };
       },
     });
+    const { user, store } = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        },
+      },
+      bus,
+    );
     const input = screen.getByRole("combobox", {
       name: "Search project files and folders",
     });
@@ -333,6 +400,7 @@ describe("FilesPanel", () => {
     expect(searches).toHaveLength(1);
     expect(searches[0].get("q")).toBe("hidden");
     expect(searches[0].get("root")).toBeNull();
+    expect(searches[0].get("limit")).toBe("200");
     expect(searches[0].get("show_ignored")).toBe("false");
     expect(screen.getByRole("status")).toHaveTextContent(
       "Index building; results may be incomplete",
@@ -350,140 +418,94 @@ describe("FilesPanel", () => {
     expect(screen.queryByRole("option")).toBeNull();
   });
 
-  it("refreshes the same search from building to ready with bounded visible polling and stops on clear or unmount", async () => {
-    const searches: string[] = [];
-    let indexReady = false;
-    let filename = "pending.ts";
-    server.use(
-      rootHandler(),
-      http.get("*/v1/files/search", ({ request }) => {
-        searches.push(request.url);
-        return HttpResponse.json({
-          entries: [
-            {
-              name: filename,
-              path: `${sourcePath}/${filename}`,
-              relative_path: `src/${filename}`,
-              root: rootPath,
-              kind: "file",
-              size: 12,
-              ignored: false,
-              privacy_zone: privacyResponse.policy.zones[0],
-            },
-          ],
-          truncated: false,
-          complete: indexReady,
-          index_state: indexReady ? "ready" : "building",
-        });
-      }),
-    );
-    vi.useFakeTimers();
-    const view = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "workspace", workspaceRoots: [rootPath] },
+  const searchResponse = (
+    filename: string,
+    indexState: "building" | "degraded" | "ready",
+  ) => ({
+    entries: [
+      {
+        name: filename,
+        path: `${sourcePath}/${filename}`,
+        relative_path: `src/${filename}`,
+        root: rootPath,
+        kind: "file",
+        size: 12,
+        ignored: false,
+        privacy_zone: privacyResponse.policy.zones[0],
       },
-    });
-    const advance = async (milliseconds: number) => {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(milliseconds);
-      });
-    };
-    const visibilityDescriptor = Object.getOwnPropertyDescriptor(
-      document,
-      "visibilityState",
-    );
-    const setVisibility = (value: DocumentVisibilityState) =>
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        value,
-      });
-    try {
-      const input = screen.getByRole("combobox", {
-        name: "Search project files and folders",
-      });
-      fireEvent.change(input, { target: { value: "pend" } });
-      await advance(200);
-      expect(searches).toHaveLength(0);
-      fireEvent.change(input, { target: { value: "pending" } });
-      await advance(200);
-      expect(searches).toHaveLength(0);
-      await advance(100);
-      expect(searches).toHaveLength(1);
-      expect(screen.getByRole("status")).toHaveTextContent("Index building");
-      indexReady = true;
-      await advance(4_000);
-      expect(searches).toHaveLength(1);
-      await advance(1_100);
-      expect(searches).toHaveLength(2);
-      expect(screen.getByRole("status")).not.toHaveTextContent("incomplete");
-      filename = "pending-new.ts";
-      await advance(5_100);
-      expect(searches).toHaveLength(3);
-      expect(screen.getByRole("option")).toHaveTextContent(filename);
-      setVisibility("hidden");
-      fireEvent(document, new Event("visibilitychange"));
-      await advance(15_000);
-      expect(searches).toHaveLength(3);
-      setVisibility("visible");
-      fireEvent(document, new Event("visibilitychange"));
-      await advance(100);
-      expect(searches).toHaveLength(4);
-      fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
-      await advance(15_000);
-      expect(searches).toHaveLength(4);
-      fireEvent.change(input, { target: { value: "pending" } });
-      await advance(300);
-      expect(searches).toHaveLength(5);
-      view.unmount();
-      await advance(15_000);
-      expect(searches).toHaveLength(5);
-      expect(new Set(searches).size).toBe(1);
-    } finally {
-      view.unmount();
-      if (visibilityDescriptor)
-        Object.defineProperty(
-          document,
-          "visibilityState",
-          visibilityDescriptor,
-        );
-      else Reflect.deleteProperty(document, "visibilityState");
-      vi.useRealTimers();
-    }
+    ],
+    truncated: false,
+    complete: indexState === "ready",
+    index_state: indexState,
   });
 
-  it("manually refreshes degraded success and retains results with an honest retry after failure", async () => {
+  it("updates the same search from building to ready and releases its interest on clear or unmount", async () => {
+    const request = vi.fn(() => searchResponse("pending.ts", "building"));
+    const bus = filesBus({ search: request });
+    const view = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        },
+      },
+      bus,
+    );
+    const input = screen.getByRole("combobox", {
+      name: "Search project files and folders",
+    });
+    await view.user.type(input, "pending");
+    expect(await screen.findByRole("option")).toHaveTextContent("pending.ts");
+    expect(screen.getByRole("status")).toHaveTextContent("Index building");
+    expect(request).toHaveBeenCalledTimes(1);
+    const variants = activeFilesVariants(bus, "search");
+    expect(variants).toHaveLength(1);
+    const [variant] = variants;
+    bus.push(filesTopic, variant, searchResponse("pending.ts", "ready"));
+    await waitFor(() =>
+      expect(screen.getByRole("status")).not.toHaveTextContent("incomplete"),
+    );
+    bus.push(filesTopic, variant, searchResponse("pending-new.ts", "ready"));
+    await waitFor(() =>
+      expect(screen.getByRole("option")).toHaveTextContent("pending-new.ts"),
+    );
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(activeFilesVariants(bus, "search")).toEqual(variants);
+
+    await view.user.click(screen.getByRole("button", { name: "Clear search" }));
+    await waitFor(() => expect(activeFilesVariants(bus, "search")).toEqual([]));
+    expect(input).toHaveValue("");
+    expect(screen.queryByRole("option")).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+
+    await view.user.type(input, "pending");
+    await waitFor(() =>
+      expect(activeFilesVariants(bus, "search")).toEqual(variants),
+    );
+    view.unmount();
+    await waitFor(() => expect(activeFilesVariants(bus, "search")).toEqual([]));
+  });
+
+  it("manually resets degraded search and retains results with an honest retry after failure", async () => {
     let requests = 0;
     let resolve:
-      | ((response: ReturnType<typeof HttpResponse.json>) => void)
+      | ((response: typeof workspaceBusUnavailable) => void)
       | undefined;
-    server.use(
-      rootHandler(),
-      http.get("*/v1/files/search", () => {
+    const bus = filesBus({
+      search: () => {
         requests += 1;
-        if (requests === 2)
-          return new Promise<ReturnType<typeof HttpResponse.json>>((done) => {
+        if (requests === 2) {
+          return new Promise<typeof workspaceBusUnavailable>((done) => {
             resolve = done;
           });
-        return HttpResponse.json({
-          entries: [
-            {
-              name: "partial.ts",
-              path: `${sourcePath}/partial.ts`,
-              relative_path: "src/partial.ts",
-              root: rootPath,
-              kind: "file",
-              size: 12,
-              ignored: false,
-              privacy_zone: privacyResponse.policy.zones[0],
-            },
-          ],
-          truncated: false,
-          complete: requests > 2,
-          index_state: requests > 2 ? "ready" : "degraded",
-        });
-      }),
-    );
-    const { user } = render(<FilesPanel />);
+        }
+        return searchResponse(
+          "partial.ts",
+          requests > 2 ? "ready" : "degraded",
+        );
+      },
+    });
+    const { user } = renderWithFilesBus(<FilesPanel />, undefined, bus);
     await user.type(
       screen.getByRole("combobox", {
         name: "Search project files and folders",
@@ -498,7 +520,7 @@ describe("FilesPanel", () => {
     expect(
       screen.getByRole("button", { name: "Refresh search" }),
     ).toBeDisabled();
-    resolve?.(HttpResponse.json({ detail: "unavailable" }, { status: 503 }));
+    resolve?.(workspaceBusUnavailable);
     expect(
       await screen.findByRole("button", { name: "Retry search" }),
     ).toBeEnabled();
@@ -514,50 +536,63 @@ describe("FilesPanel", () => {
     );
     expect(screen.getByRole("status")).not.toHaveTextContent("incomplete");
     expect(requests).toBe(3);
+    const [variant] = activeFilesVariants(bus, "search");
+    const resets = bus.controls.flatMap((control) => control.reset ?? []);
+    expect(resets).toEqual([
+      {
+        topic: filesTopic,
+        scope: { kind: "project", project_id: "project-test", variant },
+      },
+      {
+        topic: filesTopic,
+        scope: { kind: "project", project_id: "project-test", variant },
+      },
+    ]);
   });
 
   it("sends sort and explicit project scope to search and browses folder results without reading contents", async () => {
     const searches: URLSearchParams[] = [];
     const reads: string[] = [];
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", ({ request }) => {
         reads.push(request.url);
         return HttpResponse.json(readResponse());
       }),
-      http.get("*/v1/files/search", ({ request }) => {
-        searches.push(new URL(request.url).searchParams);
-        return HttpResponse.json({
+    );
+    const bus = filesBus({
+      search: (params) => {
+        searches.push(params);
+        return {
           entries: [
             {
               name: "empty",
               path: "/workspace/empty",
               relative_path: "empty",
-              root: "/workspace",
+              root: rootPath,
               kind: "dir",
               size: null,
               ignored: false,
-              privacy_zone: {
-                name: "normal",
-                send_to: ["*"],
-                on_shell_read: "withhold",
-              },
+              privacy_zone: privacyResponse.policy.zones[0],
             },
           ],
           truncated: false,
           complete: true,
           index_state: "ready",
-        });
-      }),
-    );
-    const { user, store } = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: {
-          name: "workspace",
-          workspaceRoots: [rootPath, "/second"],
-        },
+        };
       },
     });
+    const { user, store } = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: {
+            name: "workspace",
+            workspaceRoots: [rootPath, "/second"],
+          },
+        },
+      },
+      bus,
+    );
     await user.selectOptions(
       screen.getByRole("combobox", { name: "Search scope" }),
       rootPath,
@@ -595,23 +630,27 @@ describe("FilesPanel", () => {
     ]);
   });
 
-  it("clears search on project switches and ignores a late previous-project response", async () => {
-    let resolve: ((response: Response) => void) | undefined;
-    server.use(
-      rootHandler(),
-      http.get(
-        "*/v1/files/search",
-        () =>
-          new Promise<Response>((done) => {
-            resolve = done;
-          }),
-      ),
-    );
-    const { user, store } = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "workspace", workspaceRoots: [rootPath] },
-      },
+  it("clears search on project switches and ignores a late previous-project snapshot", async () => {
+    let resolve:
+      | ((response: ReturnType<typeof searchResponse>) => void)
+      | undefined;
+    const bus = filesBus({
+      search: (params) =>
+        params.get("q") === "old"
+          ? new Promise<ReturnType<typeof searchResponse>>((done) => {
+              resolve = done;
+            })
+          : searchResponse("new.ts", "ready"),
     });
+    const { user, store } = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        },
+      },
+      bus,
+    );
     const input = screen.getByRole("combobox", {
       name: "Search project files and folders",
     });
@@ -623,49 +662,38 @@ describe("FilesPanel", () => {
       );
     });
     expect(input).toHaveValue("");
-    resolve?.(
-      HttpResponse.json({
-        entries: [{ name: "old", path: "/workspace/old" }],
-        complete: true,
-        truncated: false,
-        index_state: "ready",
-      }),
-    );
-    await waitFor(() => expect(screen.queryByRole("option")).toBeNull());
+    act(() => {
+      resolve?.(searchResponse("old.ts", "ready"));
+    });
+    await waitFor(() => expect(activeFilesVariants(bus, "search")).toEqual([]));
+    expect(screen.queryByRole("option")).toBeNull();
+    await user.type(input, "new");
+    expect(await screen.findByRole("option")).toHaveTextContent("new.ts");
   });
 
   it("hides ignored entries by default and reveals them muted", async () => {
-    server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        if (path === "") {
-          return HttpResponse.json(
-            treeResponse("", [
-              { name: "workspace", path: rootPath, kind: "dir", size: null },
-            ]),
-          );
-        }
-        return HttpResponse.json(
-          treeResponse(rootPath, [
-            {
-              name: "main.ts",
-              path: `${rootPath}/main.ts`,
-              kind: "file",
-              size: 10,
-              ignored: false,
-            },
-            {
-              name: "debug.log",
-              path: `${rootPath}/debug.log`,
-              kind: "file",
-              size: 20,
-              ignored: true,
-            },
-          ]),
-        );
-      }),
-    );
-    const { user } = render(<FilesPanel />);
+    const bus = filesBus({
+      tree: (path) =>
+        path === rootPath
+          ? treeResponse(rootPath, [
+              {
+                name: "main.ts",
+                path: `${rootPath}/main.ts`,
+                kind: "file",
+                size: 10,
+                ignored: false,
+              },
+              {
+                name: "debug.log",
+                path: `${rootPath}/debug.log`,
+                kind: "file",
+                size: 20,
+                ignored: true,
+              },
+            ])
+          : rootTree(path),
+    });
+    const { user } = renderWithFilesBus(<FilesPanel />, undefined, bus);
     await user.click(
       await screen.findByRole("treeitem", { name: /workspace/i }),
     );
@@ -686,9 +714,8 @@ describe("FilesPanel", () => {
   });
 
   it("persists the ignored toggle per project", async () => {
-    server.use(rootHandler());
     setProjectStorageNamespace("project-a");
-    const first = render(<FilesPanel />);
+    const first = renderWithFilesBus(<FilesPanel />);
     await first.user.click(
       screen.getByRole("button", { name: "More options" }),
     );
@@ -702,9 +729,10 @@ describe("FilesPanel", () => {
       screen.getByRole("menuitemcheckbox", { name: "Show ignored" }),
     ).toBeChecked();
     first.unmount();
+    first.store.dispatch(stopEventBus());
 
     setProjectStorageNamespace("project-b");
-    const second = render(<FilesPanel />);
+    const second = renderWithFilesBus(<FilesPanel />);
     await second.user.click(
       screen.getByRole("button", { name: "More options" }),
     );
@@ -712,9 +740,10 @@ describe("FilesPanel", () => {
       screen.getByRole("menuitemcheckbox", { name: "Show ignored" }),
     ).not.toBeChecked();
     second.unmount();
+    second.store.dispatch(stopEventBus());
 
     setProjectStorageNamespace("project-a");
-    const third = render(<FilesPanel />);
+    const third = renderWithFilesBus(<FilesPanel />);
     await third.user.click(
       screen.getByRole("button", { name: "More options" }),
     );
@@ -724,8 +753,7 @@ describe("FilesPanel", () => {
   });
 
   it("toggles live edits for the focused chat from the explorer header", async () => {
-    server.use(rootHandler());
-    const view = render(<FilesPanel />);
+    const view = renderWithFilesBus(<FilesPanel />);
     view.store.dispatch(createChatWithId({ id: "chat-a" }));
     view.store.dispatch(openTab("chat:chat-a"));
     view.store.dispatch(setActiveTab("chat:chat-a"));
@@ -751,8 +779,7 @@ describe("FilesPanel", () => {
   });
 
   it("disables live edits without a focused chat and explains why", async () => {
-    server.use(rootHandler());
-    const { user, store } = render(<FilesPanel />);
+    const { user, store } = renderWithFilesBus(<FilesPanel />);
     const more = screen.getByRole("button", { name: "More options" });
     more.focus();
     await user.keyboard("{Enter}");
@@ -768,40 +795,23 @@ describe("FilesPanel", () => {
     expect(more).toHaveFocus();
   });
 
-  it("replaces refetched children while keeping the directory expanded", async () => {
-    let sourceRequests = 0;
-    let sourceEntries: FilesTreeEntry[] = [
-      {
-        name: "main.ts",
-        path: filePath,
-        kind: "file",
-        size: 22,
-        privacy_zone: privacyResponse.policy.zones[0],
-      },
-    ];
-    server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        if (path === sourcePath) sourceRequests += 1;
-        if (path === "") {
-          return HttpResponse.json(
-            treeResponse("", [
-              { name: "workspace", path: rootPath, kind: "dir", size: null },
-            ]),
-          );
-        }
-        if (path === rootPath) {
-          return HttpResponse.json(
-            treeResponse(rootPath, [
-              { name: "src", path: sourcePath, kind: "dir", size: null },
-            ]),
-          );
-        }
-        return HttpResponse.json(treeResponse(sourcePath, sourceEntries));
-      }),
+  it("replaces pushed children while keeping the directory expanded", async () => {
+    const sourceRequests = vi.fn((path: string) =>
+      treeResponse(path, [
+        {
+          name: "main.ts",
+          path: filePath,
+          kind: "file",
+          size: 22,
+          privacy_zone: privacyResponse.policy.zones[0],
+        },
+      ]),
     );
-
-    const { store, user } = render(<FilesPanel />);
+    const bus = filesBus({
+      tree: (path) =>
+        path === sourcePath ? sourceRequests(path) : rootTree(path),
+    });
+    const { user } = renderWithFilesBus(<FilesPanel />, undefined, bus);
     await user.click(
       await screen.findByRole("treeitem", { name: /workspace/i }),
     );
@@ -810,83 +820,64 @@ describe("FilesPanel", () => {
     expect(
       await screen.findByRole("treeitem", { name: /main\.ts/i }),
     ).toBeVisible();
-    expect(sourceRequests).toBe(1);
-
-    sourceEntries = [
-      {
-        name: "replacement.ts",
-        path: `${sourcePath}/replacement.ts`,
-        kind: "file",
-        size: 12,
-        privacy_zone: privacyResponse.policy.zones[0],
-      },
-    ];
-    store.dispatch(
-      filesApi.util.invalidateTags([{ type: "Tree", id: sourcePath }]),
+    expect(sourceRequests).toHaveBeenCalledTimes(1);
+    const variant = activeFilesVariants(bus, "tree").find(
+      (variant) => variantParams(variant).params.get("path") === sourcePath,
     );
-
-    await waitFor(() => {
-      expect(screen.queryByRole("treeitem", { name: /main\.ts/i })).toBeNull();
-      expect(
-        screen.getByRole("treeitem", { name: /replacement\.ts/i }),
-      ).toBeVisible();
-    });
+    expect(variant).toBeDefined();
+    bus.push(
+      filesTopic,
+      variant,
+      treeResponse(sourcePath, [
+        {
+          name: "replacement.ts",
+          path: `${sourcePath}/replacement.ts`,
+          kind: "file",
+          size: 12,
+          privacy_zone: privacyResponse.policy.zones[0],
+        },
+      ]),
+    );
+    expect(
+      await screen.findByRole("treeitem", { name: /replacement\.ts/i }),
+    ).toBeVisible();
+    expect(screen.queryByRole("treeitem", { name: /main\.ts/i })).toBeNull();
     expect(source).toHaveAttribute("aria-expanded", "true");
-    expect(sourceRequests).toBe(2);
+    expect(sourceRequests).toHaveBeenCalledTimes(1);
   });
 
-  it("refreshes expanded parents after live create delete and rename", async () => {
+  it("updates expanded parents from pushed create, delete, and cross-directory rename snapshots", async () => {
     const testsPath = `${rootPath}/tests`;
-    const createdPath = `${sourcePath}/created.ts`;
-    const renamedFrom = `${sourcePath}/old.ts`;
-    const renamedTo = `${testsPath}/new.ts`;
-    let sourceEntries: FilesTreeEntry[] = [
-      {
-        name: "old.ts",
-        path: renamedFrom,
-        kind: "file",
-        size: 8,
-        privacy_zone: privacyResponse.policy.zones[0],
-      },
-    ];
-    let testEntries: FilesTreeEntry[] = [];
-    server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        if (path === "") {
-          return HttpResponse.json(
-            treeResponse("", [
-              { name: "workspace", path: rootPath, kind: "dir", size: null },
-            ]),
-          );
-        }
-        if (path === rootPath) {
-          return HttpResponse.json(
-            treeResponse(rootPath, [
-              { name: "src", path: sourcePath, kind: "dir", size: null },
-              { name: "tests", path: testsPath, kind: "dir", size: null },
-            ]),
-          );
-        }
-        if (path === sourcePath) {
-          return HttpResponse.json(treeResponse(sourcePath, sourceEntries));
-        }
-        if (path === testsPath) {
-          return HttpResponse.json(treeResponse(testsPath, testEntries));
-        }
-        return HttpResponse.json(treeResponse(path, []));
-      }),
-      http.get("*/v1/files/read", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        return HttpResponse.json(readResponse({ path, content: "content\n" }));
-      }),
-    );
-
-    const view = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "workspace", workspaceRoots: [rootPath] },
-      },
+    const makeEntry = (path: string): FilesTreeEntry => ({
+      name: path.split("/").at(-1) ?? path,
+      path,
+      kind: "file",
+      size: 8,
+      privacy_zone: privacyResponse.policy.zones[0],
     });
+    const original = makeEntry(`${sourcePath}/old.ts`);
+    const created = makeEntry(`${sourcePath}/created.ts`);
+    const renamed = makeEntry(`${testsPath}/new.ts`);
+    const tree = vi.fn((path: string) => {
+      if (path === rootPath) {
+        return treeResponse(rootPath, [
+          { name: "src", path: sourcePath, kind: "dir", size: null },
+          { name: "tests", path: testsPath, kind: "dir", size: null },
+        ]);
+      }
+      if (path === sourcePath) return treeResponse(sourcePath, [original]);
+      return rootTree(path);
+    });
+    const bus = filesBus({ tree });
+    const view = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        },
+      },
+      bus,
+    );
     const source = await screen.findByRole("treeitem", { name: /src/i });
     const tests = await screen.findByRole("treeitem", { name: /tests/i });
     await view.user.click(source);
@@ -894,102 +885,65 @@ describe("FilesPanel", () => {
     expect(
       await screen.findByRole("treeitem", { name: /old\.ts/i }),
     ).toBeVisible();
-
-    const chatId = view.store.getState().chat.current_thread_id;
-    const dispatchDiff = (
-      seq: string,
-      chunk: {
-        file_name: string;
-        file_action: string;
-        file_name_rename?: string;
-      },
-    ) =>
-      view.store.dispatch(
-        applyChatEvent({
-          chat_id: chatId,
-          seq,
-          type: "message_added",
-          index: Number(seq),
-          message: {
-            role: "diff",
-            tool_call_id: `edit-${seq}`,
-            content: [
-              {
-                ...chunk,
-                line1: 1,
-                line2: 1,
-                lines_remove: "",
-                lines_add: "content\n",
-              },
-            ],
-          },
-        }),
+    await waitFor(() =>
+      expect(tree).toHaveBeenCalledWith(testsPath, expect.any(String)),
+    );
+    const variantFor = (path: string) =>
+      activeFilesVariants(bus, "tree").find(
+        (variant) => variantParams(variant).params.get("path") === path,
       );
+    const sourceVariant = variantFor(sourcePath);
+    const testsVariant = variantFor(testsPath);
+    expect(sourceVariant).toBeDefined();
+    expect(testsVariant).toBeDefined();
+    tree.mockClear();
 
-    sourceEntries = [
-      ...sourceEntries,
-      {
-        name: "created.ts",
-        path: createdPath,
-        kind: "file",
-        size: 8,
-        privacy_zone: privacyResponse.policy.zones[0],
-      },
-    ];
-    dispatchDiff("1", { file_name: createdPath, file_action: "add" });
+    bus.push(
+      filesTopic,
+      sourceVariant,
+      treeResponse(sourcePath, [original, created]),
+    );
     expect(
       await screen.findByRole("treeitem", { name: /created\.ts/i }),
     ).toBeVisible();
 
-    sourceEntries = sourceEntries.filter((entry) => entry.path !== createdPath);
-    dispatchDiff("2", { file_name: createdPath, file_action: "remove" });
+    bus.push(filesTopic, sourceVariant, treeResponse(sourcePath, [original]));
     await waitFor(() =>
       expect(
         screen.queryByRole("treeitem", { name: /created\.ts/i }),
       ).toBeNull(),
     );
 
-    sourceEntries = [];
-    testEntries = [
-      {
-        name: "new.ts",
-        path: renamedTo,
-        kind: "file",
-        size: 8,
-        privacy_zone: privacyResponse.policy.zones[0],
-      },
-    ];
-    dispatchDiff("3", {
-      file_name: renamedFrom,
-      file_action: "rename",
-      file_name_rename: renamedTo,
-    });
+    bus.push(filesTopic, sourceVariant, treeResponse(sourcePath, []));
+    bus.push(filesTopic, testsVariant, treeResponse(testsPath, [renamed]));
     await waitFor(() => {
       expect(screen.queryByRole("treeitem", { name: /old\.ts/i })).toBeNull();
       expect(screen.getByRole("treeitem", { name: /new\.ts/i })).toBeVisible();
     });
     expect(source).toHaveAttribute("aria-expanded", "true");
     expect(tests).toHaveAttribute("aria-expanded", "true");
+    expect(tree).not.toHaveBeenCalled();
   });
 
   it("roots and re-roots the tree with the focused chat worktree", async () => {
     const requestedPaths: string[] = [];
-    server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
+    const bus = filesBus({
+      tree: (path) => {
         requestedPaths.push(path);
         const name = path.split("/").pop() ?? path;
-        return HttpResponse.json(
-          treeResponse(path, [{ name, path, kind: "dir", size: null }]),
-        );
-      }),
-    );
-
-    const view = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        return treeResponse(path, [{ name, path, kind: "dir", size: null }]);
       },
     });
+
+    const view = renderWithFilesBus(
+      <FilesPanel />,
+      {
+        preloadedState: {
+          current_project: { name: "workspace", workspaceRoots: [rootPath] },
+        },
+      },
+      bus,
+    );
     view.store.dispatch(
       createChatWithId({ id: "chat-a", worktree: worktree("a") }),
     );
@@ -1011,7 +965,6 @@ describe("FilesPanel", () => {
 
   it("renders file content and highlights the requested line", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
     const view = render(<FileViewer path={filePath} />, {
@@ -1201,7 +1154,6 @@ describe("FilesPanel", () => {
   it("saves an edited file with the loaded mtime as the conflict token", async () => {
     const writes: unknown[] = [];
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
       http.post("*/v1/files/write", async ({ request }) => {
         writes.push(await request.json());
@@ -1237,7 +1189,6 @@ describe("FilesPanel", () => {
     let changed = false;
     let reads = 0;
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => {
         reads += 1;
         return HttpResponse.json(
@@ -1286,7 +1237,6 @@ describe("FilesPanel", () => {
 
   it("surfaces a save conflict instead of clobbering the file", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
       http.post("*/v1/files/write", () =>
         HttpResponse.json({ detail: "changed on disk" }, { status: 409 }),
@@ -1323,7 +1273,6 @@ describe("FilesPanel", () => {
 
   it("enters edit mode when the code view is double-clicked", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
     const view = render(<FileViewer path={filePath} />);
@@ -1348,7 +1297,6 @@ describe("FilesPanel", () => {
   it("renders markdown as a preview and edits the raw source on double click", async () => {
     const markdownPath = `${sourcePath}/notes.md`;
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(
           readResponse({
@@ -1376,7 +1324,6 @@ describe("FilesPanel", () => {
   it("toggles markdown between the rendered preview and the source", async () => {
     const markdownPath = `${sourcePath}/notes.md`;
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(
           readResponse({
@@ -1464,7 +1411,6 @@ describe("FilesPanel", () => {
 
   it("confirms before discarding unsaved edits and cancels cleanly when untouched", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
     const view = render(<FileViewer path={filePath} />);
@@ -1504,7 +1450,6 @@ describe("FilesPanel", () => {
 
   it("locks editing while edits are playing back", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
     const view = render(<FileViewer path={filePath} />);
@@ -1542,7 +1487,6 @@ describe("FilesPanel", () => {
 
   it("does not enter edit mode on double click when the file is not editable", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(readResponse({ truncated: true })),
       ),
@@ -1568,7 +1512,6 @@ describe("FilesPanel", () => {
 
   it("collapses removed lines and reveals added lines for the playing step", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
     const view = render(<FileViewer path={filePath} />);
@@ -1611,7 +1554,6 @@ describe("FilesPanel", () => {
 
   it("shows an honest privacy-blocked state", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(
           { detail: "Blocked by privacy rules: privacy level Blocked" },
@@ -1631,7 +1573,6 @@ describe("FilesPanel", () => {
 
   it("does not blame privacy for a non-privacy access denial", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(
           { detail: "Path 'x' is outside of project directories:\n[]" },
@@ -1651,7 +1592,6 @@ describe("FilesPanel", () => {
 
   it("shows the truncation banner returned by the backend", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(readResponse({ truncated: true })),
       ),
@@ -1666,7 +1606,6 @@ describe("FilesPanel", () => {
     let readRequests = 0;
     let authoritative = false;
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => {
         readRequests += 1;
         return HttpResponse.json(
@@ -1799,7 +1738,6 @@ describe("FilesPanel", () => {
 
   it("identifies binary files without rendering an empty code view", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () =>
         HttpResponse.json(readResponse({ binary: true, content: "" })),
       ),
@@ -1813,10 +1751,9 @@ describe("FilesPanel", () => {
 
   it("keeps keyboard navigation in the tree and opens a file with Enter", async () => {
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => HttpResponse.json(readResponse())),
     );
-    const { user, store } = render(<FilesPanel />);
+    const { user, store } = renderWithFilesBus(<FilesPanel />);
     const tree = await screen.findByRole("tree", { name: "Workspace files" });
     const workspace = await screen.findByRole("treeitem", {
       name: /workspace/i,
@@ -1845,8 +1782,7 @@ describe("FilesPanel", () => {
   });
 
   it("validates the absolute path input with an accessible error", async () => {
-    server.use(rootHandler());
-    const { user, store } = render(<FilesPanel />);
+    const { user, store } = renderWithFilesBus(<FilesPanel />);
     await user.click(screen.getByRole("button", { name: "More options" }));
     await user.click(
       screen.getByRole("menuitem", { name: "Open file by path…" }),
@@ -1877,7 +1813,6 @@ describe("FilesPanel", () => {
     let openBody: unknown = null;
     let readCalls = 0;
     server.use(
-      rootHandler(),
       http.get("*/v1/files/read", () => {
         readCalls += 1;
         return HttpResponse.json(readResponse());
@@ -1896,7 +1831,7 @@ describe("FilesPanel", () => {
         );
       }),
     );
-    const { user, store } = render(
+    const { user, store } = renderWithFilesBus(
       <>
         <FilesPanel />
         <ActiveFileViewer />
@@ -2194,7 +2129,7 @@ describe("FilesPanel", () => {
         );
       }),
     );
-    const { user } = render(
+    const { user } = renderWithFilesBus(
       <>
         <FilesPanel />
         <ActiveFileViewer />

@@ -11,9 +11,8 @@ use crate::call_validation::{ChatMessage, ChatContent, ContextEnum};
 use crate::tools::tools_description::{Tool, ToolDesc, ToolSource, ToolSourceType};
 use crate::attention::{AttentionPriority, AttentionRequest};
 use refact_chat_api::{QuestionContract, QuestionKind};
-use crate::chat::trajectories::try_save_trajectory_with_intent;
 use crate::chat::types::{
-    PendingQuestion, PendingQuestionSet, PendingQuestionStatus, TrajectoryCommitIntent,
+    PendingQuestion, PendingQuestionSet, PendingQuestionStatus,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,17 +219,6 @@ impl Tool for ToolAskQuestions {
             {
                 let mut session = session_arc.lock().await;
                 session.register_pending_questions(pending)?;
-            }
-            if let Err(error) = try_save_trajectory_with_intent(
-                app.clone(),
-                session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await
-            {
-                let mut session = session_arc.lock().await;
-                session.rollback_pending_question_registration(tool_call_id);
-                return Err(format!("failed to persist pending questions: {error}"));
             }
             {
                 let mut session = session_arc.lock().await;

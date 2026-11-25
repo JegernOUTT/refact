@@ -5,7 +5,14 @@ import com.google.gson.annotations.SerializedName
 import com.intellij.execution.configurations.GeneralCommandLine
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.util.SystemInfo
+import com.intellij.util.concurrency.AppExecutorUtil
 import com.smallcloud.refactai.Resources
+import com.smallcloud.refactai.eventbus.BusDaemonProbe
+import com.smallcloud.refactai.eventbus.BusEndpoint
+import com.smallcloud.refactai.eventbus.DaemonHandshake
+import com.smallcloud.refactai.eventbus.DaemonProbe
+import com.smallcloud.refactai.eventbus.HttpBusTransport
+import com.smallcloud.refactai.eventbus.SystemBusClock
 import com.smallcloud.refactai.io.InferenceGlobalContext.Companion.instance as InferenceGlobalContext
 import java.io.File
 import java.io.IOException
@@ -13,18 +20,24 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import java.nio.file.ClosedWatchServiceException
+import java.nio.file.FileSystems
+import java.nio.file.StandardWatchEventKinds
+import java.security.SecureRandom
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 const val DEFAULT_REFACT_DAEMON_PORT = 8488
 const val REFACT_DAEMON_DIR_ENV = "REFACT_DAEMON_DIR"
 const val REFACT_DAEMON_DIR_PROPERTY = "refact.daemon.dir"
+const val REFACT_DAEMON_LAUNCH_NONCE_ENV = "REFACT_DAEMON_LAUNCH_NONCE"
 private const val DAEMON_STARTUP_HEALTH_TIMEOUT_SECONDS = 30L
 private const val DAEMON_SHUTDOWN_TIMEOUT_SECONDS = 15L
 private const val DAEMON_CONNECT_TIMEOUT_MS = 2_000
 private const val DAEMON_READ_TIMEOUT_MS = 5_000
+private const val DAEMON_HANDSHAKE_TIMEOUT_MS = 2_000L
 private const val DAEMON_OPEN_PROJECT_READ_TIMEOUT_MS = 130_000
-private const val DAEMON_POLL_INTERVAL_MS = 200L
 private const val DAEMON_SPAWN_EXIT_LOG_WAIT_MS = 500L
 
 interface RefactDaemonClient {
@@ -44,6 +57,7 @@ data class DaemonStatus(
     @SerializedName("uptime_secs") val uptimeSecs: Long = 0,
     val workers: Long = 0,
     val authToken: String? = null,
+    val launchNonce: String? = null,
 )
 
 data class DaemonProject(
@@ -286,13 +300,121 @@ internal fun parseWorkspaceBusyConflict(statusCode: Int, body: String): Workspac
     )
 }
 
+/** Event sources of the daemon directory; tests substitute their own. */
+interface DaemonSignals {
+    fun watch(dir: File, onSignal: () -> Unit): AutoCloseable
+}
+
+/** Watches the daemon directory for file events; nothing here wakes on a timer. */
+internal object FileWatchSignals : DaemonSignals {
+    override fun watch(dir: File, onSignal: () -> Unit): AutoCloseable {
+        dir.mkdirs()
+        val service = FileSystems.getDefault().newWatchService()
+        try {
+            dir.toPath().register(
+                service,
+                StandardWatchEventKinds.ENTRY_CREATE,
+                StandardWatchEventKinds.ENTRY_MODIFY,
+                StandardWatchEventKinds.ENTRY_DELETE,
+            )
+        } catch (e: Exception) {
+            runCatching { service.close() }
+            throw e
+        }
+        val reader = Thread({
+            try {
+                while (true) {
+                    val key = service.take()
+                    key.pollEvents()
+                    onSignal()
+                    if (!key.reset()) break
+                }
+            } catch (_: ClosedWatchServiceException) {
+            } catch (_: InterruptedException) {
+            }
+        }, "refact-daemon-watch").apply { isDaemon = true }
+        reader.start()
+        return AutoCloseable {
+            runCatching { service.close() }
+            reader.interrupt()
+        }
+    }
+}
+
+/**
+ * Evaluates [check] at the start, whenever the daemon directory changes or a process exits, and once more at a
+ * single deadline. A failing [exited] ends the wait early (after one last look at the state it left behind).
+ */
+internal fun <T : Any> awaitDaemonEvent(
+    check: () -> T?,
+    signals: DaemonSignals,
+    dir: File,
+    timeoutMs: Long,
+    timeoutError: () -> Exception,
+    exited: CompletableFuture<Throwable?>? = null,
+    watchProcesses: List<CompletableFuture<*>> = emptyList(),
+    log: (String) -> Unit = {},
+): T {
+    val lock = Object()
+    var pending = true
+    fun wake() = synchronized(lock) {
+        pending = true
+        lock.notifyAll()
+    }
+    val watcher = try {
+        signals.watch(dir) { wake() }
+    } catch (e: Exception) {
+        log("daemon directory watch unavailable: ${e.message}")
+        null
+    }
+    exited?.whenComplete { _, _ -> wake() }
+    watchProcesses.forEach { it.whenComplete { _, _ -> wake() } }
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    try {
+        while (true) {
+            synchronized(lock) { pending = false }
+            check()?.let { return it }
+            val failure = exited?.takeIf { it.isDone }?.getNow(null)
+            if (failure != null) throw (failure as? Exception ?: IOException(failure))
+            val remainingNanos = deadline - System.nanoTime()
+            if (remainingNanos <= 0) throw timeoutError()
+            synchronized(lock) {
+                if (!pending) TimeUnit.NANOSECONDS.timedWait(lock, remainingNanos)
+            }
+        }
+    } finally {
+        watcher?.close()
+    }
+}
+
+private fun newLaunchNonce(): String {
+    val bytes = ByteArray(16)
+    SecureRandom().nextBytes(bytes)
+    return bytes.joinToString("") { "%02x".format(it) }
+}
+
+private fun processAlive(pid: Int): Boolean {
+    if (pid <= 0) return false
+    return ProcessHandle.of(pid.toLong()).map { it.isAlive }.orElse(false)
+}
+
 class HttpRefactDaemonClient(
     private val portProvider: () -> Int = { InferenceGlobalContext.xDebugLSPPort?.takeIf { it > 0 } ?: DEFAULT_REFACT_DAEMON_PORT },
     private val pluginVersionProvider: () -> String = { Resources.version },
     private val spawnPortProvider: () -> Int? = { InferenceGlobalContext.xDebugLSPPort?.takeIf { it > 0 } },
+    probe: DaemonProbe? = null,
+    private val signals: DaemonSignals = FileWatchSignals,
+    private val launchProcess: ((List<String>, String) -> Process)? = null,
 ) : RefactDaemonClient {
     private val gson = Gson()
     private val logger = Logger.getInstance(HttpRefactDaemonClient::class.java)
+    private val probe: DaemonProbe by lazy {
+        probe ?: BusDaemonProbe(
+            HttpBusTransport(AppExecutorUtil.getAppExecutorService()),
+            SystemBusClock(AppExecutorUtil.getAppScheduledExecutorService()),
+            { logger.debug(it) },
+        )
+    }
 
     override fun status(): DaemonStatus {
         return statusWithDeadline(null)
@@ -301,39 +423,32 @@ class HttpRefactDaemonClient(
     private fun statusWithDeadline(deadlineNanos: Long?): DaemonStatus {
         val pluginVersion = pluginVersionProvider()
         var olderStatus: DaemonStatus? = null
-        var lastError: Throwable? = null
-        var lastHttpStatusError: DaemonHttpStatusException? = null
         for (endpoint in daemonEndpointCandidates()) {
-            val timeouts = timeoutsForDeadline(DAEMON_READ_TIMEOUT_MS, deadlineNanos) ?: break
-            try {
-                val status = statusForEndpoint(endpoint, timeouts)
-                if (!versionIsOlder(status.version, pluginVersion)) return status
-                if (olderStatus == null) olderStatus = status
-            } catch (error: Throwable) {
-                if (error is DaemonHttpStatusException) lastHttpStatusError = error
-                lastError = error
-            }
+            val timeoutMs = handshakeTimeoutMs(deadlineNanos) ?: break
+            val status = statusForEndpoint(endpoint, timeoutMs) ?: continue
+            if (!versionIsOlder(status.version, pluginVersion)) return status
+            if (olderStatus == null) olderStatus = status
         }
-        if (olderStatus != null) return olderStatus
-        if (lastHttpStatusError != null) throw lastHttpStatusError
-        throw IOException("daemon status request failed", lastError)
+        return olderStatus ?: throw IOException("daemon status request failed")
     }
 
     override fun ensureDaemon(binPath: String, requiredVersion: String?): DaemonStatus {
         val expectedVersion = requiredVersion?.trim()?.takeIf { it.isNotEmpty() } ?: pluginVersionProvider()
         val expectedExecutableSha256 = RefactBinaryHashCache.sha256OrNull(java.nio.file.Path.of(binPath))
+        val nonce = newLaunchNonce()
+        var spawned: Process? = null
         return ensureDaemonWithHealthGate(
             status = { status() },
             expectedVersion = expectedVersion,
             expectedExecutableSha256 = expectedExecutableSha256,
             commands = daemonCommandCandidates(binPath, currentDaemonSpawnOs(), spawnPortProvider()),
-            spawnCandidate = { spawnDaemonProcess(it) },
-            pollCandidate = { expectedVersion, rejectedPid, expectedHash ->
-                pollStatus(expectedVersion, rejectedPid, expectedHash)
+            spawnCandidate = { spawned = launchProcess?.invoke(it.argv, nonce) ?: spawnDaemonProcess(it, nonce) },
+            pollCandidate = { version, rejectedPid, expectedHash ->
+                awaitDaemonReady(version, rejectedPid, expectedHash, spawned, nonce)
             },
             shutdown = { current, reason -> shutdown(current, reason) },
-            waitUntilDown = { current, expectedVersion, expectedHash ->
-                waitUntilDown(current, expectedVersion, expectedHash)
+            waitUntilDown = { current, version, expectedHash ->
+                awaitOldDaemonExit(current, version, expectedHash)
             },
         )
     }
@@ -371,42 +486,73 @@ class HttpRefactDaemonClient(
 
     override fun detachProject(project: DaemonProject) {}
 
-    private fun pollStatus(
+    /**
+     * Waits for the spawned daemon to introduce itself on its bus: file events, process exit, one deadline.
+     * While the child this client launched is still running only a daemon carrying its launch nonce is accepted;
+     * once that child has failed (it lost the race for the workspace lock), a compatible running daemon is adopted.
+     */
+    private fun awaitDaemonReady(
         expectedVersion: String,
         rejectedPid: Int?,
         expectedExecutableSha256: String?,
+        spawned: Process?,
+        launchNonce: String,
     ): DaemonStatus {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DAEMON_STARTUP_HEALTH_TIMEOUT_SECONDS)
         var lastError: Throwable? = null
-        while (System.nanoTime() < deadline) {
-            runCatching { statusWithDeadline(deadline) }
-                .onSuccess {
-                    if (spawnedDaemonStatusAccepted(it, expectedVersion, rejectedPid, expectedExecutableSha256)) return it
-                    lastError = IOException("daemon status still reports pid=${it.pid} version=${it.version}")
-                }
-                .onFailure { lastError = it }
-            sleepUntilNextPoll(deadline)
+        val exited = spawned?.onExit()?.thenApply<Throwable?> { process ->
+            val code = process.exitValue()
+            if (code == 0) null else IOException("refact daemon process exited with code $code before it became ready")
         }
-        throw IOException("daemon did not become ready before timeout", lastError)
+        return awaitDaemonEvent(
+            check = {
+                runCatching { statusWithDeadline(deadline) }
+                    .onFailure { lastError = it }
+                    .getOrNull()
+                    ?.takeIf { spawnedDaemonStatusAccepted(it, expectedVersion, rejectedPid, expectedExecutableSha256) }
+                    ?.takeIf { spawned == null || exited?.takeIf { f -> f.isDone }?.getNow(null) != null || it.launchNonce == launchNonce }
+            },
+            signals = signals,
+            dir = daemonDir(),
+            timeoutMs = TimeUnit.SECONDS.toMillis(DAEMON_STARTUP_HEALTH_TIMEOUT_SECONDS),
+            timeoutError = { IOException("daemon did not become ready before timeout", lastError) },
+            exited = exited,
+            log = { logger.info(it) },
+        )
     }
 
-    private fun waitUntilDown(
+    /** Waits for the old daemon to go away (or for its replacement to appear) without sampling anything. */
+    private fun awaitOldDaemonExit(
         oldDaemon: DaemonStatus,
         expectedVersion: String,
         expectedExecutableSha256: String?,
     ): DaemonStatus? {
         val oldEndpoint = DaemonEndpoint(oldDaemon.port, oldDaemon.authToken)
-        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(DAEMON_SHUTDOWN_TIMEOUT_SECONDS)
-        while (System.nanoTime() < deadline) {
-            val discovered = runCatching { statusWithDeadline(deadline) }.getOrNull()
-            if (daemonUpgradeWaitSatisfied(oldDaemon, discovered, expectedVersion, expectedExecutableSha256)) return discovered
-            val oldTimeouts = timeoutsForDeadline(DAEMON_READ_TIMEOUT_MS, deadline)
-            val oldStatus = oldTimeouts?.let { runCatching { statusForEndpoint(oldEndpoint, it) }.getOrNull() }
-            if (daemonUpgradeWaitFinished(oldDaemon, discovered, oldStatus, expectedVersion, expectedExecutableSha256)) return null
-            sleepUntilNextPoll(deadline)
-        }
-        throw IOException("daemon pid=${oldDaemon.pid} on port ${oldDaemon.port} did not shut down before timeout")
+        val outcome = awaitDaemonEvent(
+            check = {
+                val discovered = runCatching { statusWithDeadline(null) }.getOrNull()
+                if (daemonUpgradeWaitSatisfied(oldDaemon, discovered, expectedVersion, expectedExecutableSha256)) {
+                    ExitOutcome(discovered)
+                } else {
+                    val oldStatus = statusForEndpoint(oldEndpoint, DAEMON_HANDSHAKE_TIMEOUT_MS)
+                    if (daemonUpgradeWaitFinished(oldDaemon, discovered, oldStatus, expectedVersion, expectedExecutableSha256)) {
+                        ExitOutcome(null)
+                    } else {
+                        null
+                    }
+                }
+            },
+            signals = signals,
+            dir = daemonDir(),
+            timeoutMs = TimeUnit.SECONDS.toMillis(DAEMON_SHUTDOWN_TIMEOUT_SECONDS),
+            timeoutError = { IOException("daemon pid=${oldDaemon.pid} on port ${oldDaemon.port} did not shut down before timeout") },
+            watchProcesses = ProcessHandle.of(oldDaemon.pid.toLong()).map { listOf<CompletableFuture<*>>(it.onExit()) }.orElse(emptyList()),
+            log = { logger.info(it) },
+        )
+        return outcome.value
     }
+
+    private class ExitOutcome(val value: DaemonStatus?)
 
     private fun shutdown(status: DaemonStatus, reason: String) {
         authenticatedRequest(
@@ -418,8 +564,10 @@ class HttpRefactDaemonClient(
         )
     }
 
-    private fun spawnDaemonProcess(command: DaemonSpawnCommand) {
-        val process = GeneralCommandLine(command.argv).createProcess()
+    private fun spawnDaemonProcess(command: DaemonSpawnCommand, nonce: String): Process {
+        val process = GeneralCommandLine(command.argv)
+            .withEnvironment(REFACT_DAEMON_LAUNCH_NONCE_ENV, nonce)
+            .createProcess()
         runCatching { process.outputStream.close() }
         pipeProcessOutput(command, "stdout", process.inputStream)
         pipeProcessOutput(command, "stderr", process.errorStream)
@@ -428,6 +576,7 @@ class HttpRefactDaemonClient(
             logger.warn("Refact daemon command exited during startup argv=${command.argv} exit=$exitCode")
             if (exitCode != 0) throw IOException("refact daemon command exited with code $exitCode")
         }
+        return process
     }
 
     private fun pipeProcessOutput(command: DaemonSpawnCommand, streamName: String, stream: java.io.InputStream) {
@@ -455,28 +604,25 @@ class HttpRefactDaemonClient(
         )
     }
 
-    private fun statusForEndpoint(endpoint: DaemonEndpoint, timeouts: DaemonRequestTimeouts): DaemonStatus {
-        val body = request(
-            URI("http://127.0.0.1:${endpoint.port}/daemon/v1/status"),
-            "GET",
-            null,
-            endpoint.authToken,
-            timeouts,
-        )
-        val parsed = gson.fromJson(body, DaemonStatusWire::class.java)
-            ?: throw IOException("daemon status response is empty")
-        val version = parsed.version?.trim()?.takeIf { it.isNotEmpty() }
-            ?: throw IOException("daemon status response missing version")
-        val statusPort = parsed.port?.takeIf { it > 0 } ?: endpoint.port
+    /** Requires bus identity and binds it to any daemon.json for the probed port. */
+    private fun statusForEndpoint(endpoint: DaemonEndpoint, timeoutMs: Long): DaemonStatus? {
+        val disk = readDaemonInfoFromDisk()?.takeIf { it.port == endpoint.port }
+        val busEndpoint = BusEndpoint.daemon(URI("http://127.0.0.1:${endpoint.port}/"), endpoint.authToken)
+        val identity = (probe.handshake(busEndpoint, timeoutMs) as? DaemonHandshake.Identified)?.identity ?: return null
+        if (disk != null) {
+            val version = disk.version?.trim()?.takeIf { it.isNotEmpty() }
+            if (version != null && version != identity.version.trim()) return null
+            if (disk.instanceId != null && disk.instanceId != identity.instanceId) return null
+            if (disk.launchNonce?.takeIf { it.isNotEmpty() } != identity.launchNonce) return null
+        }
         return DaemonStatus(
-            pid = parsed.pid ?: 0,
-            version = version,
-            port = statusPort,
-            executableSha256 = parsed.executableSha256,
-            startedAtMs = parsed.startedAtMs ?: 0,
-            uptimeSecs = parsed.uptimeSecs ?: 0,
-            workers = parsed.workers ?: 0,
+            pid = disk?.pid?.takeIf { it > 0 } ?: 0,
+            version = identity.version,
+            port = endpoint.port,
+            executableSha256 = disk?.executableSha256?.takeIf { it.isNotEmpty() },
+            startedAtMs = disk?.startedAtMs ?: 0,
             authToken = endpoint.authToken,
+            launchNonce = identity.launchNonce,
         )
     }
 
@@ -547,21 +693,11 @@ class HttpRefactDaemonClient(
     }
 }
 
-private fun timeoutsForDeadline(readTimeoutMs: Int, deadlineNanos: Long?): DaemonRequestTimeouts? {
-    if (deadlineNanos == null) return DaemonRequestTimeouts(readTimeoutMs = readTimeoutMs)
+private fun handshakeTimeoutMs(deadlineNanos: Long?): Long? {
+    if (deadlineNanos == null) return DAEMON_HANDSHAKE_TIMEOUT_MS
     val remaining = remainingMillis(deadlineNanos)
     if (remaining <= 0) return null
-    val bounded = remaining.coerceAtMost(Int.MAX_VALUE.toLong()).toInt().coerceAtLeast(1)
-    return DaemonRequestTimeouts(
-        connectTimeoutMs = minOf(DAEMON_CONNECT_TIMEOUT_MS, bounded),
-        readTimeoutMs = minOf(readTimeoutMs, bounded),
-    )
-}
-
-private fun sleepUntilNextPoll(deadlineNanos: Long) {
-    val remaining = remainingMillis(deadlineNanos)
-    if (remaining <= 0) return
-    Thread.sleep(minOf(DAEMON_POLL_INTERVAL_MS, remaining))
+    return minOf(DAEMON_HANDSHAKE_TIMEOUT_MS, remaining)
 }
 
 private fun remainingMillis(deadlineNanos: Long): Long {
@@ -578,19 +714,15 @@ private fun normalizeDaemonPort(port: Int): Int {
     return if (port > 0) port else DEFAULT_REFACT_DAEMON_PORT
 }
 
-private data class DaemonStatusWire(
-    val pid: Int? = null,
-    val version: String? = null,
-    val port: Int? = null,
-    @SerializedName("executable_sha256") val executableSha256: String? = null,
-    @SerializedName("started_at_ms") val startedAtMs: Long? = null,
-    @SerializedName("uptime_secs") val uptimeSecs: Long? = null,
-    val workers: Long? = null,
-)
-
 private data class DaemonInfoWire(
     val port: Int = DEFAULT_REFACT_DAEMON_PORT,
     @SerializedName("auth_token") val authToken: String? = null,
+    val pid: Int? = null,
+    val version: String? = null,
+    @SerializedName("executable_sha256") val executableSha256: String? = null,
+    @SerializedName("started_at_ms") val startedAtMs: Long? = null,
+    @SerializedName("launch_nonce") val launchNonce: String? = null,
+    @SerializedName("instance_id") val instanceId: String? = null,
 )
 
 private data class OpenProjectResponseWire(

@@ -15,11 +15,6 @@ import { ToolContent } from "../ToolsContent";
 
 vi.mock("../../../services/refact/toolJobs", async (original) => ({
   ...(await original<typeof import("../../../services/refact/toolJobs")>()),
-  useGetToolJobQuery: () => ({
-    currentData: undefined,
-    isError: false,
-    refetch: vi.fn(),
-  }),
   useCancelToolJobMutation: () => [vi.fn(), { isLoading: false }],
 }));
 afterEach(cleanup);

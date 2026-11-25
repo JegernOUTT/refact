@@ -1,18 +1,17 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import type { RootState } from "../../app/store";
+import type { EngineApiConfig } from "./apiUrl";
+
+type CustomizationApiState = { config: EngineApiConfig & { apiKey?: string } };
 import { buildApiUrlFromState, hasUsableEngineEndpoint } from "./apiUrl";
 
 export interface ConfigItem {
   id: string;
   kind: string;
   title: string;
-  file_path: string;
   specific: boolean;
   scope: "global" | "local";
-  global_path: string;
-  local_path: string;
-  global_exists: boolean;
-  local_exists: boolean;
+  global_revision: string | null;
+  local_revision: string | null;
 }
 
 export interface ErrorItem {
@@ -25,8 +24,9 @@ export interface RegistryResponse {
   subagents: ConfigItem[];
   toolbox_commands: ConfigItem[];
   code_lens: ConfigItem[];
-  errors: ErrorItem[];
-  has_project_root?: boolean;
+  error_count: number;
+  has_project_root: boolean;
+  project_revision: string | null;
 }
 
 export interface ConfigDetailResponse {
@@ -34,6 +34,8 @@ export interface ConfigDetailResponse {
   file_path: string;
   raw_yaml: string;
   scope: "global" | "local";
+  revision: string;
+  version: string;
 }
 
 export interface SaveConfigResponse {
@@ -57,11 +59,11 @@ export type ConfigKind =
 
 export const customizationApi = createApi({
   reducerPath: "customizationApi",
-  tagTypes: ["Registry", "Config"],
+
   baseQuery: fetchBaseQuery({
     baseUrl: "/",
     prepareHeaders: (headers, { getState }) => {
-      const state = getState() as RootState;
+      const state = getState() as CustomizationApiState;
       const token = state.config.apiKey;
       if (token) {
         headers.set("Authorization", `Bearer ${token}`);
@@ -70,36 +72,25 @@ export const customizationApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getRegistry: builder.query<RegistryResponse, undefined>({
-      queryFn: async (_arg, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        if (!hasUsableEngineEndpoint(state.config)) {
-          return {
-            error: { status: 500, data: "Missing engine endpoint in config" },
-          };
-        }
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/customization/registry"),
-        });
-        if (result.error) {
-          return {
-            error: {
-              status: result.error.status as number,
-              data: String(result.error.data),
-            },
-          };
-        }
-        return { data: result.data as RegistryResponse };
-      },
-      providesTags: ["Registry"],
-    }),
-
     getConfig: builder.query<
       ConfigDetailResponse,
-      { kind: ConfigKind; id: string; scope?: "global" | "local" }
+      {
+        kind: ConfigKind;
+        id: string;
+        editorId: string;
+        scope: "global" | "local";
+        revision?: string;
+        project_revision?: string | null;
+      }
     >({
-      queryFn: async ({ kind, id, scope }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
+      keepUnusedDataFor: 0,
+      queryFn: async (
+        { kind, id, scope, revision, project_revision },
+        api,
+        _opts,
+        baseQuery,
+      ) => {
+        const state = api.getState() as CustomizationApiState;
         if (!hasUsableEngineEndpoint(state.config)) {
           return {
             error: { status: 500, data: "Missing engine endpoint in config" },
@@ -108,6 +99,8 @@ export const customizationApi = createApi({
         const result = await baseQuery({
           url: buildApiUrlFromState(state, `/v1/customization/${kind}/${id}`, {
             scope,
+            revision,
+            project_revision,
           }),
         });
         if (result.error) {
@@ -120,9 +113,6 @@ export const customizationApi = createApi({
         }
         return { data: result.data as ConfigDetailResponse };
       },
-      providesTags: (_result, _error, { kind, id }) => [
-        { type: "Config", id: `${kind}/${id}` },
-      ],
     }),
 
     saveConfig: builder.mutation<
@@ -133,15 +123,27 @@ export const customizationApi = createApi({
         config: Record<string, unknown>;
         scope?: "global" | "local";
         draft_id?: string;
+        expected_version?: string;
+        destination: { revision: string | null };
+        project_revision: string | null;
       }
     >({
       queryFn: async (
-        { kind, id, config, scope, draft_id },
+        {
+          kind,
+          id,
+          config,
+          scope,
+          draft_id,
+          expected_version,
+          destination,
+          project_revision,
+        },
         api,
         _opts,
         baseQuery,
       ) => {
-        const state = api.getState() as RootState;
+        const state = api.getState() as CustomizationApiState;
         if (!hasUsableEngineEndpoint(state.config)) {
           return {
             error: { status: 500, data: "Missing engine endpoint in config" },
@@ -150,7 +152,14 @@ export const customizationApi = createApi({
         const result = await baseQuery({
           url: buildApiUrlFromState(state, `/v1/customization/${kind}/${id}`),
           method: "PUT",
-          body: { config, scope, draft_id },
+          body: {
+            config,
+            scope,
+            draft_id,
+            expected_version,
+            destination,
+            project_revision,
+          },
         });
         if (result.error) {
           return {
@@ -162,10 +171,6 @@ export const customizationApi = createApi({
         }
         return { data: result.data as SaveConfigResponse };
       },
-      invalidatesTags: (_result, _error, { kind, id }) => [
-        "Registry",
-        { type: "Config", id: `${kind}/${id}` },
-      ],
     }),
 
     createConfig: builder.mutation<
@@ -175,10 +180,16 @@ export const customizationApi = createApi({
         id: string;
         config: Record<string, unknown>;
         scope?: "global" | "local";
+        project_revision: string | null;
       }
     >({
-      queryFn: async ({ kind, id, config, scope }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        { kind, id, config, scope, project_revision },
+        api,
+        _opts,
+        baseQuery,
+      ) => {
+        const state = api.getState() as CustomizationApiState;
         if (!hasUsableEngineEndpoint(state.config)) {
           return {
             error: { status: 500, data: "Missing engine endpoint in config" },
@@ -187,7 +198,7 @@ export const customizationApi = createApi({
         const result = await baseQuery({
           url: buildApiUrlFromState(state, `/v1/customization/${kind}`),
           method: "POST",
-          body: { id, config, scope },
+          body: { id, config, scope, project_revision },
         });
         if (result.error) {
           return {
@@ -199,15 +210,25 @@ export const customizationApi = createApi({
         }
         return { data: result.data as SaveConfigResponse };
       },
-      invalidatesTags: ["Registry"],
     }),
 
     deleteConfig: builder.mutation<
       DeleteConfigResponse,
-      { kind: ConfigKind; id: string; scope: "global" | "local" }
+      {
+        kind: ConfigKind;
+        id: string;
+        scope: "global" | "local";
+        revision: string;
+        project_revision: string | null;
+      }
     >({
-      queryFn: async ({ kind, id, scope }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        { kind, id, scope, revision, project_revision },
+        api,
+        _opts,
+        baseQuery,
+      ) => {
+        const state = api.getState() as CustomizationApiState;
         if (!hasUsableEngineEndpoint(state.config)) {
           return {
             error: { status: 500, data: "Missing engine endpoint in config" },
@@ -216,6 +237,8 @@ export const customizationApi = createApi({
         const result = await baseQuery({
           url: buildApiUrlFromState(state, `/v1/customization/${kind}/${id}`, {
             scope,
+            revision,
+            project_revision,
           }),
           method: "DELETE",
         });
@@ -229,16 +252,11 @@ export const customizationApi = createApi({
         }
         return { data: result.data as DeleteConfigResponse };
       },
-      invalidatesTags: (_result, _error, { kind, id }) => [
-        "Registry",
-        { type: "Config", id: `${kind}/${id}` },
-      ],
     }),
   }),
 });
 
 export const {
-  useGetRegistryQuery,
   useGetConfigQuery,
   useSaveConfigMutation,
   useCreateConfigMutation,

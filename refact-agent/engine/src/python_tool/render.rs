@@ -202,6 +202,8 @@ pub fn render(
     }
     if let Some(text) = s["not_saved"].as_str() {
         state.push(format!("State: {text}"));
+    } else if s["pending"] == true {
+        state.push("State: save pending".to_string());
     } else if s["persisted"] != true && !limit {
         state.push("State: not persisted".to_string());
     }

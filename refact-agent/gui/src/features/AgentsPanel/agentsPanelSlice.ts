@@ -28,8 +28,9 @@ export type AgentsPanelState = {
   tab: AgentsPanelTab;
   generation: number;
   disclosure: number;
-  authorized: boolean;
+  rosters: Record<string, BackgroundAgentSummary[] | undefined>;
   acceptedDisclosure: number;
+  rosterSnapshotHold: "reconnect" | "roots" | null;
   denied: boolean;
   failure: FetchBaseQueryError | null;
   liveAgents: Record<string, BackgroundAgentSummary>;
@@ -40,13 +41,26 @@ const initialState: AgentsPanelState = {
   tab: "active",
   generation: 0,
   disclosure: 0,
-  authorized: false,
+  rosters: {},
   acceptedDisclosure: 0,
+  rosterSnapshotHold: null,
   denied: false,
   failure: null,
   liveAgents: {},
   transportStale: false,
 };
+
+function clearAgentSource(state: AgentsPanelState) {
+  state.generation += 1;
+  state.disclosure = 0;
+  state.acceptedDisclosure = 0;
+  state.rosterSnapshotHold = null;
+  state.rosters = {};
+  state.denied = false;
+  state.failure = null;
+  state.liveAgents = {};
+  state.transportStale = false;
+}
 
 function matchesGeneration(state: AgentsPanelState, source: AgentRosterSource) {
   return (
@@ -78,15 +92,26 @@ export const agentsPanelSlice = createSlice({
   reducerPath: "agentsPanel",
   initialState,
   reducers: {
-    agentSourceChanged: (state) => {
+    agentSourceChanged: clearAgentSource,
+    agentRosterAuthorityLost(
+      state,
+      action: PayloadAction<"reconnect" | "roots">,
+    ) {
+      if (state.denied) return;
+      if (state.rosterSnapshotHold !== null) {
+        if (action.payload === "roots") state.rosterSnapshotHold = "roots";
+        return;
+      }
       state.generation += 1;
-      state.disclosure = 0;
-      state.acceptedDisclosure = 0;
-      state.authorized = false;
-      state.denied = false;
-      state.failure = null;
+      state.rosterSnapshotHold = action.payload;
+      state.rosters = {};
       state.liveAgents = {};
       state.transportStale = false;
+    },
+    agentRosterConsumerReleased(state) {
+      if (state.rosterSnapshotHold !== "reconnect") return;
+      state.generation += 1;
+      state.rosterSnapshotHold = null;
     },
     agentDisclosureDenied: (
       state,
@@ -97,7 +122,7 @@ export const agentsPanelSlice = createSlice({
     ) => {
       if (!matchesGeneration(state, action.payload.source)) return;
       state.disclosure += 1;
-      state.authorized = false;
+      state.rosters = {};
       state.denied = true;
       state.failure = action.payload.error;
       state.liveAgents = {};
@@ -105,15 +130,31 @@ export const agentsPanelSlice = createSlice({
     agentRecoveryRequested: (state) => {
       state.denied = false;
     },
-    agentRosterAuthorized: (
+    agentRosterSnapshotReceived: (
       state,
-      action: PayloadAction<AgentRosterSource>,
+      action: PayloadAction<{
+        source: AgentRosterSource;
+        chatId: string;
+        agents: BackgroundAgentSummary[];
+      }>,
     ) => {
-      if (!matchesGeneration(state, action.payload) || state.denied) return;
-      state.authorized = true;
+      const { source, chatId, agents } = action.payload;
+      if (!matchesGeneration(state, source) || state.denied) return;
+      state.rosters[JSON.stringify(chatId)] = agents;
       state.acceptedDisclosure = state.disclosure;
+      state.rosterSnapshotHold = null;
       state.failure = null;
       state.transportStale = false;
+    },
+    agentRosterClosed: (
+      state,
+      action: PayloadAction<{ source: AgentRosterSource; chatId: string }>,
+    ) => {
+      if (!matchesGeneration(state, action.payload.source)) return;
+      Reflect.deleteProperty(
+        state.rosters,
+        JSON.stringify(action.payload.chatId),
+      );
     },
     agentRosterReceived: (
       state,
@@ -139,13 +180,27 @@ export const agentsPanelSlice = createSlice({
       state.tab = action.payload;
     },
   },
+  extraReducers: (builder) => {
+    builder.addCase("eventBus/projectionsCleared", (state) => {
+      if (
+        state.rosterSnapshotHold !== null ||
+        state.disclosure !== 0 ||
+        Object.keys(state.rosters).length > 0 ||
+        Object.keys(state.liveAgents).length > 0
+      )
+        clearAgentSource(state);
+    });
+  },
 });
 
 export const {
   agentSourceChanged,
+  agentRosterAuthorityLost,
+  agentRosterConsumerReleased,
   agentDisclosureDenied,
   agentRecoveryRequested,
-  agentRosterAuthorized,
+  agentRosterSnapshotReceived,
+  agentRosterClosed,
   agentRosterReceived,
   agentRosterTransportFailed,
   tabChanged,
@@ -192,6 +247,15 @@ export function isCurrentAgentRosterSource(
     matchesGeneration(state.agentsPanel, source) &&
     hasUsableEngineEndpoint(state.config)
   );
+}
+
+export function selectAgentRoster(state: AgentRosterState, chatId: string) {
+  const panel = state.agentsPanel;
+  return hasUsableEngineEndpoint(state.config) &&
+    !panel.denied &&
+    !panel.failure
+    ? panel.rosters[JSON.stringify(chatId)]
+    : undefined;
 }
 
 export const selectDisclosedAgentPool = (state: RootState) =>

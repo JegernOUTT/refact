@@ -35,7 +35,6 @@ pub struct PerformanceTelemetryResponse {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct RolloutSwitches {
-    trajectory_writer_enabled: bool,
     trajectory_index_coordinator_enabled: bool,
     trajectory_watcher_self_write_enabled: bool,
     tool_catalog_snapshots_enabled: bool,
@@ -43,7 +42,6 @@ pub(crate) struct RolloutSwitches {
 
 pub(crate) fn rollout_switches() -> RolloutSwitches {
     RolloutSwitches {
-        trajectory_writer_enabled: crate::chat::trajectories::trajectory_writer_rollout_enabled(),
         trajectory_index_coordinator_enabled:
             crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),
         trajectory_watcher_self_write_enabled:
@@ -52,14 +50,12 @@ pub(crate) fn rollout_switches() -> RolloutSwitches {
     }
 }
 
-pub async fn handle_v1_performance_telemetry_get(
-    State(app): State<AppState>,
-) -> Json<PerformanceTelemetryResponse> {
-    Json(PerformanceTelemetryResponse {
+pub(crate) fn project_telemetry(app: &AppState) -> PerformanceTelemetryResponse {
+    PerformanceTelemetryResponse {
         telemetry: app.gcx.performance_telemetry.snapshot(),
         rollout_switches: rollout_switches(),
-        queue_diagnostics: crate::chat::live_diagnostics::sample(&app),
-    })
+        queue_diagnostics: crate::chat::live_diagnostics::sample(app),
+    }
 }
 
 pub async fn handle_v1_performance_telemetry_post(
@@ -87,23 +83,13 @@ pub async fn handle_v1_performance_telemetry_reset(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Duration;
 
-    use axum::routing::get;
-    use hyper::{Body, Request, StatusCode};
     use tokio::sync::Mutex;
-    use tower::ServiceExt;
 
     use super::*;
 
-    async fn request(router: axum::Router, request: Request<Body>) -> serde_json::Value {
-        let response = router.oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap()
-    }
-
     #[tokio::test]
-    async fn live_queue_http_reports_partial_coverage_without_waiting_for_held_locks() {
+    async fn live_queue_projection_reports_partial_coverage_without_waiting_for_held_locks() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         app.gcx.performance_telemetry.set_enabled(false);
         let session = Arc::new(Mutex::new(crate::chat::types::ChatSession::new(
@@ -123,19 +109,8 @@ mod tests {
             .write()
             .await
             .insert("private-diagnostic-chat".into(), session.clone());
-        let router = axum::Router::new()
-            .route(
-                "/v1/performance/telemetry",
-                get(handle_v1_performance_telemetry_get),
-            )
-            .with_state(app.clone());
-        let get = || {
-            Request::get("/v1/performance/telemetry")
-                .body(Body::empty())
-                .unwrap()
-        };
-
-        let initial = request(router.clone(), get()).await;
+        let sample = || serde_json::to_value(project_telemetry(&app)).unwrap();
+        let initial = sample();
         assert_eq!(initial["enabled"], false);
         assert_eq!(initial["queue_diagnostics"]["commands"]["pending_count"], 1);
         assert_eq!(
@@ -149,17 +124,13 @@ mod tests {
         assert!(!initial.to_string().contains("private-diagnostic"));
 
         let held_session = session.lock().await;
-        let partial = tokio::time::timeout(Duration::from_secs(1), request(router.clone(), get()))
-            .await
-            .expect("performance GET must not wait for a held chat lock");
+        let partial = sample();
         assert_eq!(partial["queue_diagnostics"]["coverage"]["skipped_busy"], 1);
         assert_eq!(partial["queue_diagnostics"]["coverage"]["partial"], true);
         drop(held_session);
 
         let held_registry = app.chat.sessions.write().await;
-        let partial = tokio::time::timeout(Duration::from_secs(1), request(router.clone(), get()))
-            .await
-            .expect("performance GET must not wait for a held registry lock");
+        let partial = sample();
         assert_eq!(
             partial["queue_diagnostics"]["coverage"]["sessions_total"],
             serde_json::Value::Null
@@ -167,7 +138,7 @@ mod tests {
         assert_eq!(partial["queue_diagnostics"]["coverage"]["partial"], true);
         drop(held_registry);
 
-        let restored = request(router, get()).await;
+        let restored = sample();
         assert_eq!(
             restored["queue_diagnostics"]["commands"]["pending_count"],
             1

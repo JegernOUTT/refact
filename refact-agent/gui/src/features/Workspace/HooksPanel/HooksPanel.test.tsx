@@ -1,29 +1,47 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent } from "../../../utils/test-utils";
+import { render, screen } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
 import { HooksPanel } from "./HooksPanel";
 import type {
   HookActivity,
   HookRegistration,
   HookSurface,
-} from "../../../services/refact/hookSurfaceTypes";
+} from "../../../services/refact/hookSurface";
 
-afterEach(() => vi.restoreAllMocks());
+let stopBus: (() => void) | undefined;
+afterEach(() => {
+  stopBus?.();
+  stopBus = undefined;
+});
 
-const renderPanel = () =>
-  render(<HooksPanel />, {
+const renderPanel = () => {
+  const view = render(<HooksPanel />, {
     preloadedState: {
       config: {
-        host: "ide",
+        host: "web",
         lspPort: 8001,
+        engineServed: true,
         themeProps: { appearance: "dark" },
       },
     },
   });
+  view.store.dispatch(startEventBus());
+  stopBus = () => {
+    view.store.dispatch(stopEventBus());
+  };
+  return view;
+};
 
-function surfaceHandler(surface: Record<string, unknown> | HookSurface) {
-  server.use(http.get("*/v1/hooks", () => HttpResponse.json(surface)));
+function installBus(snapshot: unknown) {
+  const bus = coreBusFixture([{ topic: "catalog.hooks", payload: snapshot }]);
+  server.use(...bus.handlers);
+  return bus;
 }
 
 const registration = (
@@ -31,11 +49,8 @@ const registration = (
 ): HookRegistration => ({
   event: "PreToolUse",
   kind: "control",
-  command: "check.sh",
-  source: "global refact",
   trust: "global",
   runs: true,
-  matcher: null,
   blocked_reason: null,
   ...overrides,
 });
@@ -49,7 +64,6 @@ const surface = (overrides: Partial<HookSurface> = {}): HookSurface => {
     blocked: registrations.filter((entry) => !entry.runs).length,
     denials: 0,
     max_recursion_depth: 2,
-    generated_at_ms: 1_000,
     ...overrides,
     registrations,
     registered: registrations.length,
@@ -60,18 +74,16 @@ const activity = (overrides: Partial<HookActivity> = {}): HookActivity => ({
   event: "PreToolUse",
   kind: "control",
   verdict: "allow",
-  decided_by: null,
-  reason: null,
-  tool: null,
   runs: [],
+  run_count: 0,
   at_ms: 1_000,
   ...overrides,
 });
 
 describe("Hooks panel", () => {
-  it("renders an explicit unavailable state rather than an empty success", async () => {
+  it("renders an authentication error rather than an empty success", async () => {
     server.use(
-      http.get("*/v1/hooks", () =>
+      http.get("*/v1/event-bus", () =>
         HttpResponse.json({ code: "unauthorized" }, { status: 401 }),
       ),
     );
@@ -82,39 +94,32 @@ describe("Hooks panel", () => {
     expect(screen.getByRole("alert")).toHaveTextContent(
       "Authentication is required",
     );
-    surfaceHandler(surface());
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("No hooks registered")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Registered hooks")).toBeNull();
+    expect(screen.queryByText("No hooks registered")).not.toBeInTheDocument();
   });
 
-  it("says nothing is registered when nothing is registered", async () => {
-    surfaceHandler(surface());
+  it("distinguishes an empty snapshot from unavailable data", async () => {
+    installBus(surface());
     renderPanel();
     expect(await screen.findByText("No hooks registered")).toBeInTheDocument();
     expect(
-      screen.getByText("No hook has fired since this engine started."),
+      screen.getByText("No recent hooks recorded for this project."),
     ).toBeInTheDocument();
   });
 
-  it("lists one registered hook with its event and source", async () => {
-    surfaceHandler(surface({ registrations: [registration()] }));
+  it("shows a runnable hook with its event and trust", async () => {
+    installBus(surface({ registrations: [registration()] }));
     renderPanel();
-    expect(await screen.findByText("check.sh")).toBeInTheDocument();
-    expect(
-      screen.getByText("PreToolUse · Control · Global"),
-    ).toBeInTheDocument();
+    expect(await screen.findByText("PreToolUse")).toBeInTheDocument();
+    expect(screen.getByText("Control · Global")).toBeInTheDocument();
     expect(screen.getByText("Runs")).toBeInTheDocument();
   });
 
-  it("renders an untrusted project hook as untrusted and not executed", async () => {
-    surfaceHandler(
+  it("renders an untrusted project registration and its blocked reason", async () => {
+    installBus(
       surface({
         registrations: [
           registration(),
           registration({
-            command: "project.sh",
-            source: "project refact /repo",
             trust: "untrusted_project",
             runs: false,
             blocked_reason:
@@ -124,113 +129,78 @@ describe("Hooks panel", () => {
       }),
     );
     renderPanel();
-    expect(await screen.findByText("project.sh")).toBeInTheDocument();
-    expect(screen.getByText("Never executed")).toBeInTheDocument();
+    expect(await screen.findByText("Never executed")).toBeInTheDocument();
     expect(
       screen.getByText(/not listed in hooks.trusted_projects/),
     ).toBeInTheDocument();
-    expect(
-      screen.getByText("PreToolUse · Control · Untrusted project"),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Control · Untrusted project")).toBeInTheDocument();
     expect(
       screen.getByText(/2 registered · 1 run · 1 never executed/),
     ).toBeInTheDocument();
   });
 
-  it("refuses a snapshot that credits a run to a hook it says never executes", async () => {
-    surfaceHandler(
-      surface({
-        registrations: [
-          registration({
-            command: "project.sh",
-            trust: "untrusted_project",
-            runs: false,
-            blocked_reason: "never executed",
-          }),
-        ],
-        recent: [
-          activity({
-            runs: [
-              {
-                command: "project.sh",
-                source: "project refact /repo",
-                trust: "untrusted_project",
-                outcome: "allow",
-                detail: null,
-                decided: false,
-              },
-            ],
-          }),
-        ],
-      }),
-    );
+  it("rejects a run attributed to an untrusted project", async () => {
+    installBus({
+      ...surface(),
+      recent: [
+        {
+          ...activity(),
+          run_count: 1,
+          runs: [
+            { trust: "untrusted_project", outcome: "allow", decided: false },
+          ],
+        },
+      ],
+    });
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Hooks unavailable",
+      "unreadable snapshot",
     );
   });
 
-  it("identifies the hook that denied and reflects deny precedence", async () => {
-    surfaceHandler(
-      surface({
-        registrations: [registration(), registration({ command: "block.sh" })],
+  it("updates recent activity on the same bus and explains deny precedence", async () => {
+    const registrations = [registration()];
+    const bus = installBus(surface({ registrations }));
+    renderPanel();
+    await screen.findByText("No recent hooks recorded for this project.");
+    bus.push({
+      topic: "catalog.hooks",
+      payload: surface({
+        registrations,
         denials: 1,
         recent: [
           activity({
             verdict: "deny",
-            decided_by: "block.sh",
-            reason: "no rm",
-            tool: "shell",
+            run_count: 2,
             runs: [
-              {
-                command: "check.sh",
-                source: "global refact",
-                trust: "global",
-                outcome: "allow",
-                detail: null,
-                decided: false,
-              },
-              {
-                command: "block.sh",
-                source: "global refact",
-                trust: "global",
-                outcome: "deny",
-                detail: "no rm",
-                decided: true,
-              },
+              { trust: "global", outcome: "allow", decided: false },
+              { trust: "trusted_project", outcome: "deny", decided: true },
             ],
           }),
         ],
       }),
-    );
-    renderPanel();
+    });
     expect(await screen.findByLabelText("Deciding hook")).toHaveTextContent(
-      "block.sh decided this: Deny. Deny outranks every other answer.",
+      "Trusted project hook decided this: Deny. Deny outranks every other answer.",
     );
     expect(
       screen.getByLabelText("Hooks that ran for PreToolUse"),
-    ).toHaveTextContent("check.sh returned Allow");
+    ).toHaveTextContent("Global hook returned Allow");
     expect(screen.getByLabelText("Recent denials")).toHaveTextContent(
-      "1 recent event were denied or refused",
+      "1 recent event was denied or refused",
     );
+    expect(bus.requests).toHaveLength(1);
   });
 
-  it("shows a recursion-cap hit and a refused rewrite instead of staying silent", async () => {
-    surfaceHandler(
+  it("shows recursion-cap hits and refused rewrites without returning output", async () => {
+    installBus(
       surface({
         denials: 2,
         recent: [
-          activity({
-            verdict: "recursion_blocked",
-            reason:
-              "hook recursion limit reached for PreToolUse: depth 2 exceeds max_recursion_depth 2",
-          }),
+          activity({ verdict: "recursion_blocked" }),
           activity({
             verdict: "rewrite_refused",
             kind: "rewrite_revalidation",
-            tool: "shell",
-            reason:
-              "hook rewrite refused: 'shell' is outside the accepted tool authority",
           }),
         ],
       }),
@@ -240,46 +210,34 @@ describe("Hooks panel", () => {
       await screen.findByText("Recursion cap reached"),
     ).toBeInTheDocument();
     expect(screen.getByText("Rewrite refused")).toBeInTheDocument();
-    expect(
-      screen.getByText(/outside the accepted tool authority/),
-    ).toBeInTheDocument();
   });
 
-  it("still refuses null authority fields instead of inventing hook trust", async () => {
-    surfaceHandler({
-      ...surface(),
+  it("rejects missing authority fields rather than inventing hook trust", async () => {
+    installBus({
+      ...surface({ registrations: [registration()] }),
       registrations: [{ ...registration(), trust: null }],
-      registered: 1,
     });
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "unreadable snapshot",
     );
-    expect(screen.queryByText("check.sh")).not.toBeInTheDocument();
+    expect(screen.queryByText("PreToolUse")).not.toBeInTheDocument();
   });
 
   it("says no hook objected when nothing decided an allow", async () => {
-    surfaceHandler(
+    installBus(
       surface({
         registrations: [registration()],
         recent: [
           activity({
-            runs: [
-              {
-                command: "check.sh",
-                source: "global refact",
-                trust: "global",
-                outcome: "allow",
-                detail: null,
-                decided: false,
-              },
-            ],
+            run_count: 1,
+            runs: [{ trust: "global", outcome: "allow", decided: false }],
           }),
         ],
       }),
     );
     renderPanel();
     expect(await screen.findByText("No hook objected.")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Deciding hook")).toBeNull();
+    expect(screen.queryByLabelText("Deciding hook")).not.toBeInTheDocument();
   });
 });

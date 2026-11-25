@@ -7,6 +7,8 @@ import {
   type HistoryTreeNode,
 } from "../History/historySlice";
 import type { TaskMeta } from "../../services/refact/tasks";
+import { selectTaskMetas } from "../Tasks/tasksSlice";
+export { selectTaskMetas } from "../Tasks/tasksSlice";
 import { getDateGroup } from "./dateUtils";
 
 export type StreamKind = "chat" | "task";
@@ -31,6 +33,7 @@ export type StreamItem = {
   mode: string | null;
   model: string | null;
   messageCount: number | null;
+  persistencePending?: boolean;
   diff: { adds: number; dels: number } | null;
   branch: string | null;
   costUsd: number | null;
@@ -66,8 +69,6 @@ export type StreamFilter = {
 };
 
 const EMPTY_CHATS: Record<string, ChatHistoryItem> = {};
-const EMPTY_TASKS: TaskMeta[] = [];
-const EMPTY_QUERIES: Record<string, unknown> = {};
 const EMPTY_ITEMS: StreamItem[] = [];
 const EMPTY_GROUPS: StreamGroup[] = [];
 const EMPTY_FAMILY_CHILDREN: FamilyChild[] = [];
@@ -227,6 +228,7 @@ function familyToStream(
     mode: root.mode ?? null,
     model: root.model.length > 0 ? root.model : null,
     messageCount: sumOrNull(family.map((node) => node.message_count)),
+    persistencePending: family.some((node) => node.persistence_pending),
     diff: adds > 0 || dels > 0 ? { adds, dels } : null,
     branch,
     costUsd: sumOrNull(family.map((node) => node.total_cost_usd)),
@@ -295,31 +297,6 @@ export const selectHistoryChats = (
   ).history;
   return history?.chats ?? EMPTY_CHATS;
 };
-
-type LooseQueryEntry = { endpointName?: string; data?: unknown } | undefined;
-
-const selectTasksApiQueries = (state: RootState): Record<string, unknown> => {
-  const tasksApiState = (
-    state as unknown as {
-      tasksApi?: { queries?: Record<string, unknown> };
-    }
-  ).tasksApi;
-  return tasksApiState?.queries ?? EMPTY_QUERIES;
-};
-
-/** Reads the same `listTasks` RTK Query cache entry the Dashboard TasksSection reads. */
-export const selectTaskMetas = createSelector(
-  [selectTasksApiQueries],
-  (queries): TaskMeta[] => {
-    for (const value of Object.values(queries)) {
-      const entry = value as LooseQueryEntry;
-      if (entry?.endpointName === "listTasks" && Array.isArray(entry.data)) {
-        return entry.data as TaskMeta[];
-      }
-    }
-    return EMPTY_TASKS;
-  },
-);
 
 export const selectHistoryTree = createSelector(
   [selectHistoryChats],

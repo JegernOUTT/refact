@@ -56,18 +56,20 @@ export function BrowserTabFrame({
   disabled,
   inputPaused = false,
   inputStatusId,
-  readSpatialEpoch = () => 0,
+  readSpatialEpoch,
+  onRecoverSpatialInput,
   onInput,
 }: {
   frame: DisplayedBrowserFrame;
   disabled: boolean;
   inputPaused?: boolean;
   inputStatusId?: string;
-  readSpatialEpoch?: () => number | undefined;
+  readSpatialEpoch: () => number | undefined;
+  onRecoverSpatialInput?: () => void;
   onInput: (request: ProjectBrowserInputRequest) => void;
 }) {
   const blocked = disabled || inputPaused;
-  const spatialBlocked = blocked || frame.spatial_input === false;
+  const spatialBlocked = blocked || !frame.spatial_input;
   const localEpoch = useRef(0);
   const press = useRef<{ local: number; receipt: number | undefined }>();
   const holder = useRef<HTMLDivElement>(null);
@@ -84,13 +86,7 @@ export function BrowserTabFrame({
   }, [blocked]);
   useLayoutEffect(() => {
     localEpoch.current += 1;
-  }, [
-    spatialBlocked,
-    frame.spatial_revision,
-    frame.runtime_id,
-    frame.tab_id,
-    frame.url,
-  ]);
+  }, [spatialBlocked, frame.runtime_id, frame.tab_id, frame.url]);
 
   useLayoutEffect(() => {
     const element = holder.current;
@@ -105,13 +101,11 @@ export function BrowserTabFrame({
   useLayoutEffect(() => {
     const element = holder.current;
     const wheel = (event: WheelEvent) => {
-      if (
-        spatialBlocked ||
-        readSpatialEpoch() === undefined ||
-        event.ctrlKey ||
-        event.metaKey
-      )
+      if (blocked || event.ctrlKey || event.metaKey) return;
+      if (!frame.spatial_input || readSpatialEpoch() === undefined) {
+        onRecoverSpatialInput?.();
         return;
+      }
       const point = framePosition(
         frame,
         frame.image.getBoundingClientRect(),
@@ -140,7 +134,7 @@ export function BrowserTabFrame({
     };
     element?.addEventListener("wheel", wheel, { passive: false });
     return () => element?.removeEventListener("wheel", wheel);
-  }, [spatialBlocked, frame, onInput, readSpatialEpoch]);
+  }, [blocked, frame, onInput, onRecoverSpatialInput, readSpatialEpoch]);
 
   const fence = { runtime_id: frame.runtime_id, tab_id: frame.tab_id };
   const click = (event: MouseEvent<HTMLDivElement>) => {
@@ -150,8 +144,9 @@ export function BrowserTabFrame({
     if (
       spatialBlocked ||
       receipt === undefined ||
-      (started &&
-        (started.local !== localEpoch.current || started.receipt !== receipt))
+      (started
+        ? started.local !== localEpoch.current || started.receipt !== receipt
+        : event.detail > 0)
     )
       return;
     const point = framePosition(
@@ -210,14 +205,17 @@ export function BrowserTabFrame({
       <div
         className={styles.frameHolder}
         ref={holder}
+        onPointerEnter={onRecoverSpatialInput}
         onPointerDown={() => {
+          const receipt = spatialBlocked ? undefined : readSpatialEpoch();
           press.current = {
             local: localEpoch.current,
-            receipt: readSpatialEpoch(),
+            receipt,
           };
+          if (!blocked && receipt === undefined) onRecoverSpatialInput?.();
         }}
         onPointerCancel={() => {
-          press.current = undefined;
+          press.current = { local: localEpoch.current, receipt: undefined };
         }}
         onClick={click}
         onAuxClick={click}
@@ -236,6 +234,7 @@ export function BrowserTabFrame({
         autoCapitalize="off"
         autoComplete="off"
         spellCheck={false}
+        onFocus={onRecoverSpatialInput}
         onBlur={clearDraft}
         onKeyDown={keyDown}
         onCompositionStart={() => {

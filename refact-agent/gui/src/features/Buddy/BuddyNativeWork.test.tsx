@@ -1,12 +1,13 @@
-import { http, HttpResponse } from "msw";
-import { setupListeners } from "@reduxjs/toolkit/query";
-import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import { act } from "react-dom/test-utils";
-import { render, screen, fireEvent, waitFor } from "../../utils/test-utils";
-import { server } from "../../utils/mockServer";
+import { beforeEach, describe, it, expect } from "vitest";
+import { screen, fireEvent, waitFor } from "../../utils/test-utils";
+import {
+  act,
+  installNativeBuddyBus,
+  nativeBuddySnapshot,
+  renderNativeBuddy,
+} from "./__tests__/nativeBuddyBusFixture";
 import { BuddyNativeWork } from "./BuddyNativeWork";
 import { resetBuddyPersistentState } from "./ui";
-import { setUpStore } from "../../app/store";
 import { parseNativeWork } from "../../services/refact/buddyNativeWork";
 
 const session = {
@@ -51,43 +52,16 @@ const snapshot = {
   next_cursor: null,
   sessions: [session],
 };
-const config = {
-  config: { host: "vscode" as const, lspPort: 8001, themeProps: {} },
-};
+const workFrame = (body = snapshot, revision?: number) =>
+  nativeBuddySnapshot("buddy.work", body, revision);
 
 describe("Native work status", () => {
-  const originalVisibilityState = Object.getOwnPropertyDescriptor(
-    document,
-    "visibilityState",
-  );
-  let visibilityState: DocumentVisibilityState = "visible";
-
-  beforeEach(() => {
-    visibilityState = "visible";
-    resetBuddyPersistentState();
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    if (originalVisibilityState)
-      Object.defineProperty(
-        document,
-        "visibilityState",
-        originalVisibilityState,
-      );
-    else Reflect.deleteProperty(document, "visibilityState");
-  });
+  beforeEach(() => resetBuddyPersistentState());
 
   it("loads on demand and keeps worker completion separate from goal verification", async () => {
-    let reads = 0;
-    server.use(
-      http.get("*/v1/buddy/native-work", () => {
-        reads += 1;
-        return HttpResponse.json(snapshot);
-      }),
-    );
-    render(<BuddyNativeWork />, { preloadedState: config });
-    expect(reads).toBe(0);
+    const bus = installNativeBuddyBus([workFrame()]);
+    renderNativeBuddy(<BuddyNativeWork />);
+    await waitFor(() => expect(bus.controls[0]?.replace).toEqual([]));
     const trigger = screen.getByRole("button", { name: /Background work/ });
     expect(trigger).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(trigger);
@@ -104,74 +78,89 @@ describe("Native work status", () => {
     expect(screen.getByText(/awaiting persistence/)).toBeTruthy();
     expect(screen.getByText(/2 tool or privacy approvals/)).toBeTruthy();
     expect(screen.getByText(/Verification is blocked/)).toBeTruthy();
-    await waitFor(() => expect(reads).toBe(1));
+    expect(bus.controls.at(-1)?.replace?.map(({ topic }) => topic)).toEqual([
+      "buddy.work",
+    ]);
+    fireEvent.click(trigger);
+    await waitFor(() => expect(bus.controls.at(-1)?.replace).toEqual([]));
+    expect(bus.buddyRequests).toEqual([]);
   });
 
-  it("pauses native-work polling while hidden and refetches on resume", async () => {
-    let reads = 0;
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibilityState,
+  it("resumes the cursor on reconnect and resets the topic when the stream has a gap", async () => {
+    const bus = installNativeBuddyBus([workFrame()]);
+    const view = renderNativeBuddy(<BuddyNativeWork />);
+    fireEvent.click(screen.getByRole("button", { name: /Background work/ }));
+    await screen.findByText("Provider reliability");
+    expect(bus.requests).toHaveLength(1);
+    act(() => bus.close());
+    await waitFor(() => {
+      expect(view.store.getState().eventBus.status).toBe("reconnecting");
+      expect(screen.getByText("Provider reliability")).toBeVisible();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
-    server.use(
-      http.get("*/v1/buddy/native-work", () => {
-        reads += 1;
-        return HttpResponse.json(snapshot);
+    await waitFor(() =>
+      expect(bus.controls.at(-1)).toMatchObject({
+        connection_id: "connection-2",
+        replace: [
+          expect.objectContaining({
+            topic: "buddy.work",
+            cursor: { epoch: "epoch-test", seq: "0" },
+          }),
+        ],
       }),
     );
-    vi.useFakeTimers();
-    const store = setUpStore(config);
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(<BuddyNativeWork />, { store });
-    fireEvent.click(screen.getByRole("button", { name: /Background work/ }));
-    await vi.waitFor(async () => {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      expect(reads).toBeGreaterThan(0);
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(12500);
-    });
-    const visibleReads = reads;
-    expect(visibleReads).toBeGreaterThanOrEqual(3);
-    const subscriptionState = store.getState().buddyApi as unknown as {
-      subscriptions: Record<
-        string,
-        Record<string, { pollingInterval?: number }>
-      >;
+    await waitFor(() =>
+      expect(view.store.getState().eventBus.status).toBe("connected"),
+    );
+    const recovered = {
+      ...workFrame(
+        { ...snapshot, sessions: [{ ...session, title: "Recovered work" }] },
+        2,
+      ),
+      epoch: "new-worker-epoch",
     };
+    bus.setSnapshot(recovered);
+    await bus.push({
+      topic: "buddy.work",
+      type: "delta",
+      epoch: recovered.epoch,
+      payload: recovered.payload,
+    });
+    expect(await screen.findByText("Recovered work")).toBeTruthy();
+    expect(screen.queryByText("Provider reliability")).toBeNull();
+    expect(bus.controls.at(-1)?.reset?.map(({ topic }) => topic)).toEqual([
+      "buddy.work",
+    ]);
+    expect(bus.requests).toHaveLength(2);
+    expect(bus.buddyRequests).toEqual([]);
+  });
+
+  it("shows a terminal connection failure without offering a topic retry", async () => {
+    const bus = installNativeBuddyBus([workFrame()]);
+    const view = renderNativeBuddy(<BuddyNativeWork />);
+    fireEvent.click(screen.getByRole("button", { name: /Background work/ }));
+    await screen.findByText("Provider reliability");
+
+    act(() => {
+      bus.send({
+        v: 1,
+        topic: "_bus",
+        type: "closing",
+        payload: { code: "revoked" },
+      });
+    });
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn't load background work.",
+    );
+    expect(view.store.getState().eventBus.status).toBe("failed");
+    expect(screen.queryByText("Provider reliability")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(
-      Object.values(subscriptionState.subscriptions)
-        .flatMap((entries) => Object.values(entries))
-        .some((s) => s.pollingInterval === 5000),
-    ).toBe(true);
-
-    act(() => {
-      visibilityState = "hidden";
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(15000);
-    });
-    expect(reads).toBe(visibleReads);
-
-    act(() => {
-      visibilityState = "visible";
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(50);
-    });
-    expect(reads).toBe(visibleReads + 1);
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-    expect(reads).toBe(visibleReads + 2);
-    stopListeners();
-    view.unmount();
+      screen.getByRole("button", { name: "Refresh background work" }),
+    ).toBeDisabled();
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.buddyRequests).toEqual([]);
   });
 
   it("rejects unsupported states, unsafe counts and duplicate native identities", () => {

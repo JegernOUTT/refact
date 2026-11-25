@@ -103,10 +103,30 @@ pub fn engine_worker_identity() -> WorkerIdentity {
 pub(crate) fn open_project_runtime(
     project_root: &Path,
 ) -> Result<OutcomeRuntime, OperatorRuntimeOpenError> {
-    let project =
-        project_identity(project_root).map_err(OperatorRuntimeOpenError::ProjectIdentity)?;
-    OutcomeRuntime::open(project_root, project, engine_worker_identity())
-        .map_err(OperatorRuntimeOpenError::Store)
+    let opened = project_identity(project_root)
+        .map_err(OperatorRuntimeOpenError::ProjectIdentity)
+        .and_then(|project| {
+            OutcomeRuntime::open(project_root, project, engine_worker_identity())
+                .map_err(OperatorRuntimeOpenError::Store)
+        });
+    notify_operator_lifecycle();
+    opened
+}
+
+fn operator_lifecycle() -> &'static tokio::sync::watch::Sender<u64> {
+    static LIFECYCLE: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
+        std::sync::OnceLock::new();
+    LIFECYCLE.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Fires after every operator store open attempt and runtime shutdown, so status
+/// projections recompute without polling the Buddy service.
+pub(crate) fn subscribe_operator_lifecycle() -> tokio::sync::watch::Receiver<u64> {
+    operator_lifecycle().subscribe()
+}
+
+pub(crate) fn notify_operator_lifecycle() {
+    operator_lifecycle().send_modify(|generation| *generation = generation.wrapping_add(1));
 }
 
 pub(crate) async fn open_project_runtime_async(
@@ -206,11 +226,27 @@ pub fn authenticated_operator_request(
     if !crate::daemon::auth::token_matches(actual, expected) {
         return Err("Operator authorization required".into());
     }
-    Ok(NativeSourceIdentity {
+    Ok(authenticated_operator_identity())
+}
+
+fn authenticated_operator_identity() -> NativeSourceIdentity {
+    NativeSourceIdentity {
         source_kind: NativeSourceKind::External,
         source_id: "authenticated-user".into(),
         source_version: "operator-http-v1".into(),
-    })
+    }
+}
+
+/// The operator identity every event-bus reader holds: present only when the worker
+/// requires the operator credential, because the bus admits a principal only after
+/// that same credential check.
+pub(crate) fn bus_operator_identity(app: &AppState) -> Option<NativeSourceIdentity> {
+    app.gcx
+        .cmdline
+        .daemon_auth_token
+        .as_deref()
+        .filter(|token| !token.is_empty())
+        .map(|_| authenticated_operator_identity())
 }
 
 #[cfg(test)]

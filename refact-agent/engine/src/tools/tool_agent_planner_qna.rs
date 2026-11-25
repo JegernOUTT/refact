@@ -2203,6 +2203,7 @@ mod tests {
                 .contains("different answer"));
             let mut session = ChatSession::new("agent-chat-T-1".into());
             session.thread.model = "provider/model".into();
+            session.work_project_root = Some(temp.path().canonicalize().unwrap());
             session.thread.task_meta = Some(ThreadTaskMeta {
                 task_id: "task-1".into(),
                 role: "agents".into(),
@@ -2247,14 +2248,14 @@ mod tests {
             {
                 let session = session.lock().await;
                 if expected == PushMode::Preempt {
-                    assert!(output.contains("message delivered"));
+                    assert!(output.contains("message delivered"), "{output}");
                     assert!(session
                         .messages
                         .iter()
                         .any(|m| m.content.content_text_only()
                             == "[Planner REPLY to 1234abcd] Proceed"));
                 } else {
-                    assert!(output.contains("message queued"));
+                    assert!(output.contains("message queued"), "{output}");
                     assert_eq!(session.pending_deliveries.len(), 1);
                     let pending = session.pending_deliveries.front().unwrap();
                     assert_eq!(pending.push, expected);
@@ -2324,12 +2325,7 @@ mod tests {
                     recipient.add_message(message);
                 }
             }
-            assert!(crate::chat::trajectories::try_save_trajectory(
-                AppState::from_gcx(gcx.clone()).await,
-                session.clone(),
-            )
-            .await
-            .unwrap());
+            crate::chat::trajectories::wait_live_writer_for_test(&AppState::from_gcx(gcx.clone()).await, &session).await;
             let durable =
                 crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), "agent-chat-T-1")
                     .await
@@ -2638,6 +2634,7 @@ mod tests {
         let ccx = task_ccx(gcx.clone(), "planner", None).await;
         let mut agent = ChatSession::new("agent-chat-T-1".into());
         agent.thread.model = "provider/model".into();
+        agent.work_project_root = Some(temp.path().canonicalize().unwrap());
         agent.thread.task_meta = Some(ThreadTaskMeta {
             task_id: "task-1".into(),
             role: "agents".into(),
@@ -2668,7 +2665,11 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert!(output.contains("Reply message delivered"));
+        assert!(output.contains("Reply message delivered"), "{output}");
+        gcx.task_card_states.wait_execution_board(&gcx.config_dir, temp.path(), "task-1", |board| {
+            board.and_then(|board| reply_receipt(board, "T-1", "1234abcd").ok().flatten())
+                .is_some_and(|receipt| receipt.version == 2)
+        }).await;
         let terminal_board = storage::load_board(gcx.clone(), "task-1").await.unwrap();
         let terminal = reply_receipt(&terminal_board, "T-1", "1234abcd")
             .unwrap()

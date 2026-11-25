@@ -19,6 +19,8 @@ mod context_rebuild_recovery_tests;
 pub mod delivery;
 pub mod diagnostics;
 mod generation;
+mod instant_enrichment;
+mod instant_progress;
 #[cfg(test)]
 pub(crate) use generation::take_ready_review_continuation;
 pub(crate) use generation::{effective_generation_model, tool_catalog_intent_for_thread};
@@ -27,7 +29,7 @@ pub(crate) use generation::{
     length_stop_continue_instruction, normalize_stop_reason, LengthStopKind, NormalizedStopReason,
 };
 #[cfg(test)]
-mod generation_pressure_retry_tests;
+mod generation_retry_tests;
 #[cfg(test)]
 mod goal_disagreement_gate_tests;
 pub(crate) mod goal_validation_hook;
@@ -55,6 +57,12 @@ pub mod goal_role;
 pub mod goal_verifier;
 pub mod goal_wait;
 mod handlers;
+pub(crate) use handlers::instant_settings::{scoped_cached_caps, verify_provider_request};
+#[cfg(test)]
+pub(crate) use handlers::instant_settings::{
+    enqueue_live_test_send, enqueue_test_send, install_test_send_caps, queued_user_message,
+    test_command_request,
+};
 pub mod history_limit;
 pub mod internal_roles;
 pub mod linearize;
@@ -62,12 +70,15 @@ pub mod notifications;
 pub(crate) mod openai_codex_ws;
 mod openai_merge;
 pub mod perf_diagnostics;
+pub(crate) mod preamble_cache;
+mod request_timing;
 #[cfg(any(test, feature = "bench"))]
 pub mod perf_harness;
 pub mod perf_telemetry;
 pub(crate) mod permission_decision_hooks;
 #[cfg(test)]
 mod permission_decision_hooks_tests;
+pub(crate) mod persistence;
 pub mod plan_role;
 pub mod post_merge_check;
 pub mod prepare;
@@ -78,6 +89,7 @@ pub(crate) mod questions_closure_tests;
 pub(crate) mod queue;
 pub(crate) mod refusal_followup;
 pub(crate) mod retry_policy;
+pub(crate) mod send_events;
 mod session;
 pub(crate) mod worktree_lifecycle;
 pub(crate) use session::goal_snapshot_from_messages;
@@ -115,6 +127,7 @@ mod verify_command_boundary_tests;
 mod verify_command_readonly_tests;
 #[cfg(test)]
 mod verify_line_parsing_tests;
+pub(crate) mod versioned_settings;
 
 pub use session::{
     SessionsMap, create_sessions_map, start_session_cleanup_task,
@@ -129,7 +142,7 @@ pub use trajectories::{
     start_trajectory_watcher, TrajectoryEvent, TrajectoryMeta, handle_v1_trajectories_list,
     handle_v1_trajectories_all, handle_v1_trajectories_get, handle_v1_trajectory_path,
     handle_v1_trajectories_save, handle_v1_trajectories_delete, handle_v1_trajectories_subscribe,
-    maybe_save_trajectory, find_trajectory_path, find_trajectory_or_buddy_path,
+    maybe_save_trajectory_background, find_trajectory_path, find_trajectory_or_buddy_path,
     find_trajectory_path_for_active_chat, list_all_trajectories_meta, list_trajectories_page,
     list_trajectories_page_for,
 };
@@ -142,3 +155,5 @@ pub use goal_monitor::start_goal_monitor;
 pub use task_agent_monitor::start_agent_monitor;
 
 pub(crate) mod recovery;
+
+mod observations;

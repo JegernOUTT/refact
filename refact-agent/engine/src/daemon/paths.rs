@@ -1,6 +1,9 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 pub const DAEMON_DIR_ENV: &str = "REFACT_DAEMON_DIR";
+const PROJECT_WORKER_LOG_PREFIX: &str = "project-worker-";
 
 fn home_dir() -> PathBuf {
     home::home_dir().unwrap_or_else(|| PathBuf::from("."))
@@ -58,6 +61,33 @@ pub fn logs_dir() -> PathBuf {
 
 pub fn daemon_log_path() -> PathBuf {
     logs_dir().join("daemon.log")
+}
+
+pub(crate) fn project_worker_log_path(daemon_dir: &Path, id: &str, root: &Path) -> PathBuf {
+    let mut digest = Sha256::new();
+    digest.update(b"refact-project-worker-log-v1\0");
+    digest.update((id.len() as u64).to_be_bytes());
+    digest.update(id.as_bytes());
+    digest.update(root.as_os_str().as_encoded_bytes());
+    let key = hex::encode(digest.finalize());
+    daemon_dir
+        .join("logs")
+        .join(format!("{PROJECT_WORKER_LOG_PREFIX}{key}.log"))
+}
+
+pub(crate) fn is_project_worker_log_name(name: &str) -> bool {
+    let Some((key, suffix)) = name
+        .strip_prefix(PROJECT_WORKER_LOG_PREFIX)
+        .and_then(|name| name.split_once(".log"))
+    else {
+        return false;
+    };
+    key.len() == 64
+        && key.bytes().all(|b| b.is_ascii_hexdigit())
+        && (suffix.is_empty()
+            || suffix.strip_prefix('.').is_some_and(|rotation| {
+                !rotation.is_empty() && rotation.bytes().all(|b| b.is_ascii_digit())
+            }))
 }
 
 pub fn projects_json_path() -> PathBuf {

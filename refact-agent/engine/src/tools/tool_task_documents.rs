@@ -969,26 +969,74 @@ fn document_to_detail(doc: TaskDocument) -> TaskDocumentDetail {
     }
 }
 
-pub async fn list_task_documents_for_api(
-    gcx: Arc<GlobalContext>,
-    task_id: &str,
+pub(crate) async fn project_task_documents(
+    task: &Path,
+    id: &str,
 ) -> Result<TaskDocumentListResponse, String> {
-    let documents_dir = documents_dir_for_task(gcx, task_id).await?;
-    let mut documents = list_documents_at(&documents_dir).await?;
-    documents.sort_by(|a, b| a.frontmatter.created_at.cmp(&b.frontmatter.created_at));
-    Ok(TaskDocumentListResponse {
-        task_id: task_id.to_string(),
-        documents: documents.iter().map(document_to_summary).collect(),
-    })
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    const MAX_FRONTMATTER: u64 = 16_384;
+    const MAX_DOCUMENTS: usize = 128;
+    let dir = task.join(DOCUMENTS_DIR);
+    let metadata = match fs::symlink_metadata(&dir).await {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TaskDocumentListResponse { task_id: id.into(), documents: Vec::new() });
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("Invalid task document directory".into());
+    }
+    let mut entries = fs::read_dir(&dir).await.map_err(|error| error.to_string())?;
+    let mut documents = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("md")
+            || crate::tasks::storage::require_regular_task_file(&path).await.is_err()
+        {
+            continue;
+        }
+        if documents.len() == MAX_DOCUMENTS {
+            return Err("Task document projection limit exceeded".into());
+        }
+        let file = fs::File::open(&path).await.map_err(|error| error.to_string())?;
+        let mut input = BufReader::new(file.take(MAX_FRONTMATTER));
+        let mut header = Vec::new();
+        let mut line = Vec::new();
+        let mut delimited = false;
+        while input.read_until(b'\n', &mut line).await.map_err(|error| error.to_string())? > 0 {
+            let boundary = matches!(line.as_slice(), b"---\n" | b"---\r\n");
+            if header.is_empty() && !boundary { break; }
+            let ended = boundary && !header.is_empty();
+            header.append(&mut line);
+            if ended {
+                delimited = true;
+                break;
+            }
+        }
+        if !delimited { continue; }
+        let Ok(header) = std::str::from_utf8(&header) else { continue; };
+        let Ok(document) = parse_document(header) else { continue; };
+        if path.file_stem().and_then(|stem| stem.to_str()) == Some(document.frontmatter.slug.as_str()) {
+            documents.push(document_to_summary(&document));
+        }
+    }
+    documents.sort_by(|a, b| (&a.created_at, &a.slug).cmp(&(&b.created_at, &b.slug)));
+    Ok(TaskDocumentListResponse { task_id: id.into(), documents })
 }
 
+#[cfg(test)]
 pub async fn get_task_document_for_api(
-    gcx: Arc<GlobalContext>,
-    task_id: &str,
-    slug: &str,
-    version: Option<u64>,
+    gcx: Arc<GlobalContext>, task_id: &str, slug: &str, version: Option<u64>,
 ) -> Result<TaskDocumentDetail, String> {
-    let documents_dir = documents_dir_for_task(gcx, task_id).await?;
+    let task_dir = storage::find_task_dir(gcx, task_id).await?;
+    get_task_document_from_dir(&task_dir, slug, version).await
+}
+
+pub(crate) async fn get_task_document_from_dir(task_dir: &Path, slug: &str, version: Option<u64>) -> Result<TaskDocumentDetail, String> {
+    let documents_dir = task_dir.join(DOCUMENTS_DIR);
+    require_document_subtree(&documents_dir, slug).await?;
     if version.is_none() && !document_path(&documents_dir, slug).exists() {
         return Err(format!("document `{}` does not exist", slug));
     }
@@ -1106,18 +1154,52 @@ pub async fn pin_task_document_for_api(
     Ok(document_to_detail(document))
 }
 
+#[cfg(test)]
 pub async fn history_task_document_for_api(
-    gcx: Arc<GlobalContext>,
-    task_id: &str,
-    slug: &str,
+    gcx: Arc<GlobalContext>, task_id: &str, slug: &str,
 ) -> Result<TaskDocumentHistoryResponse, String> {
-    let documents_dir = documents_dir_for_task(gcx, task_id).await?;
+    let task_dir = storage::find_task_dir(gcx, task_id).await?;
+    history_task_document_from_dir(&task_dir, task_id, slug).await
+}
+
+async fn require_document_subtree(documents: &Path, slug: &str) -> Result<(), String> {
+    validate_slug(slug)?;
+    for dir in [documents.to_path_buf(), documents.join(HISTORY_DIR), deleted_dir(documents)] {
+        match fs::symlink_metadata(&dir).await {
+            Ok(metadata) if !metadata.is_dir() || metadata.file_type().is_symlink() => return Err("Unsafe task document directory".into()),
+            Ok(_) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    let path = document_path(documents, slug);
+    if fs::symlink_metadata(&path).await.is_ok() { storage::require_regular_task_file(&path).await?; }
+    let prefix = format!("{slug}__");
+    for dir in [history_dir(documents), deleted_dir(documents)] {
+        let mut entries = match fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(|error| error.to_string())? {
+            if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".md")) {
+                storage::require_regular_task_file(&entry.path()).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn history_task_document_from_dir(task_dir: &Path, task_id: &str, slug: &str) -> Result<TaskDocumentHistoryResponse, String> {
+    let documents_dir = task_dir.join(DOCUMENTS_DIR);
+    require_document_subtree(&documents_dir, slug).await?;
     let items = history_document_at(&documents_dir, slug).await?;
     if !document_path(&documents_dir, slug).exists() && items.is_empty() {
         return Err(format!("document `{}` does not exist", slug));
     }
     let mut history = Vec::new();
     for item in &items {
+        storage::require_regular_task_file(&item.path).await?;
         let document = read_document(&item.path).await?;
         let metadata = fs::metadata(&item.path)
             .await

@@ -267,7 +267,9 @@ async fn integrations_mcp_get_oauth_status_interactions_and_export() {
         "command: zone-server\nenv:\n  ZONE: env-value-321\n",
     )
     .unwrap();
+    crate::integrations::mcp::event_state::admit_test_mcp_paths(&app.gcx, &[&path]);
     let (id, _rx) = crate::integrations::mcp::mcp_interactions::create_mcp_interaction(
+        &app.gcx,
         &path,
         crate::integrations::mcp::mcp_interactions::MCPInteractionKind::Elicitation {
             message: "open https://h/p?token=qtok-1".into(),
@@ -276,13 +278,14 @@ async fn integrations_mcp_get_oauth_status_interactions_and_export() {
             elicitation_id: None,
         },
     )
-    .await;
+    .await
+    .unwrap();
     let m = run(
         &app,
         "g = await engine('integrations.mcp_get', server='zone')\no = await engine('integrations.mcp_oauth_status', server='zone')\ni = await engine('integrations.mcp_interactions')\ne = await engine('integrations.mcp_export')\nbad = []\ntry:\n    await engine('integrations.mcp_get', server='nothing')\nexcept TypeError as x:\n    bad.append(str(x))\n[g['data'], o['data'], i['data'], e['data'], bad]",
     )
     .await;
-    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(&path).await;
+    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(&app.gcx, &path);
     let out = result(&m);
     assert!(out.is_array(), "{}", m.content.content_text_only());
     let text = out.to_string();

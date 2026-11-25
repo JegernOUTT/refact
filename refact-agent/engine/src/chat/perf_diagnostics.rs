@@ -81,7 +81,6 @@ pub enum PerfComponent {
     StreamRequestSend,
     StreamProviderTtft,
     StreamFirstContentDelta,
-    TrajectorySaveMutexWait,
     TrajectoryMetricScan,
     TrajectoryIndexProjection,
     ToolIntegrationToolsBuild,
@@ -100,7 +99,6 @@ pub enum PerfComponent {
     ExecPathCollect,
     MessageAcceptedToFirstDelta,
     StreamPreamblePrepare,
-    StreamProviderAdmission,
     PreambleCaps,
     PreambleCatalog,
     PreamblePrompt,
@@ -135,7 +133,7 @@ pub enum PerfComponent {
 }
 
 impl PerfComponent {
-    pub const ALL: [Self; 117] = [
+    pub const ALL: [Self; 115] = [
         Self::TrajectorySnapshot,
         Self::TrajectorySerialize,
         Self::TrajectoryAtomicWrite,
@@ -202,7 +200,6 @@ impl PerfComponent {
         Self::StreamRequestSend,
         Self::StreamProviderTtft,
         Self::StreamFirstContentDelta,
-        Self::TrajectorySaveMutexWait,
         Self::TrajectoryMetricScan,
         Self::TrajectoryIndexProjection,
         Self::ToolIntegrationToolsBuild,
@@ -221,7 +218,6 @@ impl PerfComponent {
         Self::ExecPathCollect,
         Self::MessageAcceptedToFirstDelta,
         Self::StreamPreamblePrepare,
-        Self::StreamProviderAdmission,
         Self::PreambleCaps,
         Self::PreambleCatalog,
         Self::PreamblePrompt,
@@ -323,7 +319,6 @@ impl PerfComponent {
             Self::TrajectoryIndexCacheHit => "trajectory.index_cache_hit",
             Self::TrajectoryIndexJournalAppend => "trajectory.index_journal_append",
             Self::TrajectoryIndexCheckpoint => "trajectory.index_checkpoint",
-            Self::TrajectorySaveMutexWait => "trajectory.save_mutex_wait",
             Self::TrajectoryMetricScan => "trajectory.metric_scan",
             Self::TrajectoryIndexProjection => "trajectory.index_projection",
             Self::ToolIntegrationToolsBuild => "tool.integration_tools_build",
@@ -342,7 +337,6 @@ impl PerfComponent {
             Self::ExecPathCollect => "exec.path_collect",
             Self::MessageAcceptedToFirstDelta => "message.accepted_to_first_delta",
             Self::StreamPreamblePrepare => "stream.preamble_prepare",
-            Self::StreamProviderAdmission => "stream.provider_admission",
             Self::PreambleCaps => "preamble.caps",
             Self::PreambleCatalog => "preamble.catalog",
             Self::PreamblePrompt => "preamble.prompt",

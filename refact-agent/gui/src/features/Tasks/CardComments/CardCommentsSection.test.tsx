@@ -2,9 +2,14 @@ import { describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 import { render, screen, waitFor } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { CardCommentsSection } from "./CardCommentsSection";
 import {
-  useGetBoardQuery,
+  useTaskBoard,
   type BoardCard,
   type CardComment,
   type TaskBoard,
@@ -18,6 +23,7 @@ const CONFIG_STATE = {
     lspPort: 8001,
     themeProps: {},
     host: "web" as const,
+    engineServed: true,
   },
 };
 
@@ -88,7 +94,7 @@ function renderSection(comments: CardComment[] = []) {
 }
 
 function BoardBackedComments() {
-  const { data } = useGetBoardQuery(TASK_ID);
+  const { data } = useTaskBoard(TASK_ID);
   const card = data?.cards.find((candidate) => candidate.id === CARD_ID);
   return (
     <CardCommentsSection
@@ -253,7 +259,7 @@ describe("CardCommentsSection", () => {
     expect(screen.getAllByRole("button", { name: "Reply" })).toHaveLength(1);
   });
 
-  it("submit_invalidates_board_cache_and_refreshes_comments", async () => {
+  it("renders the submitted comment from task.board without requesting a board read", async () => {
     const createdComment = makeComment({
       id: "created-comment-id",
       author_id: null,
@@ -261,39 +267,44 @@ describe("CardCommentsSection", () => {
     });
     const requests: CapturedRequest[] = [];
     let boardFetches = 0;
+    const bus = coreBusFixture([
+      { topic: "task.board", resource_id: TASK_ID, payload: makeBoard() },
+    ]);
     server.use(
+      ...bus.handlers,
       http.get(BOARD_ENDPOINT, () => {
         boardFetches += 1;
-        return HttpResponse.json(
-          boardFetches === 1 ? makeBoard([]) : makeBoard([createdComment]),
-        );
+        return new HttpResponse(null, { status: 404 });
       }),
       http.post(COMMENT_ENDPOINT, async ({ request }) => {
         requests.push(await captureRequest(request));
+        bus.push({
+          topic: "task.board",
+          resource_id: TASK_ID,
+          type: "delta",
+          payload: makeBoard([createdComment]),
+        });
         return HttpResponse.json(makeBoard([createdComment]));
       }),
     );
-
-    const { user } = render(<BoardBackedComments />, {
+    const { store, user } = render(<BoardBackedComments />, {
       preloadedState: CONFIG_STATE,
     });
-    await waitFor(() => {
-      expect(boardFetches).toBe(1);
-    });
-
-    await user.type(
-      screen.getByPlaceholderText("Add a comment..."),
-      "Fresh comment from refreshed board.",
-    );
-    await user.click(screen.getByRole("button", { name: "Comment" }));
-
-    await waitFor(() => {
+    store.dispatch(startEventBus());
+    try {
+      await waitFor(() => expect(bus.controls.length).toBeGreaterThan(0));
+      await user.type(
+        screen.getByPlaceholderText("Add a comment..."),
+        createdComment.body,
+      );
+      await user.click(screen.getByRole("button", { name: "Comment" }));
+      await screen.findByText(createdComment.body);
       expect(requests).toHaveLength(1);
-    });
-    await screen.findByText("Fresh comment from refreshed board.");
-    await waitFor(() => {
-      expect(boardFetches).toBeGreaterThanOrEqual(2);
-    });
+      expect(boardFetches).toBe(0);
+    } finally {
+      store.dispatch(stopEventBus());
+      bus.close();
+    }
   });
 
   it("submit_failure_shows_notification", async () => {

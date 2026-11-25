@@ -1,19 +1,6 @@
-import { integrationsApi } from "../services/refact/integrations";
-import { useGetPing } from "./useGetPing";
+import { useIntegrationCatalog } from "../services/refact/integrations";
 
 export const useGetIntegrationsQuery = () => {
-  const ping = useGetPing();
-  const skip = !ping.data;
-  const integrations = integrationsApi.useGetAllIntegrationsQuery(undefined, {
-    skip,
-  });
-
-  // const icons = integrationsApi.useGetIntegrationIconsQuery(undefined, {
-  //   skip,
-  // });
-
-  return {
-    integrations,
-    // icons
-  };
+  const integrations = useIntegrationCatalog();
+  return { integrations };
 };

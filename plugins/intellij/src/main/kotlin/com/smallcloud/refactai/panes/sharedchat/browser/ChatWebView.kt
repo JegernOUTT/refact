@@ -1,6 +1,8 @@
 package com.smallcloud.refactai.panes.sharedchat.browser
 
 import com.google.gson.Gson
+import com.google.gson.JsonObject
+import com.google.gson.JsonPrimitive
 import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.DataContext
@@ -18,6 +20,12 @@ import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefBrowserBase
 import com.intellij.ui.jcef.JBCefClient
 import com.intellij.ui.jcef.JBCefJSQuery
+import com.smallcloud.refactai.eventbus.BUS_ATTACHMENT_MESSAGE
+import com.smallcloud.refactai.eventbus.BusProtocolException
+import com.smallcloud.refactai.eventbus.ViewRelay
+import com.smallcloud.refactai.eventbus.parseStrictJson
+import com.smallcloud.refactai.eventbus.isBusRequest
+import com.smallcloud.refactai.lsp.LSPProcessHolder
 import com.smallcloud.refactai.modes.ModeProvider
 import com.smallcloud.refactai.panes.sharedchat.Editor
 import com.smallcloud.refactai.panes.sharedchat.Events
@@ -35,10 +43,13 @@ import org.cef.CefApp
 import org.cef.CefSettings
 import org.cef.browser.CefBrowser
 import org.cef.browser.CefFrame
+import org.cef.browser.CefMessageRouter
+import org.cef.callback.CefQueryCallback
 import org.cef.handler.*
 import org.cef.network.CefRequest
 import java.awt.event.FocusAdapter
 import java.awt.event.FocusEvent
+import java.net.URI
 import java.util.*
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,6 +66,10 @@ fun getActionKeybinding(actionId: String): String {
 }
 
 internal const val REFACT_BOOTSTRAP_URL = "http://refactai/index.html"
+private const val DAEMON_RELAY_HINT = "refact_ide_bus=1"
+private const val BUS_DOCUMENT_QUERY = "refactIntellijEventBusQueryV1"
+private const val DAEMON_RELAY_BOOTSTRAP_QUERY = "refactIntellijBusBootstrapV1"
+private val daemonProjectDocumentPath = Regex("^/p/([A-Za-z0-9_-]+)/$")
 
 internal enum class ChatStartupMode {
     BOOTSTRAP,
@@ -90,19 +105,41 @@ internal fun canonicalizeDaemonGuiUrl(rawUrl: String?): String? {
 
 internal fun isDaemonGuiUrl(rawUrl: String?): Boolean = canonicalizeDaemonGuiUrl(rawUrl) != null
 
-internal fun selectChatStartupMode(daemonGuiUrl: String?): ChatStartupMode {
-    return if (canonicalizeDaemonGuiUrl(daemonGuiUrl) != null) ChatStartupMode.DAEMON_GUI else ChatStartupMode.BOOTSTRAP
+private fun daemonGuiDocumentUrl(rawUrl: String?): String? = canonicalizeDaemonGuiUrl(rawUrl?.substringBefore('#'))
+
+internal fun selectChatStartupMode(documentUrl: String?): ChatStartupMode {
+    return if (daemonGuiDocumentUrl(documentUrl) != null) ChatStartupMode.DAEMON_GUI else ChatStartupMode.BOOTSTRAP
 }
 
 internal fun shouldNavigateToDaemonGui(currentUrl: String?, targetDaemonGuiUrl: String?): Boolean {
     val canonicalTarget = canonicalizeDaemonGuiUrl(targetDaemonGuiUrl) ?: return false
-    val canonicalCurrent = canonicalizeDaemonGuiUrl(currentUrl)
+    val canonicalCurrent = daemonGuiDocumentUrl(currentUrl)
     return daemonGuiIdentity(canonicalCurrent) != daemonGuiIdentity(canonicalTarget)
 }
 
 private fun daemonGuiIdentity(canonicalUrl: String?): String? {
     val uri = canonicalUrl?.let { runCatching { java.net.URI(it) }.getOrNull() } ?: return null
     return java.net.URI(uri.scheme, null, uri.host, uri.port, uri.path, null, null).toString()
+}
+
+internal fun daemonRelayNavigationUrl(canonicalUrl: String): String =
+    canonicalUrl + (if ('?' in canonicalUrl) "&" else "?") + DAEMON_RELAY_HINT
+
+internal fun daemonRelayBootstrapProject(
+    isMain: Boolean,
+    documentUrl: String?,
+    attachedProjectUrl: String?,
+    request: String,
+): String? {
+    if (!isMain || request != "project") return null
+    val docUrl = documentUrl?.substringBefore('#') ?: return null
+    val document = canonicalizeDaemonGuiUrl(docUrl) ?: return null
+    val approved = canonicalizeDaemonGuiUrl(attachedProjectUrl)?.let(::URI) ?: return null
+    val uri = URI(document)
+    if (uri.scheme != approved.scheme || uri.rawAuthority != approved.rawAuthority || uri.rawPath != approved.rawPath) {
+        return null
+    }
+    return daemonProjectDocumentPath.matchEntire(URI(docUrl).rawPath)?.groupValues?.get(1)
 }
 
 internal const val JCEF_UNRESPONSIVE_PONG_TIMEOUT_MS = 20_000L
@@ -125,6 +162,131 @@ internal fun hasTimedOutOutstandingPing(
     return pingInFlight && nowMs - lastPingSentAtMs > JCEF_UNRESPONSIVE_PONG_TIMEOUT_MS
 }
 
+internal class ChatBusPageBridge(private val open: ((String) -> Boolean) -> ViewRelay) {
+    private var relay: ViewRelay? = null
+    private var delivery: Pair<Long, (String) -> Unit>? = null
+    @Volatile private var generation = 0L
+    private var documentFrame: String? = null
+    private var disposed = false
+
+    @Synchronized
+    fun navigate(frame: String): Long? {
+        if (disposed) return null
+        val page = ++generation
+        documentFrame = frame
+        delivery = null
+        relay?.dispose()
+        relay = open { message -> deliver(page, message) }
+        return page
+    }
+
+    fun currentGeneration(): Long = generation
+
+    @Synchronized
+    fun handleQuery(frame: String, queryId: Long, request: String, persistent: Boolean, send: (String) -> Unit): Boolean {
+        if (disposed || documentFrame != frame || request.length >= 64 * 1024) return false
+        val envelope = try { parseStrictJson(request) as? JsonObject } catch (_: BusProtocolException) { null } ?: return false
+        if (envelope.get("viewGeneration") != JsonPrimitive(generation.toString())) return false
+        if (persistent) {
+            if (delivery != null || envelope.get("type") != JsonPrimitive("listen")) return false
+            delivery = queryId to send
+            return true
+        }
+        return delivery != null && relay?.handleMessage(request) == true
+    }
+
+    @Synchronized
+    fun cancelQuery(queryId: Long) {
+        if (delivery?.first != queryId) return
+        delivery = null
+        relay?.dispose()
+        relay = null
+    }
+
+    @Synchronized
+    private fun deliver(page: Long, message: String): Boolean {
+        if (page != generation) return false
+        val send = delivery?.second ?: return false
+        send(message)
+        return true
+    }
+
+    @Synchronized
+    fun dispose() {
+        disposed = true
+        ++generation
+        delivery = null
+        relay?.dispose()
+        relay = null
+    }
+}
+
+internal fun buildBusDocumentScript(generation: Long, query: String = BUS_DOCUMENT_QUERY) = """
+    if (window === window.top && !window.refactIntellijEventBusV1) {
+        (function() {
+            const call = window.$query;
+            if (typeof call !== 'function') return;
+            const viewGeneration = '$generation';
+            const request = function(message) {
+                return JSON.stringify(Object.assign({}, message, {viewGeneration: viewGeneration}));
+            };
+            let receiver;
+            let listening = false;
+            window.refactIntellijEventBusV1 = Object.freeze({
+                subscribe: function(receive) {
+                    receiver = receive;
+                    if (!listening) {
+                        listening = true;
+                        call({request: request({type: 'listen'}), persistent: true,
+                            onSuccess: function(raw) { if (receiver) receiver(JSON.parse(raw)); },
+                            onFailure: function() { listening = false; }});
+                    }
+                    return function() { if (receiver === receive) receiver = undefined; };
+                },
+                send: function(message) {
+                    call({request: request(message), persistent: false, onSuccess: function() {}, onFailure: function() {}});
+                }
+            });
+        })();
+    }
+""".trimIndent()
+
+internal fun buildChatBridgeScript(injectMessage: (String) -> String, injectLink: (String) -> String): String {
+    return """
+        if (!window.__REFACT_MESSAGE_LISTENER__) {
+            window.__REFACT_MESSAGE_LISTENER__ = true;
+            const forwardToIntellij = function(message) {
+                try {
+                    let messageData;
+                    if (typeof message === 'string') {
+                        messageData = message;
+                        try { message = JSON.parse(message); } catch (_) {}
+                    }
+                    if (message && typeof message.type === 'string' && message.type.indexOf('eventBus/') === 0) return;
+                    if (messageData === undefined) {
+                        messageData = JSON.stringify(message);
+                    }
+                    ${injectMessage("messageData")};
+                } catch (e) {
+                    console.error('Error posting message:', e);
+                }
+            };
+            window.postIntellijMessage = forwardToIntellij;
+            window.ideMessageHandler = forwardToIntellij;
+            window.ideLinkHandler = function(href) {
+                ${injectLink("href")};
+            };
+            window.addEventListener('message', function(event) {
+                const message = event.data;
+                if (event.source === window && message && typeof message === 'object' && typeof message.type === 'string') {
+                    forwardToIntellij(message);
+                }
+            }, true);
+            window.dispatchEvent(new Event('refact:intellij-bridge-ready'));
+        }
+    """.trimIndent()
+}
+
 class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromChat) -> Unit) : Disposable {
     private val logger = Logger.getInstance(ChatWebView::class.java)
 
@@ -140,6 +302,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
     private val lastPingSentAt = AtomicLong(System.currentTimeMillis())
     private val lastPongAt = AtomicLong(System.currentTimeMillis())
     private val pingInFlight = AtomicBoolean(false)
+    private val busBridge = ChatBusPageBridge { post -> LSPProcessHolder.getInstance(editor.project).openBusView(post) }
     private lateinit var pingQuery: JBCefJSQuery
     private lateinit var readyQuery: JBCefJSQuery
 
@@ -262,6 +425,8 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
     private lateinit var mainQuery: JBCefJSQuery
     private lateinit var linkQuery: JBCefJSQuery
+    private var daemonRelayBootstrapRouter: CefMessageRouter? = null
+    private var busDocumentRouter: CefMessageRouter? = null
 
     private lateinit var cefBrowser: CefBrowser
     private lateinit var jbcefBrowser: JBCefBrowser
@@ -403,6 +568,9 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
             component = setupPlatformSpecificFeatures()
             setupJavaScriptQueries()
+            // CEF binds this query at V8 context creation, before any document script runs.
+            setupDaemonRelayBootstrap()
+            runCatching { setupBusDocumentRouter() }.onFailure { logger.warn("Could not register event-bus document query", it) }
             setupLoadHandler()
             registerSchemeHandlerOnce()
             jbcefBrowser.createImmediately()
@@ -486,7 +654,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                 if (frame != null && !frame.isMain) return
                 val loadedUrl = url ?: return
                 currentLoadedUrl.set(loadedUrl)
-                daemonGuiMode.set(isDaemonGuiUrl(loadedUrl))
+                daemonGuiMode.set(selectChatStartupMode(loadedUrl) == ChatStartupMode.DAEMON_GUI)
                 if (daemonGuiMode.get()) {
                     pendingDaemonGuiUrl.set(null)
                 }
@@ -738,6 +906,10 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
     private fun setupJavaScriptQueries() {
         mainQuery = jsQueryManager.createStringQuery { message ->
+            if (message.contains("\"eventBus/")) {
+                val envelope = runCatching { parseStrictJson(message) as? JsonObject }.getOrNull()
+                if (isBusRequest((envelope?.get("type") as? JsonPrimitive)?.takeIf { it.isString }?.asString)) return@createStringQuery
+            }
             if (!asyncMessageHandler.offerMessage(message)) {
                 logger.warn("Failed to queue message")
             }
@@ -767,36 +939,72 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
         }
     }
 
-    private fun buildBridgeScript(): String {
-        return """
-            if (!window.__REFACT_MESSAGE_LISTENER__) {
-                window.__REFACT_MESSAGE_LISTENER__ = true;
-                const forwardToIntellij = function(message) {
-                    try {
-                        let messageData = typeof message === 'string'
-                            ? message
-                            : JSON.stringify(message);
-                        ${mainQuery.inject("messageData")};
-                    } catch (e) {
-                        console.error('Error posting message:', e);
-                    }
-                };
-                window.postIntellijMessage = forwardToIntellij;
-                window.ideMessageHandler = function(message) {
-                    ${mainQuery.inject("message")};
-                };
-                window.ideLinkHandler = function(href) {
-                    ${linkQuery.inject("href")};
-                };
-                window.addEventListener('message', function(event) {
-                    const message = event.data;
-                    if (event.source === window && message && typeof message === 'object' && typeof message.type === 'string') {
-                        forwardToIntellij(message);
-                    }
-                });
-            }
-        """.trimIndent()
+    private fun setupDaemonRelayBootstrap() {
+        try {
+            val router = JBCefApp.getInstance().createMessageRouter(CefMessageRouter.CefMessageRouterConfig(
+                DAEMON_RELAY_BOOTSTRAP_QUERY, "refactIntellijBusBootstrapCancelV1",
+            ))
+            daemonRelayBootstrapRouter = router
+            router.addHandler(object : CefMessageRouterHandlerAdapter() {
+                override fun onQuery(
+                    browser: CefBrowser?, frame: CefFrame?, queryId: Long, request: String?,
+                    persistent: Boolean, callback: CefQueryCallback?,
+                ): Boolean {
+                    val projectId = if (!disposing.get() && browser === cefBrowser && frame?.isMain == true &&
+                        request != null && !persistent && !editor.project.isDisposed
+                    ) daemonRelayBootstrapProject(
+                        isMain = frame.isMain,
+                        documentUrl = frame.url,
+                        attachedProjectUrl = LSPProcessHolder.getInstance(editor.project).embeddedBrowserUrlOrNull()?.toString(),
+                        request = request,
+                    ) else null
+                    if (projectId != null) callback?.success(projectId)
+                    else callback?.failure(1, "Unsupported event-bus bootstrap document")
+                    return true
+                }
+            }, true)
+            cefBrowser.client.addMessageRouter(router)
+        } catch (e: Exception) {
+            logger.warn("Could not register daemon event-bus bootstrap query", e)
+        }
     }
+
+    private fun setupBusDocumentRouter() {
+        val router = JBCefApp.getInstance().createMessageRouter(CefMessageRouter.CefMessageRouterConfig(
+            BUS_DOCUMENT_QUERY, "refactIntellijEventBusCancelV1",
+        ))
+        busDocumentRouter = router
+        router.addHandler(object : CefMessageRouterHandlerAdapter() {
+            override fun onQuery(
+                browser: CefBrowser?, frame: CefFrame?, queryId: Long, request: String?,
+                persistent: Boolean, callback: CefQueryCallback?,
+            ): Boolean {
+                val documentUrl = frame?.url
+                if (browser === cefBrowser && frame?.isMain == true && request != null && callback != null &&
+                    isBusDocumentApproved(documentUrl) && busBridge.handleQuery(frame.identifier, queryId, request, persistent, { reply ->
+                        if (isBusDocumentApproved(documentUrl) || reply.startsWith("{\"type\":\"$BUS_ATTACHMENT_MESSAGE\",")) callback.success(reply)
+                    })
+                ) {
+                    if (!persistent) callback.success("")
+                } else callback?.failure(1, "Unsupported event-bus document or query")
+                return true
+            }
+
+            override fun onQueryCanceled(browser: CefBrowser?, frame: CefFrame?, queryId: Long) {
+                if (browser === cefBrowser && frame?.isMain == true) busBridge.cancelQuery(queryId)
+            }
+        }, true)
+        cefBrowser.client.addMessageRouter(router)
+    }
+
+    private fun isBusDocumentApproved(documentUrl: String?): Boolean =
+        !disposing.get() && !editor.project.isDisposed && (documentUrl?.substringBefore('#') == REFACT_BOOTSTRAP_URL ||
+            daemonRelayBootstrapProject(
+                isMain = true,
+                documentUrl = documentUrl,
+                attachedProjectUrl = LSPProcessHolder.getInstance(editor.project).baseUrlOrNull()?.toString(),
+                request = "project",
+            ) != null)
 
     private fun buildDaemonReadyProbeScript(): String {
         return """
@@ -818,12 +1026,11 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
         """.trimIndent()
     }
 
-    private fun injectBridgeEarly(frame: CefFrame?) {
-        if (disposing.get()) return
-        if (frame != null && !frame.isMain) return
+    private fun injectBridgeEarly(frame: CefFrame, generation: Long) {
+        if (disposing.get() || !frame.isMain) return
         try {
-            val script = buildBridgeScript()
-            (frame ?: cefBrowser.mainFrame)?.executeJavaScript(script, "refact://bridge", 0)
+            val script = buildBusDocumentScript(generation) + "\n" + buildChatBridgeScript(mainQuery::inject, linkQuery::inject)
+            frame.executeJavaScript(script, "refact://bridge", 0)
         } catch (e: Exception) {
             logger.warn("Failed to inject IDE bridge early", e)
         }
@@ -833,10 +1040,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
         if (disposing.get()) return
         if (!initializationState.compareAndSet(1, 2)) return
         try {
-            jsExecutor.executeBatch(
-                listOf(buildBridgeScript(), buildDaemonReadyProbeScript()),
-                "daemon-gui-setup"
-            )
+            jsExecutor.executeJavaScript(buildDaemonReadyProbeScript(), "daemon-gui-setup")
         } catch (e: Exception) {
             logger.warn("Failed to set up IDE bridge for daemon GUI", e)
         }
@@ -859,7 +1063,9 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                 frame: CefFrame?,
                 transitionType: CefRequest.TransitionType?
             ) {
-                injectBridgeEarly(frame)
+                if (disposing.get() || browser !== cefBrowser || frame?.isMain != true) return
+                val generation = busBridge.navigate(frame.identifier.toString()) ?: return
+                injectBridgeEarly(frame, generation)
             }
 
             override fun onLoadingStateChange(
@@ -902,6 +1108,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
             }
 
             override fun onLoadEnd(browser: CefBrowser?, frame: CefFrame?, httpStatusCode: Int) {
+                if (browser === cefBrowser && frame?.isMain == true) injectBridgeEarly(frame, busBridge.currentGeneration())
                 logger.info("Load end event - HTTP status: $httpStatusCode, state: ${initializationState.get()}")
                 if (!disposing.get() && initializationState.get() == 1) {
                     runStartupForCurrentMode()
@@ -927,7 +1134,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
                 logger.error("JCEF load error: code=$errorCode, text=$errorText, url=$failedUrl")
 
-                if (isDaemonGuiUrl(failedUrl)) {
+                if (selectChatStartupMode(failedUrl) == ChatStartupMode.DAEMON_GUI) {
                     pendingDaemonGuiUrl.set(null)
                     daemonGuiMode.set(false)
                     currentLoadedUrl.set(REFACT_BOOTSTRAP_URL)
@@ -1008,28 +1215,6 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
                             } else if (config.themeProps && config.themeProps.appearance === "light") {
                                 document.body.className = "vscode-light light";
                             }
-                        }
-                        """.trimIndent(),
-
-                        """
-                        if (!window.__REFACT_MESSAGE_LISTENER__) {
-                            window.__REFACT_MESSAGE_LISTENER__ = true;
-                            window.postIntellijMessage = function(message) {
-                                try {
-                                    let messageData = typeof message === 'string' 
-                                        ? message 
-                                        : JSON.stringify(message);
-                                    ${mainQuery.inject("messageData")};
-                                } catch (e) {
-                                    console.error('Error posting message:', e);
-                                }
-                            };
-                            window.ideMessageHandler = function(message) {
-                                ${mainQuery.inject("message")};
-                            };
-                            window.ideLinkHandler = function(href) {
-                                ${linkQuery.inject("href")};
-                            };
                         }
                         """.trimIndent(),
 
@@ -1137,7 +1322,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
             }
             logger.info("Navigating chat webview to daemon project GUI")
             try {
-                jbcefBrowser.loadURL(canonical)
+                jbcefBrowser.loadURL(daemonRelayNavigationUrl(canonical))
             } catch (e: Exception) {
                 pendingDaemonGuiUrl.compareAndSet(canonical, null)
                 logger.warn("Failed to navigate chat webview to daemon project GUI", e)
@@ -1217,6 +1402,7 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
         logger.info("Disposing ChatWebView")
 
         try {
+            busBridge.dispose()
             healthCheckTimer?.stop()
             healthCheckTimer = null
             setupDelayTimer?.stop()
@@ -1229,6 +1415,14 @@ class ChatWebView(val editor: Editor, val messageHandler: (event: Events.FromCha
 
             if (::asyncMessageHandler.isInitialized) asyncMessageHandler.dispose()
             if (::jsQueryManager.isInitialized) jsQueryManager.dispose()
+            listOfNotNull(daemonRelayBootstrapRouter, busDocumentRouter).forEach { router ->
+                try {
+                    cefBrowser.client.removeMessageRouter(router)
+                    router.dispose()
+                } catch (e: Exception) {
+                    logger.warn("Could not dispose an event-bus query", e)
+                }
+            }
 
             val app = ApplicationManager.getApplication()
             if (app.isDispatchThread) {

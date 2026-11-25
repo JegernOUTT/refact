@@ -49,11 +49,13 @@ export function usePaneTabGeometry(
   useLayoutEffect(() => {
     if (!groupId) return;
     let frame = 0;
-    let retry: ReturnType<typeof setTimeout> | undefined;
+    let structureChanged = true;
     let observer: ResizeObserver | undefined;
     let root: HTMLElement | undefined;
     let panes: HTMLElement[] = [];
     const ids = JSON.parse(leafSignature) as string[];
+    const rootSelector = `[data-workspace-group-tab-id=${CSS.escape(groupId)}]`;
+    const paneSelector = "[data-workspace-leaf-id], [data-pane-tab-header]";
     const onPaneAnimationComplete = (event: AnimationEvent) => {
       if (event.target instanceof HTMLElement && panes.includes(event.target))
         schedule();
@@ -63,10 +65,24 @@ export function usePaneTabGeometry(
       root?.removeEventListener("animationcancel", onPaneAnimationComplete);
     };
     const bind = () => {
+      structureChanged = false;
       unbindAnimations();
-      root = Array.from(
-        document.querySelectorAll<HTMLElement>("[data-workspace-group-tab-id]"),
-      ).find((element) => element.dataset.workspaceGroupTabId === groupId);
+      root = document.querySelector<HTMLElement>(rootSelector) ?? undefined;
+      structureObserver.disconnect();
+      if (root) {
+        structureObserver.observe(root, { childList: true, subtree: true });
+        for (
+          let parent = root.parentElement;
+          parent;
+          parent = parent.parentElement
+        )
+          structureObserver.observe(parent, { childList: true });
+      } else {
+        structureObserver.observe(document.body, {
+          childList: true,
+          subtree: true,
+        });
+      }
       panes = root
         ? Array.from(
             root.querySelectorAll<HTMLElement>("[data-workspace-leaf-id]"),
@@ -82,9 +98,9 @@ export function usePaneTabGeometry(
     const measure = () => {
       frame = 0;
       if (
-        !root?.isConnected ||
-        panes.some((pane) => !pane.isConnected) ||
-        panes.length !== ids.length
+        structureChanged ||
+        (root !== undefined && !root.isConnected) ||
+        panes.some((pane) => !pane.isConnected)
       )
         bind();
       const slot = slotRef.current;
@@ -123,20 +139,31 @@ export function usePaneTabGeometry(
           ? previous
           : { source, sections, targets },
       );
-      if (!root?.isConnected || panes.length !== ids.length) {
-        retry = setTimeout(() => {
-          retry = undefined;
-          schedule();
-        }, 100);
-      }
     };
     const schedule = () => {
-      if (retry !== undefined) {
-        clearTimeout(retry);
-        retry = undefined;
-      }
       if (!frame) frame = requestAnimationFrame(measure);
     };
+    const structureObserver = new MutationObserver((records) => {
+      if (
+        records.some(({ addedNodes, removedNodes, target }) => {
+          if (root && !root.isConnected) return true;
+          const selector = root?.contains(target) ? paneSelector : rootSelector;
+          for (const nodes of [addedNodes, removedNodes]) {
+            for (const node of nodes) {
+              if (
+                node instanceof Element &&
+                (node.matches(selector) || node.querySelector(selector))
+              )
+                return true;
+            }
+          }
+          return false;
+        })
+      ) {
+        structureChanged = true;
+        schedule();
+      }
+    });
     frame = requestAnimationFrame(() => {
       frame = 0;
       observer = new ResizeObserver(schedule);
@@ -145,7 +172,7 @@ export function usePaneTabGeometry(
     window.addEventListener("resize", schedule);
     return () => {
       cancelAnimationFrame(frame);
-      if (retry !== undefined) clearTimeout(retry);
+      structureObserver.disconnect();
       observer?.disconnect();
       unbindAnimations();
       window.removeEventListener("resize", schedule);

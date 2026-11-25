@@ -180,6 +180,9 @@ function renderToolContent(
   if (!runtime) throw new Error("missing test thread");
   runtime.streaming = options.busy === true;
   runtime.waiting_for_response = false;
+  runtime.settings_revision = "r0";
+  runtime.admission_window =
+    "12345678123442348223123456789abc.12345678123442348223123456789abc";
   runtime.background_agents = options.backgroundAgents ?? {};
   runtime.thread.pending_questions = options.pendingQuestions;
   const message = makeToolMessage(
@@ -283,8 +286,12 @@ describe("ToolsContent Python calls", () => {
 
   it("uses dedicated check_agents actions for the nested result’s card IDs", async () => {
     const send = vi
-      .spyOn(chatCommands, "sendChatCommand")
-      .mockResolvedValue(undefined);
+      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+        settings_revision: "r0",
+      });
     const record = {
       ...nestedCall("check_agents", CHECK_AGENTS_OUTPUT),
       line: 1,
@@ -305,13 +312,13 @@ describe("ToolsContent Python calls", () => {
     await waitFor(() =>
       expect(send).toHaveBeenCalledWith(
         selectCurrentThreadId(store.getState()),
+        formatAgentActionCommand("pulse", "T-1"),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand("pulse", "T-1"),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       ),
     );
   });

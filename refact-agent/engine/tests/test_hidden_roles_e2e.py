@@ -1,4 +1,7 @@
 import asyncio
+
+import aiohttp
+from event_bus_test_client import chat_events, fixture_command
 import json
 import os
 import uuid
@@ -11,14 +14,10 @@ from owned_engine import owned_engine, MODEL, native_messages
 
 
 async def _post_command(client: httpx.AsyncClient, base_url: str, chat_id: str, payload: dict) -> dict:
-    if payload.get("type") == "set_params":
+    if payload.get("type") == "set_params_versioned":
         payload = {**payload, "patch": {"model": MODEL, **payload["patch"]}}
-    response = await client.post(
-        f"{base_url}/v1/chats/{chat_id}/commands",
-        json={"client_request_id": str(uuid.uuid4()), **payload},
-    )
-    assert response.status_code in (200, 202), response.text
-    return response.json()
+    async with aiohttp.ClientSession() as transport:
+        return await fixture_command(transport, base_url, chat_id, payload)
 
 
 async def _init_workspace(client: httpx.AsyncClient, base_url: str) -> None:
@@ -29,35 +28,16 @@ async def _init_workspace(client: httpx.AsyncClient, base_url: str) -> None:
     assert response.status_code == 200, response.text
 
 
-async def _read_sse_event(lines) -> dict:
-    async for line in lines:
-        if line.startswith("data: "):
-            return json.loads(line[6:])
-    raise AssertionError("SSE stream ended before an event arrived")
+async def _read_until(feed, predicate, initial=None):
+    events = [initial] if initial is not None else []
+    while not predicate(events):
+        events.append(await anext(feed))
+    return events
 
 
 async def _collect_until(base_url: str, chat_id: str, predicate, timeout: float = 30.0) -> list[dict]:
-    events: list[dict] = []
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream(
-            "GET",
-            f"{base_url}/v1/chats/subscribe",
-            params={"chat_id": chat_id},
-        ) as response:
-            assert response.status_code == 200, response.text
-            lines = response.aiter_lines()
-            deadline = asyncio.get_running_loop().time() + timeout
-            while True:
-                remaining = deadline - asyncio.get_running_loop().time()
-                if remaining <= 0:
-                    raise AssertionError(f"timed out waiting for events; saw {events!r}")
-                try:
-                    event = await asyncio.wait_for(_read_sse_event(lines), timeout=remaining)
-                except TimeoutError:
-                    raise AssertionError(f"SSE timed out; saw {events!r}") from None
-                events.append(event)
-                if predicate(events):
-                    return events
+    async with aiohttp.ClientSession() as client, chat_events(client, base_url, chat_id, timeout=timeout) as feed:
+        return await _read_until(feed, predicate)
 
 
 def _message(event: dict) -> dict:
@@ -136,12 +116,13 @@ async def _drive_commands_and_collect(
     predicate,
     timeout: float = 30.0,
 ) -> list[dict]:
-    waiter = asyncio.create_task(_collect_until(base_url, chat_id, predicate, timeout=timeout))
-    await asyncio.sleep(0.1)
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for command in commands:
-            await _post_command(client, base_url, chat_id, command)
-    return await waiter
+    async with aiohttp.ClientSession() as transport, chat_events(transport, base_url, chat_id, timeout=timeout) as feed:
+        snapshot = await anext(feed)
+        assert snapshot["type"] == "snapshot", snapshot
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for command in commands:
+                await _post_command(client, base_url, chat_id, command)
+        return await _read_until(feed, predicate, snapshot)
 
 
 def _goal_budget(**overrides) -> dict:
@@ -226,7 +207,7 @@ async def _execute_tool(
     *,
     model_name: str = MODEL,
 ) -> list[dict]:
-    await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"model": MODEL}})
+    await _post_command(client, base_url, chat_id, {"type": "set_params_versioned", "patch": {"model": MODEL}})
     assistant = {
         "role": "assistant",
         "content": "",
@@ -279,24 +260,11 @@ async def test_mode_switch_installs_plan_and_emits_event(owned_engine):
     assert before_snapshot["goal"].get("plan") is None
     assert _plan_message(before, 1) is None
 
-    async def drive() -> None:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            await _post_command(client, base_url, chat_id, {
-                "type": "set_params",
-                "patch": {"mode": "task_agent", "reason": "Install an integration-test plan"},
-            })
-
-    waiter = asyncio.create_task(
-        _collect_until(
-            base_url,
-            chat_id,
-            lambda seen: _event_message(seen, "mode_switch") is not None
-            and _plan_message(seen, 1) is not None,
-        )
+    events = await _drive_commands_and_collect(
+        base_url, chat_id,
+        [{"type": "set_params_versioned", "patch": {"mode": "task_agent"}}],
+        lambda seen: _event_message(seen, "mode_switch") is not None and _plan_message(seen, 1) is not None,
     )
-    await asyncio.sleep(0.1)
-    await drive()
-    events = await waiter
 
     mode_event = _event_message(events, "mode_switch")
     assert mode_event is not None
@@ -320,13 +288,14 @@ async def test_update_goal_tool_appends_plan_delta(owned_engine):
     chat_id = f"test-hidden-set-plan-{uuid.uuid4().hex[:8]}"
 
     async with httpx.AsyncClient(timeout=10.0) as client:
-        waiter_v1 = asyncio.create_task(
-            _collect_until(base_url, chat_id, lambda seen: _plan_message(seen, 1) is not None)
+        await _drive_commands_and_collect(
+            base_url, chat_id,
+            [
+                {"type": "set_params_versioned", "patch": {"mode": "task_agent"}},
+                {"type": "set_goal", "content": "Integration goal", "plan": {"content": "## Initial plan"}},
+            ],
+            lambda seen: _plan_message(seen, 1) is not None,
         )
-        await asyncio.sleep(0.1)
-        await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"mode": "task_agent"}})
-        await _post_command(client, base_url, chat_id, {"type": "set_goal", "content": "Integration goal", "plan": {"content": "## Initial plan"}})
-        await waiter_v1
 
         messages = await _execute_tool(
             client,
@@ -361,7 +330,7 @@ async def test_goal_role_command_happy_path_projection(owned_engine):
         base_url,
         chat_id,
         [
-            {"type": "set_params", "patch": {"mode": "agent"}},
+            {"type": "set_params_versioned", "patch": {"mode": "agent"}},
             {"type": "set_goal", "content": "Ship the hidden goal docs"},
             {"type": "update_goal", "note": "Acceptance: E2E covers MET"},
         ],

@@ -9,7 +9,7 @@ import type {
   Review,
 } from "../../services/refact/review";
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { ReviewDiscussion } from "./ReviewDiscussion";
 import { ReviewFindings } from "./ReviewFindings";
 import { ReviewRemoteContext, useReviewRemote } from "./ReviewRemote";
@@ -84,10 +84,15 @@ function Canvas({
   review: Review;
   children: React.ReactNode;
 }) {
-  const remote = useReviewRemote(review.id, true);
+  const remote = useReviewRemote(review.id);
   return (
     <ReviewRemoteContext.Provider value={remote}>
-      <ReviewDocumentState>{children}</ReviewDocumentState>
+      <ReviewDocumentState>
+        <button type="button" onClick={remote.syncNow}>
+          Load pull request
+        </button>
+        {children}
+      </ReviewDocumentState>
     </ReviewRemoteContext.Provider>
   );
 }
@@ -113,7 +118,6 @@ function servePr(report: Record<string, unknown> = {}) {
       requests.push({ path: "comments", body: await request.json() });
       return HttpResponse.json(makeReview());
     }),
-    http.get("*/v1/reviews/r1/delivery-status", () => HttpResponse.json([])),
     http.get("*/v1/reviews/r1/history", () => HttpResponse.json([])),
   );
   return requests;
@@ -180,7 +184,7 @@ describe("findings view", () => {
 });
 
 describe("pull request round trip", () => {
-  it("syncs quietly when the canvas opens and sends a finding once on request", async () => {
+  it("syncs only on request and sends a finding once on request", async () => {
     const requests = servePr();
     const review = makeReview({ annotations: [finding("f1", "high")] });
     const { user } = render(
@@ -193,10 +197,12 @@ describe("pull request round trip", () => {
         />
       </Canvas>,
     );
+    expect(requests).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Load pull request" }));
     await user.click(await screen.findByRole("button", { name: /Send to PR/ }));
     await waitFor(() =>
       expect(requests).toEqual([
-        { path: "pr-sync", body: { quiet: true } },
+        { path: "pr-sync", body: { quiet: false } },
         { path: "outbox", body: { id: "f1" } },
       ]),
     );
@@ -240,6 +246,7 @@ describe("pull request round trip", () => {
         />
       </Canvas>,
     );
+    await user.click(screen.getByRole("button", { name: "Sync now" }));
     expect(
       await screen.findByText("Pull request acme/widgets#12"),
     ).toBeInTheDocument();
@@ -300,6 +307,7 @@ describe("pull request round trip", () => {
         />
       </Canvas>,
     );
+    await user.click(screen.getByRole("button", { name: "Sync now" }));
     await screen.findByText("Pull request acme/widgets#12");
     const sent = () =>
       requests
@@ -325,9 +333,14 @@ describe("pull request round trip", () => {
     expect(sent()[1]).toMatchObject({ body: "Second", publish: true });
   });
 
-  it("offers nothing for the PR when the review has none", async () => {
+  it("explains that no pull request is linked after explicit sync", async () => {
+    servePr({
+      available: false,
+      pull_request: null,
+      reason: "This review has no linked pull request",
+    });
     const review = makeReview({ annotations: [finding("f1", "high")] });
-    render(
+    const { user } = render(
       <Canvas review={review}>
         <ReviewDiscussion
           review={review}
@@ -343,9 +356,12 @@ describe("pull request round trip", () => {
       </Canvas>,
     );
     expect(await screen.findByText(/No discussion yet/)).toBeInTheDocument();
-    expect(screen.queryByText(/Pull request/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Sync now" }));
     expect(
-      screen.queryByRole("button", { name: /Send to PR|Sync now/ }),
+      await screen.findByText("This review has no linked pull request"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /Send to PR/ }),
     ).not.toBeInTheDocument();
   });
 });

@@ -5,7 +5,7 @@ import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
 import {
   isTerminalToolJob,
   useCancelToolJobMutation,
-  useGetToolJobQuery,
+  useToolJobStatus,
   type ToolJobReceipt,
   type ToolJobStatus,
 } from "../../../services/refact/toolJobs";
@@ -96,18 +96,11 @@ export function ToolJobCard({
   const [cancelError, setCancelError] = useState(false);
   const args = { chatId: receipt.chat_id, jobId: receipt.job_id, endpoint };
   const [cancel, cancelState] = useCancelToolJobMutation();
-  const [terminal, setTerminal] = useState(false);
-  const { currentData, isError, refetch } = useGetToolJobQuery(args, {
-    pollingInterval: terminal ? 0 : 3000,
-    skipPollingIfUnfocused: true,
-    skip: sourceChanged || delivered,
-  });
-  const matching =
-    currentData &&
-    currentData.receipt.tool_call_id === receipt.tool_call_id &&
-    currentData.receipt.tool_name === receipt.tool_name &&
-    currentData.receipt.turn_id === receipt.turn_id &&
-    currentData.receipt.model === receipt.model;
+  const {
+    status: liveStatus,
+    isError,
+    isFetching,
+  } = useToolJobStatus(sourceChanged || delivered ? undefined : receipt);
   const status = delivered
     ? results.some(
         (result) =>
@@ -115,10 +108,7 @@ export function ToolJobCard({
       )
       ? "failed"
       : "succeeded"
-    : matching
-      ? currentData.status
-      : receipt.status;
-  if (!terminal && matching && isTerminalToolJob(status)) setTerminal(true);
+    : liveStatus ?? receipt.status;
   const visibleStatus =
     cancelRequested && !isTerminalToolJob(status) ? "cancel_requested" : status;
   const statusUnavailable = !delivered && (sourceChanged || isError);
@@ -127,7 +117,6 @@ export function ToolJobCard({
     try {
       const response = await cancel(args).unwrap();
       setCancelRequested(response.status === "cancel_requested");
-      void refetch();
     } catch {
       setCancelError(true);
     }
@@ -165,7 +154,8 @@ export function ToolJobCard({
             disabled={
               sourceChanged ||
               isError ||
-              !matching ||
+              isFetching ||
+              liveStatus === undefined ||
               cancelRequested ||
               cancelState.isLoading ||
               status === "cancel_requested"

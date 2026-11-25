@@ -1,267 +1,85 @@
-/**
- * SSE Protocol Corner Cases Tests
- *
- * Tests chunking, sequence gaps, disconnects, and message variations
- *
- * Run with: npm run test:no-watch -- chatSSEProtocolCornerCases
- */
+import { describe, expect, it } from "vitest";
+import { decodeChatThreadEvent } from "../services/refact/chatSubscription";
+import { readBusSse } from "../services/refact/eventBus/transport";
+import type { BusFrame } from "../services/refact/eventBus/protocol";
+import { busKey, sseWire } from "./chatBusFixture";
 
-/* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-assignment, @typescript-eslint/require-await, @typescript-eslint/ban-ts-comment */
-// @ts-nocheck - Testing runtime behavior
-import { describe, it, expect, vi, beforeEach } from "vitest";
-import { subscribeToChatEvents } from "../services/refact/chatSubscription";
-
-const createMockReader = (chunks: Uint8Array[]) => {
-  let index = 0;
-  return {
-    read: vi.fn(async () => {
-      if (index >= chunks.length) {
-        return { done: true, value: undefined };
-      }
-      return { done: false, value: chunks[index++] };
-    }),
-  };
-};
-
-const createMockFetch = (chunks: Uint8Array[]) => {
-  return vi.fn().mockResolvedValue({
-    ok: true,
-    body: {
-      getReader: () => createMockReader(chunks),
+function body(chunks: Uint8Array[]) {
+  return new ReadableStream<Uint8Array>({
+    start(sink) {
+      for (const part of chunks) sink.enqueue(part);
+      sink.close();
     },
   });
+}
+const event: BusFrame = {
+  v: 1,
+  ...busKey("test"),
+  type: "delta",
+  epoch: "a",
+  seq: "1",
+  subscription_revision: 1,
+  payload: {
+    chat_id: "test",
+    type: "stream_delta",
+    seq: "7",
+    message_id: "m",
+    ops: [{ op: "append_content", text: "字🦉" }],
+  },
 };
+const encoder = new TextEncoder();
 
-describe("SSE Protocol - Chunking Corner Cases", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  it("should handle JSON split across chunks", async () => {
-    const encoder = new TextEncoder();
-    const fullEvent = `data: ${JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    })}\n\n`;
-
-    const chunk1 = encoder.encode(fullEvent.substring(0, 30));
-    const chunk2 = encoder.encode(fullEvent.substring(30));
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk1, chunk2]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
+describe("Event Bus SSE framing", () => {
+  it.each(["\n", "\r\n", "\r"])(
+    "decodes fragmented UTF-8, JSON and %j delimiters",
+    async (eol) => {
+      const bytes = encoder.encode(sseWire(event).replace(/\n/g, eol));
+      const frames: BusFrame[] = [];
+      await readBusSse(
+        body(Array.from(bytes, (byte) => Uint8Array.of(byte))),
+        (frame) => frames.push(frame),
+      );
+      expect(frames).toEqual([event]);
+    },
+  );
+  it("handles multiple records with comments, extra blank lines and multi-line JSON", async () => {
+    const wire = `: keep-alive\n\n${sseWire(event)}\n${JSON.stringify(
+      event,
+      null,
+      2,
+    )
+      .split("\n")
+      .map((line) => `data: ${line}`)
+      .join("\n")}\n\n`;
+    const frames: BusFrame[] = [];
+    await readBusSse(body([encoder.encode(wire)]), (frame) =>
+      frames.push(frame),
     );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("pause_cleared");
+    expect(frames).toEqual([event, event]);
   });
-
-  it("should handle delimiter split across chunks", async () => {
-    const encoder = new TextEncoder();
-    const event = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    });
-
-    const chunk1 = encoder.encode(`data: ${event}\n`);
-    const chunk2 = encoder.encode(`\n`);
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk1, chunk2]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
+  it.each(["[DONE]", "{invalid JSON"])(
+    "rejects invalid JSON rather than silently losing a record: %s",
+    async (wire) => {
+      await expect(
+        readBusSse(
+          body([encoder.encode(`data: ${wire}\n\n`)]),
+          () => undefined,
+        ),
+      ).rejects.toThrow("Invalid bus JSON");
+    },
+  );
+  it("does not deliver a partial record at EOF", async () => {
+    const frames: BusFrame[] = [];
+    await readBusSse(
+      body([encoder.encode(sseWire(event).trimEnd())]),
+      (frame) => frames.push(frame),
     );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("pause_cleared");
-  });
-
-  it("should handle CRLF split across chunks", async () => {
-    const encoder = new TextEncoder();
-    const event = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    });
-
-    const chunk1 = encoder.encode(`data: ${event}\r`);
-    const chunk2 = encoder.encode(`\n\r\n`);
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk1, chunk2]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("pause_cleared");
-  });
-
-  it("should handle CR-only line endings", async () => {
-    const encoder = new TextEncoder();
-    const event = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    });
-
-    const chunk = encoder.encode(`data: ${event}\r\r`);
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("pause_cleared");
-  });
-
-  it("should handle multiple events in one chunk", async () => {
-    const encoder = new TextEncoder();
-    const event1 = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    });
-    const event2 = JSON.stringify({
-      chat_id: "test",
-      seq: "2",
-      type: "pause_cleared",
-    });
-
-    const chunk = encoder.encode(`data: ${event1}\n\ndata: ${event2}\n\n`);
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(2);
-    expect(events[0].seq).toBe("1");
-    expect(events[1].seq).toBe("2");
-  });
-
-  it("should handle empty lines between events", async () => {
-    const encoder = new TextEncoder();
-    const event = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "pause_cleared",
-    });
-
-    const chunk = encoder.encode(`\n\ndata: ${event}\n\n\n\n`);
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch([chunk]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("pause_cleared");
-  });
-
-  it("should handle large payload across many chunks", async () => {
-    const encoder = new TextEncoder();
-    const largeContent = "x".repeat(10000);
-    const event = JSON.stringify({
-      chat_id: "test",
-      seq: "1",
-      type: "stream_delta",
-      message_id: "msg-1",
-      ops: [{ op: "append_content", text: largeContent }],
-    });
-    const fullEvent = `data: ${event}\n\n`;
-
-    const chunkSize = 100;
-    const chunks: Uint8Array[] = [];
-    for (let i = 0; i < fullEvent.length; i += chunkSize) {
-      chunks.push(encoder.encode(fullEvent.substring(i, i + chunkSize)));
-    }
-
-    const events: any[] = [];
-    const mockFetch = createMockFetch(chunks);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 20));
-
-    expect(events).toHaveLength(1);
-    expect(events[0].type).toBe("stream_delta");
-    expect(events[0].ops[0].text).toBe(largeContent);
+    expect(frames).toEqual([]);
   });
 });
 
-describe("SSE Protocol - Message Variations", () => {
-  it("should handle context_file message in snapshot", async () => {
-    const encoder = new TextEncoder();
+describe("chat.thread snapshot message variants", () => {
+  it("should handle context_file message in snapshot", () => {
     const snapshot = {
       chat_id: "test",
       seq: "0",
@@ -275,7 +93,6 @@ describe("SSE Protocol - Message Variations", () => {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {
@@ -301,30 +118,15 @@ describe("SSE Protocol - Message Variations", () => {
       ],
     };
 
-    const events: any[] = [];
-    const mockFetch = createMockFetch([
-      encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`),
-    ]);
-    global.fetch = mockFetch;
+    const event = decodeChatThreadEvent(snapshot, "test", "snapshot")?.envelope;
+    if (event?.type !== "snapshot") throw new Error("Expected snapshot");
 
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(events[0].messages).toHaveLength(1);
-    expect(events[0].messages[0].role).toBe("context_file");
-    expect(Array.isArray(events[0].messages[0].content)).toBe(true);
+    expect(event.messages).toHaveLength(1);
+    expect(event.messages[0].role).toBe("context_file");
+    expect(Array.isArray(event.messages[0].content)).toBe(true);
   });
 
-  it("should handle assistant message with all optional fields", async () => {
-    const encoder = new TextEncoder();
+  it("should handle assistant message with all optional fields", () => {
     const snapshot = {
       chat_id: "test",
       seq: "0",
@@ -338,7 +140,6 @@ describe("SSE Protocol - Message Variations", () => {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {
@@ -368,34 +169,19 @@ describe("SSE Protocol - Message Variations", () => {
       ],
     };
 
-    const events: any[] = [];
-    const mockFetch = createMockFetch([
-      encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`),
-    ]);
-    global.fetch = mockFetch;
+    const event = decodeChatThreadEvent(snapshot, "test", "snapshot")?.envelope;
+    if (event?.type !== "snapshot") throw new Error("Expected snapshot");
 
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    const msg = events[0].messages[0];
-    expect(msg.reasoning_content).toBe("Let me think...");
-    expect(msg.thinking_blocks).toHaveLength(1);
-    expect(msg.citations).toHaveLength(1);
-    expect(msg.usage.total_tokens).toBe(150);
-    expect(msg.extra.custom_field).toBe("value");
+    expect(event.messages[0]).toMatchObject({
+      reasoning_content: "Let me think...",
+      thinking_blocks: [expect.anything()],
+      citations: [expect.anything()],
+      usage: { total_tokens: 150 },
+      extra: { custom_field: "value" },
+    });
   });
 
-  it("should handle tool message with tool_failed variations", async () => {
-    const encoder = new TextEncoder();
-
+  it("should handle tool message with tool_failed variations", () => {
     for (const toolFailed of [true, false, null, undefined]) {
       const snapshot = {
         chat_id: "test",
@@ -410,7 +196,6 @@ describe("SSE Protocol - Message Variations", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -432,29 +217,15 @@ describe("SSE Protocol - Message Variations", () => {
         ],
       };
 
-      const events: any[] = [];
-      const mockFetch = createMockFetch([
-        encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`),
-      ]);
-      global.fetch = mockFetch;
+      const event = decodeChatThreadEvent(snapshot, "test", "snapshot")
+        ?.envelope;
+      if (event?.type !== "snapshot") throw new Error("Expected snapshot");
 
-      subscribeToChatEvents(
-        "test",
-        { host: "vscode", lspPort: 8001 },
-        {
-          onEvent: (e) => events.push(e),
-          onError: vi.fn(),
-        },
-      );
-
-      await new Promise((resolve) => setTimeout(resolve, 10));
-
-      expect(events[0].messages[0].tool_failed).toBe(toolFailed);
+      expect(event.messages[0]).toMatchObject({ tool_failed: toolFailed });
     }
   });
 
-  it("should handle multimodal tool message content", async () => {
-    const encoder = new TextEncoder();
+  it("should handle multimodal tool message content", () => {
     const snapshot = {
       chat_id: "test",
       seq: "0",
@@ -468,7 +239,6 @@ describe("SSE Protocol - Message Variations", () => {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {
@@ -492,129 +262,12 @@ describe("SSE Protocol - Message Variations", () => {
       ],
     };
 
-    const events: any[] = [];
-    const mockFetch = createMockFetch([
-      encoder.encode(`data: ${JSON.stringify(snapshot)}\n\n`),
+    const event = decodeChatThreadEvent(snapshot, "test", "snapshot")?.envelope;
+    if (event?.type !== "snapshot") throw new Error("Expected snapshot");
+
+    expect(event.messages[0].content).toMatchObject([
+      { m_type: "text" },
+      { m_type: "image/png" },
     ]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    const content = events[0].messages[0].content;
-    expect(Array.isArray(content)).toBe(true);
-    expect(content[0].m_type).toBe("text");
-    expect(content[1].m_type).toBe("image/png");
-  });
-});
-
-describe("SSE Protocol - Disconnect Handling", () => {
-  it("should call onDisconnected on normal EOF", async () => {
-    const onDisconnected = vi.fn();
-    const encoder = new TextEncoder();
-
-    const mockFetch = createMockFetch([
-      encoder.encode(
-        `data: ${JSON.stringify({
-          chat_id: "test",
-          seq: "1",
-          type: "pause_cleared",
-        })}\n\n`,
-      ),
-    ]);
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: vi.fn(),
-        onError: vi.fn(),
-        onDisconnected,
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(onDisconnected).toHaveBeenCalled();
-  });
-
-  it("should call onError on fetch error", async () => {
-    const onError = vi.fn();
-
-    const mockFetch = vi.fn().mockRejectedValue(new Error("Network error"));
-    global.fetch = mockFetch;
-
-    subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: vi.fn(),
-        onError,
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(onError).toHaveBeenCalled();
-  });
-
-  it("should not call onDisconnected on abort", async () => {
-    const onDisconnected = vi.fn();
-    const encoder = new TextEncoder();
-
-    const _abortFn: (() => void) | null = null;
-    const mockFetch = vi.fn().mockImplementation((url, options) => {
-      const abortController = options.signal;
-
-      return Promise.resolve({
-        ok: true,
-        body: {
-          getReader: () => ({
-            read: vi.fn().mockImplementation(async () => {
-              if (abortController.aborted) {
-                throw new DOMException("Aborted", "AbortError");
-              }
-              await new Promise((resolve) => setTimeout(resolve, 100));
-              return {
-                done: false,
-                value: encoder.encode(
-                  `data: ${JSON.stringify({
-                    chat_id: "test",
-                    seq: "1",
-                    type: "pause_cleared",
-                  })}\n\n`,
-                ),
-              };
-            }),
-          }),
-        },
-      });
-    });
-    global.fetch = mockFetch;
-
-    const unsubscribe = subscribeToChatEvents(
-      "test",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: vi.fn(),
-        onError: vi.fn(),
-        onDisconnected,
-      },
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 5));
-    unsubscribe();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-
-    expect(onDisconnected).not.toHaveBeenCalled();
   });
 });

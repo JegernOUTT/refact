@@ -178,16 +178,19 @@ pub(crate) async fn wait_for_agent_abort(
         }
         return Ok(());
     };
-    let processor_running = {
+    let (processor_running, state_changed) = {
         let mut session = session_arc.lock().await;
         session.apply_priority_abort();
         session.close_event_channel();
         session.queue_notify.notify_waiters();
-        session.queue_processor_running.clone()
+        (session.queue_processor_running.clone(), session.state_changed.clone())
     };
 
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
+        let changed = state_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
         let state = {
             let session = session_arc.lock().await;
             session.runtime.state
@@ -207,13 +210,13 @@ pub(crate) async fn wait_for_agent_abort(
             return Ok(());
         }
 
-        if tokio::time::Instant::now() >= deadline {
-            return Err(format!(
-                "Timed out waiting for agent {} to stop after abort",
-                chat_id
-            ));
+        tokio::select! {
+            _ = changed => {},
+            _ = gcx.shutdown.cancelled() => return Err("Engine shutdown interrupted agent stop wait".into()),
+            _ = tokio::time::sleep_until(deadline) => {
+                return Err(format!("Timed out waiting for agent {} to stop after abort", chat_id));
+            }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
 }
 
@@ -285,21 +288,7 @@ pub(crate) async fn wait_for_agent_stop(
     chat_facade: &dyn refact_runtime_api::ChatSessionFacade,
     chat_id: &str,
 ) -> Result<(), String> {
-    let wait = async {
-        loop {
-            if !matches!(
-                chat_facade.session_state(chat_id).await?,
-                Some(
-                    refact_runtime_api::SessionState::Generating
-                        | refact_runtime_api::SessionState::ExecutingTools
-                )
-            ) {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        }
-    };
-    tokio::time::timeout(CANCEL_AGENT_STOP_TIMEOUT, wait)
+    tokio::time::timeout(CANCEL_AGENT_STOP_TIMEOUT, chat_facade.wait_for_session_not_running(chat_id))
         .await
         .map_err(|_| {
             format!(
@@ -412,9 +401,7 @@ mod tests {
             .unwrap()
             .as_secs();
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = now;
+            crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now).await;
         }
         gcx
     }

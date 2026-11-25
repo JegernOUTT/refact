@@ -1,5 +1,12 @@
 /* eslint-disable react-refresh/only-export-components */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createTwoFilesPatch, structuredPatch, type parsePatch } from "diff";
 import { ArtifactBlock } from "../../components/Markdown/ArtifactBlock";
 import {
@@ -9,7 +16,7 @@ import {
 } from "../../components/Markdown/ArtifactPolicyContext";
 import { Button, Dialog } from "../../components/ui";
 import {
-  useGetReviewFileQuery,
+  reviewApi,
   type Review,
   type RichBlock,
   type TourVersion,
@@ -18,6 +25,12 @@ import {
 } from "../../services/refact/review";
 import { BlockQuestion, RichBlockContent } from "./ReviewRichBlocks";
 import { codeTokens, lineCommentOf } from "./codeTokens";
+import {
+  ReviewCacheOwnerContext,
+  useReviewCacheArgs,
+  useReviewReadSubscription,
+} from "./readOnly";
+import { isStaleReviewRead } from "./reviewAdmission";
 
 /** A registered reference is the only authority for a file query. Frame paths are never accepted. */
 export function previewReference(
@@ -207,14 +220,21 @@ function PreviewData({
     () => previewReference(review, candidateId, block),
     [review, candidateId, block],
   );
-  const query = useGetReviewFileQuery(
-    {
+  const queryArgs = useMemo(
+    () => ({
       reviewId: review.id,
       candidateId: ref?.candidateId ?? "",
       path: ref?.path ?? "",
-    },
-    { skip: !ref },
+    }),
+    [review.id, ref],
   );
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewFile;
+  const query = endpoint.useQueryState(args, {
+    skip: !ref || args.cacheOwner === undefined,
+  });
+  const staleRead = isStaleReviewRead(query.error);
+  useReviewReadSubscription(endpoint, args, ref !== null, query.error);
   useEffect(() => {
     const c = block.content;
     let text = "Preview unavailable.";
@@ -224,12 +244,12 @@ function PreviewData({
         !!ref &&
         !!query.currentData &&
         query.currentData.path === ref.path &&
-        !query.isError;
+        (!query.isError || staleRead);
       text = !ref
         ? "Referenced candidate or file is unavailable."
         : query.currentData && query.currentData.path === ref.path
           ? filePreview(block, query.currentData)
-          : query.isError
+          : query.isError && !staleRead
             ? "Source unavailable."
             : "Loading pinned source…";
     } else if (c.kind === "sources" || c.kind === "evidence") {
@@ -276,6 +296,7 @@ function PreviewData({
     ref,
     query.currentData,
     query.isError,
+    staleRead,
     onData,
   ]);
   return null;
@@ -487,7 +508,9 @@ export function ReviewHtmlPage(props: {
   stepId: string;
   target?: DocumentTarget;
 }) {
+  const cacheOwner = useContext(ReviewCacheOwnerContext);
   const identity = JSON.stringify([
+    cacheOwner,
     props.review.id,
     props.stepId,
     props.target?.candidate_id,

@@ -150,6 +150,7 @@ pub async fn run_git_cli(
     args: &[OsString],
     options: GitCliOptions,
 ) -> Result<GitCliOutput, GitCliError> {
+    let _changed = crate::event_bus::workspace_topics::GitMutation;
     let git = resolve_git_executable()?;
     let mut command = tokio::process::Command::new(git);
     command

@@ -12,7 +12,7 @@ const BODY_LIMIT: usize = 4096;
 
 pub(super) fn routes() -> Router<RouteState> {
     Router::new()
-        .route("/daemon/v1/runtime/status", get(runtime_status))
+        .route("/daemon/v1/runtime/staged-receipt", get(staged_receipt))
         .route("/daemon/v1/runtime/select", post(runtime_select))
         .route("/daemon/v1/runtime/resolve", post(runtime_resolve))
         .route("/daemon/v1/runtime/stage", post(runtime_stage))
@@ -167,7 +167,7 @@ impl RuntimeActions {
     fn observe(state: &DaemonState, headers: &HeaderMap) -> Self {
         let configured = native_user_auth_configured(&state.config.auth);
         let authorized = buddy_user_authorized(state, headers);
-        let action = |platform_supported| {
+        let action = |platform_supported: bool| {
             let reason = if !platform_supported {
                 Some("platform_unsupported")
             } else if !configured {
@@ -194,19 +194,18 @@ impl RuntimeActions {
 }
 
 #[derive(serde::Serialize)]
-struct RuntimeStatusResponse {
+pub(in crate::daemon) struct RuntimeStatusResponse {
     #[serde(flatten)]
     observed: crate::daemon::runtime_coordinator::StatusResponse,
     actions: RuntimeActions,
 }
 
-async fn runtime_status(State((state, _)): State<RouteState>, request: Request<Body>) -> Response {
+async fn staged_receipt(State((state, _)): State<RouteState>, request: Request<Body>) -> Response {
     let query = match Query::<StatusQuery>::try_from_uri(request.uri()) {
         Ok(Query(q)) => q,
         Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()),
     };
     let key = match (query.manifest_digest, query.selection_revision) {
-        (None, None) => None,
         (Some(manifest_digest), Some(selection_revision))
             if selection_revision > 0
                 && manifest_digest.len() == 64
@@ -214,10 +213,10 @@ async fn runtime_status(State((state, _)): State<RouteState>, request: Request<B
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
         {
-            Some(StageKey {
+            StageKey {
                 manifest_digest,
                 selection_revision,
-            })
+            }
         }
         _ => {
             return error(
@@ -231,11 +230,7 @@ async fn runtime_status(State((state, _)): State<RouteState>, request: Request<B
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     let actions = RuntimeActions::observe(&state, request.headers());
-    let key = match key {
-        Some(key) => Some(key),
-        None => state.runtime_stage_key.lock().await.clone(),
-    };
-    match tokio::task::spawn_blocking(move || coordinator.status(key)).await {
+    match tokio::task::spawn_blocking(move || coordinator.status(Some(key))).await {
         Ok(observed) => Json(RuntimeStatusResponse {
             observed,
             actions,
@@ -243,6 +238,22 @@ async fn runtime_status(State((state, _)): State<RouteState>, request: Request<B
         .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+}
+
+pub(in crate::daemon) async fn bus_runtime(
+    state: &DaemonState,
+) -> Option<crate::daemon::runtime_coordinator::StatusResponse> {
+    runtime_observation(state, RuntimeCoordinator::host().ok()?).await
+}
+
+async fn runtime_observation(
+    state: &DaemonState,
+    coordinator: RuntimeCoordinator,
+) -> Option<crate::daemon::runtime_coordinator::StatusResponse> {
+    let key = state.runtime_stage_key.lock().await.clone();
+    tokio::task::spawn_blocking(move || coordinator.status(key))
+        .await
+        .ok()
 }
 
 async fn runtime_select(State((state, _)): State<RouteState>, request: Request<Body>) -> Response {
@@ -274,7 +285,10 @@ async fn runtime_select(State((state, _)): State<RouteState>, request: Request<B
     drop(update);
     drop(execution);
     match result {
-        Ok(Ok(snapshot)) => Json(snapshot).into_response(),
+        Ok(Ok(snapshot)) => {
+            state.event_bus.changed();
+            Json(snapshot).into_response()
+        }
         Ok(Err(e)) => error(StatusCode::CONFLICT, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -361,6 +375,7 @@ async fn prepare(state: Arc<DaemonState>, request: Request<Body>, stage: bool) -
                     key,
                 );
             }
+            state.event_bus.changed();
             Json(value).into_response()
         }
         Err(e) => error(StatusCode::CONFLICT, e),

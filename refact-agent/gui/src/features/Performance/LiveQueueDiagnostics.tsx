@@ -92,8 +92,8 @@ export function LiveQueueDiagnostics({
       <p>
         Messages, including question replies, are in the transcript, but first
         output is pending. This includes preamble and request preparation;
-        provider admission can occur during preparation. Stream invocation is
-        not pure provider latency.
+        provider request setup can occur during preparation. Stream invocation
+        is not pure provider latency.
       </p>
       <dl className={styles.stats}>
         <Aggregate

@@ -413,6 +413,9 @@ fn info<'a>(
             .map(|(k, v)| (k.to_string(), json!(v)))
             .collect();
         let cmdline = &ctx.app.gcx.cmdline;
+        let args = std::env::args_os()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
         let data = json!({
             "version": crate::version::VERSION,
             "build": build,
@@ -420,7 +423,7 @@ fn info<'a>(
             "ports": {"http": cmdline.http_port, "lsp": cmdline.lsp_port},
             "config_dir": ctx.app.paths.config_dir.to_string_lossy(),
             "cache_dir": ctx.app.paths.cache_dir.to_string_lossy(),
-            "args": mask_args(std::env::args().collect()),
+            "args": mask_args(args),
         });
         let text = format!(
             "refact engine {} (pid {}, http port {})",
@@ -496,10 +499,9 @@ fn logs<'a>(
             br::clamp_tail_lines(args.get("tail").and_then(Value::as_u64).map(|n| n as usize));
         let gcx = &ctx.app.gcx;
         let filter = PathFilter::new(ctx).await?;
-        let resolved =
-            br::resolve_log_source(source, gcx.cmdline.logs_to_file.clone(), &gcx.cache_dir)
-                .await
-                .map_err(|e| EngineError::Type(e.message))?;
+        let resolved = br::resolve_log_source(source, &gcx.cmdline.logs_to_file, &gcx.cache_dir)
+            .await
+            .map_err(|e| EngineError::Type(e.message))?;
         let (exists, lines, read_error, dropped) =
             br::read_filtered_redacted_lines(&resolved, tail, |text| filter.allows_text(text))
                 .await;
@@ -523,7 +525,7 @@ fn errors<'a>(
     Box::pin(async move {
         let gcx = &ctx.app.gcx;
         let filter = PathFilter::new(ctx).await?;
-        let engine = br::resolve_engine_log(gcx.cmdline.logs_to_file.clone(), &gcx.cache_dir).await;
+        let engine = br::resolve_engine_log(&gcx.cmdline.logs_to_file, &gcx.cache_dir).await;
         let daemon = br::resolve_daemon_log().await;
         let (rows, dropped) =
             br::scan_filtered_recent_errors(&[engine, daemon], 50, |text| filter.allows_text(text))
@@ -829,8 +831,7 @@ fn bug_bundle<'a>(
         let response = br::build_bug_report_bundle(br::BugReportBundleInput {
             dest_dir: bug_reports_dir(ctx),
             context: br::build_context_response(&ctx.app).await,
-            engine_log: br::resolve_engine_log(gcx.cmdline.logs_to_file.clone(), &gcx.cache_dir)
-                .await,
+            engine_log: br::resolve_engine_log(&gcx.cmdline.logs_to_file, &gcx.cache_dir).await,
             daemon_log: br::resolve_daemon_log().await,
             redact: true,
             webui_lines: None,

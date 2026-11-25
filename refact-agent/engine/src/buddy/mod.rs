@@ -58,6 +58,11 @@ pub(crate) mod workflow_deliverables;
 pub(crate) mod workflow_display;
 pub mod workflows;
 
+#[doc(hidden)]
+pub async fn start_event_bus_for_operator_worker(gcx: &std::sync::Arc<crate::global_context::GlobalContext>) {
+    crate::event_bus::start(gcx).await;
+}
+
 #[cfg(test)]
 mod multi_root_tests;
 #[cfg(test)]

@@ -20,7 +20,8 @@ import type {
   DaemonWorker,
 } from "../../../services/refact/daemon";
 import { AddProjectDialog } from "../Projects/AddProjectDialog";
-import { probeProjectProviders } from "./homeFanout";
+import type { ProviderListResponse } from "../../../services/refact/providers";
+import { useBusProjection } from "../../../services/refact/eventBus/store";
 import {
   createWizardState,
   wizardReducer,
@@ -29,7 +30,6 @@ import {
 import styles from "./Home.module.css";
 
 type FirstRunWizardProps = {
-  daemonBase: string;
   workers: DaemonWorker[];
   hasChats: boolean;
   userRequested: boolean;
@@ -47,7 +47,6 @@ const stepNumber: Partial<Record<WizardStep, number>> = {
 };
 
 export function FirstRunWizard({
-  daemonBase,
   workers,
   hasChats,
   userRequested,
@@ -73,20 +72,34 @@ export function FirstRunWizard({
     if (state.step === "done") onDone();
   }, [onDone, state.step]);
 
+  const activeProviderStep =
+    state.step === "provider_check" ||
+    state.step === "provider_setup_pointer" ||
+    state.step === "ready_for_chat";
+  const readiness = useBusProjection<ProviderListResponse>(
+    activeProviderStep && state.projectId
+      ? { topic: "provider.readiness", project_id: state.projectId }
+      : undefined,
+  );
+  const configured = readiness.data?.providers.some(
+    (provider) =>
+      provider.status === "configured" || provider.status === "active",
+  );
+
   useEffect(() => {
-    if (state.step !== "provider_check" || !state.projectId) return;
-    const controller = new AbortController();
-    void probeProjectProviders(daemonBase, state.projectId, controller.signal)
-      .then((configured) => {
-        dispatch({ type: "providers_checked", configured });
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          dispatch({ type: "providers_check_failed" });
-        }
-      });
-    return () => controller.abort();
-  }, [daemonBase, state.projectId, state.step]);
+    if (!activeProviderStep || readiness.isLoading) return;
+    if (readiness.error !== undefined || configured === undefined) {
+      dispatch({ type: "providers_check_failed" });
+    } else {
+      dispatch({ type: "providers_checked", configured });
+    }
+  }, [
+    activeProviderStep,
+    configured,
+    readiness.error,
+    readiness.isLoading,
+    state.step,
+  ]);
 
   function finish() {
     dispatch({ type: "complete" });
@@ -192,7 +205,10 @@ export function FirstRunWizard({
               <a href={providersHref}>Open provider setup</a>
             </Button>
             <Button
-              onClick={() => dispatch({ type: "recheck_providers" })}
+              onClick={() => {
+                readiness.refetch();
+                dispatch({ type: "recheck_providers" });
+              }}
               size="lg"
               variant="soft"
             >

@@ -1,7 +1,5 @@
 import type { DaemonEvent } from "../../../services/refact/daemon";
 
-export const MAX_LOG_LINES = 2_000;
-
 export function filterDaemonEvents(
   events: DaemonEvent[],
   kinds: ReadonlySet<string>,
@@ -21,20 +19,32 @@ export function timelineFollowAfterScroll(
   return following && scrollTop <= 0;
 }
 
-export function appendLogLine(
-  lines: string[],
-  line: string,
-  paused: boolean,
-  cap = MAX_LOG_LINES,
-): string[] {
-  if (paused) return lines;
-  return [...lines, line].slice(-cap);
+export function newestDaemonEventFirst(
+  left: DaemonEvent,
+  right: DaemonEvent,
+): number {
+  return (
+    right.seq.length - left.seq.length || right.seq.localeCompare(left.seq)
+  );
 }
 
-export function mergeLogLines(
+export function newLogLines(
   lines: string[],
-  pendingLines: string[],
-  cap = MAX_LOG_LINES,
+  cleared: string[] | undefined,
 ): string[] {
-  return [...lines, ...pendingLines].slice(-cap);
+  if (!cleared?.length || !lines.length) return lines;
+  const prefix = [0];
+  for (let index = 1, match = 0; index < lines.length; index++) {
+    while (match > 0 && lines[index] !== lines[match])
+      match = prefix[match - 1];
+    if (lines[index] === lines[match]) match++;
+    prefix.push(match);
+  }
+  let overlap = 0;
+  for (const line of cleared) {
+    while (overlap > 0 && line !== lines[overlap])
+      overlap = prefix[overlap - 1];
+    if (line === lines[overlap]) overlap++;
+  }
+  return lines.slice(overlap);
 }

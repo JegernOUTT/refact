@@ -58,17 +58,14 @@ const WORKTREE_MAPPINGS_TTL: std::time::Duration = std::time::Duration::from_sec
 
 pub type WorktreePathMappings = Arc<Vec<RegisteredWorktreePathMapping>>;
 
+type CachedWorktreeMappings = (
+    Instant,
+    refact_worktrees::service::RegistryRevision,
+    WorktreePathMappings,
+);
+
 static WORKTREE_MAPPINGS_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<
-        std::collections::HashMap<
-            PathBuf,
-            (
-                Instant,
-                refact_worktrees::service::RegistryRevision,
-                WorktreePathMappings,
-            ),
-        >,
-    >,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, CachedWorktreeMappings>>,
 > = std::sync::OnceLock::new();
 
 pub fn registered_worktree_path_mappings(cache_dir: &Path) -> WorktreePathMappings {
@@ -83,28 +80,40 @@ fn registered_worktree_path_mappings_with_reader(
 ) -> WorktreePathMappings {
     let cache = WORKTREE_MAPPINGS_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut guard = cache
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for _ in 0..3 {
         let revision = refact_worktrees::service::registry_revision(cache_dir);
-        if let Some((stamped_at, cached_revision, mappings)) = guard.get(cache_dir) {
-            if *cached_revision == revision && stamped_at.elapsed() < WORKTREE_MAPPINGS_TTL {
+        let is_fresh = |entry: &&CachedWorktreeMappings| {
+            entry.1 == revision && entry.0.elapsed() < WORKTREE_MAPPINGS_TTL
+        };
+        {
+            let Some(_publication) = revision.try_read_current() else {
+                continue;
+            };
+            let guard = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((_, _, mappings)) = guard.get(cache_dir).filter(is_fresh) {
                 return Arc::clone(mappings);
             }
         }
         let fresh = read();
-        if refact_worktrees::service::registry_revision(cache_dir) != revision {
+        let Some(_publication) = revision.try_read_current() else {
             continue;
+        };
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cached = guard.get(cache_dir);
+        if let Some((_, _, mappings)) = cached.filter(is_fresh) {
+            return Arc::clone(mappings);
         }
-        let mappings = guard
-            .get(cache_dir)
+        let mappings = cached
             .filter(|(_, _, mappings)| mappings.as_ref() == &fresh)
             .map(|(_, _, mappings)| Arc::clone(mappings))
             .unwrap_or_else(|| Arc::new(fresh));
         guard.insert(
             cache_dir.to_path_buf(),
-            (Instant::now(), revision, Arc::clone(&mappings)),
+            (Instant::now(), revision.clone(), Arc::clone(&mappings)),
         );
         return mappings;
     }
@@ -720,6 +729,47 @@ mod tests {
         let coherent =
             registered_worktree_path_mappings_with_reader(cache.path(), || vec![mapping.clone()]);
         assert!(!Arc::ptr_eq(&unstable, &coherent));
+    }
+
+    #[test]
+    fn slow_mapping_refresh_does_not_block_or_overwrite_another_refresh() {
+        use super::{registered_worktree_path_mappings_with_reader, RegisteredWorktreePathMapping};
+        use std::{
+            sync::{mpsc, Arc},
+            thread,
+            time::Duration,
+        };
+
+        let cache = tempfile::tempdir().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let slow_path = cache.path().to_path_buf();
+        let slow = thread::spawn(move || {
+            registered_worktree_path_mappings_with_reader(&slow_path, || {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Vec::new()
+            })
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let (finished_tx, finished_rx) = mpsc::channel();
+        let fast_path = cache.path().to_path_buf();
+        let fast = thread::spawn(move || {
+            let mappings = registered_worktree_path_mappings_with_reader(&fast_path, || {
+                vec![RegisteredWorktreePathMapping {
+                    root: fast_path.join("worktree"),
+                    source_root: fast_path.join("source"),
+                }]
+            });
+            let _ = finished_tx.send(mappings);
+        });
+        let fast_result = finished_rx.recv_timeout(Duration::from_secs(5));
+        release_tx.send(()).unwrap();
+        fast.join().unwrap();
+        let slow_result = slow.join().unwrap();
+        let published = fast_result.expect("blocked reader held the mapping cache mutex");
+        assert!(Arc::ptr_eq(&slow_result, &published));
     }
 
     #[tokio::test]

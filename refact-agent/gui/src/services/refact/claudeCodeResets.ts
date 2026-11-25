@@ -3,10 +3,14 @@ import { hasProperty } from "../../utils";
 import { buildApiUrlFromState } from "./apiUrl";
 import { PROVIDERS_URL } from "./consts";
 import {
+  getProviderUsageScope,
+  isCurrentProviderUsageScope,
   providersApi,
+  providerUsageScopeChanged,
   type ClaudeCodeResetClaimResponse,
   type ClaudeCodeResetProgram,
   type ClaudeCodeResetStatusResponse,
+  type ProviderQueryResult,
   type ProviderScopedQueryRequiredArg,
 } from "./providers";
 
@@ -17,19 +21,23 @@ function isUsageEnvelope(
   return hasProperty(data, "data") || hasProperty(data, "error");
 }
 
-const resetStatusTagId = (providerName: string) => `resets:${providerName}`;
-
 export const claudeCodeResetsApi = providersApi.injectEndpoints({
   endpoints: (builder) => ({
     getClaudeCodeResetStatus: builder.query<
       ClaudeCodeResetStatusResponse,
-      ProviderScopedQueryRequiredArg
+      ProviderScopedQueryRequiredArg & { usageScope?: number }
     >({
-      providesTags: (_result, _error, { providerName }) => [
-        { type: "QUOTA", id: resetStatusTagId(providerName) },
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<ClaudeCodeResetStatusResponse>> => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const scope = getProviderUsageScope(getState, state, args.providerName);
+        if (args.usageScope !== undefined && args.usageScope !== scope.revision)
+          return providerUsageScopeChanged;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${encodeURIComponent(
@@ -53,6 +61,14 @@ export const claudeCodeResetsApi = providersApi.injectEndpoints({
           clearTimeout(timeoutId);
         }
 
+        if (
+          !isCurrentProviderUsageScope(
+            getState,
+            args.providerName,
+            scope.revision,
+          )
+        )
+          return providerUsageScopeChanged;
         if (result.error) {
           return { error: result.error };
         }
@@ -76,17 +92,22 @@ export const claudeCodeResetsApi = providersApi.injectEndpoints({
       ClaudeCodeResetClaimResponse,
       ProviderScopedQueryRequiredArg & {
         program: ClaudeCodeResetProgram;
+        usageScope?: number;
         grantId?: string;
         requestId?: string;
       }
     >({
-      invalidatesTags: (_result, _error, { providerName }) => [
-        { type: "QUOTA", id: resetStatusTagId(providerName) },
-        { type: "QUOTA", id: providerName },
-        { type: "QUOTA", id: "LIST" },
-      ],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
+      queryFn: async (
+        args,
+        api,
+        extraOptions,
+        baseQuery,
+      ): Promise<ProviderQueryResult<ClaudeCodeResetClaimResponse>> => {
+        const getState = api.getState as () => RootState;
+        const state = getState();
+        const scope = getProviderUsageScope(getState, state, args.providerName);
+        if (args.usageScope !== undefined && args.usageScope !== scope.revision)
+          return providerUsageScopeChanged;
         const url = buildApiUrlFromState(
           state,
           `${PROVIDERS_URL}/${encodeURIComponent(
@@ -115,6 +136,14 @@ export const claudeCodeResetsApi = providersApi.injectEndpoints({
           clearTimeout(timeoutId);
         }
 
+        if (
+          !isCurrentProviderUsageScope(
+            getState,
+            args.providerName,
+            scope.revision,
+          )
+        )
+          return providerUsageScopeChanged;
         if (result.error) {
           return { error: result.error };
         }
@@ -136,7 +165,4 @@ export const claudeCodeResetsApi = providersApi.injectEndpoints({
   }),
 });
 
-export const {
-  useGetClaudeCodeResetStatusQuery,
-  useClaimClaudeCodeResetMutation,
-} = claudeCodeResetsApi;
+export const { useClaimClaudeCodeResetMutation } = claudeCodeResetsApi;

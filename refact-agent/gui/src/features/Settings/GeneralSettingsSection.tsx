@@ -7,7 +7,6 @@ import {
   useEventsBusForIDE,
 } from "../../hooks";
 import { useAppearance } from "../../hooks/useAppearance";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import {
   selectConfig,
   selectThemeMode,
@@ -18,7 +17,8 @@ import {
   useGetProjectInformationQuery,
   useSaveProjectInformationMutation,
 } from "../../services/refact/projectInformation";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
+import { useRefreshModelCatalog } from "../../services/refact/caps";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
 import {
   useGetSkillsSettingsQuery,
   useSaveSkillsSettingsMutation,
@@ -28,21 +28,12 @@ import { SettingsGroup, SettingsSection } from "./SettingsSection";
 import styles from "./GeneralSettingsSection.module.css";
 
 type SkillsMode = "index_only" | "inject_full" | "off";
-type OverviewState = "Healthy" | "Indexing" | "Off" | "Error";
-
-function codeGraphState(
-  isError: boolean,
-  alive?: string,
-  state?: string,
-): OverviewState {
-  if (isError || state === "error") return "Error";
-  if (state === "indexing" || alive === "indexing") return "Indexing";
-  if (state === "turned_off" || alive === "turned_off" || alive === "") {
-    return "Off";
-  }
-  if (state === "working" || alive === "working") return "Healthy";
-  return "Error";
-}
+const codeGraphLabels = {
+  working: "Healthy",
+  indexing: "Indexing",
+  turned_off: "Off",
+  error: "Error",
+} as const;
 
 export const GeneralSettingsSection: React.FC = () => {
   const dispatch = useAppDispatch();
@@ -50,7 +41,6 @@ export const GeneralSettingsSection: React.FC = () => {
   const themeMode = useAppSelector(selectThemeMode);
   const { openHotKeys, openSettings } = useEventsBusForIDE();
   const { appearance } = useAppearance();
-  const visible = useIsDocumentVisible();
 
   const {
     data: projectInformation,
@@ -69,10 +59,8 @@ export const GeneralSettingsSection: React.FC = () => {
   const [saveSkillsSettings, { isLoading: isSavingSkills }] =
     useSaveSkillsSettingsMutation();
   const [skillsSaveError, setSkillsSaveError] = useState<string | null>(null);
-  const { data: ragStatus, isError: isRagStatusError } = useGetRagStatusQuery(
-    undefined,
-    { pollingInterval: visible ? 5000 : 0 },
-  );
+  const indexing = useIndexingStatus();
+  const modelCatalog = useRefreshModelCatalog();
 
   const handleAppearanceChange = useCallback(
     (value: string) => {
@@ -119,11 +107,12 @@ export const GeneralSettingsSection: React.FC = () => {
         ? "Plugin Settings"
         : null;
 
-  const codeGraph = codeGraphState(
-    isRagStatusError,
-    ragStatus?.codegraph_alive,
-    ragStatus?.codegraph?.state,
-  );
+  const codeGraph =
+    indexing.status === "ready"
+      ? codeGraphLabels[indexing.data.state]
+      : indexing.status === "connecting"
+        ? "Connecting…"
+        : "Unavailable";
 
   return (
     <SettingsSection
@@ -217,6 +206,24 @@ export const GeneralSettingsSection: React.FC = () => {
             </Select>
           }
         />
+      </SettingsGroup>
+
+      <SettingsGroup title="Model catalog">
+        <SettingItem
+          title="Model capabilities"
+          description="Refresh the upstream model catalog and rebuild this engine’s model capabilities."
+          control={
+            <Button
+              variant="soft"
+              loading={modelCatalog.isRefreshing}
+              disabled={modelCatalog.isRefreshing}
+              onClick={() => void modelCatalog.refresh()}
+            >
+              Refresh model catalog
+            </Button>
+          }
+        />
+        {modelCatalog.error && <p role="alert">{modelCatalog.error}</p>}
       </SettingsGroup>
 
       <SettingsGroup title="Indexing overview">

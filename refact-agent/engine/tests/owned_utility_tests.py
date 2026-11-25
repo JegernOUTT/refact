@@ -1,6 +1,7 @@
 """Owned-engine fixture and strict runner for local utility endpoint integration tests."""
 import argparse
 import asyncio
+
 from collections import Counter
 import datetime
 import json
@@ -13,6 +14,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 
+import aiohttp
 import httpx
 import pytest
 import pytest_asyncio
@@ -21,6 +23,7 @@ TESTS = Path(__file__).resolve().parent
 if str(TESTS) not in sys.path:
     sys.path.insert(0, str(TESTS))
 
+from event_bus_test_client import worker_ready
 from owned_engine import Engine, StubProvider, verified_copy, write_fixture
 
 LOGS = TESTS.parents[2] / ".refact/verification/owned-utility"
@@ -228,9 +231,8 @@ async def utility_engine(request, tmp_path):
         engine = Engine(copied, workspace, cache, config)
         engine.start()
         owned = UtilityEngine(engine, workspace, config)
-        async with owned.client() as client:
-            ping = await client.get("/ping")
-            assert ping.status_code == 200, ping.text
+        async with aiohttp.ClientSession() as client:
+            await worker_ready(client, f"http://127.0.0.1:{engine.port}")
         yield owned
     finally:
         try:

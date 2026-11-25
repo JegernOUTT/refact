@@ -28,7 +28,6 @@ import {
 } from "../../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../../hooks";
 import {
-  filesApi,
   useGetFilesTreeQuery,
   type FilesTreeEntry,
   type FilesSort,
@@ -268,7 +267,7 @@ export function FileTree({
   const [loadedContextRoot, setLoadedContextRoot] = useState(contextRoot);
   const [childrenByPath, setChildrenByPath] = useState<TreeChildrenByPath>({});
   const {
-    currentData: root,
+    data: root,
     error,
     isFetching,
     refetch,
@@ -352,10 +351,9 @@ export function FileTree({
         movePathToPrivacyZone(policy, entry.path, zoneName),
       )
         .unwrap()
-        .then(() => dispatch(filesApi.util.invalidateTags(["Tree"])))
         .catch(() => undefined);
     },
-    [dispatch, privacyPolicyQuery.data?.policy, updatePrivacyPolicy],
+    [privacyPolicyQuery.data?.policy, updatePrivacyPolicy],
   );
 
   const handleKeyDown = useCallback(

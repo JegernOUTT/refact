@@ -1,5 +1,5 @@
 use refact_chat_api::diagnostics::is_never_model_visible;
-use refact_core::active_context::active_context;
+use refact_core::active_context::{active_context, ActiveContext};
 use refact_core::chat_types::ChatMessage;
 use std::collections::HashSet;
 
@@ -47,6 +47,10 @@ pub fn apply_summarization_linearize(
     messages: Vec<ChatMessage>,
 ) -> Result<Vec<ChatMessage>, String> {
     let active = active_context(&messages).map_err(|error| error.to_string())?;
+    Ok(project_active_messages_for_wire(active))
+}
+
+pub fn project_active_messages_for_wire(active: ActiveContext) -> Vec<ChatMessage> {
     let mut result: Vec<_> = active
         .messages
         .into_iter()
@@ -54,7 +58,7 @@ pub fn apply_summarization_linearize(
         .map(|message| refact_core::edit_results::project_edit_result(&message).into_owned())
         .collect();
     detach_orphaned_context_files(&mut result);
-    Ok(result)
+    result
 }
 
 fn detach_orphaned_context_files(messages: &mut [ChatMessage]) {

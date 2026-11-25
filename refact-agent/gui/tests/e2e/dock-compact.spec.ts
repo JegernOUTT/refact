@@ -1,16 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 
-const SESSIONS = [
-  {
-    id: "first-123456",
-    cmd: "Record the pinned benchmark protocol",
-    tty: false,
-  },
-  { id: "second-12345", cmd: "/bin/zsh", tty: true },
-];
-
 async function installExecMock(page: Page) {
-  await page.evaluate((sessions) => {
+  await page.evaluate(() => {
     const nativeFetch = window.fetch.bind(window);
     const json = (body: unknown) =>
       new Response(JSON.stringify(body), {
@@ -35,15 +26,12 @@ async function installExecMock(page: Page) {
           }),
         );
       }
-      if (url.pathname.startsWith("/v1/exec/")) {
-        return Promise.resolve(
-          json({ chunks: [], next_seq: 0, status: "running", processes: [] }),
-        );
+      if (url.pathname === "/v1/exec/spawned-1234/resize") {
+        return Promise.resolve(json({}));
       }
       return nativeFetch(input, init);
     };
-    void sessions;
-  }, SESSIONS);
+  });
 }
 
 for (const [width, scheme] of [

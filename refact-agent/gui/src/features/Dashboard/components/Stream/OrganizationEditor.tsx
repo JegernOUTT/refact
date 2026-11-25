@@ -62,7 +62,6 @@ export const OrganizationEditor: React.FC<{ item: StreamItem }> = ({
       setError(
         "Organization could not be saved or changed elsewhere. Reload metadata, review your selection, and try again.",
       );
-      organization.retry();
     }
   };
   const disabled =

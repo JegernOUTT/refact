@@ -1,4 +1,11 @@
 import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../../__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+
+import {
   fireEvent,
   render,
   screen,
@@ -16,19 +23,14 @@ import { BuddyHome } from "../../BuddyHome";
 import type { BuddySnapshot } from "../../types";
 import {
   CONFIG_STATE,
-  operatorStatus,
   makePulse,
   makeSnapshot,
 } from "../../__tests__/buddyHomeFixtures";
 
-// Existing legacy tests explicitly exercise the disabled compatibility contract.
-beforeEach(() => {
-  server.use(
-    http.get("*/v1/buddy/operator/status", () =>
-      HttpResponse.json(operatorStatus("disabled")),
-    ),
-  );
-});
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
 
 vi.mock("../../BuddyCharacter", async () => {
   const { mockBuddyCharacterModule } = await import(
@@ -43,13 +45,11 @@ beforeEach(() => {
 
 describe("BuddyHome_renders_all_sections", () => {
   it("settings section uses a CSS class wrapper when settings toggled on", async () => {
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot(makePulse()))]);
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -60,7 +60,7 @@ describe("BuddyHome_renders_all_sections", () => {
       ),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Settings" }));
@@ -73,26 +73,29 @@ describe("BuddyHome_renders_all_sections", () => {
   });
 
   it("reaches the undo surface for applied changes through the settings tab", async () => {
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot(makePulse()), {
+        receipts: {
+          ...{
+            receipts: [
+              {
+                id: "receipt-1",
+                action_kind: "apply_config_patch",
+                target_path: ".refact/knowledge/handbook/testing.md",
+                created_at: "2026-07-03T06:00:00Z",
+                undone: false,
+              },
+            ],
+          },
+          next_after: null,
+          authority: "legacy",
+        },
+      }),
+    ]);
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({
-          opportunities: [
-            {
-              id: "opp-dup-guard",
-              kind: "memory_ops_batch",
-              priority: "normal",
-              summary: "Merge 12 near-duplicate memories",
-              detail: "",
-              confidence: 0.9,
-              actions: [],
-              created_at: "2026-07-03T06:00:00Z",
-            },
-          ],
-        }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -101,23 +104,9 @@ describe("BuddyHome_renders_all_sections", () => {
       http.get("*/v1/setup/status", () =>
         HttpResponse.json({ configured: true, reasons: [], detail: {} }),
       ),
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({
-          receipts: [
-            {
-              id: "receipt-1",
-              action_kind: "apply_config_patch",
-              target_path: ".refact/knowledge/handbook/testing.md",
-              pre_image: null,
-              created_at: "2026-07-03T06:00:00Z",
-              undone: false,
-            },
-          ],
-        }),
-      ),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Settings" }));
@@ -308,9 +297,12 @@ describe("BuddySettingsPanel_autosave", () => {
         });
       }),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot()));
-    render(<BuddyHome />, { store });
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot())]);
+    render(<BuddyHomeWithBridge />, { store });
+    await screen.findByTestId("buddy-home-content");
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Settings" }), {
       button: 0,
       ctrlKey: false,
@@ -800,10 +792,6 @@ describe("BuddySettingsPanel_autosave", () => {
 
   it("failed enabled autosave restores Buddy Home instead of trapping disabled UI", async () => {
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -816,10 +804,12 @@ describe("BuddySettingsPanel_autosave", () => {
         HttpResponse.json({ error: "nope" }, { status: 500 }),
       ),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot(makePulse()))]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Settings" }));

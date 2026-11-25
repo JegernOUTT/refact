@@ -1,3 +1,8 @@
+import {
+  eventBusSlice,
+  requestBusTopicReset,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { isAppWorkspace } from "../../Apps/appWorkspace";
 import {
   setSseStatus,
@@ -20,6 +25,7 @@ import { v4 as uuidv4 } from "uuid";
 import { getLastThreadParams } from "../../../utils/threadStorage";
 import { MAX_ATTACHED_IMAGES } from "../../../utils/attachmentFiles";
 import { normalizeRecoveryErrorMetadata } from "../../../services/refact/recoveryPresentation";
+import { isSettingsRevision } from "../../../services/refact/chatCommands";
 import { parseToolJobReceipt } from "../../../services/refact/toolJobs";
 import type { ReviewReadiness } from "../../../services/refact/chatSubscription";
 import {
@@ -50,7 +56,6 @@ import {
   setAutoApproveEditingTools,
   setAutoApproveDangerousCommands,
   setLastUserMessageId,
-  setEnabledCheckpoints,
   setBoostReasoning,
   fixBrokenToolMessages,
   setIsNewChatSuggested,
@@ -81,6 +86,14 @@ import {
   removeThreadTextFileByIndex,
   resetThreadTextFiles,
   applyChatEvent,
+  observeChatSettingsHeader,
+  observeSubmissionReceipt,
+  observeSubmissionSnapshot,
+  bindSubmissionIncarnation,
+  decodeSubmissionReceipt,
+  beginChatSettingsStream,
+  clearChatSettingsConnection,
+  replaceChatSettingsIntent,
   requestSseRefresh,
   markQueuedCommandCancelled,
   clearSseRefreshRequest,
@@ -98,6 +111,10 @@ import {
   hydratePersistedChatTabs,
   reorderOpenThreads,
 } from "./actions";
+import {
+  preserveVisibleOrdinaryIntent,
+  reconcileSettingsObservation,
+} from "./versionedSettings";
 import {
   applyDeltaOps,
   type CompressionPhase,
@@ -121,7 +138,7 @@ import {
   DiffChunk,
   isPythonRunExtra,
 } from "../../../services/refact";
-import { capsApi } from "../../../services/refact";
+import { capsModelSnapshotReceived } from "../../../services/refact/caps";
 
 import { createThreadMetadata, refreshThreadMetadata } from "./metadata";
 
@@ -325,6 +342,87 @@ function normalizeReviewReadiness(
   return { status: fields.status, turn_nonce: fields.turn_nonce };
 }
 
+function isAuthoritativeSettingsThread(
+  value: unknown,
+  chatId: string,
+): value is import("../../../services/refact/chatSubscription").ThreadParams {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const thread = value as Record<string, unknown>;
+  const optional = (key: string, check: (item: unknown) => boolean) =>
+    thread[key] == null || check(thread[key]);
+  const finite = (item: unknown) =>
+    typeof item === "number" && Number.isFinite(item);
+  const boolean = (item: unknown) => typeof item === "boolean";
+  return (
+    thread.id === chatId &&
+    typeof thread.model === "string" &&
+    typeof thread.mode === "string" &&
+    typeof thread.tool_use === "string" &&
+    isToolUse(thread.tool_use) &&
+    (thread.boost_reasoning === undefined || boolean(thread.boost_reasoning)) &&
+    boolean(thread.include_project_info) &&
+    boolean(thread.auto_approve_editing_tools) &&
+    boolean(thread.auto_approve_dangerous_commands) &&
+    [
+      "temperature",
+      "frequency_penalty",
+      "thinking_budget",
+      "max_tokens",
+      "context_tokens_cap",
+      "auto_compression_cap",
+    ].every((key) => optional(key, finite)) &&
+    [
+      "parallel_tool_calls",
+      "auto_enrichment_enabled",
+      "auto_compact_enabled",
+    ].every((key) => optional(key, boolean)) &&
+    optional("reasoning_effort", isReasoningEffort) &&
+    optional("worktree", isWorktreeMeta) &&
+    optional(
+      "recovery_policy",
+      (item) =>
+        Boolean(item) && typeof item === "object" && !Array.isArray(item),
+    )
+  );
+}
+
+function authoritativeSnapshotSettings(
+  params: import("../../../services/refact/chatSubscription").ThreadParams,
+) {
+  return {
+    model: params.model.trim(),
+    mode: normalizeLegacyMode(params.mode),
+    tool_use: isToolUse(params.tool_use) ? params.tool_use : undefined,
+    boost_reasoning: params.boost_reasoning,
+    temperature:
+      typeof params.temperature === "number" ? params.temperature : undefined,
+    frequency_penalty:
+      typeof params.frequency_penalty === "number"
+        ? params.frequency_penalty
+        : undefined,
+    thinking_budget:
+      typeof params.thinking_budget === "number"
+        ? params.thinking_budget
+        : undefined,
+    max_tokens:
+      typeof params.max_tokens === "number" ? params.max_tokens : undefined,
+    reasoning_effort: isReasoningEffort(params.reasoning_effort)
+      ? params.reasoning_effort
+      : undefined,
+    context_tokens_cap: params.context_tokens_cap ?? undefined,
+    auto_compression_cap: params.auto_compression_cap ?? undefined,
+    include_project_info: params.include_project_info,
+    auto_approve_editing_tools: params.auto_approve_editing_tools ?? false,
+    auto_approve_dangerous_commands:
+      params.auto_approve_dangerous_commands ?? false,
+    parallel_tool_calls: params.parallel_tool_calls ?? undefined,
+    auto_enrichment_enabled: params.auto_enrichment_enabled ?? false,
+    auto_compact_enabled: params.auto_compact_enabled ?? undefined,
+    recovery_policy: params.recovery_policy ?? null,
+    worktree: isWorktreeMeta(params.worktree) ? params.worktree : null,
+  };
+}
+
 const createInitialState = (): Chat => {
   const persistedTabs = loadPersistedChatTabs();
   const threads: Chat["threads"] = {};
@@ -347,7 +445,6 @@ const createInitialState = (): Chat => {
     metadata: createThreadMetadata(threads),
     system_prompt: {},
     tool_use: "agent",
-    checkpoints_enabled: true,
     follow_ups_enabled: undefined,
     sse_refresh_requested: null,
     stream_version: 0,
@@ -616,6 +713,8 @@ function applyRestoredThread(
     restoredMessages.length === 0 && existing.messages.length > 0
       ? existing.messages
       : restoredMessages;
+  const hasAuthoritativeSettings =
+    rt.sse_status_authoritative === true || rt.settings_baseline !== undefined;
   rt.thread = {
     ...existing,
     id: payload.id,
@@ -625,10 +724,10 @@ function applyRestoredThread(
     tool_use: payload.tool_use ?? existing.tool_use ?? fallbackToolUse,
     mode: normalizeLegacyMode(payload.mode ?? existing.mode),
     buddy_meta: valueOrExisting(payload.buddy_meta, existing.buddy_meta),
-    boost_reasoning: valueOrExisting(
-      payload.boost_reasoning,
-      existing.boost_reasoning,
-    ),
+    boost_reasoning:
+      !hasAuthoritativeSettings && "boost_reasoning" in payload
+        ? payload.boost_reasoning
+        : existing.boost_reasoning,
     context_tokens_cap: valueOrExisting(
       payload.context_tokens_cap,
       existing.context_tokens_cap,
@@ -735,7 +834,6 @@ const metadataActions = new Set<string>([
   setAutoApproveDangerousCommands.type,
   setIsNewChatSuggested.type,
   setIsNewChatSuggestionRejected.type,
-  setEnabledCheckpoints.type,
   setBoostReasoning.type,
   setReasoningEffort.type,
   setThinkingBudget.type,
@@ -789,6 +887,10 @@ const metadataActions = new Set<string>([
   removeSseConnection.type,
   clearAllSseConnections.type,
   applyChatEvent.type,
+  observeChatSettingsHeader.type,
+  beginChatSettingsStream.type,
+  clearChatSettingsConnection.type,
+  replaceChatSettingsIntent.type,
   requestSseRefresh.type,
   markQueuedCommandCancelled.type,
   clearSseRefreshRequest.type,
@@ -819,12 +921,58 @@ function prunePythonRuns(rt: Draft<ChatThreadRuntime>, removeOrphans = false) {
   }
 }
 
+function applySubmissionReceipt(
+  rt: Draft<ChatThreadRuntime>,
+  receipt: import("./types").SubmissionReceipt,
+) {
+  const id = receipt.requestId;
+  if (id === "__proto__") return;
+  const receipts = (rt.submission_receipts ??= {});
+  const previous = Object.prototype.hasOwnProperty.call(receipts, id)
+    ? receipts[id]
+    : undefined;
+  if (
+    previous &&
+    (previous.state === "dispatched" ||
+      previous.state === "rejected" ||
+      previous.state === "cancelled" ||
+      (previous.state === "saved" &&
+        ["queued", "preparing"].includes(receipt.state)) ||
+      (previous.state === "preparing" && receipt.state === "queued"))
+  )
+    return;
+  receipts[id] = receipt;
+  const ids = Object.keys(receipts);
+  if (ids.length > 256 && ids[0]) Reflect.deleteProperty(receipts, ids[0]);
+}
+
+function clearPythonAuthority(rt: ChatThreadRuntime) {
+  if (rt.pythonRuns && Object.keys(rt.pythonRuns).length) rt.pythonRuns = {};
+  if (rt.pythonApprovals && Object.keys(rt.pythonApprovals).length)
+    rt.pythonApprovals = {};
+}
+
+function clearApprovalAuthority(rt: ChatThreadRuntime) {
+  clearPythonAuthority(rt);
+  const confirmation = (rt as Partial<ChatThreadRuntime>).confirmation;
+  if (!confirmation) return;
+  confirmation.pause = false;
+  if (confirmation.pause_reasons.length) confirmation.pause_reasons = [];
+}
+
+function queueSseRefresh(state: Chat, chatId: string) {
+  const pending = state.sse_refresh_requested;
+  if (!pending) state.sse_refresh_requested = chatId;
+  else if (typeof pending === "string") {
+    if (pending !== chatId) state.sse_refresh_requested = [pending, chatId];
+  } else if (!pending.includes(chatId)) pending.push(chatId);
+}
+
 export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(clearPythonLiveState, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
     if (!rt) return;
-    rt.pythonRuns = {};
-    rt.pythonApprovals = {};
+    clearPythonAuthority(rt);
   });
   builder.addCase(removePythonApproval, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
@@ -868,9 +1016,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
       if (defaults) {
         if (defaults.include_project_info !== undefined) {
           rt.thread.include_project_info = defaults.include_project_info;
-        }
-        if (defaults.checkpoints_enabled !== undefined) {
-          rt.thread.checkpoints_enabled = defaults.checkpoints_enabled;
         }
         if (defaults.auto_approve_editing_tools !== undefined) {
           rt.thread.auto_approve_editing_tools =
@@ -931,6 +1076,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
     const mode = action.payload?.mode ?? getThreadMode({});
     const lastParams = getLastThreadParams(mode);
     const newRuntime = createThreadRuntime(state.tool_use, null, mode);
+    newRuntime.locally_created = true;
 
     newRuntime.thread.model = lastParams.model ?? currentRt?.thread.model ?? "";
     newRuntime.thread.boost_reasoning =
@@ -964,6 +1110,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
       title,
       isTaskChat,
       openTab,
+      locallyCreated,
       activate,
       mode,
       taskMeta,
@@ -1016,6 +1163,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
     const effectiveMode = normalizeLegacyMode(mode ?? getThreadMode({}));
     const lastParams = getLastThreadParams(effectiveMode);
     const newRuntime = createThreadRuntime(state.tool_use, null, effectiveMode);
+    newRuntime.locally_created = locallyCreated;
 
     newRuntime.thread.id = id;
     if (!isNewChat) newRuntime.thread.code_mode_enabled = undefined;
@@ -1099,17 +1247,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
         wasRejectedByUser: action.payload.value,
       };
     }
-  });
-
-  builder.addCase(setEnabledCheckpoints, (state, action) => {
-    const value = payloadBooleanValue(action.payload);
-    const chatId = payloadChatId(action.payload);
-    if (!chatId) {
-      state.checkpoints_enabled = value;
-      return;
-    }
-    const rt = getRuntime(state, chatId);
-    if (rt) rt.thread.checkpoints_enabled = value;
   });
 
   builder.addCase(setBoostReasoning, (state, action) => {
@@ -1455,7 +1592,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
     if (sessionState === "paused") {
       rt.confirmation.pause = true;
       if (rt.confirmation.pause_reasons.length === 0) {
-        state.sse_refresh_requested = action.payload.id;
+        queueSseRefresh(state, action.payload.id);
       }
     } else if (
       sessionState === "idle" ||
@@ -1543,6 +1680,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(markThreadSseError, (state, action) => {
     const rt = getRuntime(state, action.payload.id);
     if (!rt) return;
+    clearApprovalAuthority(rt);
     clearCompressionState(rt);
     const wasBusy =
       rt.streaming ||
@@ -1550,8 +1688,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
       rt.session_state === "generating" ||
       rt.session_state === "executing_tools" ||
       rt.session_state === "waiting_ide";
-    if (action.payload.final && !rt.snapshot_received)
-      rt.subscription_failure = action.payload.error;
+    if (action.payload.final) rt.subscription_failure = action.payload.error;
     if (!wasBusy) return;
 
     rt.streaming = false;
@@ -1687,22 +1824,148 @@ export const chatReducer = createReducer(initialState, (builder) => {
   builder.addCase(setSseStatus, (state, action) => {
     if (action.payload.status === "connected") return;
     const rt = getRuntime(state, action.payload.chatId);
-    if (rt) rt.sse_status_authoritative = false;
+    if (rt) {
+      clearApprovalAuthority(rt);
+      rt.sse_status_authoritative = false;
+      rt.settings_baseline = undefined;
+      rt.settings_revision = undefined;
+      rt.settings_stream_id = undefined;
+    }
   });
   builder.addCase(removeSseConnection, (state, action) => {
     const rt = getRuntime(state, action.payload.chatId);
     if (rt) {
+      clearApprovalAuthority(rt);
       rt.sse_status_authoritative = false;
+      rt.settings_baseline = undefined;
+      rt.settings_revision = undefined;
       rt.review_readiness = undefined;
     }
   });
   builder.addCase(clearAllSseConnections, (state) => {
     for (const rt of Object.values(state.threads)) {
       if (rt) {
+        clearApprovalAuthority(rt);
         rt.sse_status_authoritative = false;
+        rt.settings_baseline = undefined;
+        rt.settings_revision = undefined;
         rt.review_readiness = undefined;
       }
     }
+  });
+
+  builder.addCase(stopEventBus, (state) => {
+    for (const rt of Object.values(state.threads))
+      if (rt) clearApprovalAuthority(rt);
+  });
+  builder.addCase(eventBusSlice.actions.statusChanged, (state, { payload }) => {
+    if (payload.status === "connected") return;
+    for (const rt of Object.values(state.threads))
+      if (rt) clearApprovalAuthority(rt);
+  });
+  builder.addCase(requestBusTopicReset, (state, { payload }) => {
+    if (payload.topic !== "chat.thread" || !payload.chat_id) return;
+    const rt = getRuntime(state, payload.chat_id);
+    if (rt) clearApprovalAuthority(rt);
+  });
+  builder.addCase(
+    eventBusSlice.actions.projectionReceived,
+    (state, { payload }) => {
+      if (
+        !payload.projection.refreshing ||
+        !payload.id.startsWith('["chat.thread",')
+      )
+        return;
+      const parts: unknown = JSON.parse(payload.id);
+      if (!Array.isArray(parts) || typeof parts[2] !== "string") return;
+      const rt = getRuntime(state, parts[2]);
+      if (rt) clearApprovalAuthority(rt);
+    },
+  );
+
+  builder.addCase(beginChatSettingsStream, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt) return;
+    if (rt.settings_stream_id && rt.settings_stream_id !== payload.streamId) {
+      rt.settings_baseline = undefined;
+      rt.settings_revision = undefined;
+    }
+    rt.settings_stream_id = payload.streamId;
+  });
+
+  builder.addCase(clearChatSettingsConnection, (state, { payload }) => {
+    for (const rt of Object.values(state.threads)) {
+      if (!rt) continue;
+      rt.settings_stream_id = undefined;
+      rt.settings_baseline = undefined;
+      rt.settings_revision = undefined;
+      if (!payload.keepProfile) {
+        rt.engine_instance_id = undefined;
+        rt.settings_profile = undefined;
+        rt.settings_last_observed_revision = undefined;
+        rt.settings_intent = undefined;
+        rt.submission_receipts = undefined;
+        rt.submission_sequence = undefined;
+        rt.submission_incarnation = undefined;
+      }
+    }
+  });
+
+  builder.addCase(observeChatSettingsHeader, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt) return;
+    rt.settings_revision = undefined;
+    rt.settings_baseline = undefined;
+    if (
+      !isSettingsRevision(payload.revision) ||
+      !isAuthoritativeSettingsThread(payload.thread, payload.chatId)
+    )
+      return;
+    rt.settings_profile = "versioned";
+    rt.settings_baseline = "complete";
+    rt.settings_revision = payload.revision;
+    if (payload.admissionWindow) rt.admission_window = payload.admissionWindow;
+    rt.settings_last_observed_revision = payload.revision;
+    reconcileSettingsObservation(rt, true);
+    Object.assign(rt.thread, authoritativeSnapshotSettings(payload.thread));
+    preserveVisibleOrdinaryIntent(rt);
+  });
+
+  builder.addCase(bindSubmissionIncarnation, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt) return;
+    if (
+      rt.submission_incarnation &&
+      rt.submission_incarnation !== payload.incarnation
+    ) {
+      rt.submission_receipts = undefined;
+      rt.submission_sequence = undefined;
+    }
+    rt.submission_incarnation = payload.incarnation;
+  });
+  builder.addCase(observeSubmissionSnapshot, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (!rt) return;
+    for (const receipt of payload.receipts) applySubmissionReceipt(rt, receipt);
+  });
+  builder.addCase(observeSubmissionReceipt, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    const incarnation =
+      rt?.settings_last_observed_revision?.split(".")[0] ??
+      rt?.submission_incarnation;
+    if (
+      !rt ||
+      incarnation !== payload.incarnation ||
+      payload.sequence <= (rt.submission_sequence ?? 0)
+    )
+      return;
+    rt.submission_sequence = payload.sequence;
+    applySubmissionReceipt(rt, payload.receipt);
+  });
+
+  builder.addCase(replaceChatSettingsIntent, (state, { payload }) => {
+    const rt = getRuntime(state, payload.chatId);
+    if (rt) rt.settings_intent = payload.intent;
   });
 
   builder.addCase(applyChatEvent, (state, action) => {
@@ -1812,9 +2075,19 @@ export const chatReducer = createReducer(initialState, (builder) => {
           }
         }
 
+        const trustedVersionedSettings = isAuthoritativeSettingsThread(
+          event.thread,
+          chat_id,
+        );
+        const revision =
+          trustedVersionedSettings &&
+          isSettingsRevision(event.settings_revision)
+            ? event.settings_revision
+            : undefined;
         const backendModel = event.thread.model.trim();
         const backendToolUse = event.thread.tool_use;
         const backendMode = event.thread.mode;
+        const backendReasoning = event.thread.boost_reasoning;
 
         const snapshotTaskMeta = event.thread.task_meta ?? existing?.task_meta;
         const isTaskChat =
@@ -1849,10 +2122,15 @@ export const chatReducer = createReducer(initialState, (builder) => {
               ? existing.tool_use
               : "agent",
           mode: normalizeLegacyMode(backendMode || existing?.mode),
-          boost_reasoning: event.thread.boost_reasoning,
+          boost_reasoning:
+            event.thread.id === chat_id &&
+            trustedVersionedSettings &&
+            (backendReasoning === undefined ||
+              typeof backendReasoning === "boolean")
+              ? backendReasoning
+              : existing?.boost_reasoning,
           context_tokens_cap: event.thread.context_tokens_cap ?? undefined,
           include_project_info: event.thread.include_project_info,
-          checkpoints_enabled: event.thread.checkpoints_enabled,
           isTitleGenerated:
             existingRuntime?.thread.isTitleGenerated ??
             event.thread.is_title_generated,
@@ -1929,6 +2207,9 @@ export const chatReducer = createReducer(initialState, (builder) => {
             : null,
           goal: event.goal ?? null,
           pending_questions: event.pending_questions,
+          ...(trustedVersionedSettings
+            ? authoritativeSnapshotSettings(event.thread)
+            : {}),
         };
 
         const snapshotState = event.runtime.state as string;
@@ -1956,6 +2237,21 @@ export const chatReducer = createReducer(initialState, (builder) => {
 
         const newRt: ChatThreadRuntime = {
           thread,
+          engine_instance_id:
+            event.engine_instance_id ?? existingRuntime?.engine_instance_id,
+          settings_stream_id: existingRuntime?.settings_stream_id,
+          settings_profile: revision ? "versioned" : undefined,
+          settings_baseline:
+            trustedVersionedSettings && revision ? "complete" : undefined,
+          settings_revision: revision,
+          admission_window: event.admission_window,
+          settings_last_observed_revision:
+            existingRuntime?.settings_last_observed_revision,
+          settings_intent: existingRuntime?.settings_intent,
+          submission_incarnation: revision?.split(".")[0],
+          submission_receipts: undefined,
+          submission_sequence: undefined,
+          turn_progress: event.turn_progress,
           review_readiness: normalizeReviewReadiness(
             event.thread.review_readiness,
             chat_id,
@@ -2029,6 +2325,23 @@ export const chatReducer = createReducer(initialState, (builder) => {
           manual_preview_ran: existingRuntime?.manual_preview_ran ?? false,
         };
 
+        if (newRt.settings_revision)
+          newRt.settings_last_observed_revision = newRt.settings_revision;
+        const previousIncarnation =
+          existingRuntime?.settings_last_observed_revision?.split(".")[0] ??
+          existingRuntime?.submission_incarnation;
+        if (previousIncarnation === revision?.split(".")[0]) {
+          newRt.submission_receipts = existingRuntime?.submission_receipts;
+          newRt.submission_sequence = existingRuntime?.submission_sequence;
+        }
+        if ("submissions" in event && Array.isArray(event.submissions)) {
+          for (const item of event.submissions as unknown[]) {
+            const receipt = decodeSubmissionReceipt(item);
+            if (receipt) applySubmissionReceipt(newRt, receipt);
+          }
+        }
+        reconcileSettingsObservation(newRt, true);
+        preserveVisibleOrdinaryIntent(newRt);
         applyGoalRuntimeMirror(newRt, event.runtime);
 
         state.threads[chat_id] = newRt;
@@ -2044,6 +2357,21 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (!state.current_thread_id) {
           state.current_thread_id = chat_id;
         }
+        break;
+      }
+
+      case "turn_progress_updated": {
+        if (!rt) break;
+        const eventSeq = parseEventSeq(event.seq);
+        const lastSeq =
+          rt.last_applied_seq != null
+            ? parseEventSeq(rt.last_applied_seq)
+            : null;
+        if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
+          break;
+        }
+        rt.turn_progress = event.turn_progress;
+        rt.last_applied_seq = event.seq;
         break;
       }
 
@@ -2079,7 +2407,26 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if (eventSeq != null && lastSeq != null && eventSeq <= lastSeq) {
           break;
         }
-        const { type: _, ...params } = event;
+        const { type: _, admission_window, ...params } = event;
+        if (admission_window) rt.admission_window = admission_window;
+        const boostReasoning = params.boost_reasoning;
+        const hasReasoningUpdate =
+          boostReasoning === null || typeof boostReasoning === "boolean";
+        if (boostReasoning !== undefined && !hasReasoningUpdate) {
+          rt.settings_revision = undefined;
+          if (rt.settings_baseline === "complete")
+            rt.settings_baseline = "reasoning_unknown";
+        } else if (
+          isSettingsRevision(event.settings_revision) &&
+          (rt.settings_baseline === "complete" ||
+            (rt.settings_baseline === "reasoning_unknown" &&
+              hasReasoningUpdate))
+        ) {
+          rt.settings_baseline = "complete";
+          rt.settings_revision = event.settings_revision;
+          rt.settings_last_observed_revision = event.settings_revision;
+          reconcileSettingsObservation(rt, false);
+        }
         if ("review_readiness" in params) {
           rt.review_readiness = normalizeReviewReadiness(
             params.review_readiness,
@@ -2108,11 +2455,8 @@ export const chatReducer = createReducer(initialState, (builder) => {
         if ("mode" in params && typeof params.mode === "string") {
           rt.thread.mode = normalizeLegacyMode(params.mode);
         }
-        if (
-          "boost_reasoning" in params &&
-          typeof params.boost_reasoning === "boolean"
-        )
-          rt.thread.boost_reasoning = params.boost_reasoning;
+        if (hasReasoningUpdate)
+          rt.thread.boost_reasoning = boostReasoning ?? undefined;
         if ("tool_use" in params && typeof params.tool_use === "string") {
           rt.thread.tool_use = isToolUse(params.tool_use)
             ? params.tool_use
@@ -2129,11 +2473,6 @@ export const chatReducer = createReducer(initialState, (builder) => {
           typeof params.include_project_info === "boolean"
         )
           rt.thread.include_project_info = params.include_project_info;
-        if (
-          "checkpoints_enabled" in params &&
-          typeof params.checkpoints_enabled === "boolean"
-        )
-          rt.thread.checkpoints_enabled = params.checkpoints_enabled;
         if (
           "auto_approve_editing_tools" in params &&
           typeof params.auto_approve_editing_tools === "boolean"
@@ -2210,6 +2549,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
             state.open_thread_ids.push(chat_id);
           }
         }
+        preserveVisibleOrdinaryIntent(rt);
         rt.last_applied_seq = event.seq;
         break;
       }
@@ -2685,7 +3025,7 @@ export const chatReducer = createReducer(initialState, (builder) => {
   });
 
   builder.addCase(requestSseRefresh, (state, action) => {
-    state.sse_refresh_requested = action.payload.chatId;
+    queueSseRefresh(state, action.payload.chatId);
     const rt = getRuntime(state, action.payload.chatId);
     if (rt?.subscription_failure) rt.subscription_failure = null;
   });
@@ -2709,28 +3049,25 @@ export const chatReducer = createReducer(initialState, (builder) => {
     state.sse_refresh_requested = null;
   });
 
-  builder.addMatcher(
-    capsApi.endpoints.getCaps.matchFulfilled,
-    (state, action) => {
-      const defaultModel = action.payload.chat_default_model;
-      const rt = getCurrentRuntime(state);
-      if (!rt) return;
+  builder.addCase(capsModelSnapshotReceived, (state, action) => {
+    const defaultModel = action.payload.chat_default_model;
+    const rt = getCurrentRuntime(state);
+    if (!rt) return;
 
-      const model = rt.thread.model || defaultModel;
-      if (!(model in action.payload.chat_models)) return;
+    const model = rt.thread.model || defaultModel;
+    if (!(model in action.payload.chat_models)) return;
 
-      if (!rt.thread.model) {
-        rt.thread.model = defaultModel;
-      }
+    if (!rt.thread.model) {
+      rt.thread.model = defaultModel;
+    }
 
-      const currentModelMaximumContextTokens =
-        action.payload.chat_models[model].n_ctx;
-      syncThreadContextLimitToModelMax(
-        rt.thread,
-        currentModelMaximumContextTokens,
-      );
-    },
-  );
+    const currentModelMaximumContextTokens =
+      action.payload.chat_models[model].n_ctx;
+    syncThreadContextLimitToModelMax(
+      rt.thread,
+      currentModelMaximumContextTokens,
+    );
+  });
 
   builder.addMatcher(
     commandsApi.endpoints.getCommandPreview.matchFulfilled,

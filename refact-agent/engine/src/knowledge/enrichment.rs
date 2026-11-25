@@ -375,6 +375,10 @@ pub(crate) fn enrichment_query_fingerprint(query: &str) -> String {
     fingerprint_hex(&fingerprint_bytes(&[query.as_bytes()]))
 }
 
+pub(crate) fn knowledge_query_fingerprint(content: &ChatContent) -> String {
+    enrichment_query_fingerprint(&bounded_query_text(content))
+}
+
 pub(crate) fn enrichment_identity_from_context(message: &ChatMessage) -> Option<String> {
     (message.role == "context_file" && message.tool_call_id == KNOWLEDGE_ENRICHMENT_MARKER)
         .then(|| {
@@ -402,6 +406,7 @@ pub(crate) fn record_enrichment_identity_on_user_message(
     );
 }
 
+#[cfg(any(test, feature = "bench"))]
 pub async fn enrich_messages_with_knowledge(
     gcx: Arc<GlobalContext>,
     messages: &mut Vec<ChatMessage>,
@@ -423,21 +428,66 @@ pub async fn enrich_messages_with_knowledge(
             return;
         }
     };
-    let query_raw = messages[last_user_idx].content.content_text_only();
-
-    if has_knowledge_enrichment_near(messages, last_user_idx) {
-        record_enrichment(
-            current_chat_id,
-            PerfComponent::EnrichmentSkipAlreadyPresent,
-            PerfOutcome::Skipped,
-            0,
-            None,
-            Some(messages.len() as u64),
-            None,
-        );
+    let Some(input) = KnowledgeEnrichmentInput::capture(messages, last_user_idx, force_enrichment, current_chat_id) else {
         return;
+    };
+    if let Some(context) = lookup_knowledge_context(gcx, input, current_chat_id).await {
+        messages.insert(last_user_idx, context);
+    }
+}
+
+pub(crate) struct KnowledgeEnrichmentInput {
+    query_raw: String,
+    single_user: bool,
+    force_enrichment: bool,
+    existing_paths: HashSet<String>,
+}
+
+impl KnowledgeEnrichmentInput {
+    pub(crate) fn capture(
+        messages: &[ChatMessage],
+        user_idx: usize,
+        force_enrichment: bool,
+        chat_id: Option<&str>,
+    ) -> Option<Self> {
+        if has_knowledge_enrichment_near(messages, user_idx) {
+            record_enrichment(
+                chat_id,
+                PerfComponent::EnrichmentSkipAlreadyPresent,
+                PerfOutcome::Skipped,
+                0, None, Some(messages.len() as u64), None,
+            );
+            return None;
+        }
+        let context_scan_started = perf_diagnostics::is_enabled().then(Instant::now);
+        let existing_paths = get_existing_context_file_paths(messages);
+        record_enrichment(
+            chat_id,
+            PerfComponent::EnrichmentExistingContextScan,
+            PerfOutcome::Success,
+            elapsed_us(context_scan_started),
+            None, Some(existing_paths.len() as u64), None,
+        );
+        Some(Self {
+            query_raw: bounded_query_text(&messages.get(user_idx)?.content),
+            single_user: !force_enrichment
+                && !messages[..user_idx].iter().rev().any(|message| message.role == "user"),
+            force_enrichment,
+            existing_paths,
+        })
     }
 
+    pub(crate) fn query_fingerprint(&self) -> String {
+        enrichment_query_fingerprint(&self.query_raw)
+    }
+}
+
+pub(crate) async fn lookup_knowledge_context(
+    gcx: Arc<GlobalContext>,
+    input: KnowledgeEnrichmentInput,
+    current_chat_id: Option<&str>,
+) -> Option<ChatMessage> {
+    let KnowledgeEnrichmentInput { query_raw, single_user, force_enrichment, existing_paths } = input;
     let normalize_started = perf_diagnostics::is_enabled().then(Instant::now);
     let query_normalized = normalize_query(&query_raw);
     record_enrichment(
@@ -450,7 +500,7 @@ pub async fn enrich_messages_with_knowledge(
         Some(estimate_tokens(&query_normalized)),
     );
 
-    let decision = should_enrich(messages, &query_raw, &query_normalized, force_enrichment);
+    let decision = should_enrich(single_user, &query_raw, &query_normalized, force_enrichment);
     match decision {
         EnrichmentDecision::FirstUser => record_enrichment(
             current_chat_id,
@@ -508,7 +558,7 @@ pub async fn enrich_messages_with_knowledge(
         ),
     }
     if !decision.should_enrich() {
-        return;
+        return None;
     }
 
     record_enrichment(
@@ -520,62 +570,34 @@ pub async fn enrich_messages_with_knowledge(
         Some(1),
         Some(estimate_tokens(&query_normalized)),
     );
-    let context_scan_started = perf_diagnostics::is_enabled().then(Instant::now);
-    let existing_paths = get_existing_context_file_paths(messages);
-    record_enrichment(
-        current_chat_id,
-        PerfComponent::EnrichmentExistingContextScan,
-        PerfOutcome::Success,
-        elapsed_us(context_scan_started),
-        None,
-        Some(existing_paths.len() as u64),
-        None,
-    );
-
     let score_threshold = if force_enrichment {
         FORCED_KNOWLEDGE_SCORE_THRESHOLD
     } else {
         KNOWLEDGE_SCORE_THRESHOLD
     };
 
-    if let Some(knowledge_context) = create_knowledge_context(
+    let context = create_knowledge_context(
         gcx,
         &query_normalized,
         &existing_paths,
         current_chat_id,
         score_threshold,
     )
-    .await
-    {
-        messages.insert(last_user_idx, knowledge_context);
-        if perf_diagnostics::is_enabled() {
-            let (file_count, char_count, estimated_tokens) =
-                context_message_stats(&messages[last_user_idx]);
-            record_enrichment(
-                current_chat_id,
-                PerfComponent::EnrichmentInsertion,
-                PerfOutcome::Success,
-                0,
-                Some(char_count),
-                Some(file_count),
-                Some(estimated_tokens),
-            );
-        }
-        tracing::info!(
-            "Injected knowledge context before user message at position {}",
-            last_user_idx
-        );
-    } else {
+    .await;
+    if perf_diagnostics::is_enabled() {
+        let (file_count, char_count, estimated_tokens) =
+            context.as_ref().map(context_message_stats).unwrap_or_default();
         record_enrichment(
             current_chat_id,
             PerfComponent::EnrichmentInsertion,
-            PerfOutcome::Skipped,
+            if context.is_some() { PerfOutcome::Success } else { PerfOutcome::Skipped },
             0,
-            None,
-            Some(0),
-            Some(0),
+            Some(char_count),
+            Some(file_count),
+            Some(estimated_tokens),
         );
     }
+    context
 }
 
 async fn enrichment_cache_key(
@@ -853,7 +875,7 @@ impl EnrichmentDecision {
 }
 
 fn should_enrich(
-    messages: &[ChatMessage],
+    single_user: bool,
     query_raw: &str,
     query_normalized: &str,
     force_enrichment: bool,
@@ -869,8 +891,7 @@ fn should_enrich(
         tracing::info!("Knowledge enrichment: explicitly enabled for later turn");
         return EnrichmentDecision::Forced;
     }
-    let user_message_count = messages.iter().filter(|m| m.role == "user").count();
-    if user_message_count == 1 {
+    if single_user {
         tracing::info!("Knowledge enrichment: first user message");
         return EnrichmentDecision::FirstUser;
     }
@@ -1210,19 +1231,58 @@ fn has_knowledge_enrichment_near(messages: &[ChatMessage], user_idx: usize) -> b
     false
 }
 
-fn get_existing_context_file_paths(messages: &[ChatMessage]) -> HashSet<String> {
-    let mut paths = HashSet::new();
-    for msg in messages {
-        if msg.role == "context_file" {
-            let files: Vec<ContextFile> = match &msg.content {
-                ChatContent::ContextFiles(files) => files.clone(),
-                ChatContent::SimpleText(text) => {
-                    serde_json::from_str::<Vec<ContextFile>>(text).unwrap_or_default()
+fn bounded_query_text(content: &ChatContent) -> String {
+    const INPUT_BYTES: usize = MAX_QUERY_LENGTH * 8;
+    fn push(output: &mut String, fragment: &str) {
+        let end = fragment.floor_char_boundary((INPUT_BYTES - output.len()).min(fragment.len()));
+        output.push_str(&fragment[..end]);
+    }
+
+    let mut output = String::new();
+    match content {
+        ChatContent::SimpleText(text) => push(&mut output, text),
+        ChatContent::Multimodal(elements) => {
+            for (idx, element) in elements.iter().filter(|el| el.m_type == "text").enumerate() {
+                if idx != 0 {
+                    push(&mut output, "\n\n");
                 }
-                _ => vec![],
-            };
-            for file in files {
+                push(&mut output, &element.m_content);
+                if INPUT_BYTES - output.len() < 4 {
+                    break;
+                }
+            }
+        }
+        ChatContent::ContextFiles(_) => {}
+    }
+    output
+}
+
+fn get_existing_context_file_paths(messages: &[ChatMessage]) -> HashSet<String> {
+    const RECENT_MESSAGES: usize = 64;
+    const MAX_PATHS: usize = 128;
+    const MAX_PATH_BYTES: usize = 4096;
+    let mut paths = HashSet::new();
+    let mut legacy_bytes = 64 * 1024;
+    for msg in messages.iter().rev().take(RECENT_MESSAGES) {
+        if msg.role != "context_file" {
+            continue;
+        }
+        let legacy;
+        let files = match &msg.content {
+            ChatContent::ContextFiles(files) => files,
+            ChatContent::SimpleText(text) if text.len() <= legacy_bytes => {
+                legacy_bytes -= text.len();
+                legacy = serde_json::from_str::<Vec<ContextFile>>(text).unwrap_or_default();
+                &legacy
+            }
+            _ => continue,
+        };
+        for file in files.iter().take(MAX_PATHS) {
+            if file.file_name.len() <= MAX_PATH_BYTES {
                 paths.insert(file.file_name.clone());
+            }
+            if paths.len() >= MAX_PATHS {
+                return paths;
             }
         }
     }
@@ -1580,6 +1640,28 @@ fn extract_items_from_tool_results(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn instant_snapshot_limits_text_and_copies_only_recent_context_paths() {
+        let context = |name: &str| ChatMessage {
+            role: "context_file".into(),
+            content: ChatContent::ContextFiles(vec![ContextFile {
+                file_name: name.into(),
+                file_content: "ignored context text".repeat(1000),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let mut messages = vec![context("old.md")];
+        messages.extend((0..64).map(|_| ChatMessage::new("assistant".into(), "answer".into())));
+        messages.push(context("near.md"));
+        let query = "a".repeat(MAX_QUERY_LENGTH * 8 - 1) + "💡";
+        messages.push(ChatMessage::new("user".into(), query));
+        let input = KnowledgeEnrichmentInput::capture(&messages, messages.len() - 1, false, None).unwrap();
+        assert_eq!(input.existing_paths, HashSet::from(["near.md".into()]));
+        assert_eq!(input.query_raw, "a".repeat(MAX_QUERY_LENGTH * 8 - 1));
+        assert!(input.single_user);
+    }
 
     fn write_file(path: &FilePath, content: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

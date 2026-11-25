@@ -1,3 +1,4 @@
+import { useSubmissionReceiptSubscriptions } from "./Chat/PendingSubmission/usePendingSubmissions";
 import React, {
   useCallback,
   useEffect,
@@ -147,13 +148,18 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
   const chatId = useAppSelector(selectChatId);
   const backendStatus = useAppSelector(selectBackendStatus);
   const backendLastOkAt = useAppSelector(selectBackendLastOkAt);
-  const isAuthError = useAppSelector(getIsAuthError);
+  const isGlobalAuthError = useAppSelector(getIsAuthError);
   const providerBootstrap = useProviderBootstrapState();
+  const isAuthError =
+    providerBootstrap.capsQuery.isAuthError ||
+    providerBootstrap.providersQuery.isAuthError ||
+    isGlobalAuthError;
   useEventBusForWeb();
   useEventBusForApp();
   usePatchesAndDiffsEventsForIDE();
   useSidebarSubscription();
   useAllChatsSubscription();
+  useSubmissionReceiptSubscriptions();
   useProjectBrowserAutoOpen();
   useBrowserOnlineStatus();
 
@@ -709,6 +715,10 @@ const WorkspaceApp: React.FC<AppProps> = ({ style }: AppProps) => {
           </MaybeWorkspaceShell>
           {renderedPage.name !== "login page" && (
             <CapsProvidersErrorBanner
+              capsError={providerBootstrap.capsQuery.error}
+              capsAuthError={providerBootstrap.capsQuery.isAuthError}
+              providerError={providerBootstrap.providersQuery.error}
+              providerAuthError={providerBootstrap.providersQuery.isAuthError}
               onRetry={providerBootstrap.retry}
               isRetrying={providerBootstrap.isRetrying}
             />

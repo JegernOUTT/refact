@@ -12,11 +12,9 @@ import { useAppSelector } from "./useAppSelector";
 import { useAppDispatch } from "./useAppDispatch";
 import { selectConfig, selectApiKey } from "../features/Config/configSlice";
 import {
-  selectThreadById,
   selectContextRebuildRequiredById,
   selectThreadImagesById,
   selectSendImmediatelyById,
-  selectMessagesById,
   selectManualPreviewItemsById,
   selectManualPreviewRanById,
 } from "../features/Chat/Thread/selectors";
@@ -27,15 +25,13 @@ import {
   clearManualPreviewItems,
 } from "../features/Chat/Thread";
 import {
-  buildThreadParamsPatch,
+  submitChatMessage,
   markQueuedCommandCancelled,
   requestSseRefresh,
 } from "../features/Chat/Thread/actions";
 import {
-  sendUserMessage,
   retryFromIndex as retryFromIndexApi,
   regenerate as regenerateApi,
-  updateChatParams,
   setGoal as setGoalApi,
   updateGoal as updateGoalApi,
   goalControl as goalControlApi,
@@ -52,6 +48,10 @@ import {
 } from "../services/refact/chatCommands";
 import type { PushMode } from "../services/refact/chatSubscription";
 import type { UserMessage } from "../services/refact/types";
+import {
+  sameSettingsConnection,
+  stageOrdinarySettings,
+} from "../features/Chat/Thread/versionedSettings";
 
 type ContentItem =
   | { type: "text"; text: string }
@@ -101,14 +101,12 @@ export function useChatActions(explicitChatId?: string) {
   const contextRebuildRequired = useAppSelector((state) =>
     selectContextRebuildRequiredById(state, chatId),
   );
-  const thread = useAppSelector((state) => selectThreadById(state, chatId));
   const attachedImages = useAppSelector((state) =>
     selectThreadImagesById(state, chatId),
   );
   const sendImmediately = useAppSelector((state) =>
     selectSendImmediatelyById(state, chatId),
   );
-  const messages = useAppSelector((state) => selectMessagesById(state, chatId));
   const manualPreviewItems = useAppSelector((state) =>
     selectManualPreviewItemsById(state, chatId),
   );
@@ -151,88 +149,70 @@ export function useChatActions(explicitChatId?: string) {
 
   const submit = useCallback(
     async (question: string, priority?: boolean) => {
-      if (contextRebuildRequired)
-        throw new Error("Rebuild context before sending.");
       if (!chatId) return;
-
-      const frozenAppContexts = takeAppContextSubmission(chatId);
+      const stateAtSend = store.getState();
       const content = buildMessageContent(question);
+      const frozenAppContexts = takeAppContextSubmission(chatId);
       const isEmpty =
-        typeof content === "string"
-          ? content.trim().length === 0
-          : content.length === 0;
-      if (isEmpty && frozenAppContexts.length === 0) return;
-      const appContextIds =
-        frozenAppContexts.length > 0
-          ? frozenAppContexts.map((item) => item.id)
-          : undefined;
-
+        typeof content === "string" ? !content.trim() : !content.length;
+      if (isEmpty && !frozenAppContexts.length) return;
       const releaseAppContexts = markAppContextsInFlight(
         chatId,
         frozenAppContexts,
       );
       try {
-        if (thread) {
-          const patch = buildThreadParamsPatch(thread, messages.length === 0);
-          if (Object.keys(patch).length > 0) {
-            await updateChatParams(chatId, patch, config, apiKey ?? undefined);
-          }
-        }
-
-        const contextFiles =
-          manualPreviewItems.length > 0
-            ? manualPreviewItems.map((item) => item.context_file)
-            : undefined;
-        const shouldSuppressAutoEnrichment =
-          manualPreviewRan &&
-          contextFiles !== undefined &&
-          contextFiles.length > 0;
-
-        const shouldPrioritize = priority ?? sendImmediately;
-        const sendArgs = [
+        const contextFiles = manualPreviewItems.map(
+          (item) => item.context_file,
+        );
+        const current = await submitChatMessage(store, {
           chatId,
           content,
-          config,
-          apiKey ?? undefined,
-          shouldPrioritize,
+          priority: priority ?? sendImmediately,
           contextFiles,
-          shouldSuppressAutoEnrichment,
-        ] as const;
-        await (appContextIds
-          ? sendUserMessage(...sendArgs, appContextIds)
-          : sendUserMessage(...sendArgs));
+          suppressAutoEnrichment: manualPreviewRan && contextFiles.length > 0,
+          appContextIds: frozenAppContexts.length
+            ? frozenAppContexts.map((item) => item.id)
+            : undefined,
+        });
+        const stateAfterSend = store.getState();
+        if (!current || !sameSettingsConnection(stateAtSend, stateAfterSend))
+          return;
+        const consumedIds = sentAppContextIds(
+          selectStagedAppContextsById(stateAfterSend, chatId),
+          frozenAppContexts,
+        );
+        if (consumedIds.length)
+          dispatch(appContextsConsumed({ chatId, ids: consumedIds }));
+        if (
+          selectManualPreviewItemsById(stateAfterSend, chatId) ===
+            manualPreviewItems &&
+          selectManualPreviewRanById(stateAfterSend, chatId) ===
+            manualPreviewRan
+        ) {
+          dispatch(clearManualPreviewItems({ chatId }));
+        }
+        if (selectThreadImagesById(stateAfterSend, chatId) === attachedImages)
+          dispatch(resetThreadImages({ id: chatId }));
+        if (
+          selectSendImmediatelyById(stateAfterSend, chatId) === sendImmediately
+        )
+          dispatch(setSendImmediately({ chatId, value: false }));
       } finally {
         releaseAppContexts();
       }
-
-      const consumedIds = sentAppContextIds(
-        selectStagedAppContextsById(store.getState(), chatId),
-        frozenAppContexts,
-      );
-      if (consumedIds.length > 0) {
-        dispatch(appContextsConsumed({ chatId, ids: consumedIds }));
-      }
-
-      dispatch(clearManualPreviewItems({ chatId }));
-
-      dispatch(resetThreadImages({ id: chatId }));
-      dispatch(setSendImmediately({ chatId, value: false }));
     },
     [
       chatId,
-      config,
-      apiKey,
-      contextRebuildRequired,
       buildMessageContent,
+      attachedImages,
       dispatch,
       store,
       sendImmediately,
-      messages,
-      thread,
       manualPreviewItems,
       manualPreviewRan,
     ],
   );
+  const submitWithPending = submit;
 
   /**
    * Abort the current generation.
@@ -250,15 +230,11 @@ export function useChatActions(explicitChatId?: string) {
    * Update chat parameters (model, mode, etc.).
    */
   const setParams = useCallback(
-    async (params: {
-      model?: string;
-      mode?: string;
-      boost_reasoning?: boolean;
-    }) => {
+    (params: { model?: string; mode?: string; boost_reasoning?: boolean }) => {
       if (!chatId) return;
-      await updateChatParams(chatId, params, config, apiKey ?? undefined);
+      stageOrdinarySettings(store, chatId, params);
     },
-    [chatId, config, apiKey],
+    [chatId, store],
   );
 
   const setGoal = useCallback(
@@ -444,6 +420,7 @@ export function useChatActions(explicitChatId?: string) {
 
   return {
     submit,
+    submitWithPending,
     abort,
     setParams,
     setGoal,

@@ -8,7 +8,18 @@ import { Theme } from "../../src/components/Theme";
 import { DaemonDashboardShell } from "../../src/features/DaemonDashboard/DaemonDashboardShell";
 import { ActivityRail } from "../../src/features/Workspace/ActivityRail/ActivityRail";
 import { navigateDashboard } from "../../src/features/DaemonDashboard/dashboardSlice";
-import type { EngineRow } from "../../src/services/refact/daemon";
+import type {
+  DaemonEvent,
+  EngineRow,
+  LiveChatsSnapshot,
+} from "../../src/services/refact/daemon";
+import {
+  topicKeyId,
+  type BusFrame,
+  type ControlRequest,
+  type TopicKey,
+} from "../../src/services/refact/eventBus/protocol";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
 import "../../src/lib/render/web.css";
 declare global {
   interface Window {
@@ -16,6 +27,9 @@ declare global {
   }
 }
 window.daemonFixtureLogLines = 0;
+const params = new URLSearchParams(location.search);
+const showRail = params.get("rail") === "true";
+const busPath = showRail ? "/v1/event-bus" : "/daemon/v1/event-bus";
 const now = Date.now();
 const workers = ["refact", "design-system", "research-notes"].map(
   (slug, i) => ({
@@ -65,92 +79,37 @@ engines.push({
   log_stream: false,
   logs_unavailable_reason: "Live logs unavailable",
 });
-function streamResponse(kind: string, initial: string) {
-  let timer: ReturnType<typeof setInterval>;
-  let line = 0;
-  const encoder = new TextEncoder();
-  const stream = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(initial));
-      timer = setInterval(() => {
-        line += 1;
-        if (kind === "log") window.daemonFixtureLogLines += 1;
-        controller.enqueue(
-          encoder.encode(
-            kind === "log"
-              ? `data: fixture heartbeat ${line}\n\n`
-              : `event: daemon\ndata: ${JSON.stringify({
-                  seq: line + 1,
-                  ts_ms: Date.now(),
-                  kind: "worker_status",
-                  project_id: "p0",
-                  payload: { message: "Worker observation refreshed" },
-                })}\n\n`,
-          ),
-        );
-      }, 3000);
-    },
-    cancel() {
-      clearInterval(timer);
-    },
-  });
-  return new HttpResponse(stream, {
-    headers: {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache",
-    },
-  });
-}
-const worker = setupWorker(
-  http.get("*/v1/apps", () => HttpResponse.json({ apps: [] })),
-  http.get("*/v1/apps/subscribe", () => streamResponse("event", ": ready\n\n")),
-  http.get("*/v1/git/status", () => HttpResponse.json({ roots: [] })),
-  http.get("*/v1/chats/activity", () => HttpResponse.json({ chats: [] })),
-  http.get("*/daemon/v1/status", () =>
-    HttpResponse.json({
-      pid: 42,
-      port: 8488,
-      version: "8.7.0",
-      uptime_secs: 3600,
-      started_at_ms: now - 3600000,
-      workers: 2,
-      cron_pending: {},
-    }),
-  ),
-  http.get("*/daemon/v1/workers", () => HttpResponse.json(workers)),
-  http.get("*/daemon/v1/engines", () =>
-    HttpResponse.json({
-      schema_version: 1,
-      observed_at_ms: Date.now(),
-      engines,
-    }),
-  ),
-  http.post("*/daemon/v1/engines/attach", async ({ request }) => {
-    const body = (await request.json()) as { label?: string; port: number };
-    const engine = {
-      ...engines[3],
-      id: `attached:${Date.now()}`,
-      label: body.label || "Local engine",
-      http_port: body.port,
-    };
-    engines.push(engine);
-    return HttpResponse.json(engine);
-  }),
-  http.delete("*/daemon/v1/engines/:id", ({ params }) => {
-    engines = engines.filter((engine) => engine.id !== params.id);
-    return HttpResponse.json({ detached: true });
-  }),
-  http.get("*/daemon/v1/chats/live", () =>
-    HttpResponse.json({
-      schema_version: 1,
-      observed_at_ms: Date.now(),
-      engines: engines.map((engine, i) => ({
+const consoleTopic = {
+  topic: "daemon.live_chats",
+  scope: { kind: "daemon" },
+} satisfies TopicKey;
+const events: DaemonEvent[] = [
+  {
+    seq: 1,
+    ts_ms: now,
+    kind: "worker_ready",
+    project_id: "p0",
+    payload: { message: "Refact worker ready" },
+  },
+];
+
+function consoleProjection() {
+  return {
+    schema_version: 1,
+    engines,
+    observations: engines.map(
+      (engine, i): LiveChatsSnapshot["engines"][number] => ({
         engine_id: engine.id,
-        status: i === 2 ? "stopped" : i === 3 ? "unsupported" : "available",
+        status:
+          engine.state === "stopped"
+            ? "stopped"
+            : engine.kind === "attached"
+              ? "unsupported"
+              : "available",
         coverage: "loaded_sessions",
         observed_at_ms: now,
         error:
-          i === 3
+          engine.kind === "attached"
             ? "Engine version does not support live session observation"
             : null,
         chats:
@@ -171,37 +130,225 @@ const worker = setupWorker(
                 },
               ]
             : [],
-      })),
-    }),
-  ),
-  http.get("*/daemon/v1/events", ({ request }) => {
-    const initial = `event: daemon\ndata: ${JSON.stringify({
-      seq: 1,
-      ts_ms: now,
-      kind: "worker_ready",
-      project_id: "p0",
-      payload: { message: "Refact worker ready" },
-    })}\n\n`;
-    return new URL(request.url).searchParams.get("follow") === "true"
-      ? streamResponse("event", initial)
-      : HttpResponse.text(initial, {
-          headers: { "Content-Type": "text/event-stream" },
+      }),
+    ),
+  };
+}
+
+const logLines = new Map<string, string[]>();
+const fixtureStatus = {
+  pid: 42,
+  port: 8488,
+  version: "8.7.0",
+  started_at_ms: now - 3600000,
+};
+function snapshot(key: TopicKey): unknown {
+  if (showRail) {
+    if (key.scope.kind !== "project" || key.scope.project_id !== "fixture")
+      return;
+    if (key.topic === "chat.activity") return { chats: [] };
+    if (key.topic === "workspace.git") return { roots: [] };
+    if (key.topic === "apps.catalog") return { apps: [], diagnostics: [] };
+    if (key.topic === "browser.status")
+      return { running: false, connected: false, tabs: [] };
+    return;
+  }
+  switch (key.topic) {
+    case "daemon.identity":
+      return fixtureStatus;
+    case "daemon.workers":
+      return workers;
+    case "daemon.live_chats":
+      return consoleProjection();
+    case "daemon.events":
+      return events;
+    case "daemon.logs":
+    case "project.logs": {
+      const projectId =
+        key.scope.kind === "project" ? key.scope.project_id : undefined;
+      const project =
+        projectId !== undefined
+          ? workers.find((row) => row.project_id === projectId)
+          : undefined;
+      if (projectId !== undefined && !project) return;
+      const id = topicKeyId(key);
+      const lines = logLines.get(id) ?? [
+        project
+          ? `${project.slug} worker fixture connected`
+          : "daemon console fixture connected",
+      ];
+      logLines.set(id, lines);
+      return { lines, retention_boundary: false };
+    }
+  }
+}
+
+const sseHeaders = { "Content-Type": "text/event-stream" };
+const encoder = new TextEncoder();
+const encodeFrame = (frame: BusFrame) =>
+  encoder.encode(`data: ${JSON.stringify(frame)}\n\n`);
+type Session = {
+  id: string;
+  revision: number;
+  keys: Map<string, TopicKey>;
+  sequences: Map<string, number>;
+  send: (frame: BusFrame) => void;
+  close: () => void;
+};
+let session: Session | undefined;
+let nextConnection = 0;
+
+function publish(current: Session, key: TopicKey) {
+  const id = topicKeyId(key);
+  if (!current.keys.has(id)) return;
+  const payload = snapshot(key);
+  if (payload === undefined) {
+    current.send({
+      v: 1,
+      topic: "_bus",
+      type: "topic_error",
+      payload: { ...key, code: "unsupported_topic" },
+    });
+    return;
+  }
+  const seq = (current.sequences.get(id) ?? 0) + 1;
+  current.sequences.set(id, seq);
+  current.send({
+    v: 1,
+    ...key,
+    type: "snapshot",
+    seq: String(seq),
+    epoch: current.id,
+    subscription_revision: current.revision,
+    payload,
+  });
+}
+
+const worker = setupWorker(
+  http.get(`${location.origin}${busPath}`, ({ request }) => {
+    session?.close();
+    const id = `console-fixture-${++nextConnection}`;
+    let cleanup: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        cleanup = () => {
+          clearInterval(timer);
+          request.signal.removeEventListener("abort", close);
+          if (session?.id === id) session = undefined;
+        };
+        const close = () => {
+          cleanup();
+          controller.close();
+        };
+        const current: Session = {
+          id,
+          revision: 0,
+          keys: new Map(),
+          sequences: new Map(),
+          send: (frame) => controller.enqueue(encodeFrame(frame)),
+          close,
+        };
+        const timer = setInterval(() => {
+          current.send({ v: 1, topic: "_bus", type: "heartbeat", payload: {} });
+          for (const [keyId, key] of current.keys) {
+            const lines = logLines.get(keyId);
+            if (lines) {
+              lines.push(`fixture heartbeat ${lines.length}`);
+              window.daemonFixtureLogLines++;
+              publish(current, key);
+            } else if (key.topic === "daemon.events") {
+              events.push({
+                seq: events.length + 1,
+                ts_ms: Date.now(),
+                kind: "worker_status",
+                project_id: "p0",
+                payload: { message: "Worker observation refreshed" },
+              });
+              publish(current, key);
+            }
+          }
+        }, 3000);
+        session = current;
+        request.signal.addEventListener("abort", close, { once: true });
+        current.send({
+          v: 1,
+          topic: "_bus",
+          type: "hello",
+          payload: {
+            connection_id: id,
+            identity: {
+              kind: "daemon",
+              instance_id: "fixture-daemon",
+              ...(showRail && { project_id: "fixture" }),
+            },
+            heartbeat_interval_ms: 15000,
+            heartbeat_deadline_ms: 45000,
+          },
         });
+      },
+      cancel() {
+        cleanup();
+      },
+    });
+    return new HttpResponse(body, { headers: sseHeaders });
   }),
-  http.get("*/daemon/v1/logs/stream", () =>
-    streamResponse("log", "data: daemon console fixture connected\n\n"),
-  ),
+  http.post(`${location.origin}${busPath}/control`, async ({ request }) => {
+    const control = (await request.json()) as ControlRequest;
+    const current = session;
+    if (!current || control.connection_id !== current.id)
+      return new HttpResponse(null, { status: 404 });
+    const added = [];
+    if (control.replace) {
+      const next = new Map<string, TopicKey>();
+      for (const { topic, scope } of control.replace) {
+        const key = { topic, scope };
+        const id = topicKeyId(key);
+        if (!current.keys.has(id)) added.push(key);
+        next.set(id, key);
+      }
+      current.keys = next;
+    }
+    const ack = {
+      request_id: control.request_id,
+      subscription_revision: ++current.revision,
+    };
+    current.send({
+      v: 1,
+      topic: "_bus",
+      type: "subscription_ack",
+      payload: ack,
+    });
+    for (const key of [...added, ...(control.reset ?? [])])
+      publish(current, key);
+    return HttpResponse.json(ack);
+  }),
+  http.post("*/daemon/v1/engines/attach", async ({ request }) => {
+    const body = (await request.json()) as { label?: string; port: number };
+    const engine = {
+      ...engines[3],
+      id: `attached:${Date.now()}`,
+      label: body.label || "Local engine",
+      http_port: body.port,
+    };
+    engines.push(engine);
+    if (session) publish(session, consoleTopic);
+    return HttpResponse.json(engine);
+  }),
+  http.delete("*/daemon/v1/engines/:id", ({ params }) => {
+    engines = engines.filter((engine) => engine.id !== params.id);
+    if (session) publish(session, consoleTopic);
+    return HttpResponse.json({ detached: true });
+  }),
   http.get("*/daemon/v1/logs", () =>
     HttpResponse.text("daemon console fixture log\n"),
   ),
 );
 await worker.start({ onUnhandledRequest: "error", quiet: true });
-const params = new URLSearchParams(location.search);
-const showRail = params.get("rail") === "true";
 if (showRail) window.history.replaceState(null, "", "/p/fixture/?rail=true");
 const store = setUpStore({
   config: {
     host: "web",
+    surface: showRail ? "workspace" : "dashboard",
     dev: true,
     engineServed: showRail,
     lspUrl: location.origin,
@@ -214,6 +361,7 @@ const store = setUpStore({
 const page = params.get("page");
 if (page === "engines" || page === "chats" || page === "activity")
   store.dispatch(navigateDashboard({ page, params: {} }));
+store.dispatch(startEventBus());
 createRoot(document.getElementById("refact-chat")!).render(
   <Provider store={store}>
     <Theme>{showRail ? <ActivityRail /> : <DaemonDashboardShell />}</Theme>

@@ -17,6 +17,7 @@ import {
   GIFT_LINES,
   GIFT_MOMENT_MS,
   PLAY_SESSION_LINES,
+  REQUEST_COOLDOWN_MS,
   advanceBuddyPlaySession,
   createFetchSession,
   createFireflySession,
@@ -62,7 +63,6 @@ export interface UseBuddyPlaySessionResult {
   resumePlay: () => void;
 }
 
-const REQUEST_CHECK_MS = 30_000;
 const GIFT_FALLBACK_PAYOFF_MS = 14_000;
 
 export const BUDDY_REQUEST_CONTROLS: BuddyControl[] = [
@@ -283,24 +283,34 @@ export function useBuddyPlaySession(
   );
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (
-        session !== null ||
-        requestPrompt !== null ||
-        gift !== null ||
-        suspension !== null ||
-        (presence.enabled && (document.hidden || workBusy))
-      )
-        return;
+    if (
+      session !== null ||
+      requestPrompt !== null ||
+      gift !== null ||
+      suspension !== null ||
+      offerBusy ||
+      workBusy
+    )
+      return;
+    let deadline: number | undefined;
+    const evaluate = () => {
+      if (deadline !== undefined) window.clearTimeout(deadline);
+      deadline = undefined;
+      if (presence.enabled && document.hidden) return;
+      const nowMs = Date.now();
+      const eligibleAt = lastOfferAtMsRef.current + REQUEST_COOLDOWN_MS;
       if (
         !shouldOfferBuddyRequest({
           pet,
-          nowMs: Date.now(),
+          nowMs: Math.max(nowMs, eligibleAt),
           lastOfferAtMs: lastOfferAtMsRef.current,
           offersThisSession: offersThisSessionRef.current,
-          busy: offerBusy,
+          busy: false,
         })
-      ) {
+      )
+        return;
+      if (nowMs < eligibleAt) {
+        deadline = window.setTimeout(evaluate, eligibleAt - nowMs);
         return;
       }
       setRequestPrompt({
@@ -312,8 +322,14 @@ export function useBuddyPlaySession(
         ),
         controls: BUDDY_REQUEST_CONTROLS,
       });
-    }, REQUEST_CHECK_MS);
-    return () => window.clearInterval(timer);
+    };
+    evaluate();
+    if (presence.enabled)
+      document.addEventListener("visibilitychange", evaluate);
+    return () => {
+      document.removeEventListener("visibilitychange", evaluate);
+      if (deadline !== undefined) window.clearTimeout(deadline);
+    };
   }, [
     gift,
     offerBusy,

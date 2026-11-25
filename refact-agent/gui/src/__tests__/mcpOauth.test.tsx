@@ -1,8 +1,15 @@
+import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { render, screen, waitFor, fireEvent } from "../utils/test-utils";
 import { http, HttpResponse } from "msw";
+import { integrationsApi } from "../services/refact/integrations";
 import { server } from "../utils/mockServer";
-import { MCPOAuth } from "../components/IntegrationsView/MCPServerView/MCPOAuth";
+import type { AppStore } from "../app/store";
+import { topicKeyId, type Topic } from "../services/refact/eventBus/protocol";
+import {
+  busProjectionReceived,
+  eventBusSlice,
+} from "../services/refact/eventBus/store";
 import { MCPServerView } from "../components/IntegrationsView/MCPServerView";
 
 const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
@@ -19,19 +26,90 @@ const PRELOADED_STATE = {
   },
 };
 
-function mockStatus(body: object) {
-  server.use(
-    http.get("*/v1/mcp/oauth/status", () => {
-      return HttpResponse.json({
-        needs_login: false,
-        oauth_available: false,
-        suggested_scopes: [],
-        expires_at: 0,
-        scopes: [],
-        ...body,
-      });
-    }),
+const OAUTH_ID = "b".repeat(64);
+
+function publish(
+  store: AppStore,
+  topic: Topic,
+  payload: unknown,
+  resource_id?: string,
+) {
+  const scope = {
+    kind: "project" as const,
+    project_id: "mcp-oauth-fixture",
+    ...(resource_id && { resource_id }),
+  };
+  act(() => {
+    store.dispatch(
+      eventBusSlice.actions.helloReceived({
+        kind: "worker",
+        project_id: scope.project_id,
+        instance_id: "worker-fixture",
+      }),
+    );
+    store.dispatch(
+      busProjectionReceived({
+        id: topicKeyId({ topic, scope }),
+        projection: {
+          ready: true,
+          frame: {
+            v: 1,
+            topic,
+            scope,
+            epoch: "mcp-fixture",
+            seq: "1",
+            subscription_revision: 1,
+            type: "snapshot",
+            payload,
+          },
+        },
+      }),
+    );
+  });
+}
+
+function publishOAuth(
+  store: AppStore,
+  overrides: object,
+  resourceId = OAUTH_ID,
+) {
+  publish(
+    store,
+    "mcp.oauth",
+    {
+      auth_type: "none",
+      authenticated: false,
+      expires_at: 0,
+      needs_login: false,
+      oauth_available: false,
+      ...overrides,
+    },
+    resourceId,
   );
+}
+
+function renderStatus(overrides: object) {
+  const result = render(
+    <MCPServerView configPath={CONFIG_PATH} integrName="http_test" />,
+    { preloadedState: PRELOADED_STATE },
+  );
+  publish(result.store, "mcp.status", {
+    servers: [
+      {
+        config_path: CONFIG_PATH,
+        oauth_resource_id: OAUTH_ID,
+        status: { status: "connecting" },
+        auth_status: "not_applicable",
+        tool_count: 0,
+        resource_count: 0,
+        prompt_count: 0,
+        details_revision: 1,
+        logs_revision: 1,
+      },
+    ],
+  });
+  publishOAuth(result.store, overrides);
+  return result;
 }
 
 describe("MCPOAuth", () => {
@@ -44,14 +122,9 @@ describe("MCPOAuth", () => {
     openSpy.mockImplementation(() => null);
   });
 
-  test("renders nothing when auth_type is not oauth2_pkce", async () => {
-    mockStatus({ auth_type: "bearer", authenticated: false });
+  test("renders nothing when auth_type is not oauth2_pkce", () => {
+    renderStatus({ auth_type: "bearer", authenticated: false });
 
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(
       screen.queryByRole("button", { name: /Login with OAuth/i }),
     ).toBeNull();
@@ -60,15 +133,11 @@ describe("MCPOAuth", () => {
   });
 
   test("shows login prompt when auth_type is none but server needs login and oauth is available", async () => {
-    mockStatus({
+    renderStatus({
       auth_type: "none",
       authenticated: false,
       needs_login: true,
       oauth_available: true,
-    });
-
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
     });
 
     await waitFor(() => {
@@ -79,337 +148,57 @@ describe("MCPOAuth", () => {
     });
   });
 
-  test("keeps polling while the server discovers OAuth", async () => {
-    let statusRequests = 0;
+  test("OAuth discovery and completion use the published resource ID with no HTTP or automatic reconnect", async () => {
+    vi.useFakeTimers();
+    const requests = vi.fn();
     server.use(
-      http.get("*/v1/mcp/oauth/status", () => {
-        statusRequests += 1;
-        if (statusRequests === 1) {
-          return HttpResponse.json({
-            auth_type: "none",
-            authenticated: false,
-            needs_login: false,
-            oauth_available: false,
-            suggested_scopes: [],
-            expires_at: 0,
-            scopes: [],
-          });
-        }
-        return HttpResponse.json({
-          auth_type: "none",
-          authenticated: false,
-          needs_login: true,
-          oauth_available: true,
-          suggested_scopes: ["mcp.read"],
-          expires_at: 0,
-          scopes: [],
-        });
+      http.all("*/v1/*", ({ request }) => {
+        requests(request.method, request.url);
+        return new HttpResponse(null, { status: 500 });
       }),
     );
-
-    render(
-      <MCPOAuth
-        configPath={CONFIG_PATH}
-        connectionStatus={{ status: "connecting" }}
-        authStatus="not_applicable"
-        pollingIntervalMs={10}
-      />,
-      { preloadedState: PRELOADED_STATE },
-    );
-
-    await waitFor(
-      () => {
-        expect(statusRequests).toBeGreaterThanOrEqual(2);
-        expect(
-          screen.getByRole("button", { name: /Login with OAuth/i }),
-        ).toBeInTheDocument();
-      },
-      { timeout: 1000 },
-    );
-  });
-
-  test("stops polling after authentication while the server reconnects", async () => {
-    let statusRequests = 0;
-    server.use(
-      http.get("*/v1/mcp/oauth/status", () => {
-        statusRequests += 1;
-        return HttpResponse.json({
-          auth_type: "oauth2_pkce",
-          authenticated: true,
-          needs_login: false,
-          oauth_available: true,
-          suggested_scopes: [],
-          expires_at: Date.now() + 3600000,
-          scopes: [],
-        });
-      }),
-    );
-
-    render(
-      <MCPOAuth
-        configPath={CONFIG_PATH}
-        connectionStatus={{ status: "reconnecting" }}
-        authStatus="needs_login"
-        pollingIntervalMs={10}
-      />,
-      { preloadedState: PRELOADED_STATE },
-    );
-
-    await waitFor(() => {
+    try {
+      const { store } = renderStatus({ auth_type: "none" });
+      expect(
+        screen.queryByRole("button", { name: /Login with OAuth/i }),
+      ).toBeNull();
+      publishOAuth(
+        store,
+        { needs_login: true, oauth_available: true },
+        "a".repeat(64),
+      );
+      expect(
+        screen.queryByRole("button", { name: /Login with OAuth/i }),
+      ).toBeNull();
+      publishOAuth(store, { needs_login: true, oauth_available: true });
+      expect(
+        screen.getByRole("button", { name: /Login with OAuth/i }),
+      ).toBeInTheDocument();
+      publishOAuth(store, {
+        auth_type: "oauth2_pkce",
+        authenticated: true,
+        expires_at: Date.now() + 3600000,
+      });
       expect(screen.getByText("Authenticated")).toBeInTheDocument();
-    });
-    const requestsAfterAuthentication = statusRequests;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(statusRequests).toBe(requestsAfterAuthentication);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+        await vi.advanceTimersByTimeAsync(7000);
+      });
+      expect(requests).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
-  test("stops polling after a terminal non-OAuth failure", async () => {
-    let statusRequests = 0;
-    server.use(
-      http.get("*/v1/mcp/oauth/status", () => {
-        statusRequests += 1;
-        return HttpResponse.json({
-          auth_type: "none",
-          authenticated: false,
-          needs_login: true,
-          oauth_available: false,
-          suggested_scopes: [],
-          expires_at: 0,
-          scopes: [],
-        });
-      }),
-    );
-
-    render(
-      <MCPOAuth
-        configPath={CONFIG_PATH}
-        connectionStatus={{ status: "needs_auth" }}
-        authStatus="needs_login"
-        pollingIntervalMs={10}
-      />,
-      { preloadedState: PRELOADED_STATE },
-    );
-
-    await waitFor(() => expect(statusRequests).toBeGreaterThanOrEqual(1));
-    const requestsAfterFailure = statusRequests;
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(statusRequests).toBe(requestsAfterFailure);
-  });
-
-  test("MCPServerView forwards live auth state until OAuth login appears", async () => {
-    let oauthStatusRequests = 0;
-    server.use(
-      http.get("*/v1/mcp-server-info", () => {
-        return HttpResponse.json({
-          config_path: CONFIG_PATH,
-          status: { status: "connecting" },
-          auth_status: "not_applicable",
-          tools: [],
-          resources: [],
-          prompts: [],
-          capabilities: {
-            tools: false,
-            resources: false,
-            prompts: false,
-            sampling: true,
-          },
-          logs_tail: [],
-          metrics: {},
-          active_progress: [],
-        });
-      }),
-      http.get("*/v1/mcp/oauth/status", () => {
-        oauthStatusRequests += 1;
-        if (oauthStatusRequests === 1) {
-          return HttpResponse.json({
-            auth_type: "none",
-            authenticated: false,
-            needs_login: false,
-            oauth_available: false,
-            suggested_scopes: [],
-            expires_at: 0,
-            scopes: [],
-          });
-        }
-        return HttpResponse.json({
-          auth_type: "none",
-          authenticated: false,
-          needs_login: true,
-          oauth_available: true,
-          suggested_scopes: ["mcp.read"],
-          expires_at: 0,
-          scopes: [],
-        });
-      }),
-      http.post("*/v1/integration-get", () => {
-        return HttpResponse.json({
-          project_path: "",
-          integr_name: "mcp_http_test",
-          integr_config_path: CONFIG_PATH,
-          integr_schema: {
-            fields: {},
-            available: {
-              on_your_laptop: true,
-              when_isolated: true,
-            },
-            confirmation: {
-              ask_user_default: [],
-              deny_default: [],
-            },
-          },
-          integr_values: { url: "https://mcp.example.com" },
-          error_log: [],
-        });
-      }),
-      http.post("*/v1/integrations-mcp-logs", () => {
-        return HttpResponse.json({ logs: [] });
-      }),
-    );
-
-    render(
-      <MCPServerView configPath={CONFIG_PATH} integrName="mcp_http_test" />,
-      {
-        preloadedState: PRELOADED_STATE,
-      },
-    );
-
-    await waitFor(
-      () => {
-        expect(oauthStatusRequests).toBeGreaterThanOrEqual(2);
-        expect(
-          screen.getByRole("button", { name: /Login with OAuth/i }),
-        ).toBeInTheDocument();
-      },
-      { timeout: 5000 },
-    );
-  });
-
-  test("reconnects the MCP server once authentication completes", async () => {
-    let oauthStatusRequests = 0;
-    let reconnectCalls = 0;
-    server.use(
-      http.get("*/v1/mcp-server-info", () => {
-        return HttpResponse.json({
-          config_path: CONFIG_PATH,
-          status: { status: "needs_auth" },
-          auth_status: "needs_login",
-          tools: [],
-          resources: [],
-          prompts: [],
-          capabilities: {
-            tools: false,
-            resources: false,
-            prompts: false,
-            sampling: true,
-          },
-          logs_tail: [],
-          metrics: {},
-          active_progress: [],
-        });
-      }),
-      http.post("*/v1/mcp-server-reconnect", () => {
-        reconnectCalls += 1;
-        return HttpResponse.json({ reconnect_triggered: true });
-      }),
-      http.get("*/v1/mcp/oauth/status", () => {
-        oauthStatusRequests += 1;
-        return HttpResponse.json({
-          auth_type: "oauth2_pkce",
-          authenticated: oauthStatusRequests > 1,
-          needs_login: oauthStatusRequests === 1,
-          oauth_available: true,
-          suggested_scopes: [],
-          expires_at: Date.now() + 3600000,
-          scopes: [],
-        });
-      }),
-      http.post("*/v1/integrations-mcp-logs", () => {
-        return HttpResponse.json({ logs: [] });
-      }),
-    );
-
-    render(<MCPServerView configPath={CONFIG_PATH} integrName="http_test" />, {
-      preloadedState: PRELOADED_STATE,
-    });
-
-    await waitFor(
-      () => {
-        expect(screen.getByText("Authenticated")).toBeInTheDocument();
-      },
-      { timeout: 5000 },
-    );
-
-    await waitFor(
-      () => {
-        expect(reconnectCalls).toBeGreaterThanOrEqual(1);
-      },
-      { timeout: 5000 },
-    );
-  });
-
-  test("does not reconnect when the server is already authenticated", async () => {
-    let reconnectCalls = 0;
-    server.use(
-      http.get("*/v1/mcp-server-info", () => {
-        return HttpResponse.json({
-          config_path: CONFIG_PATH,
-          status: { status: "connected" },
-          auth_status: "authenticated",
-          tools: [],
-          resources: [],
-          prompts: [],
-          capabilities: {
-            tools: false,
-            resources: false,
-            prompts: false,
-            sampling: true,
-          },
-          logs_tail: [],
-          metrics: {},
-          active_progress: [],
-        });
-      }),
-      http.post("*/v1/mcp-server-reconnect", () => {
-        reconnectCalls += 1;
-        return HttpResponse.json({ reconnect_triggered: true });
-      }),
-      http.post("*/v1/integrations-mcp-logs", () => {
-        return HttpResponse.json({ logs: [] });
-      }),
-    );
-    mockStatus({
-      auth_type: "oauth2_pkce",
-      authenticated: true,
-      expires_at: Date.now() + 3600000,
-    });
-
-    render(<MCPServerView configPath={CONFIG_PATH} integrName="http_test" />, {
-      preloadedState: PRELOADED_STATE,
-    });
-
-    await waitFor(
-      () => {
-        expect(screen.getByText("Authenticated")).toBeInTheDocument();
-      },
-      { timeout: 5000 },
-    );
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(reconnectCalls).toBe(0);
-  });
-
-  test("renders nothing when server needs login but oauth is not available", async () => {
-    mockStatus({
+  test("renders nothing when server needs login but oauth is not available", () => {
+    renderStatus({
       auth_type: "none",
       authenticated: false,
       needs_login: true,
       oauth_available: false,
     });
 
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
-    });
-
-    await new Promise((resolve) => setTimeout(resolve, 300));
     expect(
       screen.queryByRole("button", { name: /Login with OAuth/i }),
     ).toBeNull();
@@ -418,12 +207,6 @@ describe("MCPOAuth", () => {
   });
 
   test("login click starts oauth flow when auth_type is none", async () => {
-    mockStatus({
-      auth_type: "none",
-      authenticated: false,
-      needs_login: true,
-      oauth_available: true,
-    });
     server.use(
       http.post("*/v1/mcp/oauth/start", () => {
         return HttpResponse.json({
@@ -433,8 +216,11 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "none",
+      authenticated: false,
+      needs_login: true,
+      oauth_available: true,
     });
 
     await waitFor(() => {
@@ -453,11 +239,7 @@ describe("MCPOAuth", () => {
   });
 
   test("shows not authenticated badge when auth_type is oauth2_pkce and not authenticated", async () => {
-    mockStatus({ auth_type: "oauth2_pkce", authenticated: false });
-
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
-    });
+    renderStatus({ auth_type: "oauth2_pkce", authenticated: false });
 
     await waitFor(() => {
       expect(screen.getByText("Not authenticated")).toBeInTheDocument();
@@ -465,7 +247,6 @@ describe("MCPOAuth", () => {
   });
 
   test("shows waiting state after login click", async () => {
-    mockStatus({ auth_type: "oauth2_pkce", authenticated: false });
     server.use(
       http.post("*/v1/mcp/oauth/start", () => {
         return HttpResponse.json({
@@ -476,8 +257,9 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "oauth2_pkce",
+      authenticated: false,
     });
 
     await waitFor(() => {
@@ -496,14 +278,10 @@ describe("MCPOAuth", () => {
   });
 
   test("shows authenticated state with logout button", async () => {
-    mockStatus({
+    renderStatus({
       auth_type: "oauth2_pkce",
       authenticated: true,
       expires_at: Date.now() + 3600000,
-    });
-
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
     });
 
     await waitFor(() => {
@@ -515,14 +293,10 @@ describe("MCPOAuth", () => {
   });
 
   test("shows session expired badge when expires_at is in the past", async () => {
-    mockStatus({
+    renderStatus({
       auth_type: "oauth2_pkce",
       authenticated: false,
       expires_at: Date.now() - 10000,
-    });
-
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
     });
 
     await waitFor(() => {
@@ -534,7 +308,6 @@ describe("MCPOAuth", () => {
   });
 
   test("manual code entry shows Submit Code button in waiting state", async () => {
-    mockStatus({ auth_type: "oauth2_pkce", authenticated: false });
     server.use(
       http.post("*/v1/mcp/oauth/start", () => {
         return HttpResponse.json({
@@ -544,8 +317,9 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "oauth2_pkce",
+      authenticated: false,
     });
 
     await waitFor(() => {
@@ -574,10 +348,6 @@ describe("MCPOAuth", () => {
   test("logout calls logout endpoint", async () => {
     let logoutCalled = false;
 
-    mockStatus({
-      auth_type: "oauth2_pkce",
-      authenticated: true,
-    });
     server.use(
       http.post("*/v1/mcp/oauth/logout", () => {
         logoutCalled = true;
@@ -585,8 +355,9 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "oauth2_pkce",
+      authenticated: true,
     });
 
     await waitFor(() => {
@@ -603,7 +374,6 @@ describe("MCPOAuth", () => {
   });
 
   test("shows error message on failed login start", async () => {
-    mockStatus({ auth_type: "oauth2_pkce", authenticated: false });
     server.use(
       http.post("*/v1/mcp/oauth/start", () => {
         return HttpResponse.json(
@@ -613,8 +383,9 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "oauth2_pkce",
+      authenticated: false,
     });
 
     await waitFor(() => {
@@ -633,7 +404,6 @@ describe("MCPOAuth", () => {
   test("cancel calls backend with session_id", async () => {
     let cancelledSessionId: string | null = null;
 
-    mockStatus({ auth_type: "oauth2_pkce", authenticated: false });
     server.use(
       http.post("*/v1/mcp/oauth/start", () => {
         return HttpResponse.json({
@@ -648,8 +418,9 @@ describe("MCPOAuth", () => {
       }),
     );
 
-    const { user } = render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { user } = renderStatus({
+      auth_type: "oauth2_pkce",
+      authenticated: false,
     });
 
     await waitFor(() => {
@@ -677,34 +448,43 @@ describe("MCPOAuth", () => {
     });
   });
 
-  test("polling stops when authenticated", async () => {
-    let callCount = 0;
-
+  test("a late OAuth start from another selection cannot launch the browser", async () => {
+    let release: () => void = () => undefined;
+    const response = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const start = vi.fn();
     server.use(
-      http.get("*/v1/mcp/oauth/status", () => {
-        callCount++;
+      http.post("*/v1/mcp/oauth/start", async () => {
+        start();
+        await response;
         return HttpResponse.json({
-          auth_type: "oauth2_pkce",
-          authenticated: true,
-          expires_at: Date.now() + 3600000,
-          scopes: [],
-          needs_login: false,
-          oauth_available: false,
-          suggested_scopes: [],
+          session_id: "obsolete-session",
+          authorize_url: "https://example.com/obsolete",
         });
       }),
     );
-
-    render(<MCPOAuth configPath={CONFIG_PATH} />, {
-      preloadedState: PRELOADED_STATE,
+    const { rerender, user, store } = renderStatus({
+      auth_type: "oauth2_pkce",
     });
-
-    await waitFor(() => {
-      expect(screen.getByText("Authenticated")).toBeInTheDocument();
-    });
-
-    const countAfterAuth = callCount;
-    await new Promise((r) => setTimeout(r, 100));
-    expect(callCount).toBe(countAfterAuth);
+    try {
+      await user.click(
+        screen.getByRole("button", { name: "Login with OAuth" }),
+      );
+      await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+      const pending = store.dispatch(
+        integrationsApi.util.getRunningMutationsThunk(),
+      );
+      rerender(
+        <MCPServerView configPath="/other/mcp.yaml" integrName="mcp_other" />,
+      );
+      await act(async () => {
+        release();
+        await Promise.all(pending);
+      });
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
   });
 });

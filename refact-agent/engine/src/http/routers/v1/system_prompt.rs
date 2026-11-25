@@ -87,7 +87,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn frozen_prefix_init_persists_active_normal_session_immediately() {
+    async fn frozen_prefix_init_applies_live_and_is_published() {
         let dir = tempfile::tempdir().unwrap();
         let (_gcx, app) = make_app_with_workspace(dir.path()).await;
         let chat_id = "init-freeze-normal";
@@ -100,10 +100,12 @@ mod tests {
             session.add_message(ChatMessage::new("user".to_string(), "hello".to_string()));
         }
 
-        persist_init_frozen_prefix(app, chat_id, prefix("frozen system"))
+        persist_init_frozen_prefix(app.clone(), chat_id, prefix("frozen system"))
             .await
             .unwrap();
 
+        assert_eq!(session_arc.lock().await.thread.frozen_request_prefix.as_ref().and_then(|prefix| prefix.system_prompt.as_deref()), Some("frozen system"));
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let path = dir
             .path()
             .join(".refact")
@@ -146,12 +148,13 @@ mod tests {
             .sessions
             .write()
             .await
-            .insert(chat_id.to_string(), session_arc);
+            .insert(chat_id.to_string(), session_arc.clone());
 
-        persist_init_frozen_prefix(app, chat_id, prefix("task frozen"))
+        persist_init_frozen_prefix(app.clone(), chat_id, prefix("task frozen"))
             .await
             .unwrap();
 
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let generic_path = dir
             .path()
             .join(".refact")
@@ -191,12 +194,7 @@ mod tests {
         persist_init_frozen_prefix(app.clone(), chat_id, prefix("replacement frozen"))
             .await
             .unwrap();
-        crate::chat::trajectories::maybe_save_trajectory_with_intent(
-            app,
-            session_arc,
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await;
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
 
         let path = dir
             .path()
@@ -258,6 +256,7 @@ mod tests {
             assert!(prefix.tools_canonical.is_none());
         }
 
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let generic_path = dir
             .path()
             .join(".refact")
@@ -302,12 +301,10 @@ async fn persist_init_frozen_prefix(
         .is_some()
     };
     if installed {
-        crate::chat::trajectories::maybe_save_trajectory_with_intent(
+        crate::chat::trajectories::maybe_save_trajectory_background(
             app,
             session_arc,
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     }
     Ok(())
 }
@@ -317,7 +314,7 @@ pub async fn handle_v1_prepend_system_prompt_and_maybe_more_initial_messages(
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    wait_for_indexing_if_needed(gcx.clone()).await;
+    wait_for_indexing_if_needed(&gcx).await?;
 
     let post = serde_json::from_slice::<PrependSystemPromptPost>(&body_bytes).map_err(|e| {
         ScratchError::new(

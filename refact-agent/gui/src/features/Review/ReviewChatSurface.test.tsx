@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorView } from "@codemirror/view";
+import { QueryStatus } from "@reduxjs/toolkit/query";
 
 import { server } from "../../utils/mockServer";
 import {
@@ -19,20 +20,28 @@ import {
 import type { AppStore } from "../../app/store";
 import { applyChatEvent } from "../Chat/Thread";
 import {
-  invalidateReviewForChat,
   reviewApi,
   type Review,
   type StackManifest,
 } from "../../services/refact/review";
+import {
+  topicKeyId,
+  type BusFrame,
+  type TopicKey,
+} from "../../services/refact/eventBus/protocol";
+import { startEventBus } from "../../services/refact/eventBus/store";
+import { updateConfig } from "../Config/configSlice";
 import { ReviewChatSurface } from "./ReviewChatSurface";
 import { groupReviewFiles, reviewFiles } from "./model";
 import { anchor, bytes, candidate, makeReview } from "./reviewFixtures";
+import { serveReviewBus, stopReviewBus } from "./reviewTestBus";
 
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.scrollIntoView = () => undefined;
 
 let mounts = 0;
 const stores: AppStore[] = [];
+let bus: ReturnType<typeof serveReviewBus> | undefined;
 
 function render(...args: Parameters<typeof renderWithProviders>) {
   const chat = createDefaultChatState();
@@ -46,14 +55,17 @@ function render(...args: Parameters<typeof renderWithProviders>) {
     preloadedState: { chat, ...args[1]?.preloadedState },
   });
   stores.push(result.store);
+  bus?.start(result.store);
   return result;
 }
 
 afterEach(() => {
   cleanup();
   stores.splice(0).forEach((store) => {
+    stopReviewBus(store);
     store.dispatch(reviewApi.util.resetApiState());
   });
+  bus = undefined;
 });
 
 function ChatProbe() {
@@ -66,22 +78,26 @@ function ChatProbe() {
 
 type Activity = Record<string, unknown>;
 
-function serveReview(state: { review: Review | null; status?: number }) {
+function serveReview(state: {
+  review: Review | null;
+  stack?: StackManifest;
+  deliveries?: unknown[];
+  hold?: (key: TopicKey) => boolean;
+}) {
   const activity: Activity[] = [];
+  bus = serveReviewBus((key) => {
+    const { topic, scope } = key;
+    if (scope.kind !== "project" || state.hold?.(key)) return;
+    if (topic === "review.deliveries") return state.deliveries ?? [];
+    if (topic !== "review.status") return;
+    if (scope.resource_id === "chat-1" && scope.variant === "chat")
+      return state.review;
+    if (scope.resource_id === "chat-1" && scope.variant === "stack")
+      return state.stack ?? null;
+    if (scope.resource_id === state.review?.id && scope.variant === undefined)
+      return state.review;
+  });
   server.use(
-    http.get("*/v1/review-stacks/by-chat/chat-1", () =>
-      HttpResponse.json(null),
-    ),
-    http.get("*/v1/reviews/by-chat/chat-1", () =>
-      state.status
-        ? HttpResponse.json(
-            { detail: "chat unavailable" },
-            {
-              status: state.status,
-            },
-          )
-        : HttpResponse.json(state.review),
-    ),
     http.get("*/v1/reviews/r1/files", ({ request }) => {
       const params = new URL(request.url).searchParams;
       const id = params.get("candidate_id") ?? "";
@@ -92,7 +108,6 @@ function serveReview(state: { review: Review | null; status?: number }) {
         diff: "",
       });
     }),
-    http.get("*/v1/reviews/r1/delivery-status", () => HttpResponse.json([])),
     http.post("*/v1/reviews/r1/activity", async ({ request }) => {
       activity.push((await request.json()) as Activity);
       return HttpResponse.json({ ok: true });
@@ -120,6 +135,97 @@ function twoCandidateReview(revision = 3): Review {
 }
 
 describe("ReviewChatSurface", () => {
+  it("makes no recurring requests or PR sync over five minutes with deliveries pending", async () => {
+    const review = {
+      ...twoCandidateReview(),
+      threads: [
+        {
+          id: "thread-idle",
+          anchors: [],
+          annotation_id: null,
+          resolved: false,
+          contributions: [
+            {
+              id: "comment-idle",
+              thread_id: "thread-idle",
+              actor: { kind: "user" as const, id: "user" },
+              body: "Waiting for delivery",
+              created_at_ms: 1,
+              chat_message_id: null,
+            },
+          ],
+        },
+      ],
+    };
+    const delivered = {
+      id: "delivery-idle",
+      review_id: review.id,
+      contribution_id: "comment-idle",
+      owner_chat_id: "chat-1",
+      delivered: false,
+    };
+    const state = { review, deliveries: [delivered] };
+    const requests: string[] = [];
+    const record = ({ request }: { request: Request }) =>
+      requests.push(`${request.method} ${new URL(request.url).pathname}`);
+    server.events.on("request:start", record);
+    server.use(
+      http.all("*/v1/reviews/:id/pr-sync", () =>
+        HttpResponse.json({ available: false, imported: 0, published: 0 }),
+      ),
+    );
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
+    });
+    try {
+      serveReview(state);
+      render(
+        <ReviewChatSurface chatId="chat-1">
+          <ChatProbe />
+        </ReviewChatSurface>,
+      );
+      await vi.waitFor(() =>
+        expect(
+          screen.getByRole("region", { name: "Review canvas" }),
+        ).toBeInTheDocument(),
+      );
+      fireEvent.click(screen.getByRole("radio", { name: /^Discussion/ }));
+      await vi.waitFor(() =>
+        expect(screen.getByText(/awaiting chat delivery/)).toBeVisible(),
+      );
+      await vi.waitFor(() =>
+        expect(requests).toContain("POST /v1/reviews/r1/activity"),
+      );
+      const baseline = [...requests];
+      expect(bus?.requests).toHaveLength(1);
+      expect(
+        baseline.filter((path) =>
+          /pr-sync|delivery-status|reviews\/by-chat|review-stacks\/by-chat/.test(
+            path,
+          ),
+        ),
+      ).toEqual([]);
+      for (let i = 0; i < 20; i += 1) {
+        await act(async () => {
+          bus?.heartbeat();
+          await vi.advanceTimersByTimeAsync(15_000);
+        });
+      }
+      expect(requests).toEqual(baseline);
+      expect(bus?.requests).toHaveLength(1);
+      state.deliveries = [{ ...delivered, delivered: true }];
+      bus?.push();
+      await vi.waitFor(() =>
+        expect(
+          screen.queryByText(/awaiting chat delivery/),
+        ).not.toBeInTheDocument(),
+      );
+    } finally {
+      vi.useRealTimers();
+      server.events.removeListener("request:start", record);
+    }
+  });
+
   it("renders compact comment navigation with stable labels, titles and disabled state", async () => {
     serveReview({ review: twoCandidateReview() });
     const { user } = render(
@@ -412,7 +518,6 @@ describe("ReviewChatSurface", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -434,19 +539,13 @@ describe("ReviewChatSurface", () => {
 
   it("renders only the chat when the chat owns no review", async () => {
     serveReview({ review: null });
-    const { store } = render(
+    render(
       <ReviewChatSurface chatId="chat-1">
         <ChatProbe />
       </ReviewChatSurface>,
     );
     expect(screen.getByLabelText("Chat composer")).toBeInTheDocument();
-    await waitFor(() =>
-      expect(
-        reviewApi.endpoints.getReviewByChat.select({ chatId: "chat-1" })(
-          store.getState(),
-        ).isSuccess,
-      ).toBe(true),
-    );
+    await waitFor(() => expect(bus?.controls[0]?.replace).toHaveLength(2));
     await waitFor(() =>
       expect(
         screen.queryByRole("region", { name: "Review canvas" }),
@@ -458,7 +557,7 @@ describe("ReviewChatSurface", () => {
     const state: { review: Review | null } = { review: null };
     serveReview(state);
     mounts = 0;
-    const { user, store } = render(
+    const { user } = render(
       <ReviewChatSurface chatId="chat-1">
         <ChatProbe />
       </ReviewChatSurface>,
@@ -468,7 +567,7 @@ describe("ReviewChatSurface", () => {
     await user.type(composer, "draft in progress");
 
     state.review = twoCandidateReview();
-    store.dispatch(invalidateReviewForChat("chat-1"));
+    bus?.push();
     await screen.findByRole("region", { name: "Review canvas" });
 
     state.review = {
@@ -490,15 +589,7 @@ describe("ReviewChatSurface", () => {
         },
       ],
     };
-    store.dispatch(invalidateReviewForChat("chat-1"));
-    await waitFor(() =>
-      expect(
-        reviewApi.endpoints.getReviewByChat.select({ chatId: "chat-1" })(
-          store.getState(),
-        ).data?.revision,
-      ).toBe(4),
-    );
-
+    bus?.push();
     expect(mounts).toBe(1);
     expect(screen.getByLabelText("Chat composer")).toBe(composer);
     expect(composer).toHaveFocus();
@@ -507,8 +598,10 @@ describe("ReviewChatSurface", () => {
     expect(await screen.findByText("Unchecked index")).toBeVisible();
   });
 
-  it("discovers a tool-imported stack while mounted without a review event or losing the chat draft", async () => {
-    const state: { review: Review | null } = { review: null };
+  it("discovers a tool-imported stack while mounted from the bus or losing the chat draft", async () => {
+    const state: { review: Review | null; stack?: StackManifest } = {
+      review: null,
+    };
     serveReview(state);
     const manifest: StackManifest = {
       schema_version: 1,
@@ -539,84 +632,44 @@ describe("ReviewChatSurface", () => {
         reason: null,
       })),
     };
-    let imported = false;
-    let stackRequests = 0;
-    let memberRequests = 0;
     const mutations: string[] = [];
     server.use(
-      http.get("*/v1/review-stacks/by-chat/chat-1", () => {
-        stackRequests += 1;
-        return HttpResponse.json(imported ? manifest : null);
-      }),
-      http.get("*/v1/review-stacks/by-chat/chat-1/members/member-0", () => {
-        memberRequests += 1;
-        return HttpResponse.json(state.review);
-      }),
       http.post("*/v1/review-stacks/by-chat/chat-1/*", ({ request }) => {
         mutations.push(request.url);
         return HttpResponse.json({ ok: true });
       }),
     );
     mounts = 0;
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      const { user, store } = render(
-        <ReviewChatSurface chatId="chat-1">
-          <ChatProbe />
-        </ReviewChatSurface>,
-      );
-      await vi.waitFor(() =>
-        expect(
-          reviewApi.endpoints.getReviewStackByChat.select({ chatId: "chat-1" })(
-            store.getState(),
-          ).data,
-        ).toBeNull(),
-      );
-      const composer = screen.getByLabelText("Chat composer");
-      fireEvent.change(composer, { target: { value: "draft in progress" } });
-      composer.focus();
-      expect(stackRequests).toBe(1);
-      expect(
-        screen.queryByRole("combobox", { name: "Browse stack branch" }),
-      ).toBeNull();
+    const { user } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    await waitFor(() => expect(bus?.controls[0]?.replace).toHaveLength(2));
+    const composer = screen.getByLabelText("Chat composer");
+    fireEvent.change(composer, { target: { value: "draft in progress" } });
+    composer.focus();
+    expect(
+      screen.queryByRole("combobox", { name: "Browse stack branch" }),
+    ).toBeNull();
+    state.stack = manifest;
+    state.review = twoCandidateReview();
+    bus?.push();
+    await screen.findByRole("region", { name: "Review canvas" });
+    expect(mounts).toBe(1);
+    expect(screen.getByLabelText("Chat composer")).toBe(composer);
+    expect(composer).toHaveFocus();
+    expect(composer).toHaveValue("draft in progress");
 
-      // The engine imports the manifest and captures its root without a GUI
-      // mutation or review-bearing SSE event. No manual invalidation/refetch.
-      imported = true;
-      state.review = twoCandidateReview();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      await vi.waitFor(() =>
-        expect(
-          screen.getByRole("combobox", { name: "Browse stack branch" }),
-        ).toBeInTheDocument(),
-      );
-      await vi.waitFor(() => expect(memberRequests).toBe(1));
-      expect(mounts).toBe(1);
-      expect(screen.getByLabelText("Chat composer")).toBe(composer);
-      expect(composer).toHaveFocus();
-      expect(composer).toHaveValue("draft in progress");
-
-      // Manifest polling must not invalidate/refetch the member review cache.
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      await vi.waitFor(() => expect(stackRequests).toBeGreaterThanOrEqual(3));
-      expect(memberRequests).toBe(1);
-      vi.useRealTimers();
-      await user.click(
-        screen.getByRole("combobox", { name: "Browse stack branch" }),
-      );
-      const options = await screen.findAllByRole("option");
-      expect(options).toHaveLength(15);
-      options.forEach((option, index) => {
-        expect(option).toHaveTextContent(`branch-${index}`);
-      });
-      expect(mutations).toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
+    await user.click(
+      screen.getByRole("combobox", { name: "Browse stack branch" }),
+    );
+    const options = await screen.findAllByRole("option");
+    expect(options).toHaveLength(15);
+    options.forEach((option, index) => {
+      expect(option).toHaveTextContent(`branch-${index}`);
+    });
+    expect(mutations).toEqual([]);
   });
 
   it("reports the historical candidate actually being viewed", async () => {
@@ -779,27 +832,778 @@ describe("ReviewChatSurface", () => {
     ).toBeNull();
   });
 
-  it("keeps the last loaded review read-only when refresh fails", async () => {
-    const state: { review: Review | null; status?: number } = {
+  it("keeps the last loaded review read-only on bus reconnect", async () => {
+    let holdReview = false;
+    const state = {
       review: twoCandidateReview(),
+      hold: ({ topic, scope }: TopicKey) =>
+        holdReview &&
+        topic === "review.status" &&
+        scope.kind === "project" &&
+        scope.variant === "chat",
     };
     serveReview(state);
+    if (!bus) throw new Error("Missing Review fixture");
+    const feed = bus;
+    const commentCalls: Activity[] = [];
+    server.use(
+      http.post("*/v1/reviews/r1/anchors", () =>
+        HttpResponse.json(anchor("c2", "src/a.ts", "head", 1)),
+      ),
+      http.post("*/v1/reviews/r1/comments", async ({ request }) => {
+        commentCalls.push((await request.json()) as Activity);
+        return HttpResponse.json(state.review);
+      }),
+    );
     mounts = 0;
+    const { store, user } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    const canvas = await screen.findByRole("region", {
+      name: "Review canvas",
+    });
+    await waitFor(() =>
+      expect(canvas).toHaveAttribute("data-read-only", "false"),
+    );
+    await user.click(screen.getByRole("radio", { name: /^Changes/ }));
+    fireEvent.keyDown(await screen.findByLabelText(/^Head/), {
+      key: "m",
+      code: "KeyM",
+      ctrlKey: true,
+      altKey: true,
+    });
+    const draft = await screen.findByLabelText("New comment on src/a.ts");
+    await user.type(draft, "unsent review draft");
+    const submit = () => screen.getByRole("button", { name: "Comment" });
+    const form = draft.closest("form");
+    if (!form) throw new Error("Missing Review comment form");
+    expect(submit()).toBeEnabled();
+    let draftText = "unsent review draft";
+    const expectRetainedReadOnly = () => {
+      expect(screen.getByRole("region", { name: "Review canvas" })).toBe(
+        canvas,
+      );
+      expect(canvas).toHaveAttribute("data-read-only", "true");
+      const retainedDraft = screen.getByLabelText("New comment on src/a.ts");
+      expect(retainedDraft).toBe(draft);
+      expect(retainedDraft).toHaveValue(draftText);
+      expect(submit()).toBeDisabled();
+      fireEvent.keyDown(draft, { key: "Enter", ctrlKey: true });
+      fireEvent.submit(form);
+      expect(commentCalls).toEqual([]);
+      expect(mounts).toBe(1);
+    };
+
+    holdReview = true;
+    const controls = feed.controls.length;
+    const requests = feed.requests.length;
+    feed.disconnect();
+    expect(
+      await screen.findByText(/Showing the last loaded state read-only/),
+    ).toBeVisible();
+    await waitFor(() => expect(feed.requests.length).toBeGreaterThan(requests));
+    expect(feed.controls).toHaveLength(controls);
+    expectRetainedReadOnly();
+    await user.type(draft, " edited offline");
+    draftText += " edited offline";
+    expectRetainedReadOnly();
+
+    const ack = feed.holdNextControl();
+    try {
+      feed.recover();
+      await waitFor(() => expect(feed.controls).toHaveLength(controls + 1));
+      expect(store.getState().eventBus.status).toBe("reconnecting");
+      expectRetainedReadOnly();
+      const interests = feed.controls.at(-1)?.replace;
+      const chatInterest = interests?.find(
+        ({ topic, scope }) =>
+          topic === "review.status" &&
+          scope.kind === "project" &&
+          scope.resource_id === "chat-1" &&
+          scope.variant === "chat",
+      );
+      expect(chatInterest).toBeDefined();
+      expect(chatInterest?.cursor).toBeUndefined();
+      ack();
+      await waitFor(() => {
+        expect(store.getState().eventBus.status).toBe("connected");
+        expect(canvas).toHaveAttribute("data-read-only", "true");
+      });
+      expectRetainedReadOnly();
+    } finally {
+      ack();
+    }
+
+    holdReview = false;
+    state.review = { ...state.review, revision: state.review.revision + 1 };
+    feed.push();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("region", { name: "Review canvas" }),
+      ).toHaveAttribute("data-read-only", "false"),
+    );
+    expect(screen.getByRole("region", { name: "Review canvas" })).toBe(canvas);
+    expect(screen.getByLabelText("New comment on src/a.ts")).toBe(draft);
+    expect(draft).toHaveValue(draftText);
+    expect(commentCalls).toEqual([]);
+    expect(submit()).toBeEnabled();
+    await user.click(submit());
+    await waitFor(() => expect(commentCalls).toHaveLength(1));
+    expect(commentCalls[0]).toMatchObject({
+      body: draftText,
+      expected_revision: state.review.revision,
+    });
+  });
+
+  it("does not render a chat cut before the exact stack mode is known", async () => {
+    let holdStack = true;
+    const feedState = {
+      review: twoCandidateReview(),
+      hold: ({ scope }: TopicKey) =>
+        holdStack && scope.kind === "project" && scope.variant === "stack",
+    };
+    serveReview(feedState);
+    if (!bus) throw new Error("Missing Review fixture");
+    const feed = bus;
     const { store } = render(
       <ReviewChatSurface chatId="chat-1">
         <ChatProbe />
       </ReviewChatSurface>,
     );
-    await screen.findByRole("region", { name: "Review canvas" });
-
-    state.status = 404;
-    store.dispatch(invalidateReviewForChat("chat-1"));
+    await waitFor(() => {
+      expect(store.getState().eventBus.status).toBe("connected");
+      expect(
+        Object.values(store.getState().eventBus.byKey).some(
+          (entry) =>
+            entry?.ready &&
+            entry.frame?.scope.kind === "project" &&
+            entry.frame.scope.variant === "chat",
+        ),
+      ).toBe(true);
+      expect(
+        screen.queryByRole("region", { name: "Review canvas" }),
+      ).toBeNull();
+    });
+    holdStack = false;
+    feed.push();
     expect(
-      await screen.findByText(/Review unavailable: chat unavailable/),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("region", { name: "Review canvas" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
-    expect(mounts).toBe(1);
+      await screen.findByRole("region", { name: "Review canvas" }),
+    ).toHaveAttribute("data-read-only", "false");
+  });
+
+  it("waits for the stack and selected member separately, purging a denied member until keyed retry", async () => {
+    let holdStack = false;
+    let holdMember = false;
+    const state: Parameters<typeof serveReview>[0] = {
+      review: twoCandidateReview(),
+      stack: {
+        schema_version: 1,
+        id: "stack",
+        owner_chat_id: "chat-1",
+        revision: 1,
+        title: "Stack",
+        repository: "/repo",
+        source: { kind: "provided_manifest", reference: "user" },
+        root_base_ref: "main",
+        root_base_oid: "base",
+        scope_choice: {
+          scope: "whole",
+          selected_member_id: "default-member",
+          confirmed: true,
+          explicit_request: true,
+        },
+        members: [
+          {
+            id: "default-member",
+            branch_ref: "different default branch",
+            declared_base_ref: "main",
+            parent_member_id: null,
+            resolved_base_oid: "base",
+            head_oid: "head",
+            pr_identity: null,
+            review_id: null,
+            state: "ready",
+            reason: null,
+          },
+          {
+            id: "member",
+            branch_ref: "branch",
+            declared_base_ref: "main",
+            parent_member_id: null,
+            resolved_base_oid: "base",
+            head_oid: "head",
+            pr_identity: null,
+            review_id: "r1",
+            state: "ready",
+            reason: null,
+          },
+        ],
+      },
+      hold: ({ topic, scope }) =>
+        topic === "review.status" &&
+        scope.kind === "project" &&
+        ((holdStack && scope.variant === "stack") ||
+          (holdMember && scope.resource_id === "r1")),
+    };
+    serveReview(state);
+    if (!bus) throw new Error("Missing Review fixture");
+    const feed = bus;
+    const { store } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    const refresh = () =>
+      screen.getByRole("button", { name: "Refresh stack refs" });
+    const canvas = () => screen.getByRole("region", { name: "Review canvas" });
+    await waitFor(() => {
+      expect(refresh()).toBeEnabled();
+      expect(canvas()).toHaveAttribute("data-read-only", "false");
+    });
+    const retainedCanvas = canvas();
+
+    holdStack = true;
+    holdMember = true;
+    feed.disconnect();
+    await waitFor(() => {
+      expect(store.getState().eventBus.status).toBe("reconnecting");
+      expect(refresh()).toBeDisabled();
+      expect(canvas()).toHaveAttribute("data-read-only", "true");
+    });
+    feed.recover();
+    await waitFor(() => {
+      expect(store.getState().eventBus.status).toBe("connected");
+      expect(canvas()).toBe(retainedCanvas);
+      expect(canvas()).toHaveAttribute("data-read-only", "true");
+      expect(refresh()).toBeDisabled();
+    });
+
+    holdStack = false;
+    feed.push();
+    await waitFor(() => expect(refresh()).toBeEnabled());
+    expect(canvas()).toBe(retainedCanvas);
+    expect(canvas()).toHaveAttribute("data-read-only", "true");
+
+    feed.revoke("r1", ({ topic }) => topic === "review.status");
+    const retry = await screen.findByRole("button", {
+      name: "Retry branch review",
+    });
+    expect(
+      screen.queryByRole("region", { name: "Review canvas" }),
+    ).not.toBeInTheDocument();
+    const controls = feed.controls.length;
+    holdMember = false;
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(canvas()).toHaveAttribute("data-read-only", "false"),
+    );
+    expect(canvas()).not.toBe(retainedCanvas);
+    expect(
+      feed.controls
+        .slice(controls)
+        .flatMap((control) => control.reset ?? control.replace ?? [])
+        .some(
+          ({ topic, scope }) =>
+            topic === "review.status" &&
+            scope.kind === "project" &&
+            scope.resource_id === "r1" &&
+            scope.variant === undefined,
+        ),
+    ).toBe(true);
+
+    feed.revoke(
+      "chat-1",
+      ({ scope }) => scope.kind === "project" && scope.variant === "stack",
+    );
+    const retryStack = await screen.findByRole("button", {
+      name: "Retry stack",
+    });
+    expect(
+      screen.queryByRole("region", { name: "Review canvas" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("combobox", { name: "Browse stack branch" }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(retryStack);
+    await waitFor(() => {
+      expect(canvas()).toHaveAttribute("data-read-only", "false");
+      expect(refresh()).toBeEnabled();
+    });
+    const branchCanvas = canvas();
+    feed.revoke(
+      "chat-1",
+      ({ scope }) => scope.kind === "project" && scope.variant === "chat",
+    );
+    await screen.findByText(/Review unavailable.*revoked/);
+    expect(canvas()).toBe(branchCanvas);
+    expect(canvas()).toHaveAttribute("data-read-only", "false");
+    expect(
+      screen.getByRole("combobox", { name: "Browse stack branch" }),
+    ).toHaveTextContent(/^branch$/);
+  });
+
+  it("retains a loaded file but waits for freshness before loading an uncached file", async () => {
+    const changed = (path: string) => ({
+      path,
+      base: { digest: "base", size: 1 },
+      head: { digest: "head", size: 1 },
+      base_mode: 1,
+      head_mode: 1,
+    });
+    serveReview({
+      review: makeReview({
+        candidates: [candidate("c1", 1, [changed("a.ts"), changed("b.ts")])],
+      }),
+    });
+    if (!bus) throw new Error("Missing Review fixture");
+    const feed = bus;
+    const fileReads: string[] = [];
+    server.use(
+      http.get("*/v1/reviews/r1/files", ({ request }) => {
+        const path = new URL(request.url).searchParams.get("path") ?? "";
+        fileReads.push(path);
+        return HttpResponse.json({
+          path,
+          base: bytes("old\n"),
+          head: bytes("new\n"),
+          diff: "",
+        });
+      }),
+    );
+    const { user } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
+    const head = await screen.findByLabelText(/^Head/);
+    feed.disconnect();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("region", { name: "Review canvas" }),
+      ).toHaveAttribute("data-read-only", "true"),
+    );
+    expect(screen.getByLabelText(/^Head/)).toBe(head);
+    await user.click(screen.getByRole("button", { name: "b.ts" }));
+    expect(fileReads).toEqual(["a.ts"]);
+    await user.click(screen.getByRole("button", { name: "a.ts" }));
+    expect(await screen.findByLabelText(/^Head/)).toBeInTheDocument();
+    expect(fileReads).toEqual(["a.ts"]);
+    await user.click(screen.getByRole("button", { name: "b.ts" }));
+    feed.recover();
+    await screen.findByLabelText(/^Head/);
+    expect(fileReads).toEqual(["a.ts", "b.ts"]);
+  });
+
+  it.each(["keyed retry", "another worker"] as const)(
+    "does not reuse file bytes with matching IDs after %s",
+    async (scenario) => {
+      serveReview({ review: twoCandidateReview() });
+      if (!bus) throw new Error("Missing Review fixture");
+      const feed = bus;
+      let requested = 0;
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      server.use(
+        http.get("*/v1/reviews/r1/files", async () => {
+          const first = ++requested === 1;
+          if (!first) await held;
+          return HttpResponse.json({
+            path: "src/a.ts",
+            base: bytes("base\n"),
+            head: bytes(first ? "prior bytes\n" : "current bytes\n"),
+            diff: "",
+          });
+        }),
+      );
+      const { user, store } = render(
+        <ReviewChatSurface chatId="chat-1">
+          <ChatProbe />
+        </ReviewChatSurface>,
+      );
+      const openChanges = async () =>
+        user.click(await screen.findByRole("radio", { name: /^Changes/ }));
+      const enterHead = () => screen.findByLabelText(/^Head/);
+      try {
+        await openChanges();
+        expect(await enterHead()).toHaveTextContent("prior bytes");
+        if (scenario === "keyed retry") {
+          feed.revoke(
+            "chat-1",
+            ({ scope }) => scope.kind === "project" && scope.variant === "chat",
+          );
+          const retry = await screen.findByRole("button", { name: "Retry" });
+          expect(screen.queryByLabelText(/^Head/)).not.toBeInTheDocument();
+          await user.click(retry);
+        } else {
+          feed.disconnect();
+          await waitFor(() =>
+            expect(store.getState().eventBus.status).toBe("reconnecting"),
+          );
+          expect(screen.getByLabelText(/^Head/)).toHaveTextContent(
+            "prior bytes",
+          );
+          feed.recover("another-review-worker");
+          await waitFor(() =>
+            expect(store.getState().eventBus.identity?.instance_id).toBe(
+              "another-review-worker",
+            ),
+          );
+        }
+        await openChanges();
+        await waitFor(() => expect(requested).toBe(2));
+        expect(screen.queryByText("prior bytes")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText(/^Head/)).not.toBeInTheDocument();
+        release();
+        expect(await enterHead()).toHaveTextContent("current bytes");
+      } finally {
+        release();
+      }
+    },
+  );
+
+  it.each(["retained", "revoked"] as const)(
+    "drops a read that completes during a gap and waits past the ACK (stack authority %s)",
+    async (stackAuthority) => {
+      let phase: "initial" | "wait-for-chat" | "release-chat" = "initial";
+      serveReview({
+        review: twoCandidateReview(),
+        hold: ({ scope }) => {
+          if (scope.kind !== "project" || phase === "initial") return false;
+          return phase === "wait-for-chat"
+            ? scope.variant === "chat"
+            : scope.variant !== "chat";
+        },
+      });
+      if (!bus) throw new Error("Missing Review fixture");
+      const feed = bus;
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let releaseFresh: () => void = () => undefined;
+      const heldFresh = new Promise<void>((resolve) => {
+        releaseFresh = resolve;
+      });
+      let requested = 0;
+      server.use(
+        http.get("*/v1/reviews/r1/files", async () => {
+          const first = ++requested === 1;
+          await (first ? held : heldFresh);
+          return HttpResponse.json({
+            path: "src/a.ts",
+            base: bytes("base\n"),
+            head: bytes(first ? "obsolete bytes\n" : "authorized bytes\n"),
+            diff: "",
+          });
+        }),
+      );
+      const { user, store } = render(
+        <ReviewChatSurface chatId="chat-1">
+          <ChatProbe />
+        </ReviewChatSurface>,
+      );
+      const key = (variant: "chat" | "stack") =>
+        topicKeyId({
+          topic: "review.status",
+          scope: {
+            kind: "project",
+            project_id: "project-review-fixture",
+            resource_id: "chat-1",
+            variant,
+          },
+        });
+      const chatKey = key("chat");
+      const stackKey = key("stack");
+      try {
+        await user.click(
+          await screen.findByRole("radio", { name: /^Changes/ }),
+        );
+        await waitFor(() => expect(requested).toBe(1));
+        phase = "wait-for-chat";
+        feed.disconnect();
+        await waitFor(() =>
+          expect(store.getState().eventBus.status).toBe("reconnecting"),
+        );
+        release();
+        await waitFor(() =>
+          expect(
+            Object.values(store.getState().reviewApi.queries).some(
+              (query) =>
+                query?.endpointName === "getReviewFile" &&
+                query.status === QueryStatus.rejected,
+            ),
+          ).toBe(true),
+        );
+        expect(screen.queryByLabelText(/^Head/)).toBeNull();
+        feed.recover();
+        await waitFor(() => {
+          const { status, byKey } = store.getState().eventBus;
+          expect(status).toBe("connected");
+          expect(byKey[chatKey]?.refreshing).toBe(true);
+          expect(byKey[stackKey]?.frame?.payload).toBeNull();
+          expect(byKey[stackKey]?.refreshing).not.toBe(true);
+        });
+        const admittedStack = store.getState().eventBus.byKey[stackKey]?.frame;
+        expect(screen.queryByLabelText(/^Head/)).toBeNull();
+        expect(requested).toBe(1);
+        phase = "release-chat";
+        feed.push();
+        await waitFor(() => expect(requested).toBe(2));
+        expect(screen.queryByLabelText(/^Head/)).toBeNull();
+        if (stackAuthority === "revoked") {
+          const pending = Object.values(
+            store.getState().reviewApi.queries,
+          ).find(
+            (query) =>
+              query?.endpointName === "getReviewFile" &&
+              query.status === QueryStatus.pending,
+          );
+          const requestId = pending?.requestId;
+          expect(requestId).toBeDefined();
+          feed.revoke(
+            "chat-1",
+            ({ scope }) =>
+              scope.kind === "project" && scope.variant === "stack",
+          );
+          await screen.findByRole("button", { name: "Retry stack" });
+          expect(store.getState().eventBus.byKey[stackKey]?.error?.code).toBe(
+            "revoked",
+          );
+          expect(
+            screen.queryByRole("region", { name: "Review canvas" }),
+          ).toBeNull();
+          releaseFresh();
+          await waitFor(() =>
+            expect(
+              Object.values(store.getState().reviewApi.queries).some(
+                (query) =>
+                  query?.endpointName === "getReviewFile" &&
+                  query.requestId === requestId &&
+                  query.status === QueryStatus.rejected,
+              ),
+            ).toBe(true),
+          );
+          expect(screen.queryByLabelText(/^Head/)).toBeNull();
+          expect(requested).toBe(2);
+          return;
+        }
+        releaseFresh();
+        expect(await screen.findByLabelText(/^Head/)).toHaveTextContent(
+          "authorized bytes",
+        );
+        expect(store.getState().eventBus.byKey[stackKey]?.frame).toBe(
+          admittedStack,
+        );
+        expect(requested).toBe(2);
+      } finally {
+        release();
+        releaseFresh();
+      }
+    },
+  );
+
+  it("keeps a changed IDE REST target blocked when the old relay remains open", async () => {
+    const control = vi.fn<(message: Record<string, unknown>) => void>();
+    let receive: (message: unknown) => void = () => undefined;
+    vi.stubGlobal("refactIntellijEventBusV1", {
+      send: control,
+      subscribe: (callback: typeof receive) => {
+        receive = callback;
+        return () => {
+          receive = () => undefined;
+        };
+      },
+    });
+    const session = {
+      openId: undefined as unknown,
+      sessionId: 1,
+      attachmentGeneration: 0,
+    };
+    const publish = (payload: BusFrame) =>
+      receive({ type: "eventBus/frame", ...session, payload });
+    const hello = (id: string) =>
+      publish({
+        v: 1,
+        topic: "_bus",
+        type: "hello",
+        payload: {
+          connection_id: id,
+          identity: {
+            kind: "worker",
+            project_id: "fixture",
+            instance_id: "old-relay",
+          },
+          heartbeat_interval_ms: 15000,
+          heartbeat_deadline_ms: 45000,
+        },
+      });
+    const admit = async () => {
+      await waitFor(() =>
+        expect(control).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "eventBus/control" }),
+        ),
+      );
+      publish({
+        v: 1,
+        topic: "_bus",
+        type: "subscription_ack",
+        payload: { request_id: 1, subscription_revision: 1 },
+      });
+      for (const variant of ["chat", "stack"] as const)
+        publish({
+          v: 1,
+          topic: "review.status",
+          type: "snapshot",
+          epoch: "fixture",
+          seq: "1",
+          subscription_revision: 1,
+          scope: {
+            kind: "project",
+            project_id: "fixture",
+            resource_id: "chat-1",
+            variant,
+          },
+          payload: variant === "chat" ? twoCandidateReview() : null,
+        });
+    };
+    const files = vi.fn();
+    server.use(
+      http.get("*/v1/reviews/r1/files", () => {
+        files();
+        return HttpResponse.json({
+          path: "src/a.ts",
+          base: bytes("base\n"),
+          head: bytes("head\n"),
+          diff: "",
+        });
+      }),
+      http.post("*/v1/reviews/r1/activity", () =>
+        HttpResponse.json({ ok: true }),
+      ),
+    );
+    const { store, user } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    try {
+      store.dispatch(updateConfig({ host: "jetbrains", lspPort: 24481 }));
+      store.dispatch(startEventBus());
+      const ready = control.mock.calls.find(
+        ([message]) => message.type === "eventBus/ready",
+      )?.[0];
+      expect(ready?.openId).toEqual(expect.any(Number));
+      session.openId = ready?.openId;
+      receive({ type: "eventBus/opened", ...session });
+      hello("old-cut");
+      await admit();
+      expect(
+        await screen.findByRole("region", { name: "Review canvas" }),
+      ).toHaveAttribute("data-read-only", "false");
+      store.dispatch(updateConfig({ lspPort: 24482 }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "changed IDE connection",
+      );
+      expect(
+        screen.queryByRole("region", { name: "Review canvas" }),
+      ).toBeNull();
+      control.mockClear();
+      hello("later-old-cut");
+      await admit();
+      await waitFor(() =>
+        expect(store.getState().eventBus.status).toBe("connected"),
+      );
+      expect(
+        screen.queryByRole("region", { name: "Review canvas" }),
+      ).toBeNull();
+      expect(files).not.toHaveBeenCalled();
+      const draft = screen.getByRole("textbox", { name: "Chat composer" });
+      await user.type(draft, "Draft stays local");
+      expect(draft).toHaveValue("Draft stays local");
+    } finally {
+      stopReviewBus(store);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("drops an in-flight reattach after the Review cut changes", async () => {
+    const review = twoCandidateReview();
+    review.threads.push({
+      id: "stalled-thread",
+      annotation_id: null,
+      anchors: [{ ...anchor("c2", "src/a.ts", "head", 1), status: "stalled" }],
+      contributions: [],
+      resolved: false,
+    });
+    const state = { review };
+    serveReview(state);
+    if (!bus) throw new Error("Missing Review fixture");
+    const feed = bus;
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const anchors = vi.fn();
+    const mutations = vi.fn();
+    server.use(
+      http.post("*/v1/reviews/r1/anchors", async () => {
+        anchors();
+        await held;
+        return HttpResponse.json(anchor("c2", "src/a.ts", "head", 1));
+      }),
+      http.post("*/v1/reviews/r1/mutations", () => {
+        mutations();
+        return HttpResponse.json(state.review);
+      }),
+    );
+    const { user, store } = render(
+      <ReviewChatSurface chatId="chat-1">
+        <ChatProbe />
+      </ReviewChatSurface>,
+    );
+    await user.click(await screen.findByRole("radio", { name: /^Changes/ }));
+    await user.click(
+      screen.getByRole("combobox", { name: "Reattach a stalled item" }),
+    );
+    await user.click(
+      await screen.findByRole("option", { name: /Comment thread/ }),
+    );
+    const head = await screen.findByLabelText(/^Head/);
+    const editor = EditorView.findFromDOM(head);
+    if (!editor) throw new Error("Missing Review diff editor");
+    act(() => editor.dispatch({ selection: { anchor: 0, head: 3 } }));
+    const reattach = screen.getByRole("button", {
+      name: "Reattach to selection",
+    });
+    try {
+      await waitFor(() => expect(reattach).toBeEnabled());
+      await user.click(reattach);
+      await waitFor(() => expect(anchors).toHaveBeenCalledTimes(1));
+      feed.disconnect();
+      await waitFor(() =>
+        expect(store.getState().eventBus.status).toBe("reconnecting"),
+      );
+      state.review = { ...state.review, revision: state.review.revision + 1 };
+      feed.recover();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("region", { name: "Review canvas" }),
+        ).toHaveAttribute("data-read-only", "false"),
+      );
+      await act(async () => {
+        release();
+        await held;
+      });
+      await waitFor(() => expect(reattach).toBeEnabled());
+      expect(mutations).not.toHaveBeenCalled();
+    } finally {
+      release();
+    }
   });
 
   it("anchors a since-last left-pane selection to the previous candidate head", async () => {
@@ -944,7 +1748,7 @@ describe("ReviewChatSurface", () => {
       };
       const state = { review };
       serveReview(state);
-      const { user, store } = render(
+      const { user } = render(
         <ReviewChatSurface chatId="chat-1">
           <ChatProbe />
         </ReviewChatSurface>,
@@ -997,7 +1801,7 @@ describe("ReviewChatSurface", () => {
           },
         ],
       };
-      store.dispatch(invalidateReviewForChat("chat-1"));
+      bus?.push();
       await waitFor(() => step(/Step 4/));
       expect(
         step(surface === "navigation" ? /Step 2/ : /Step 3/),
@@ -1037,7 +1841,7 @@ describe("ReviewChatSurface", () => {
           },
         ],
       };
-      store.dispatch(invalidateReviewForChat("chat-1"));
+      bus?.push();
       await waitFor(() =>
         expect(step(/Step 5/)).toHaveAttribute("aria-current", "true"),
       );

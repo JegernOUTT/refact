@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use refact_core::chat_types::{ChatMessage, Checkpoint};
+use refact_core::chat_types::ChatMessage;
 use crate::diagnostics::is_ui_only_message;
 use crate::{TaskMeta, ThreadParams};
 
@@ -179,7 +179,6 @@ pub struct PendingBrowserMessage {
     pub content: serde_json::Value,
     pub attachments: Vec<serde_json::Value>,
     pub client_message_id: Option<String>,
-    pub checkpoints: Vec<Checkpoint>,
     pub context_files: Vec<serde_json::Value>,
     pub suppress_auto_enrichment: bool,
     pub skill_activation_name: Option<String>,

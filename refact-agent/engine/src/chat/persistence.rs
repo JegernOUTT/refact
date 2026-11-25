@@ -1,0 +1,590 @@
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::future::Future;
+use std::io::{self, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use refact_runtime_api::event_bus::payload::{
+    ChatPersistenceFailure as Failure, ChatPersistencePayload as Status,
+    ChatPersistenceState as State,
+};
+use sha2::{Digest, Sha256};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
+use tokio::time::Instant;
+use uuid::Uuid;
+
+pub(super) mod history;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum SourceKind {
+    Normal,
+    Task(String),
+    Buddy(String),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) struct SourceKey {
+    pub root: PathBuf,
+    pub kind: SourceKind,
+    pub chat_id: String,
+}
+
+pub(super) type FilePin = Option<[u8; 32]>;
+type Encoder = Box<dyn FnOnce(&mut dyn Write) -> serde_json::Result<()> + Send>;
+type CaptureFuture = Pin<Box<dyn Future<Output = Option<SnapshotView>> + Send>>;
+type Capture = Box<dyn Fn() -> CaptureFuture + Send + Sync>;
+
+pub(super) struct SnapshotView {
+    pub version: u64,
+    pub encode: Encoder,
+}
+
+#[derive(Clone)]
+pub(super) struct Source(Arc<Incarnation>);
+
+struct Incarnation {
+    id: String,
+    key: SourceKey,
+    relative_path: PathBuf,
+    publishing: Mutex<FilePin>,
+    capture: Capture,
+    pin: Mutex<FilePin>,
+    state: Mutex<DirtyState>,
+    revoked: AtomicBool,
+    ready: Arc<Notify>,
+    status: watch::Sender<Status>,
+}
+
+struct DirtyState {
+    live: u64,
+    saved: Option<u64>,
+    pending_since: Option<u64>,
+    failure: Option<Failure>,
+}
+
+impl DirtyState {
+    fn status(&self, incarnation: &str) -> Status {
+        Status {
+            incarnation: incarnation.into(),
+            live_version: self.live,
+            saved_version: self.saved,
+            pending_since: self.pending_since,
+            state: match self.failure {
+                Some(reason) => State::Failed {
+                    reason,
+                },
+                None if self.saved == Some(self.live) => State::Saved,
+                None => State::Pending,
+            },
+        }
+    }
+}
+
+fn time_ms() -> u64 {
+    chrono::Utc::now().timestamp_millis().max(0) as u64
+}
+
+impl Source {
+    pub(super) fn mark_dirty(&self, version: u64) {
+        let mut state = self.0.state.lock().unwrap();
+        if version <= state.live {
+            return;
+        }
+        state.live = version;
+        state.pending_since.get_or_insert_with(time_ms);
+        drop(state);
+        self.0.ready.notify_one();
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub(super) fn status(&self) -> Status {
+        self.0.state.lock().unwrap().status(self.id())
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Status> {
+        self.0.status.subscribe()
+    }
+
+    fn publish_status(&self) -> Status {
+        let status = self.status();
+        self.0.status.send_if_modified(|current| {
+            if *current == status {
+                return false;
+            }
+            *current = status.clone();
+            true
+        });
+        status
+    }
+
+    pub(super) fn matches_backing(&self, pin: FilePin) -> bool {
+        pin.is_some() && (*self.0.publishing.lock().unwrap() == pin || *self.0.pin.lock().unwrap() == pin)
+    }
+
+    pub(super) fn report_conflict(&self) {
+        self.0.state.lock().unwrap().failure = Some(Failure::SourceConflict);
+        self.0.ready.notify_one();
+    }
+
+    pub(super) fn revoke(&self) {
+        self.0.revoked.store(true, Ordering::Release);
+        self.0.ready.notify_one();
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.0.revoked.load(Ordering::Acquire)
+    }
+}
+
+struct Slot {
+    current: Mutex<Option<Source>>,
+    ready: Arc<Notify>,
+}
+
+#[derive(Clone)]
+pub(super) struct Registry(Arc<RegistryInner>);
+
+struct RegistryInner {
+    slots: Mutex<HashMap<SourceKey, Arc<Slot>>>,
+    capacity: Arc<Semaphore>,
+    closing: AtomicBool,
+    progress: Notify,
+}
+
+impl Default for Registry {
+    fn default() -> Self { Self::new(4) }
+}
+
+impl Registry {
+    pub(super) fn new(concurrency: usize) -> Self {
+        assert!(concurrency > 0);
+        Self(Arc::new(RegistryInner {
+            slots: Mutex::new(HashMap::new()),
+            capacity: Arc::new(Semaphore::new(concurrency)),
+            closing: AtomicBool::new(false),
+            progress: Notify::new(),
+        }))
+    }
+
+    pub(super) fn bind(
+        &self,
+        key: SourceKey,
+        incarnation: Uuid,
+        relative_path: PathBuf,
+        pin: FilePin,
+        version: u64,
+        saved: bool,
+        capture: impl Fn() -> CaptureFuture + Send + Sync + 'static,
+    ) -> Option<Source> {
+        let mut slots = self.0.slots.lock().unwrap();
+        if self.0.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(|| {
+                let slot = Arc::new(Slot {
+                    current: Mutex::new(None),
+                    ready: Arc::new(Notify::new()),
+                });
+                tokio::spawn(run_source(Arc::downgrade(&self.0), key.clone(), slot.clone()));
+                slot
+            })
+            .clone();
+        let id = incarnation.simple().to_string();
+        let state = DirtyState {
+            live: version,
+            saved: saved.then_some(version),
+            pending_since: (!saved).then(time_ms),
+            failure: None,
+        };
+        let (status, _) = watch::channel(state.status(&id));
+        let source = Source(Arc::new(Incarnation {
+            id,
+            key: key.clone(),
+            relative_path,
+            publishing: Mutex::new(None),
+            capture: Box::new(capture),
+            pin: Mutex::new(pin),
+            state: Mutex::new(state),
+            revoked: AtomicBool::new(false),
+            ready: slot.ready.clone(),
+            status,
+        }));
+        let mut current = slot.current.lock().unwrap();
+        if let Some(previous) = current.as_ref() {
+            previous.0.revoked.store(true, Ordering::Release);
+        }
+        *current = Some(source.clone());
+        slot.ready.notify_one();
+        Some(source)
+    }
+
+    pub(super) fn unbind(&self, source: &Source) {
+        let key = &source.0.key;
+        let slots = self.0.slots.lock().unwrap();
+        let Some(slot) = slots.get(key) else { return };
+        let mut current = slot.current.lock().unwrap();
+        if current
+            .as_ref()
+            .is_some_and(|live| Arc::ptr_eq(&live.0, &source.0))
+        {
+            source.0.revoked.store(true, Ordering::Release);
+            *current = None;
+            slot.ready.notify_one();
+        }
+    }
+
+    pub(super) async fn close(&self, deadline: Instant) -> Vec<(SourceKey, Status)> {
+        {
+            let slots = self.0.slots.lock().unwrap();
+            self.0.closing.store(true, Ordering::Release);
+            for slot in slots.values() {
+                slot.ready.notify_one();
+            }
+        }
+        loop {
+            let progress = self.0.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            let pending = self.pending();
+            if pending.is_empty() || Instant::now() >= deadline {
+                return pending;
+            }
+            if tokio::time::timeout_at(deadline, progress).await.is_err() {
+                return self.pending();
+            }
+        }
+    }
+
+    fn pending(&self) -> Vec<(SourceKey, Status)> {
+        let slots = self.0.slots.lock().unwrap();
+        slots
+            .iter()
+            .filter_map(|(key, slot)| {
+                let status = slot.current.lock().unwrap().as_ref()?.status();
+                (status.state != State::Saved).then(|| (key.clone(), status))
+            })
+            .collect()
+    }
+}
+
+impl Drop for RegistryInner {
+    fn drop(&mut self) {
+        for slot in self.slots.get_mut().unwrap().values() {
+            slot.ready.notify_one();
+        }
+    }
+}
+
+async fn run_source(registry: std::sync::Weak<RegistryInner>, key: SourceKey, slot: Arc<Slot>) {
+    let mut retry_at = None;
+    let mut failures: u32 = 0;
+    let mut last_id = String::new();
+    let mut closing_attempted = false;
+    loop {
+        let mut wake = Box::pin(slot.ready.notified());
+        wake.as_mut().enable();
+        let Some(owner) = registry.upgrade() else {
+            return;
+        };
+        let current = slot.current.lock().unwrap().clone();
+        let closing = owner.closing.load(Ordering::Acquire);
+        let Some(source) = current else {
+            let mut slots = owner.slots.lock().unwrap();
+            if slot.current.lock().unwrap().is_none() {
+                slots.remove(&key);
+                owner.progress.notify_waiters();
+                return;
+            }
+            continue;
+        };
+        if source.is_revoked() {
+            drop(owner);
+            wake.await;
+            continue;
+        }
+        if last_id != source.id() {
+            last_id = source.id().into();
+            retry_at = None;
+            failures = 0;
+            closing_attempted = false;
+        }
+        let status = source.publish_status();
+        if status.state == State::Saved
+            || matches!(
+                status.state,
+                State::Failed {
+                    reason: Failure::SourceConflict
+                }
+            )
+            || (closing && closing_attempted && retry_at.is_some())
+        {
+            drop(owner);
+            wake.await;
+            continue;
+        }
+        if let Some(when) = retry_at.filter(|_| !closing) {
+            if Instant::now() < when {
+                drop(owner);
+                tokio::select! { _ = wake => {}, _ = tokio::time::sleep_until(when) => {} }
+                continue;
+            }
+        }
+        let capacity = owner.capacity.clone();
+        drop(owner);
+        let permit = tokio::select! {
+            _ = &mut wake => continue,
+            permit = capacity.acquire_owned() => permit.expect("writer pool remains open"),
+        };
+        if source.is_revoked() {
+            continue;
+        }
+        let captured = tokio::select! {
+            _ = &mut wake => continue,
+            view = (source.0.capture)() => view,
+        };
+        drop(wake);
+        closing_attempted |= closing;
+        let (version, result) = match captured {
+            Some(view) if view.version >= status.live_version => {
+                let version = view.version;
+                let (tx, mut rx) = oneshot::channel();
+                let root = key.root.clone();
+                let source = source.clone();
+                let started = std::thread::Builder::new()
+                    .name("chat-storage".into())
+                    .spawn(move || {
+                        let _permit = permit;
+                        let mut pin = *source.0.pin.lock().unwrap();
+                        let result = publish_snapshot(
+                            &root,
+                            &source.0.relative_path,
+                            &mut pin,
+                            view.encode,
+                            |next_pin| {
+                                *source.0.publishing.lock().unwrap() = next_pin;
+                                !source.is_revoked() && source.0.state.lock().unwrap().failure != Some(Failure::SourceConflict)
+                            },
+                            sync_directory,
+                        );
+                        *source.0.pin.lock().unwrap() = pin;
+                        *source.0.publishing.lock().unwrap() = None;
+                        let _ = tx.send(result);
+                    });
+                let result = if started.is_ok() {
+                    loop {
+                        tokio::select! {
+                            result = &mut rx => break result.unwrap_or(Err(Failure::StorageUnavailable)),
+                            _ = slot.ready.notified() => {
+                                let current = slot.current.lock().unwrap().clone();
+                                if let Some(current) = current {
+                                    current.publish_status();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Err(Failure::StorageUnavailable)
+                };
+                (version, result)
+            }
+            _ => (status.live_version, Err(Failure::OwnerUnavailable)),
+        };
+        if source.is_revoked() {
+            continue;
+        }
+        {
+            let mut state = source.0.state.lock().unwrap();
+            match result {
+                _ if state.failure == Some(Failure::SourceConflict) => {},
+                Ok(()) => {
+                    state.saved = Some(version);
+                    state.live = state.live.max(version);
+                    state.failure = None;
+                    if state.saved == Some(state.live) {
+                        state.pending_since = None;
+                    }
+                    retry_at = None;
+                    failures = 0;
+                }
+                Err(reason) => {
+                    state.failure = Some(reason);
+                    failures = failures.saturating_add(1);
+                    let cap_ms: u64 = (100 << (failures - 1).min(6)).min(5_000);
+                    let jitter = u64::from(Uuid::new_v4().as_bytes()[0]) % (cap_ms / 4 + 1);
+                    retry_at = Some(Instant::now() + Duration::from_millis(cap_ms - jitter));
+                }
+            }
+        }
+        source.publish_status();
+        if let Some(owner) = registry.upgrade() {
+            owner.progress.notify_waiters();
+        }
+    }
+}
+
+pub(super) fn pin_for_bytes(bytes: &[u8]) -> FilePin {
+    Some(Sha256::digest(bytes).into())
+}
+
+fn file_pin(path: &Path) -> io::Result<FilePin> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 32 * 1024];
+    loop {
+        let read = file.read(&mut bytes)?;
+        if read == 0 {
+            return Ok(Some(digest.finalize().into()));
+        }
+        digest.update(&bytes[..read]);
+    }
+}
+
+pub(super) fn source_lock(path: &Path) -> Result<File, Failure> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let lock = options
+        .open(path)
+        .map_err(|_| Failure::StorageUnavailable)?;
+    lock.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => Failure::SourceBusy,
+        TryLockError::Error(_) => Failure::StorageUnavailable,
+    })?;
+    Ok(lock)
+}
+
+fn publish_snapshot(
+    root: &Path,
+    relative: &Path,
+    pin: &mut FilePin,
+    encode: Encoder,
+    current: impl Fn(FilePin) -> bool,
+    sync: impl Fn(&Path) -> io::Result<()>,
+) -> Result<(), Failure> {
+    let checked = |relative| {
+        super::trajectory_archive::checked_path(root, relative)
+            .map_err(|_| Failure::StorageUnavailable)
+    };
+    let path = checked(relative)?;
+    let parent = path.parent().ok_or(Failure::StorageUnavailable)?;
+    std::fs::create_dir_all(parent).map_err(|_| Failure::StorageUnavailable)?;
+    checked(relative)?;
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".trajectory-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .map_err(|_| Failure::StorageUnavailable)?;
+    {
+        let mut buffered = BufWriter::new(temporary.as_file_mut());
+        encode(&mut buffered).map_err(|error| {
+            if error.is_io() {
+                Failure::StorageUnavailable
+            } else {
+                Failure::Encode
+            }
+        })?;
+        buffered.flush().map_err(|_| Failure::StorageUnavailable)?;
+    }
+    temporary
+        .as_file()
+        .sync_all()
+        .map_err(|_| Failure::StorageUnavailable)?;
+    let new_pin = file_pin(temporary.path()).map_err(|_| Failure::StorageUnavailable)?;
+    let lock_path = relative.with_extension("trajectory.lock");
+    let _lock = source_lock(&checked(&lock_path)?)?;
+    checked(relative)?;
+    if file_pin(&path).map_err(|_| Failure::StorageUnavailable)? != *pin {
+        return Err(Failure::SourceConflict);
+    }
+    if !current(new_pin) {
+        return Err(Failure::OwnerUnavailable);
+    }
+    atomic_replace(temporary, &path).map_err(|_| Failure::StorageUnavailable)?;
+    *pin = new_pin;
+    for dir in parent.ancestors().take_while(|dir| dir.starts_with(root)) {
+        sync(dir).map_err(|_| Failure::DurabilityUncertain)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn atomic_replace(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    replace_file(temporary.path(), path)
+}
+
+#[cfg(not(windows))]
+pub(super) fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    std::fs::rename(from, to)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(windows)]
+fn atomic_replace(temporary: tempfile::NamedTempFile, path: &Path) -> io::Result<()> {
+    replace_file(temporary.path(), path)
+}
+
+#[cfg(windows)]
+pub(super) fn replace_file(temporary: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+        fn SetFileAttributesW(path: *const u16, attributes: u32) -> i32;
+    }
+
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    let from = wide(temporary);
+    let to = wide(path);
+    if unsafe { SetFileAttributesW(from.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

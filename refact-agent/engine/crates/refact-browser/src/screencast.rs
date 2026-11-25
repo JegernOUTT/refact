@@ -299,6 +299,7 @@ impl Drop for ScreencastLease {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .remove(&self.id);
+        crate::changes::notify(crate::changes::BrowserChange::Screencast);
     }
 }
 
@@ -448,7 +449,11 @@ impl ScreencastManager {
             .unwrap_or(true)
     }
 
-    pub fn start(
+    pub fn start(&self, tab: &Arc<Tab>, options: ScreencastSessionOptions) -> Result<(), String> {
+        self.start_with_visibility(tab, options, None)
+    }
+
+    pub fn start_with_visibility(
         &self,
         tab: &Arc<Tab>,
         options: ScreencastSessionOptions,

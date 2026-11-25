@@ -3,11 +3,23 @@ import { readFileSync } from "node:fs";
 import { screen, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import {
+  execEventBus,
+  execRow,
+  execSnapshot,
+} from "../../../__fixtures__/execEventBus";
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import type { ExecProcessSnapshot } from "../../../services/refact/exec";
 import type { ChatMessage } from "../../../services/refact/types";
 import { render } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import { updateConfig } from "../../Config/configSlice";
 import { applyChatEvent, createChatWithId } from "../../Chat/Thread";
 import { makeSurfaceKey } from "../surfaceKey";
 import {
@@ -25,34 +37,69 @@ import {
   setTerminalWorkbenchOpen,
 } from "./terminalSlice";
 
-class FakeEventSource {
-  static instances: FakeEventSource[] = [];
-
-  onopen: ((event: Event) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  close = vi.fn();
-  private readonly listeners = new Map<string, EventListener[]>();
-
-  constructor(_url: string | URL) {
-    FakeEventSource.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: EventListener) {
-    const listeners = this.listeners.get(type) ?? [];
-    listeners.push(listener);
-    this.listeners.set(type, listeners);
-  }
-
-  emit(type: string, data: unknown) {
-    const event = new MessageEvent(type, { data: JSON.stringify(data) });
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-  }
+const stores: AppStore[] = [];
+let bus: ReturnType<typeof execEventBus>;
+const resize = http.post("*/v1/exec/:processId/resize", () =>
+  HttpResponse.json({}),
+);
+const twoSessions = [execRow("first-123456"), execRow("second-12345")];
+function mockList(
+  list: (
+    chatId?: string,
+    reset?: boolean,
+  ) => ExecProcessSnapshot[] | "unavailable" | undefined = () => [],
+) {
+  bus = execEventBus((key, reset) => {
+    if (key.scope.kind !== "project") return;
+    if (key.topic === "exec.list") {
+      const processes = list(key.scope.chat_id, reset);
+      if (processes === "unavailable")
+        return { type: "unavailable", payload: { code: "unavailable" } };
+      return processes
+        ? { type: "snapshot", payload: { processes } }
+        : undefined;
+    }
+    if (key.topic === "exec.process" && key.scope.resource_id) {
+      const mode = key.scope.variant === "raw" ? "raw" : "transcript";
+      const { resource_id } = key.scope;
+      const process = list(key.scope.chat_id, reset);
+      const row = Array.isArray(process)
+        ? process.find(({ process_id }) => process_id === resource_id)
+        : undefined;
+      return {
+        type: "snapshot",
+        payload: execSnapshot(row ?? execRow(key.scope.resource_id), mode),
+      };
+    }
+  });
+  server.use(...bus.handlers, resize);
+}
+function processInterests() {
+  return bus
+    .keys()
+    .filter((key) => key.topic === "exec.process")
+    .map(({ scope }) =>
+      scope.kind === "project" ? scope.resource_id : undefined,
+    );
+}
+function listInterest(chatId: string) {
+  const key = bus
+    .keys()
+    .find(
+      ({ topic, scope }) =>
+        topic === "exec.list" &&
+        scope.kind === "project" &&
+        scope.chat_id === chatId,
+    );
+  if (!key) throw new Error(`Missing list interest for ${chatId}`);
+  return key;
 }
 
 const CONFIG_STATE = {
   config: {
     host: "web" as const,
     lspPort: 8001,
+    engineServed: true,
     apiKey: null,
     themeProps: {},
   },
@@ -87,6 +134,8 @@ function renderTerminalPanel(chatId = "chat-a") {
     }),
   );
   view.store.dispatch(openTab(makeSurfaceKey("chat", "chat-a")));
+  stores.push(view.store);
+  view.store.dispatch(startEventBus());
   return view;
 }
 
@@ -143,9 +192,14 @@ function processCompleted(processId: string, description: string, seq: string) {
 
 describe("TerminalPanel", () => {
   beforeEach(() => {
-    FakeEventSource.instances = [];
-    vi.stubGlobal("EventSource", FakeEventSource);
+    mockList();
     vi.spyOn(window, "confirm").mockReturnValue(true);
+  });
+
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+    bus.close();
+    vi.useRealTimers();
   });
 
   test("sizes the expand-grid body from the persisted drawer height", () => {
@@ -159,9 +213,6 @@ describe("TerminalPanel", () => {
   });
 
   test("resizes the workbench from the separator and persists the height", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () => HttpResponse.json({ processes: [] })),
-    );
     const view = renderTerminalPanel();
     openWorkbench(view);
 
@@ -199,50 +250,11 @@ describe("TerminalPanel", () => {
     ).toBeNull();
   });
 
-  test("reattaches all process types and seeds backfill before streaming", async () => {
-    const listChatIds: (string | null)[] = [];
-    server.use(
-      http.get("*/v1/exec/list", ({ request }) => {
-        listChatIds.push(new URL(request.url).searchParams.get("chat_id"));
-        return HttpResponse.json({
-          processes: [
-            {
-              process_id: "reattach-123456",
-              status: "running",
-              command_preview: "/bin/zsh",
-              created_at_ms: 1,
-              tty: true,
-              service_name: null,
-            },
-            {
-              process_id: "background",
-              status: "running",
-              command_preview: "task",
-              created_at_ms: 2,
-              tty: false,
-              service_name: null,
-            },
-          ],
-        });
-      }),
-      http.get("*/v1/exec/reattach-123456/read", () =>
-        HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "history" }],
-          next_seq: 1,
-          status: "running",
-        }),
-      ),
-      http.get("*/v1/exec/background/read", () =>
-        HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "task output" }],
-          next_seq: 1,
-          status: "running",
-        }),
-      ),
-      http.post("*/v1/exec/reattach-123456/resize", () =>
-        HttpResponse.json({}),
-      ),
-    );
+  test("reattaches both process types and subscribes only to the active process", async () => {
+    mockList(() => [
+      execRow("reattach-123456"),
+      execRow("background", { command_preview: "task", tty: false }),
+    ]);
 
     const view = renderTerminalPanel();
     openWorkbench(view);
@@ -254,33 +266,34 @@ describe("TerminalPanel", () => {
       name: /task · backgrou/i,
     });
     expect(backgroundTab).toBeVisible();
-    await waitFor(() => expect(listChatIds).toContain("chat-a"));
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    expect(listInterest("chat-a")).toBeDefined();
+    await waitFor(() => expect(processInterests()).toHaveLength(1));
     expect(screen.queryByText("Read-only")).toBeNull();
     await view.user.click(backgroundTab);
     expect(screen.getByText("Read-only")).toBeVisible();
+    await waitFor(() =>
+      expect(bus.keys()).toContainEqual(
+        expect.objectContaining({
+          topic: "exec.process",
+          scope: expect.objectContaining({
+            chat_id: "chat-a",
+            resource_id: "background",
+            variant: "transcript",
+          }) as unknown,
+        }),
+      ),
+    );
   });
 
   test("immediately closes completed process tabs, including the selected tab and a collapsed background tab", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: [
-            { process_id: "hidden-task", command_preview: "hidden task" },
-            { process_id: "fallback-task", command_preview: "fallback task" },
-          ].map((process) => ({
-            ...process,
-            status: "running",
-            created_at_ms: 1,
-            tty: false,
-            service_name: null,
-          })),
-        }),
-      ),
-      http.get("*/v1/exec/:processId/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-    );
+    mockList(() => [
+      execRow("hidden-task", { command_preview: "hidden task", tty: false }),
+      execRow("fallback-task", {
+        command_preview: "fallback task",
+        tty: false,
+      }),
+    ]);
+
     const view = renderTerminalPanel();
     const fallback = await screen.findByRole("tab", { name: /fallback task/i });
     const hidden = screen.getByRole("tab", { name: /hidden task/i });
@@ -335,22 +348,10 @@ describe("TerminalPanel", () => {
   });
 
   test("immediately closes a collapsed foreground tab from the tool result", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: [
-            {
-              process_id: "foreground-task",
-              status: "running",
-              command_preview: "pwd",
-              created_at_ms: 1,
-              tty: false,
-              service_name: null,
-            },
-          ],
-        }),
-      ),
-    );
+    mockList(() => [
+      execRow("foreground-task", { command_preview: "pwd", tty: false }),
+    ]);
+
     const { store } = renderTerminalPanel();
     const tab = await screen.findByRole("tab", { name: /pwd · foregrou/i });
     expect(tab).toHaveAttribute("aria-expanded", "false");
@@ -382,22 +383,10 @@ describe("TerminalPanel", () => {
   });
 
   test("keeps a live spawn when mount reconciliation resolves afterward", async () => {
-    let resolveList: ((response: HttpResponse) => void) | undefined;
-    server.use(
-      http.get(
-        "*/v1/exec/list",
-        () =>
-          new Promise<HttpResponse>((resolve) => {
-            resolveList = resolve;
-          }),
-      ),
-      http.get("*/v1/exec/quick-123/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-    );
+    mockList(() => undefined);
     const view = renderTerminalPanel();
     openWorkbench(view);
-    await waitFor(() => expect(resolveList).toBeDefined());
+    await waitFor(() => expect(listInterest("chat-a")).toBeDefined());
 
     view.store.dispatch(
       applyChatEvent({
@@ -416,7 +405,10 @@ describe("TerminalPanel", () => {
     );
     await screen.findByRole("tab", { name: /pwd · quick-12/i });
 
-    resolveList?.(HttpResponse.json({ processes: [] }));
+    bus.publish(listInterest("chat-a"), {
+      type: "snapshot",
+      payload: { processes: [] },
+    });
     await waitFor(() =>
       expect(screen.queryByText("Finding terminal sessions…")).toBeNull(),
     );
@@ -427,18 +419,9 @@ describe("TerminalPanel", () => {
   test.each(["live event", "snapshot"] as const)(
     "does not resurrect a completed process from a %s when a stale list resolves",
     async (source) => {
-      let resolveList: ((response: HttpResponse) => void) | undefined;
-      server.use(
-        http.get(
-          "*/v1/exec/list",
-          () =>
-            new Promise<HttpResponse>((resolve) => {
-              resolveList = resolve;
-            }),
-        ),
-      );
+      mockList(() => undefined);
       const view = renderTerminalPanel();
-      await waitFor(() => expect(resolveList).toBeDefined());
+      await waitFor(() => expect(listInterest("chat-a")).toBeDefined());
 
       const completion = processCompleted("stale-task", "stale task", "2");
       if (source === "live event") {
@@ -480,7 +463,6 @@ describe("TerminalPanel", () => {
               boost_reasoning: false,
               context_tokens_cap: null,
               include_project_info: true,
-              checkpoints_enabled: true,
               is_title_generated: false,
             },
             runtime: {
@@ -498,20 +480,18 @@ describe("TerminalPanel", () => {
       });
       expect(screen.queryByRole("tab", { name: /stale task/i })).toBeNull();
 
-      resolveList?.(
-        HttpResponse.json({
+      bus.publish(listInterest("chat-a"), {
+        type: "snapshot",
+        payload: {
           processes: [
-            { process_id: "stale-task", command_preview: "stale task" },
-            { process_id: "live-task", command_preview: "live task" },
-          ].map((process) => ({
-            ...process,
-            status: "running",
-            created_at_ms: 1,
-            tty: false,
-            service_name: null,
-          })),
-        }),
-      );
+            execRow("stale-task", {
+              command_preview: "stale task",
+              tty: false,
+            }),
+            execRow("live-task", { command_preview: "live task", tty: false }),
+          ],
+        },
+      });
       expect(
         await screen.findByRole("tab", { name: /live task/i }),
       ).toBeVisible();
@@ -520,30 +500,13 @@ describe("TerminalPanel", () => {
   );
 
   test("closes transports while switching tabs and collapsing", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: ["first-123456", "second-12345"].map((process_id) => ({
-            process_id,
-            status: "running",
-            command_preview: "/bin/zsh",
-            created_at_ms: 1,
-            tty: true,
-            service_name: null,
-          })),
-        }),
-      ),
-      http.get("*/v1/exec/:processId/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/:processId/resize", () => HttpResponse.json({})),
-    );
+    mockList(() => twoSessions);
 
     const view = renderTerminalPanel();
     openWorkbench(view);
     const { container, user } = view;
     await screen.findByRole("tab", { name: /\/bin\/zsh · first/i });
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
+    await waitFor(() => expect(processInterests()).toHaveLength(1));
     expect(
       container.querySelector('[data-terminal-process-id="first-123456"]'),
     ).toBeInTheDocument();
@@ -552,10 +515,7 @@ describe("TerminalPanel", () => {
     ).not.toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: /\/bin\/zsh · second/i }));
-    await waitFor(() =>
-      expect(FakeEventSource.instances[0].close).toHaveBeenCalled(),
-    );
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
+    await waitFor(() => expect(processInterests()).toEqual(["second-12345"]));
     expect(
       container.querySelector('[data-terminal-process-id="first-123456"]'),
     ).not.toBeInTheDocument();
@@ -564,33 +524,12 @@ describe("TerminalPanel", () => {
     ).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: /\/bin\/zsh · second/i }));
-    await waitFor(() =>
-      expect(FakeEventSource.instances[1].close).toHaveBeenCalled(),
-    );
+    await waitFor(() => expect(processInterests()).toEqual([]));
     expect(container.querySelector("[data-terminal-process-id]")).toBeNull();
   });
 
   test("links tab panels and supports roving terminal tab keys", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: ["first-123456", "second-12345", "third-123456"].map(
-            (process_id) => ({
-              process_id,
-              status: "running",
-              command_preview: "/bin/zsh",
-              created_at_ms: 1,
-              tty: true,
-              service_name: null,
-            }),
-          ),
-        }),
-      ),
-      http.get("*/v1/exec/:processId/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/:processId/resize", () => HttpResponse.json({})),
-    );
+    mockList(() => [...twoSessions, execRow("third-123456")]);
 
     const view = renderTerminalPanel();
     openWorkbench(view);
@@ -633,30 +572,23 @@ describe("TerminalPanel", () => {
   });
 
   test("reattaches only live list entries without opening hidden transports", async () => {
-    const read = vi.fn(() =>
-      HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-    );
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: [
-            "starting",
-            "running",
-            "exited",
-            "failed",
-            "killed",
-            "timed_out",
-          ].map((status) => ({
-            process_id: `${status}-1234`,
-            status,
-            command_preview: `${status}-shell`,
-            created_at_ms: 1,
-            tty: true,
-            service_name: null,
-          })),
+    mockList(() =>
+      (
+        [
+          "starting",
+          "running",
+          "exited",
+          "failed",
+          "killed",
+          "timed_out",
+          "sandbox_launcher_failed",
+        ] as const
+      ).map((status) =>
+        execRow(`${status}-1234`, {
+          status,
+          command_preview: `${status}-shell`,
         }),
       ),
-      http.get("*/v1/exec/:processId/read", read),
     );
 
     renderTerminalPanel();
@@ -666,77 +598,39 @@ describe("TerminalPanel", () => {
     ).toBeVisible();
     expect(screen.getByRole("tab", { name: /running-shell/i })).toBeVisible();
     expect(screen.getAllByRole("tab")).toHaveLength(2);
-    expect(read).not.toHaveBeenCalled();
-    expect(FakeEventSource.instances).toHaveLength(0);
+    expect(processInterests()).toEqual([]);
   });
 
-  test("immediately closes an interactive tab on exit SSE", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: [
-            {
-              process_id: "live-shell-1",
-              status: "running",
-              command_preview: "/bin/zsh",
-              created_at_ms: 1,
-              tty: true,
-              service_name: null,
-            },
-          ],
-        }),
-      ),
-      http.get("*/v1/exec/live-shell-1/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/live-shell-1/resize", () => HttpResponse.json({})),
-    );
+  test("immediately closes an interactive tab on a process status delta", async () => {
+    const row = execRow("live-shell-1");
+    mockList(() => [row]);
 
     const view = renderTerminalPanel();
     openWorkbench(view);
     const tab = await screen.findByRole("tab", { name: /\/bin\/zsh/i });
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    const source = FakeEventSource.instances[0];
-
-    act(() => {
-      source.emit("exit", {
-        process_id: "live-shell-1",
-        status: "exited",
-        exit_code: 0,
-        ended_at_ms: Date.now(),
-      });
+    await waitFor(() => expect(processInterests()).toHaveLength(1));
+    const key = bus.keys().find(({ topic }) => topic === "exec.process");
+    if (!key) throw new Error("Missing process interest");
+    bus.publish(key, {
+      type: "delta",
+      payload: {
+        type: "status",
+        process: {
+          ...row,
+          status: "exited",
+          exit_code: 0,
+          ended_at_ms: Date.now(),
+        },
+      },
     });
-
-    expect(tab).not.toBeInTheDocument();
+    await waitFor(() => expect(tab).not.toBeInTheDocument());
     expect(screen.getByText("No terminal sessions")).toBeVisible();
-    expect(source.close).toHaveBeenCalled();
+    await waitFor(() => expect(processInterests()).toEqual([]));
   });
 
   test("keeps two explicit chat workbenches isolated", async () => {
-    const listChatIds: (string | null)[] = [];
-    server.use(
-      http.get("*/v1/exec/list", ({ request }) => {
-        const chatId = new URL(request.url).searchParams.get("chat_id");
-        listChatIds.push(chatId);
-        return HttpResponse.json({
-          processes: chatId
-            ? [
-                {
-                  process_id: `${chatId}-process`,
-                  status: "running",
-                  command_preview: chatId,
-                  created_at_ms: 1,
-                  tty: true,
-                  service_name: null,
-                },
-              ]
-            : [],
-        });
-      }),
-      http.get("*/v1/exec/:processId/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/:processId/resize", () => HttpResponse.json({})),
+    mockList((chatId) =>
+      chatId ? [execRow(`${chatId}-process`, { command_preview: chatId })] : [],
     );
 
     const view = renderTerminalPanel("chat-a");
@@ -757,14 +651,11 @@ describe("TerminalPanel", () => {
       await screen.findByRole("tab", { name: /chat-a · chat-a-p/i }),
     ).toBeVisible();
     expect(screen.getAllByLabelText("Terminal sessions")).toHaveLength(2);
-    expect(listChatIds).toEqual(expect.arrayContaining(["chat-a", "chat-b"]));
+    expect(listInterest("chat-a")).toBeDefined();
+    expect(listInterest("chat-b")).toBeDefined();
   });
 
   test("keeps the collapsed body out of the accessibility tree", async () => {
-    server.use(
-      http.get("*/v1/exec/list", () => HttpResponse.json({ processes: [] })),
-    );
-
     const { user } = renderTerminalPanel();
 
     const toggle = screen.getByRole("button", { name: /^Terminal$/ });
@@ -788,24 +679,7 @@ describe("TerminalPanel", () => {
 
   describe("tab toggling", () => {
     function useTwoSessions() {
-      server.use(
-        http.get("*/v1/exec/list", () =>
-          HttpResponse.json({
-            processes: ["first-123456", "second-12345"].map((process_id) => ({
-              process_id,
-              status: "running",
-              command_preview: "/bin/zsh",
-              created_at_ms: 1,
-              tty: true,
-              service_name: null,
-            })),
-          }),
-        ),
-        http.get("*/v1/exec/:processId/read", () =>
-          HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-        ),
-        http.post("*/v1/exec/:processId/resize", () => HttpResponse.json({})),
-      );
+      mockList(() => twoSessions);
     }
 
     test("a tab expands a collapsed panel and activates itself", async () => {
@@ -947,7 +821,6 @@ describe("TerminalPanel", () => {
     const spawnBodies: unknown[] = [];
     const killChatIds: (string | null)[] = [];
     server.use(
-      http.get("*/v1/exec/list", () => HttpResponse.json({ processes: [] })),
       http.post("*/v1/exec/spawn", async ({ request }) => {
         spawnBodies.push(await request.json());
         return HttpResponse.json({
@@ -956,9 +829,6 @@ describe("TerminalPanel", () => {
           command_preview: "powershell.exe",
         });
       }),
-      http.get("*/v1/exec/spawned-1234/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
       http.post("*/v1/exec/spawned-1234/resize", () => HttpResponse.json({})),
       http.post("*/v1/exec/spawned-1234/kill", ({ request }) => {
         killChatIds.push(new URL(request.url).searchParams.get("chat_id"));
@@ -1002,12 +872,8 @@ describe("TerminalPanel", () => {
 
   test("uses the shell fallback when spawn preview is absent", async () => {
     server.use(
-      http.get("*/v1/exec/list", () => HttpResponse.json({ processes: [] })),
       http.post("*/v1/exec/spawn", () =>
         HttpResponse.json({ process_id: "fallback-1234", status: "running" }),
-      ),
-      http.get("*/v1/exec/fallback-1234/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
       ),
       http.post("*/v1/exec/fallback-1234/resize", () => HttpResponse.json({})),
     );
@@ -1024,7 +890,6 @@ describe("TerminalPanel", () => {
 
   test("shows an honest disabled state for a 403 spawn response", async () => {
     server.use(
-      http.get("*/v1/exec/list", () => HttpResponse.json({ processes: [] })),
       http.post("*/v1/exec/spawn", () =>
         HttpResponse.text("exec HTTP is disabled", { status: 403 }),
       ),
@@ -1040,50 +905,80 @@ describe("TerminalPanel", () => {
     expect(screen.getByText(/REFACT_DISABLE_EXEC_HTTP policy/i)).toBeVisible();
   });
 
-  test("resets an initial list 403 when switching chats", async () => {
-    const listChatIds: (string | null)[] = [];
+  test("hides old terminal state immediately after an engine change and ignores a late spawn", async () => {
+    const row = execRow("same-id", { command_preview: "old-engine" });
+    mockList(() => (bus.opens.length === 1 ? [row] : "unavailable"));
+    let completeSpawn: (() => void) | undefined;
     server.use(
-      http.get("*/v1/exec/list", ({ request }) => {
-        const chatId = new URL(request.url).searchParams.get("chat_id");
-        listChatIds.push(chatId);
-        return chatId === "chat-a"
-          ? HttpResponse.text("forbidden", { status: 403 })
-          : HttpResponse.json({ processes: [] });
-      }),
+      http.post(
+        "*/v1/exec/spawn",
+        () =>
+          new Promise<Response>((resolve) => {
+            completeSpawn = () =>
+              resolve(
+                HttpResponse.json({
+                  process_id: "late-spawn",
+                  status: "running",
+                }),
+              );
+          }),
+      ),
     );
+    const view = renderTerminalPanel();
+    openWorkbench(view);
+    expect(
+      await screen.findByRole("tab", { name: /old-engine/ }),
+    ).toBeVisible();
+    await view.user.click(screen.getByRole("button", { name: "New terminal" }));
+    await waitFor(() => expect(completeSpawn).toBeDefined());
+    act(() => {
+      view.store.dispatch(
+        updateConfig({
+          engineServed: false,
+          lspUrl: "https://new-engine.example",
+        }),
+      );
+    });
+    expect(screen.queryByRole("tab", { name: /old-engine/ })).toBeNull();
+    expect(
+      await screen.findByText("Event bus topic unavailable"),
+    ).toBeVisible();
+    await act(async () => {
+      completeSpawn?.();
+      await Promise.resolve();
+    });
+    expect(selectTerminalSessions(view.store.getState(), "chat-a")).toEqual([]);
+    expect(processInterests()).toEqual([]);
+  });
+
+  test("does not carry a list failure to another chat", async () => {
+    mockList((chatId) => (chatId === "chat-a" ? "unavailable" : []));
 
     const view = renderTerminalPanel();
     openWorkbench(view);
-    expect(await screen.findByText("Browser terminal disabled")).toBeVisible();
+    expect(
+      await screen.findByText("Event bus topic unavailable"),
+    ).toBeVisible();
 
     addChat(view, "chat-b");
     view.rerender(<TerminalPanel chatId="chat-b" />);
     openWorkbench(view, "chat-b");
 
     expect(await screen.findByText("No terminal sessions")).toBeVisible();
-    expect(screen.queryByText("Browser terminal disabled")).toBeNull();
-    expect(listChatIds).toEqual(expect.arrayContaining(["chat-a", "chat-b"]));
+    expect(screen.queryByText("Event bus topic unavailable")).toBeNull();
+    expect(listInterest("chat-b")).toBeDefined();
   });
 
-  test("successful retry clears an initial list 403", async () => {
-    let listCount = 0;
-    server.use(
-      http.get("*/v1/exec/list", () => {
-        listCount += 1;
-        return listCount === 1
-          ? HttpResponse.text("forbidden", { status: 403 })
-          : HttpResponse.json({ processes: [] });
-      }),
-    );
-
+  test("an explicit retry requests a new list checkpoint", async () => {
+    mockList((_chatId, reset) => (reset ? [] : "unavailable"));
     const view = renderTerminalPanel();
     openWorkbench(view);
     await view.user.click(
       await screen.findByRole("button", { name: "Try again" }),
     );
-
     expect(await screen.findByText("No terminal sessions")).toBeVisible();
-    expect(screen.queryByText("Browser terminal disabled")).toBeNull();
-    expect(listCount).toBe(2);
+    expect(bus.controls.flatMap(({ reset }) => reset ?? [])).toEqual([
+      listInterest("chat-a"),
+    ]);
   });
 });

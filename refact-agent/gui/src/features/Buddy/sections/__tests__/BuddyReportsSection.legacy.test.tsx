@@ -2,8 +2,13 @@ import { describe, expect, it } from "vitest";
 import { render, screen } from "../../../../utils/test-utils";
 
 import { setUpStore } from "../../../../app/store";
-import { setBuddySnapshot } from "../../buddySlice";
 import { BuddyHome } from "../../BuddyHome";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../../__tests__/buddyStateBusFixture";
 
 import {
   CONFIG_STATE,
@@ -12,12 +17,19 @@ import {
   installBuddyHomeHandlers,
 } from "../../__tests__/buddyHomeFixtures";
 
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
+
 describe("BuddyHome", () => {
   it("shows memory operation and candidate counters in the pulse card", async () => {
     installBuddyHomeHandlers();
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot({
           pulse: makePulse({
             memory: {
@@ -35,9 +47,9 @@ describe("BuddyHome", () => {
           }),
         }),
       ),
-    );
+    ]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Reports" }));

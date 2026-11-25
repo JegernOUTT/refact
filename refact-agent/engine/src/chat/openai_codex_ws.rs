@@ -6,8 +6,12 @@ pub(crate) type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 #[derive(Default)]
 pub(crate) struct OpenAICodexWebSocketSession {
+    pub worker: Option<super::stream_core::CodexWebSocketWorker>,
+}
+
+#[derive(Default)]
+pub(crate) struct CodexWebSocketConnection {
     pub connection: Option<CodexWebSocket>,
-    pub connection_key: Option<String>,
     pub turn_state: Option<String>,
     pub last_request_body: Option<Value>,
     pub last_response: Option<OpenAICodexWebSocketLastResponse>,

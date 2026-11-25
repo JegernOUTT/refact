@@ -1,9 +1,25 @@
-import { describe, expect, it } from "vitest";
-import { render, screen, waitFor } from "../../../utils/test-utils";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { act as domAct } from "react-dom/test-utils";
+import {
+  act as testingAct,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "../../../utils/test-utils";
 import { http, HttpResponse } from "msw";
 
 import { server } from "../../../utils/mockServer";
+import { catalogEventBus } from "../../../__fixtures__/catalogEventBus";
+import type { AppStore } from "../../../app/store";
+import type { ProviderQuotaSnapshot } from "../../../services/refact/providers";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { ProviderForm, type ProviderListItem } from "./ProviderForm";
+
+const act = testingAct as typeof domAct;
 
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
@@ -33,7 +49,8 @@ const preloadedState = {
     apiKey: "test",
     lspPort: 8001,
     themeProps: {},
-    host: "vscode" as const,
+    host: "web" as const,
+    lspUrl: "http://127.0.0.1:8001",
   },
 };
 
@@ -101,9 +118,6 @@ function useProviderHandlers(...extra: Parameters<typeof server.use>) {
     http.get("*/v1/providers/claude_code/schema", () =>
       HttpResponse.json({ name: "claude_code", schema }),
     ),
-    http.get("*/v1/providers/claude_code/quota", () =>
-      HttpResponse.json(quota),
-    ),
     http.get("*/v1/providers/claude_code/available-models", () =>
       HttpResponse.json({ models: [], source: "model_caps" }),
     ),
@@ -117,6 +131,131 @@ function useProviderHandlers(...extra: Parameters<typeof server.use>) {
   );
   server.use(...extra);
 }
+
+const openStores: AppStore[] = [];
+afterEach(() => {
+  for (const store of openStores.splice(0)) store.dispatch(stopEventBus());
+});
+
+function renderWithQuota(
+  currentProvider: ProviderListItem = provider,
+  snapshot: ProviderQuotaSnapshot = quota.quota,
+) {
+  const bus = catalogEventBus({
+    "provider.catalog": { providers: [currentProvider] },
+    "provider.quota": { quotas: [snapshot], truncated: false },
+  });
+  const rendered = render(<ProviderForm currentProvider={currentProvider} />, {
+    preloadedState,
+  });
+  openStores.push(rendered.store);
+  act(() => {
+    rendered.store.dispatch(startEventBus());
+  });
+  return { ...rendered, bus };
+}
+
+describe("Provider Form quota lifecycle", () => {
+  it("loads once, stays idle across the former poll and refreshes on demand", async () => {
+    const refreshes: unknown[] = [];
+    const checks = vi.fn(() => HttpResponse.json({ data: null }));
+    useProviderHandlers(
+      http.post("*/v1/providers/quotas/refresh", async ({ request }) => {
+        refreshes.push(await request.json());
+        return HttpResponse.json({ accepted: true }, { status: 202 });
+      }),
+      http.get("*/v1/providers/claude_code/usage/resets", checks),
+    );
+    vi.useFakeTimers();
+    try {
+      const { bus } = renderWithQuota();
+      await vi.waitFor(() =>
+        expect(screen.getByText("five hour")).toBeVisible(),
+      );
+      const refresh = screen.getByRole("button", { name: "Refresh quota" });
+      expect(refreshes).toEqual([]);
+      for (let i = 0; i < 21; i++) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+          bus.heartbeat();
+        });
+      }
+      expect(refreshes).toEqual([]);
+      expect(checks).not.toHaveBeenCalled();
+      expect(bus.opens).toHaveLength(1);
+      fireEvent.click(refresh);
+      await vi.waitFor(() =>
+        expect(refreshes).toEqual([{ provider_name: "claude_code" }]),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("renders quota changes published after a successful Codex reset without requesting quota", async () => {
+    const name = "openai_codex";
+    const codex = {
+      ...provider,
+      name,
+      base_provider: name,
+      display_name: "Codex",
+    };
+    const refresh = vi.fn(() =>
+      HttpResponse.json({ accepted: true }, { status: 202 }),
+    );
+    let resetCode = "nothing_to_reset";
+    server.use(
+      http.get("*/v1/providers", () =>
+        HttpResponse.json({ providers: [codex] }),
+      ),
+      http.get(`*/v1/providers/${name}`, () =>
+        HttpResponse.json({
+          ...codex,
+          settings: { enabled: true },
+          runtime: null,
+        }),
+      ),
+      http.get(`*/v1/providers/${name}/schema`, () =>
+        HttpResponse.json({ name, schema }),
+      ),
+      http.get(`*/v1/providers/${name}/available-models`, () =>
+        HttpResponse.json({ models: [], source: "model_caps" }),
+      ),
+      http.post("*/v1/providers/quotas/refresh", refresh),
+      http.post(`*/v1/providers/${name}/usage/redeem`, () =>
+        HttpResponse.json({ data: { code: resetCode } }),
+      ),
+    );
+    const codexQuota = {
+      ...quota.quota,
+      provider_name: name,
+      base_provider: name,
+      source: name,
+      facts: [{ id: "reset_credits", label: "Reset credits", value: 1 }],
+    };
+    const { user, bus } = renderWithQuota(codex, codexQuota);
+    const redeem = await screen.findByRole("button", { name: "Redeem reset" });
+    await user.click(redeem);
+    expect(
+      await screen.findByText("Your usage does not need a reset right now."),
+    ).toBeVisible();
+    expect(refresh).not.toHaveBeenCalled();
+    resetCode = "reset";
+    await user.click(redeem);
+    expect(await screen.findByText("Usage reset.")).toBeVisible();
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("provider.quota", {
+        quotas: [{ ...codexQuota, windows: [] }],
+        truncated: false,
+      });
+    });
+    await waitFor(() =>
+      expect(screen.queryByText("five hour")).not.toBeInTheDocument(),
+    );
+    expect(refresh).not.toHaveBeenCalled();
+  });
+});
 
 describe("Claude Code usage resets", () => {
   it.each(["anthropic", "bedrock", "vertex", "foundry", "custom"])(
@@ -140,7 +279,7 @@ describe("Claude Code usage resets", () => {
           return HttpResponse.json({ data: null });
         }),
       );
-      render(<ProviderForm currentProvider={provider} />, { preloadedState });
+      renderWithQuota();
       expect(
         await screen.findByText(
           backend === "bedrock"
@@ -157,7 +296,9 @@ describe("Claude Code usage resets", () => {
 
   it("offers a usable saved reset and a session reset, then claims the saved one", async () => {
     const claims: unknown[] = [];
+    const legacy = vi.fn(() => HttpResponse.json(quota));
     useProviderHandlers(
+      http.get("*/v1/providers/claude_code/quota", legacy),
       http.get("*/v1/providers/claude_code/usage/resets", () =>
         HttpResponse.json({
           data: {
@@ -195,10 +336,11 @@ describe("Claude Code usage resets", () => {
       ),
     );
 
-    const { user } = render(<ProviderForm currentProvider={provider} />, {
-      preloadedState,
-    });
+    const { user } = renderWithQuota();
 
+    await user.click(
+      await screen.findByRole("button", { name: "Check usage resets" }),
+    );
     const useSaved = await screen.findByRole("button", {
       name: "Use saved reset",
     });
@@ -232,6 +374,7 @@ describe("Claude Code usage resets", () => {
     expect(claim.program).toBe("cedar_ember");
     expect(claim.grant_id).toBe("launch_2026-09");
     expect(typeof claim.request_id).toBe("string");
+    expect(legacy).not.toHaveBeenCalled();
   });
 
   it("explains when the account has no resets and surfaces engine errors", async () => {
@@ -253,7 +396,10 @@ describe("Claude Code usage resets", () => {
       ),
     );
 
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    const { user } = renderWithQuota();
+    await user.click(
+      await screen.findByRole("button", { name: "Check usage resets" }),
+    );
 
     expect(
       await screen.findByText(
@@ -278,7 +424,10 @@ describe("Claude Code usage resets", () => {
       ),
     );
 
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    const { user } = renderWithQuota();
+    await user.click(
+      await screen.findByRole("button", { name: "Check usage resets" }),
+    );
 
     expect(
       await screen.findByText(/rate limiting reset requests/),
@@ -363,7 +512,7 @@ describe("Claude Code sign-in actions", () => {
     "offers login for %o without subscription quota",
     async (settings, label) => {
       const quotaRequests = useBackendHandlers(settings);
-      render(<ProviderForm currentProvider={provider} />, { preloadedState });
+      renderWithQuota();
       expect(await screen.findByText(label)).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Login" })).toBeEnabled();
       expect(screen.queryByText("Quota")).not.toBeInTheDocument();
@@ -376,7 +525,7 @@ describe("Claude Code sign-in actions", () => {
 
   it("keeps subscription login together with quota", async () => {
     useBackendHandlers({ backend: "oauth" });
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    renderWithQuota();
     expect(await screen.findByText("Login with Anthropic")).toBeInTheDocument();
     expect(await screen.findByText("Quota")).toBeInTheDocument();
   });
@@ -388,7 +537,7 @@ describe("Claude Code sign-in actions", () => {
     [{ backend: "custom", auth_type: "bearer" }],
   ])("does not offer login for %o", async (settings) => {
     useBackendHandlers(settings);
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    renderWithQuota();
     expect(
       await screen.findByText(/Credentials are resolved by the engine/),
     ).toBeInTheDocument();
@@ -399,7 +548,7 @@ describe("Claude Code sign-in actions", () => {
 
   it("offers Bedrock SSO only as explicit optional recovery", async () => {
     useBackendHandlers({ backend: "bedrock" });
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    renderWithQuota();
     expect(
       await screen.findByText(/Use AWS profiles on the engine host/),
     ).toBeInTheDocument();
@@ -414,7 +563,7 @@ describe("Claude Code sign-in actions", () => {
 
   it("disables login for readonly providers", async () => {
     useBackendHandlers({ backend: "vertex" }, true);
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    renderWithQuota();
     await screen.findByText("Login with Google Cloud");
     expect(screen.getByRole("button", { name: "Login" })).toBeDisabled();
   });
@@ -431,7 +580,7 @@ describe("Claude Code sign-in actions", () => {
       f_visible_when: {backend: [bedrock, vertex]}`,
     );
     useBackendHandlers({ backend: "foundry" }, false, conditioned);
-    render(<ProviderForm currentProvider={provider} />, { preloadedState });
+    renderWithQuota();
     expect(
       await screen.findByText(/native credential store/),
     ).toBeInTheDocument();
@@ -442,9 +591,7 @@ describe("Claude Code sign-in actions", () => {
 
   it("hides the Console auth option for custom endpoints", async () => {
     useBackendHandlers({ backend: "custom" });
-    const { user } = render(<ProviderForm currentProvider={provider} />, {
-      preloadedState,
-    });
+    const { user } = renderWithQuota();
     const authSelect = await screen.findByRole("combobox", {
       name: /Authentication/,
     });
@@ -457,9 +604,7 @@ describe("Claude Code sign-in actions", () => {
 
   it("offers the Console auth option for the Anthropic backend", async () => {
     useBackendHandlers({ backend: "anthropic" });
-    const { user } = render(<ProviderForm currentProvider={provider} />, {
-      preloadedState,
-    });
+    const { user } = renderWithQuota();
     const authSelect = await screen.findByRole("combobox", {
       name: /Authentication/,
     });
@@ -482,6 +627,7 @@ describe("Claude Code sign-in actions", () => {
       http.post("*/v1/providers/claude_code/oauth/start", () =>
         HttpResponse.json({
           session_id: "native-bedrock",
+          attempt_id: "native-attempt-bedrock",
           authorize_url: "",
           mode: "native",
           instructions: "Run the AWS sign-in on the engine host.",
@@ -499,12 +645,13 @@ describe("Claude Code sign-in actions", () => {
         const update: unknown = await request.json();
         updates.push(update);
         Object.assign(settings, update);
-        return HttpResponse.json({ success: true });
+        return HttpResponse.json({
+          success: true,
+          provider: { ...provider, settings, runtime: null },
+        });
       }),
     );
-    const { user } = render(<ProviderForm currentProvider={provider} />, {
-      preloadedState,
-    });
+    const { user } = renderWithQuota();
     await user.click(await screen.findByText("Optional AWS SSO recovery"));
     await user.click(
       screen.getByRole("button", {

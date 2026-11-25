@@ -1,6 +1,6 @@
 import classNames from "classnames";
 import { Bot } from "lucide-react";
-import { useEffect, useMemo } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 
 import {
   Badge,
@@ -12,9 +12,11 @@ import {
   SegmentedControl,
 } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
-import { useGetBackgroundAgentsQuery } from "../../services/refact";
-import { backgroundAgentsApi } from "../../services/refact/backgroundAgents";
+import { receiveAgentRosterProjection } from "../../services/refact/backgroundAgents";
+import {
+  requestBusTopicReset,
+  subscribeToBus,
+} from "../../services/refact/eventBus/store";
 import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import {
   activeBackgroundAgents,
@@ -25,6 +27,8 @@ import {
 } from "../Chat/Thread";
 import {
   agentRecoveryRequested,
+  agentRosterClosed,
+  selectAgentRoster,
   selectAgentRosterSource,
   selectDisclosedAgentPool,
   selectAgentsPanelTab,
@@ -62,46 +66,51 @@ function AgentsSectionContents({
   onNavigate?: (chatId: string) => void;
 }) {
   const dispatch = useAppDispatch();
-  const visible = useIsDocumentVisible();
   const tab = useAppSelector(selectAgentsPanelTab);
   const agentPool = useAppSelector(selectDisclosedAgentPool);
-  const { authorized, denied, failure, transportStale } = useAppSelector(
+  const fetchedAgents = useAppSelector((state) =>
+    selectAgentRoster(state, chatId),
+  );
+  const { denied, failure, transportStale } = useAppSelector(
     (state) => state.agentsPanel,
   );
   const ready = useAppSelector((state) =>
     hasUsableEngineEndpoint(state.config),
   );
-  const query = useMemo(() => ({ chatId, source }), [chatId, source]);
-  const {
-    currentData: fetchedAgents,
-    isFetching,
-    isError,
-    refetch,
-  } = useGetBackgroundAgentsQuery(query, {
-    skip: !ready || denied,
-    pollingInterval: visible ? 30_000 : 0,
-    refetchOnFocus: true,
-    refetchOnMountOrArgChange: true,
-  });
-
-  useEffect(
-    () => () => {
-      dispatch(
-        backgroundAgentsApi.util.getRunningQueryThunk(
-          "getBackgroundAgents",
-          query,
-        ),
-      )?.abort();
-    },
-    [dispatch, query],
+  const busStatus = useAppSelector((state) => state.eventBus.status);
+  const interest = useMemo(
+    () => ({ topic: "agents.status", chat_id: chatId }),
+    [chatId],
   );
+  const [unavailable, setUnavailable] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!ready || denied) return;
+    const unsubscribe = dispatch(
+      subscribeToBus(interest, (frame) => {
+        const result = dispatch(
+          receiveAgentRosterProjection(source, chatId, frame),
+        );
+        if (result !== undefined) setUnavailable(result === "unavailable");
+      }),
+    );
+    return () => {
+      unsubscribe();
+      dispatch(agentRosterClosed({ source, chatId }));
+    };
+  }, [dispatch, ready, denied, interest, source, chatId]);
+
+  const isError =
+    unavailable || busStatus === "failed" || busStatus === "reconnecting";
+  const isFetching =
+    ready && !failure && !isError && fetchedAgents === undefined;
 
   const combinedAgents = useMemo(
     () =>
-      authorized && !failure && ready && fetchedAgents !== undefined
+      fetchedAgents !== undefined
         ? reconcileBackgroundAgents(agentPool, fetchedAgents)
         : {},
-    [agentPool, fetchedAgents, authorized, failure, ready],
+    [agentPool, fetchedAgents],
   );
   const tree = useMemo(
     () => buildBackgroundAgentsTree(combinedAgents, chatId),
@@ -177,34 +186,28 @@ function AgentsSectionContents({
             description={
               Boolean(failure) || !ready
                 ? "Agent data is hidden until access is revalidated for this connection and project."
-                : fetchedAgents !== undefined || roster.length > 0
+                : fetchedAgents !== undefined
                   ? "Showing last known agent data, which may be out of date."
                   : "Agent data is unavailable. Retry to load this chat's agents."
             }
             retry={
-              <Button
-                size="sm"
-                variant="soft"
-                disabled={isFetching || !ready}
-                onClick={() => {
-                  if (denied) dispatch(agentRecoveryRequested());
-                  else void refetch();
-                }}
-              >
-                Retry
-              </Button>
+              busStatus === "failed" ? undefined : (
+                <Button
+                  size="sm"
+                  variant="soft"
+                  disabled={isFetching || !ready}
+                  onClick={() => {
+                    if (denied) dispatch(agentRecoveryRequested());
+                    else dispatch(requestBusTopicReset(interest));
+                  }}
+                >
+                  Retry
+                </Button>
+              )
             }
           />
         )}
-        {isFetching && (
-          <LoadingState
-            label={
-              fetchedAgents !== undefined || roster.length > 0
-                ? "Refreshing agents; showing last known data."
-                : "Loading agents…"
-            }
-          />
-        )}
+        {isFetching && <LoadingState label="Loading agents…" />}
         {visibleCount === 0 && !isError && !failure && ready && !isFetching ? (
           <EmptyState
             description={

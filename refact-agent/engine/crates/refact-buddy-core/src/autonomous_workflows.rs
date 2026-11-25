@@ -228,7 +228,7 @@ pub enum WorkflowActionFamily {
     BuddySettingsPatch,
     MarkdownProjectApply,
     CustomizationFileApply,
-    IsolatedCandidateCheckpoint,
+    IsolatedCandidateAssessment,
     SavedEvidenceOnly { why: &'static str },
 }
 
@@ -250,12 +250,8 @@ impl WorkflowActionFamily {
                 "customization_file_apply",
                 "project_customization_file",
             )),
-            WorkflowActionFamily::IsolatedCandidateCheckpoint => {
-                Some(("project_code", "checkpoint_isolated_candidate", "worktree"))
-            }
-            WorkflowActionFamily::SavedEvidenceOnly {
-                ..
-            } => None,
+            WorkflowActionFamily::IsolatedCandidateAssessment
+            | WorkflowActionFamily::SavedEvidenceOnly { .. } => None,
         }
     }
 
@@ -268,12 +264,8 @@ impl WorkflowActionFamily {
             WorkflowActionFamily::CustomizationFileApply => {
                 Some("project_customization_file:customization_file_apply")
             }
-            WorkflowActionFamily::IsolatedCandidateCheckpoint => {
-                Some("project_code:checkpoint_isolated_candidate")
-            }
-            WorkflowActionFamily::SavedEvidenceOnly {
-                ..
-            } => None,
+            WorkflowActionFamily::IsolatedCandidateAssessment
+            | WorkflowActionFamily::SavedEvidenceOnly { .. } => None,
         }
     }
 }
@@ -293,7 +285,7 @@ pub fn workflow_action_family(id: &str) -> WorkflowActionFamily {
         | DOCS_GARDENER_WORKFLOW_ID
         | ARCHITECTURE_DRIFT_WORKFLOW_ID
         | SECURITY_WHISPERER_WORKFLOW_ID
-        | DEPENDENCY_RADAR_WORKFLOW_ID => IsolatedCandidateCheckpoint,
+        | DEPENDENCY_RADAR_WORKFLOW_ID => IsolatedCandidateAssessment,
         ERROR_DETECTIVE_WORKFLOW_ID => SavedEvidenceOnly {
             why: "a diagnostic cluster names no single resource to change",
         },
@@ -339,13 +331,8 @@ const fn contract_action_ids(family: WorkflowActionFamily) -> &'static [&'static
             CHECK_SAVED_EVIDENCE_ACTION_ID,
             "project_customization_file:customization_file_apply",
         ],
-        WorkflowActionFamily::IsolatedCandidateCheckpoint => &[
-            CHECK_SAVED_EVIDENCE_ACTION_ID,
-            "project_code:checkpoint_isolated_candidate",
-        ],
-        WorkflowActionFamily::SavedEvidenceOnly {
-            ..
-        } => &[CHECK_SAVED_EVIDENCE_ACTION_ID],
+        WorkflowActionFamily::IsolatedCandidateAssessment
+        | WorkflowActionFamily::SavedEvidenceOnly { .. } => &[CHECK_SAVED_EVIDENCE_ACTION_ID],
     }
 }
 

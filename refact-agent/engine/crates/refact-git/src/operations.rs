@@ -184,24 +184,6 @@ pub fn git_ls_files(repository_path: &PathBuf) -> Option<Vec<PathBuf>> {
     }
 }
 
-pub fn get_or_create_branch<'repo>(
-    repository: &'repo Repository,
-    branch_name: &str,
-) -> Result<Branch<'repo>, String> {
-    match repository.find_branch(branch_name, git2::BranchType::Local) {
-        Ok(branch) => Ok(branch),
-        Err(_) => {
-            let head_commit = repository
-                .head()
-                .and_then(|h| h.peel_to_commit())
-                .map_err_with_prefix("Failed to get HEAD commit:")?;
-            repository
-                .branch(branch_name, &head_commit, false)
-                .map_err_with_prefix("Failed to create branch:")
-        }
-    }
-}
-
 pub fn list_branches(repository: &Repository) -> Result<Vec<GitBranchInfo>, String> {
     let branches = repository
         .branches(Some(git2::BranchType::Local))
@@ -319,43 +301,6 @@ pub fn get_diff_statuses(
     }
 
     Ok((staged_changes, unstaged_changes))
-}
-
-pub fn get_diff_statuses_index_to_commit(
-    repository: &Repository,
-    commit_oid: &git2::Oid,
-    include_abs_paths: bool,
-) -> Result<Vec<FileChange>, String> {
-    let head = repository
-        .head()
-        .map_err_with_prefix("Failed to get HEAD:")?;
-    let original_head_ref = head
-        .is_branch()
-        .then(|| head.name().map(ToString::to_string))
-        .flatten();
-    let original_head_oid = head.target();
-
-    repository
-        .set_head_detached(commit_oid.clone())
-        .map_err_with_prefix("Failed to set HEAD:")?;
-
-    let result = get_diff_statuses(git2::StatusShow::Index, repository, include_abs_paths);
-
-    let restore_result = match (&original_head_ref, original_head_oid) {
-        (Some(head_ref), _) => repository.set_head(head_ref),
-        (None, Some(oid)) => repository.set_head_detached(oid),
-        (None, None) => Ok(()),
-    };
-
-    if let Err(restore_err) = restore_result {
-        let prev_err = result.as_ref().err().cloned().unwrap_or_default();
-        return Err(format!(
-            "{}\nFailed to restore head: {}",
-            prev_err, restore_err
-        ));
-    }
-
-    result.map(|(staged_changes, _unstaged_changes)| staged_changes)
 }
 
 pub fn stage_changes(
@@ -507,26 +452,6 @@ pub fn commit(
         .map_err_with_prefix("Failed to set branch as head:")?;
 
     Ok(commit)
-}
-
-pub fn open_or_init_repo(path: &Path) -> Result<Repository, String> {
-    let repo = match Repository::open(path) {
-        Ok(repo) => Ok(repo),
-        Err(e) if e.code() == git2::ErrorCode::NotFound => {
-            Repository::init(path).map_err_to_string()
-        }
-        Err(e) => Err(e.to_string()),
-    }?;
-    if let Ok(mut config) = repo.config() {
-        if let Err(err) = config.set_bool("core.autocrlf", false) {
-            tracing::warn!(
-                "Failed to disable autocrlf for shadow git repo '{}': {}",
-                path.display(),
-                err
-            );
-        }
-    }
-    Ok(repo)
 }
 
 pub fn mine_git_history(
@@ -982,19 +907,6 @@ fn short_oid(oid: &str) -> String {
     oid.chars().take(12).collect()
 }
 
-pub fn get_commit_datetime(
-    repository: &Repository,
-    commit_oid: &Oid,
-) -> Result<DateTime<Utc>, String> {
-    let commit = repository
-        .find_commit(commit_oid.clone())
-        .map_err_to_string()?;
-
-    Utc.timestamp_opt(commit.time().seconds(), 0)
-        .single()
-        .ok_or_else(|| "Failed to get commit datetime".to_string())
-}
-
 pub fn git_diff_head_to_workdir<'repo>(
     repository: &'repo Repository,
 ) -> Result<git2::Diff<'repo>, String> {
@@ -1039,34 +951,6 @@ pub fn git_diff_head_to_workdir_as_string(
     .map_err(|e| format!("Failed to print diff: {}", e))?;
 
     Ok(diff_str)
-}
-
-pub fn checkout_head_and_branch_to_commit(
-    repo: &Repository,
-    branch_name: &str,
-    commit_oid: &Oid,
-) -> Result<(), String> {
-    let commit = repo
-        .find_commit(commit_oid.clone())
-        .map_err_with_prefix("Failed to find commit:")?;
-
-    let mut branch_ref = repo
-        .find_branch(branch_name, git2::BranchType::Local)
-        .map_err_with_prefix("Failed to get branch:")?
-        .into_reference();
-    branch_ref
-        .set_target(commit.id(), "Restoring checkpoint")
-        .map_err_with_prefix("Failed to update branch reference:")?;
-
-    repo.set_head(&format!("refs/heads/{}", branch_name))
-        .map_err_with_prefix("Failed to set HEAD:")?;
-
-    let mut checkout_opts = git2::build::CheckoutBuilder::new();
-    checkout_opts.force().update_index(true);
-    repo.checkout_head(Some(&mut checkout_opts))
-        .map_err_with_prefix("Failed to checkout HEAD:")?;
-
-    Ok(())
 }
 
 #[cfg(test)]

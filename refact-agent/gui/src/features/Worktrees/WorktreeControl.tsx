@@ -178,18 +178,14 @@ const WorktreeControlInstance: React.FC<
     isFetching,
     isError,
     refetch: refetchList,
-  } = useListWorktreesQuery(undefined, {
-    refetchOnFocus: true,
-    refetchOnReconnect: true,
-  });
+  } = useListWorktreesQuery(undefined);
   const handleMenuOpenChange = useCallback(
     (open: boolean) => {
       if (open && scopeDisabled) return;
       setMenuOpen(open);
-      if (open) void refetchList();
       onOpenChange?.(open);
     },
-    [onOpenChange, refetchList, scopeDisabled],
+    [onOpenChange, scopeDisabled],
   );
   const [createOpen, setCreateOpen] = useState(false);
   const createInFlightRef = useRef(false);
@@ -242,11 +238,7 @@ const WorktreeControlInstance: React.FC<
         max_patch_bytes: 1,
       }
     : skipToken;
-  const { data: currentDiff } = useGetWorktreeDiffQuery(currentDiffQuery, {
-    pollingInterval: 5000,
-    refetchOnFocus: true,
-    refetchOnReconnect: true,
-  });
+  const { data: currentDiff } = useGetWorktreeDiffQuery(currentDiffQuery);
   const mainWorkspacePath = data?.source_workspace_root;
   const copyPath = currentWorktree?.root ?? mainWorkspacePath ?? null;
   const sourceBranch = data?.source_current_branch?.trim();
@@ -613,7 +605,7 @@ const WorktreeControlInstance: React.FC<
             feedback={feedback}
             inventoryNotice={inventoryNotice}
             isRefreshing={isFetching}
-            onRefresh={() => void refetchList()}
+            onRefresh={refetchList}
             scopeChangeBlockedReason={scopeChangeBlockedReason}
             scopeChangePending={isAttaching || isCreatingTransaction}
             canCopyPath={Boolean(copyPath)}

@@ -25,7 +25,6 @@ export const metricDecisions = [
   "denial",
   "retry",
   "merge_refusal",
-  "backpressure_deferral",
   "goal_completion",
   "goal_refusal",
 ] as const;

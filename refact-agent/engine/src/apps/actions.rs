@@ -99,9 +99,6 @@ pub async fn execute(
     if current.generation != view.generation || current.app_id != view.app_id {
         return Err("view generation changed".into());
     }
-    if current.stale_at(Instant::now()) {
-        return Err("view is not live; reopen the app tab".into());
-    }
     let view = &current;
     super::validate_binding(
         app,
@@ -322,11 +319,23 @@ mod tests {
             .publish("actions", &record.revision)
             .await
             .unwrap();
+        let (_stream, view_id, key) =
+            super::super::tests::subscribe_view(&app, None, manifest.app_id, None).await;
         let registration = runtime
             .views
             .lock()
             .await
-            .register(manifest.app_id, None, None, bundle.revision)
+            .register(
+                view_id,
+                manifest.app_id,
+                None,
+                None,
+                bundle.revision,
+                key,
+                vec![],
+                runtime.events.watermark(),
+                &app.gcx.event_bus,
+            )
             .unwrap();
         let id = serde_json::from_value(registration["view_id"].clone()).unwrap();
         let view = runtime

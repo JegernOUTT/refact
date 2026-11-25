@@ -1,14 +1,15 @@
-import { useObservationPolling } from "../useObservationPolling";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { Badge, Button, Select, Surface } from "../../../components/ui";
-import { useConfig } from "../../../hooks";
+import { useAppSelector, useConfig } from "../../../hooks";
 import {
   resolveDaemonLogsUrl,
   useGetEnginesQuery,
+  useDaemonLogProjection,
+  type DaemonLogSnapshot,
   type DaemonWorker,
 } from "../../../services/refact/daemon";
-import { appendLogLine, MAX_LOG_LINES, mergeLogLines } from "./activityState";
+import { newLogLines } from "./activityState";
 import styles from "./ActivityPage.module.css";
 
 type LogTailPaneProps = {
@@ -18,23 +19,43 @@ type LogTailPaneProps = {
 
 export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
   const config = useConfig();
-  const { data: engineSnapshot } = useGetEnginesQuery(
-    undefined,
-    useObservationPolling(),
-  );
+  const { data: engineSnapshot } = useGetEnginesQuery();
   const [target, setTarget] = useState(projectIdParam ?? "daemon");
-  const [lines, setLines] = useState<string[]>([]);
-  const [paused, setPaused] = useState(false);
-  const [streamStatus, setStreamStatus] = useState<
-    "connecting" | "connected" | "reconnecting"
-  >("connecting");
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
-  const pausedRef = useRef(paused);
-  const pausedLinesRef = useRef<string[]>([]);
   const outputRef = useRef<HTMLPreElement>(null);
   const unavailable = target.startsWith("attached:");
   const projectId = target === "daemon" || unavailable ? null : target;
+  const log = useDaemonLogProjection(projectId, !unavailable);
+  const busStatus = useAppSelector((state) => state.eventBus.status);
+  const instance = useAppSelector(
+    (state) => state.eventBus.identity?.instance_id,
+  );
+  const streamStatus =
+    unavailable || log.isError
+      ? "Unavailable"
+      : log.isLoading
+        ? "connecting"
+        : busStatus;
+  const [view, setView] = useState<{
+    instance: string;
+    target: string;
+    frozen?: DaemonLogSnapshot;
+    cleared?: DaemonLogSnapshot;
+  }>();
+  const snapshotAvailable = !!instance && !!log.data && !log.isError;
+  const currentView =
+    snapshotAvailable && view?.instance === instance && view.target === target
+      ? view
+      : undefined;
+  const frozen = currentView?.frozen;
+  const cleared = currentView?.cleared;
+  const paused = frozen !== undefined;
+  const snapshot = snapshotAvailable ? frozen ?? log.data : undefined;
+  const lines = useMemo(
+    () => snapshot && newLogLines(snapshot.lines, cleared?.lines),
+    [snapshot, cleared],
+  );
   const selectedWorker = workers.find(
     (worker) => worker.project_id === projectId,
   );
@@ -44,44 +65,22 @@ export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
   }, [projectIdParam]);
 
   useEffect(() => {
-    pausedRef.current = paused;
-    if (paused) return;
-    if (pausedLinesRef.current.length > 0) {
-      const pendingLines = pausedLinesRef.current;
-      pausedLinesRef.current = [];
-      setLines((current) => mergeLogLines(current, pendingLines));
-    }
-  }, [paused]);
-
-  useEffect(() => {
-    setLines([]);
-    pausedLinesRef.current = [];
-    setStreamStatus("connecting");
     setDownloadError(null);
-    if (unavailable) return;
-    const source = new EventSource(
-      resolveDaemonLogsUrl(config, projectId, true, MAX_LOG_LINES),
-    );
-    source.onopen = () => setStreamStatus("connected");
-    source.onmessage = (message: MessageEvent<string>) => {
-      const line = message.data;
-      if (pausedRef.current) {
-        pausedLinesRef.current = appendLogLine(
-          pausedLinesRef.current,
-          line,
-          false,
-        );
-        return;
-      }
-      setLines((current) => appendLogLine(current, line, false));
-    };
-    source.onerror = () => setStreamStatus("reconnecting");
-    return () => source.close();
-  }, [config, projectId, target, unavailable]);
+  }, [target]);
+
+  useEffect(() => {
+    if (
+      !snapshotAvailable ||
+      view?.instance !== instance ||
+      view.target !== target
+    )
+      setView(undefined);
+  }, [snapshotAvailable, target, instance, view]);
 
   useEffect(() => {
     if (paused) return;
-    outputRef.current?.scrollTo({ top: outputRef.current.scrollHeight });
+    const output = outputRef.current;
+    if (output) output.scrollTop = output.scrollHeight;
   }, [lines, paused]);
 
   async function downloadLog() {
@@ -89,7 +88,7 @@ export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
     setDownloadError(null);
     try {
       const response = await fetch(
-        resolveDaemonLogsUrl(config, projectId, false, 10_000),
+        resolveDaemonLogsUrl(config, projectId, 10_000),
       );
       if (!response.ok) throw new Error(`Download failed (${response.status})`);
       const blob = await response.blob();
@@ -124,10 +123,15 @@ export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
       <div className={styles.paneHeader}>
         <div>
           <h2>Log tail</h2>
-          <p>{lines.length} retained lines</p>
+          <p>
+            {lines?.length ?? 0} retained lines
+            {snapshot !== cleared && snapshot?.retention_boundary
+              ? " · Earlier output not retained"
+              : ""}
+          </p>
         </div>
         <Badge tone={statusTone} variant="soft">
-          {unavailable ? "Unavailable" : streamStatus}
+          {streamStatus}
         </Badge>
       </div>
       <div className={styles.logControls}>
@@ -150,18 +154,27 @@ export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
           </Select.Content>
         </Select>
         <Button
-          disabled={unavailable}
+          disabled={!snapshotAvailable}
           aria-pressed={paused}
-          onClick={() => setPaused((current) => !current)}
+          onClick={() => {
+            if (instance && log.data)
+              setView({
+                instance,
+                target,
+                cleared,
+                frozen: paused ? undefined : log.data,
+              });
+          }}
           size="sm"
           variant={paused ? "soft" : "ghost"}
         >
           {paused ? "Resume" : "Pause"}
         </Button>
         <Button
+          disabled={!snapshotAvailable}
           onClick={() => {
-            pausedLinesRef.current = [];
-            setLines([]);
+            if (instance && snapshot)
+              setView({ instance, target, frozen, cleared: snapshot });
           }}
           size="sm"
           variant="ghost"
@@ -187,9 +200,11 @@ export function LogTailPane({ projectIdParam, workers }: LogTailPaneProps) {
         <pre ref={outputRef} aria-label="Engine log output" aria-live="off">
           {unavailable
             ? "Live logs unavailable for attached engines. No log request is made."
-            : lines.length > 0
-              ? lines.join("\n")
-              : "Waiting for log output…"}
+            : log.isError
+              ? "Live log projection unavailable."
+              : lines?.length
+                ? lines.join("\n")
+                : "Waiting for log output…"}
         </pre>
       </div>
     </Surface>

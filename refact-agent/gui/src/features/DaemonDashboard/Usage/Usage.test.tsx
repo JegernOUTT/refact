@@ -1,8 +1,15 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import {
+  daemonEventBus,
+  daemonKey,
+  projectKey,
+} from "../../../__fixtures__/daemonEventBus";
 import { setUpStore } from "../../../app/store";
 import type { DaemonWorker } from "../../../services/refact/daemon";
+import { encodeVariant } from "../../../services/refact/eventBus/variant";
+import type { ProviderQuotaListResponse } from "../../../services/refact/providers";
 import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../../utils/test-utils";
 import type { StatsSummary } from "../../StatsDashboard/types";
@@ -55,7 +62,7 @@ function worker(
 
 function projectSummary(overrides: Partial<StatsSummary> = {}): StatsSummary {
   return {
-    date_range: { from: "2026-07-01", to: "2026-07-18" },
+    date_range: { from: "2026-06-19", to: "2026-07-18" },
     totals: {
       total_calls: 0,
       successful_calls: 0,
@@ -172,54 +179,101 @@ const betaSummary = projectSummary({
   by_day: [dayRow("2026-07-02", 500, 0.75)],
 });
 
-function renderUsage() {
-  const store = setUpStore({ config });
-  const view = render(<UsagePage />, { store });
-  return { store, view };
+const workersKey = daemonKey("daemon.workers");
+const emptyQuota = { quotas: [], truncated: false };
+
+function summaryKey(id: string, from = "2026-06-19") {
+  const variant = encodeVariant("usage-summary", { from, to: "2026-07-18" });
+  return projectKey("metrics.overview", id, variant);
 }
 
-describe("UsagePage", () => {
-  it("aggregates two projects so totals match the per-project sum", async () => {
-    server.use(
-      http.get(`${BASE}/daemon/v1/workers`, () =>
-        HttpResponse.json([worker("alpha", "ready"), worker("beta", "ready")]),
-      ),
-      http.get(`${BASE}/p/alpha/v1/stats/llm/summary`, () =>
-        HttpResponse.json(alphaSummary),
-      ),
-      http.get(`${BASE}/p/beta/v1/stats/llm/summary`, () =>
-        HttpResponse.json(betaSummary),
-      ),
-      http.get(`${BASE}/p/alpha/v1/providers/quotas`, () =>
-        HttpResponse.json({
-          quotas: [
-            {
-              provider_name: "openrouter",
-              base_provider: "openrouter",
-              source: "account",
-              available: true,
-              fetched_at: "2026-07-18T10:00:00Z",
-              stale: false,
-              windows: [
-                {
-                  id: "plan",
-                  label: "Plan",
-                  used_percent: 95,
-                  limit: 100,
-                  remaining: 5,
-                },
-              ],
-              facts: [],
-            },
-          ],
-        }),
-      ),
-      http.get(`${BASE}/p/beta/v1/providers/quotas`, () =>
-        HttpResponse.json({ quotas: [] }),
-      ),
-    );
+function usageBus(workers: DaemonWorker[]) {
+  const bus = daemonEventBus();
+  bus.snapshot(workersKey, workers);
+  return bus;
+}
 
-    renderUsage();
+function renderUsage(bus: ReturnType<typeof usageBus>) {
+  const view = render(<UsagePage />, { store: setUpStore({ config }) });
+  bus.start(view.store);
+  return view;
+}
+
+const lowQuota: ProviderQuotaListResponse = {
+  quotas: [
+    {
+      provider_name: "openrouter",
+      base_provider: "openrouter",
+      source: "openrouter",
+      available: true,
+      fetched_at: "2026-07-18T11:59:30+00:00",
+      observed_at: "2026-07-18T11:59:30+00:00",
+      stale_after: "2026-07-18T12:00:30+00:00",
+      stale: false,
+      windows: [
+        {
+          id: "window_0",
+          label: "window 0",
+          used_percent: 95,
+          limit: 100,
+          used: 95,
+          remaining: 5,
+        },
+      ],
+      facts: [],
+    },
+  ],
+  truncated: false,
+};
+
+const staleQuota: ProviderQuotaListResponse = {
+  quotas: [
+    {
+      provider_name: "codex_work",
+      base_provider: "openai_codex",
+      source: "openai_codex",
+      available: true,
+      fetched_at: "2026-07-18T10:00:00+00:00",
+      observed_at: "2026-07-18T10:00:00+00:00",
+      stale_after: "2026-07-18T10:01:00+00:00",
+      stale: true,
+      windows: [
+        {
+          id: "weekly",
+          label: "weekly",
+          used_percent: 42,
+          reset_after_seconds: 3600,
+          window_seconds: 604800,
+        },
+      ],
+      facts: [
+        {
+          id: "credit_balance",
+          label: "credit balance",
+          value: 12.5,
+          unit: "USD",
+        },
+      ],
+    },
+  ],
+  truncated: false,
+};
+
+describe("UsagePage", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-18T12:00:00Z"));
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  it("aggregates matching scoped project snapshots so totals match the per-project sum", async () => {
+    const bus = usageBus([worker("alpha", "ready"), worker("beta", "ready")]);
+    bus.snapshot(summaryKey("alpha"), alphaSummary);
+    bus.snapshot(summaryKey("beta"), betaSummary);
+    bus.snapshot(projectKey("provider.quota", "alpha"), lowQuota);
+    bus.snapshot(projectKey("provider.quota", "beta"), emptyQuota);
+    renderUsage(bus);
 
     expect((await screen.findAllByText("1.5K")).length).toBeGreaterThan(0);
     expect(screen.getAllByText("$2.00").length).toBeGreaterThan(0);
@@ -237,92 +291,56 @@ describe("UsagePage", () => {
 
     expect(
       await screen.findByText(
-        "openrouter on alpha: Plan quota is nearly exhausted (5 remaining)",
+        "openrouter on alpha: window 0 quota is nearly exhausted (5 remaining)",
       ),
     ).toBeInTheDocument();
-    expect(screen.getByText("alpha · openrouter · Plan")).toBeInTheDocument();
+    expect(
+      screen.getByText("alpha · openrouter · window 0"),
+    ).toBeInTheDocument();
     expect(screen.getByText("5 / 100 remaining")).toBeInTheDocument();
     expect(screen.getAllByTestId("echarts-mock").length).toBeGreaterThan(0);
   });
 
-  it("renders normalized windows and facts for every ready project", async () => {
-    const quotaProjects: string[] = [];
-    server.use(
-      http.get(`${BASE}/daemon/v1/workers`, () =>
-        HttpResponse.json([worker("alpha", "ready"), worker("beta", "ready")]),
-      ),
-      http.get(`${BASE}/p/alpha/v1/stats/llm/summary`, () =>
-        HttpResponse.json(alphaSummary),
-      ),
-      http.get(`${BASE}/p/beta/v1/stats/llm/summary`, () =>
-        HttpResponse.json(betaSummary),
-      ),
-      http.get(`${BASE}/p/alpha/v1/providers/quotas`, () => {
-        quotaProjects.push("alpha");
-        return HttpResponse.json({ quotas: [] });
-      }),
-      http.get(`${BASE}/p/beta/v1/providers/quotas`, () => {
-        quotaProjects.push("beta");
-        return HttpResponse.json({
-          quotas: [
-            {
-              provider_name: "codex_work",
-              base_provider: "openai_codex",
-              source: "usage",
-              available: true,
-              fetched_at: "2026-07-18T10:00:00Z",
-              stale: true,
-              windows: [
-                {
-                  id: "weekly",
-                  label: "Weekly",
-                  used_percent: 42,
-                  reset_after_seconds: 3600,
-                  window_seconds: 604800,
-                },
-              ],
-              facts: [
-                { id: "credits", label: "Credits", value: 12.5, unit: "USD" },
-              ],
-            },
-          ],
-        });
-      }),
-    );
-
-    renderUsage();
+  it("renders normalized windows and facts for each ready project, not its stopped neighbors", async () => {
+    const bus = usageBus([
+      worker("alpha", "ready"),
+      worker("beta", "ready"),
+      worker("gamma", "stopped"),
+    ]);
+    bus.snapshot(summaryKey("alpha"), alphaSummary);
+    bus.snapshot(summaryKey("beta"), betaSummary);
+    bus.snapshot(projectKey("provider.quota", "alpha"), lowQuota);
+    bus.snapshot(projectKey("provider.quota", "beta"), staleQuota);
+    bus.snapshot(projectKey("provider.quota", "gamma"), staleQuota);
+    renderUsage(bus);
 
     expect(
-      await screen.findByText("beta · codex_work · Weekly"),
+      await screen.findByText("beta · codex_work · weekly"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("alpha · openrouter · window 0"),
     ).toBeInTheDocument();
     expect(screen.getAllByText("42% used").length).toBeGreaterThan(0);
-    expect(screen.getByText("beta · codex_work · Credits")).toBeInTheDocument();
+    expect(
+      screen.getByText("beta · codex_work · credit balance"),
+    ).toBeInTheDocument();
     expect(screen.getByText("12.5 USD")).toBeInTheDocument();
     expect(screen.getAllByText("Stale").length).toBeGreaterThan(0);
-    expect(quotaProjects.sort()).toEqual(["alpha", "beta"]);
+    expect(
+      screen.queryByText("gamma · codex_work · weekly"),
+    ).not.toBeInTheDocument();
   });
 
   it("lists stopped workers as not counted and wakes them on demand", async () => {
     let restarted = false;
+    const alpha = worker("alpha", "ready");
+    const gamma = worker("gamma", "stopped");
+    const bus = usageBus([alpha, gamma]);
+    bus.snapshot(summaryKey("alpha"), projectSummary());
+    bus.snapshot(projectKey("provider.quota", "alpha"), emptyQuota);
+    bus.snapshot(summaryKey("gamma"), betaSummary);
+    bus.snapshot(projectKey("provider.quota", "gamma"), staleQuota);
     server.use(
-      http.get(`${BASE}/daemon/v1/workers`, () =>
-        HttpResponse.json([
-          worker("alpha", "ready"),
-          worker("gamma", restarted ? "ready" : "stopped"),
-        ]),
-      ),
-      http.get(`${BASE}/p/alpha/v1/stats/llm/summary`, () =>
-        HttpResponse.json(projectSummary()),
-      ),
-      http.get(`${BASE}/p/alpha/v1/providers/quotas`, () =>
-        HttpResponse.json({ quotas: [] }),
-      ),
-      http.get(`${BASE}/p/gamma/v1/stats/llm/summary`, () =>
-        HttpResponse.json(projectSummary()),
-      ),
-      http.get(`${BASE}/p/gamma/v1/providers/quotas`, () =>
-        HttpResponse.json({ quotas: [] }),
-      ),
       http.post(`${BASE}/daemon/v1/projects/gamma/restart`, () => {
         restarted = true;
         return HttpResponse.json({
@@ -335,37 +353,60 @@ describe("UsagePage", () => {
       }),
     );
 
-    const { view } = renderUsage();
-
+    const view = renderUsage(bus);
     expect(
       await screen.findByText("not counted (worker stopped)"),
     ).toBeInTheDocument();
     expect(screen.getByText("gamma")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Usage by project")).not.toBeInTheDocument();
 
     await view.user.click(screen.getByRole("button", { name: "Wake" }));
-
     await waitFor(() => expect(restarted).toBe(true));
-    await waitFor(() =>
-      expect(
-        screen.queryByText("not counted (worker stopped)"),
-      ).not.toBeInTheDocument(),
+    expect(
+      screen.getByText("not counted (worker stopped)"),
+    ).toBeInTheDocument();
+
+    bus.snapshot(workersKey, [
+      alpha,
+      { ...gamma, pid: 42, http_port: 8002, lsp_port: 9002, state: "ready" },
+    ]);
+    expect(
+      within(await screen.findByLabelText("Usage by project")).getByText(
+        "gamma",
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Projects not counted" }),
+    ).not.toBeInTheDocument();
+  });
+
+  it("switches the metrics projection variant with the selected usage date range", async () => {
+    const bus = usageBus([worker("alpha", "ready")]);
+    bus.snapshot(summaryKey("alpha"), alphaSummary);
+    bus.snapshot(
+      summaryKey("alpha", "2026-07-12"),
+      projectSummary({
+        date_range: { from: "2026-07-12", to: "2026-07-18" },
+      }),
     );
+    bus.snapshot(projectKey("provider.quota", "alpha"), emptyQuota);
+    const view = renderUsage(bus);
+
+    expect(
+      await screen.findByLabelText("Usage by project"),
+    ).toBeInTheDocument();
+    await view.user.click(screen.getByRole("radio", { name: "7 days" }));
+    expect(
+      await screen.findByText("No LLM calls recorded yet"),
+    ).toBeInTheDocument();
+    expect(screen.queryByLabelText("Usage by project")).not.toBeInTheDocument();
   });
 
   it("shows an empty state when no project recorded LLM calls", async () => {
-    server.use(
-      http.get(`${BASE}/daemon/v1/workers`, () =>
-        HttpResponse.json([worker("alpha", "ready")]),
-      ),
-      http.get(`${BASE}/p/alpha/v1/stats/llm/summary`, () =>
-        HttpResponse.json(projectSummary()),
-      ),
-      http.get(`${BASE}/p/alpha/v1/providers/quotas`, () =>
-        HttpResponse.json({ quotas: [] }),
-      ),
-    );
-
-    renderUsage();
+    const bus = usageBus([worker("alpha", "ready")]);
+    bus.snapshot(summaryKey("alpha"), projectSummary());
+    bus.snapshot(projectKey("provider.quota", "alpha"), emptyQuota);
+    renderUsage(bus);
 
     expect(
       await screen.findByText("No LLM calls recorded yet"),

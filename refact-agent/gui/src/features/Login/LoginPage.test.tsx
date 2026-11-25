@@ -1,23 +1,31 @@
-import { http, HttpResponse, delay } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { http, HttpResponse } from "msw";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { activeProvider, inactiveProvider } from "../../__fixtures__/providers";
+import { setUpStore, type AppStore } from "../../app/store";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
 import {
-  activeProvider,
-  capsFailsOnceThenSucceeds,
-  inactiveProvider,
-} from "../../__fixtures__/providers";
-import { setUpStore } from "../../app/store";
-import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import {
   reducer as configReducer,
   updateConfig,
   type ConfigUpdate,
 } from "../Config/configSlice";
 import { setBackendStatus } from "../Connection";
-import { act } from "react-dom/test-utils";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
 import { render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { LoginPage } from "./LoginPage";
+
+const act = rtlAct as typeof DomAct;
+
+const openStores: AppStore[] = [];
+afterEach(() => {
+  for (const store of openStores.splice(0)) store.dispatch(stopEventBus());
+});
 
 function renderLoginPage(
   config: ConfigUpdate = { backendReady: true, connectionStatus: "ready" },
@@ -27,32 +35,39 @@ function renderLoginPage(
       apiKey: "test",
       lspPort: 8001,
       themeProps: {},
-      host: "vscode",
+      host: config.backendReady === false ? "vscode" : "web",
+      lspUrl: "http://127.0.0.1:8001",
     },
   });
   store.dispatch(updateConfig(config));
   store.dispatch(setBackendStatus({ status: "online" }));
-  return { ...render(<LoginPage />, { store }), store };
+  const rendered = render(<LoginPage />, { store });
+  if (config.backendReady !== false) {
+    openStores.push(store);
+    act(() => {
+      store.dispatch(startEventBus());
+    });
+  }
+  return { ...rendered, store };
 }
 
 beforeEach(() => {
   vi.useRealTimers();
   server.use(
-    http.get("*/v1/ping", () => HttpResponse.text("pong")),
     http.post("*/v1/buddy/diagnostics/collect", () => HttpResponse.json({})),
   );
 });
 
 describe("LoginPage provider error recovery", () => {
   it("offers an enabled Retry and keeps Continue disabled when caps fails", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [inactiveProvider] }),
-      ),
-      http.get("*/v1/caps", () =>
-        HttpResponse.json({ detail: "caps exploded" }, { status: 500 }),
-      ),
-    );
+    catalogEventBus({
+      "provider.catalog": { providers: [inactiveProvider] },
+      "provider.readiness": { providers: [inactiveProvider] },
+      "catalog.caps": {
+        schema_version: 1,
+        sections: { caps: { status: "unavailable" } },
+      },
+    });
 
     renderLoginPage();
 
@@ -61,44 +76,54 @@ describe("LoginPage provider error recovery", () => {
   });
 
   it("re-issues providers and caps on Retry and continues after success", async () => {
-    let providersHits = 0;
-    const caps = capsFailsOnceThenSucceeds();
-    server.use(
-      http.get("*/v1/providers", () => {
-        providersHits += 1;
-        return HttpResponse.json({ providers: [activeProvider] });
-      }),
-      caps.handler,
-    );
-
-    const { user } = renderLoginPage();
-
-    const retryButton = await screen.findByRole("button", { name: "Retry" });
-    const providersHitsBeforeRetry = providersHits;
-
-    await user.click(retryButton);
-
-    await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
+    const bus = catalogEventBus({
+      "provider.catalog": { providers: [activeProvider] },
+      "provider.readiness": { providers: [activeProvider] },
     });
-    expect(providersHits).toBeGreaterThan(providersHitsBeforeRetry);
-    expect(caps.hits()).toBeGreaterThan(1);
+    const { user } = renderLoginPage();
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("catalog.caps", { code: "unavailable" }, "unavailable");
+    });
+    await user.click(await screen.findByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),
+    );
+    expect(
+      bus.controls
+        .at(-1)
+        ?.reset?.map(({ topic }) => topic)
+        .sort(),
+    ).toEqual(["catalog.caps", "provider.catalog", "provider.readiness"]);
+    expect(bus.opens).toHaveLength(1);
     expect(
       screen.queryByRole("button", { name: "Retry" }),
     ).not.toBeInTheDocument();
   });
 
   it("keeps the error state with a busy Retry while the retry is in flight", async () => {
-    server.use(
-      http.get("*/v1/providers", async () => {
-        await delay(100);
-        return HttpResponse.json({ providers: [activeProvider] });
-      }),
-      capsFailsOnceThenSucceeds({ successDelayMs: 100 }).handler,
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const bus = catalogEventBus(
+      {
+        "provider.catalog": { providers: [activeProvider] },
+        "provider.readiness": { providers: [activeProvider] },
+      },
+      { beforeReset: () => held },
     );
-
     const { user } = renderLoginPage();
-
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),
+    );
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("catalog.caps", { code: "unavailable" }, "unavailable");
+    });
     await user.click(await screen.findByRole("button", { name: "Retry" }));
 
     const busyRetryButton = screen.getByRole("button", { name: "Retry" });
@@ -108,6 +133,7 @@ describe("LoginPage provider error recovery", () => {
       screen.getByRole("heading", { name: "Unable to Load Providers" }),
     ).toBeInTheDocument();
 
+    release();
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled();
     });
@@ -269,12 +295,7 @@ describe("plugin startup prerequisites", () => {
   });
 
   it("supports old hosts omitting the additive fields and blocks cached readiness on an issue", async () => {
-    server.use(
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-    );
+    catalogEventBus({ "provider.catalog": { providers: [activeProvider] } });
     const { store } = renderLoginPage({});
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled(),

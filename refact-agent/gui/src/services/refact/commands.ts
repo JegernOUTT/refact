@@ -142,7 +142,6 @@ export const commandsApi = createApi({
       },
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
 export type CompletionDetail = {

@@ -1,7 +1,23 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 
-import { parseRuntimeSource } from "../../../services/refact/runtimeCoordinator";
+import {
+  daemonEventBus,
+  daemonKey,
+} from "../../../__fixtures__/daemonEventBus";
+import { setUpStore } from "../../../app/store";
+import {
+  parseRuntimeSource,
+  runtimeCoordinatorApi,
+} from "../../../services/refact/runtimeCoordinator";
+import type {
+  RuntimeObservedStatus,
+  RuntimeSelection,
+  RuntimeStageResponse,
+  RuntimeStatus,
+  RuntimeStatusResponse,
+  RuntimeUpdatePlan,
+} from "../../../services/refact/runtimeCoordinator";
 import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor } from "../../../utils/test-utils";
 import { RuntimeCoordinatorSection } from "./RuntimeCoordinatorSection";
@@ -17,9 +33,11 @@ const CONFIG_STATE = {
   },
 };
 
+const runtimeKey = daemonKey("daemon.runtime");
 const REPOSITORY = { owner: "JegernOUTT", name: "refact", id: 1254216370 };
 const DIGEST = "a".repeat(64);
 const SHA = "b".repeat(40);
+const TARGET = "x86_64-unknown-linux-gnu";
 const VERSIONS = {
   runtime: "1.2.3",
   gui: "1.2.3",
@@ -28,55 +46,100 @@ const VERSIONS = {
 };
 const IDENTITY = {
   manifest_digest: DIGEST,
-  target: "x86_64-unknown-linux-gnu",
+  target: TARGET,
   component_versions: VERSIONS,
 };
 const UNKNOWN = { state: "unknown" } as const;
-const AVAILABLE = { available: true, reason: null } as const;
-const ACTIONS = { select: AVAILABLE, resolve: AVAILABLE, stage: AVAILABLE };
 const RUNNING_BUILD = {
   version: "8.7.0-main-174-424af378",
   executable: "/workspace/target/debug/refact",
   managed: true,
   dev_build: false,
 };
+const AVAILABLE = { available: true as const, reason: null };
+const ACTIONS = { select: AVAILABLE, resolve: AVAILABLE, stage: AVAILABLE };
+const CHANGE_BUTTONS = [
+  "Select source",
+  "Resolve update plan",
+  "Stage runtime",
+];
 
-function statusResponse(
-  overrides: Record<string, unknown> = {},
-  responseOverrides: Record<string, unknown> = {},
-) {
+function observedStatus(
+  status: Partial<RuntimeStatus> = {},
+  overrides: Partial<Omit<RuntimeObservedStatus, "status">> = {},
+): RuntimeObservedStatus {
   return {
     running_build: RUNNING_BUILD,
-    actions: ACTIONS,
     status: {
       selection_revision: 0,
       selected: UNKNOWN,
       installed: UNKNOWN,
       staged: UNKNOWN,
       running: UNKNOWN,
-      ...overrides,
+      ...status,
     },
-    target: "x86_64-unknown-linux-gnu",
+    target: TARGET,
     diagnostics: ["runtime selection absent"],
     activation_supported: false,
     restart_dispatched: false,
-    ...responseOverrides,
+    ...overrides,
   };
 }
 
+const stableSelection: RuntimeSelection = {
+  kind: "channel",
+  repository: REPOSITORY,
+  channel: "stable",
+};
 const selectedStable = {
   selection_revision: 3,
-  selected: {
-    state: "known",
-    value: { kind: "channel", repository: REPOSITORY, channel: "stable" },
-  },
+  selected: { state: "known", value: stableSelection },
   running: {
     state: "known",
     value: { pid: 4242, reported_versions: UNKNOWN },
   },
-};
+} satisfies Partial<RuntimeStatus>;
 
-const plan = {
+function renderSection(initial?: RuntimeObservedStatus | null) {
+  const bus = daemonEventBus();
+  if (initial !== undefined) bus.snapshot(runtimeKey, initial);
+  const view = render(<RuntimeCoordinatorSection />, {
+    preloadedState: CONFIG_STATE,
+  });
+  bus.start(view.store);
+  return { ...view, bus };
+}
+
+function recordUnexpectedRequests() {
+  const requests: string[] = [];
+  const record = ({ request }: { request: Request }) => {
+    requests.push(`${request.method} ${new URL(request.url).pathname}`);
+    return new HttpResponse(null, { status: 410 });
+  };
+  server.use(
+    http.get("*/daemon/v1/runtime/status", record),
+    http.get("*/daemon/v1/runtime/staged-receipt", record),
+    http.post("*/daemon/v1/runtime/select", record),
+    http.post("*/daemon/v1/runtime/resolve", record),
+    http.post("*/daemon/v1/runtime/stage", record),
+    http.post("*/daemon/v1/update/install", record),
+    http.post("*/daemon/v1/restart", record),
+    http.post("*/daemon/v1/settings", record),
+  );
+  return requests;
+}
+
+function findGuidance() {
+  return screen.findByRole("note", { name: "Runtime action guidance" });
+}
+
+function expectChangesDisabled() {
+  for (const name of CHANGE_BUTTONS) {
+    expect(screen.getByRole("button", { name })).toBeDisabled();
+  }
+}
+
+const plan: RuntimeUpdatePlan = {
   selection_revision: 3,
   identity: IDENTITY,
   source: {
@@ -95,162 +158,173 @@ const plan = {
   activation_supported: false,
   restart_dispatched: false,
 };
-
-function renderSection() {
-  return render(<RuntimeCoordinatorSection />, {
-    preloadedState: CONFIG_STATE,
-  });
-}
-
-function countForbidden() {
-  const forbidden: string[] = [];
-  server.use(
-    http.post("*/daemon/v1/update/install", ({ request }) => {
-      forbidden.push(request.url);
-      return HttpResponse.json({}, { status: 500 });
-    }),
-    http.post("*/daemon/v1/restart", ({ request }) => {
-      forbidden.push(request.url);
-      return HttpResponse.json({}, { status: 500 });
-    }),
-    http.post("*/daemon/v1/settings", ({ request }) => {
-      forbidden.push(request.url);
-      return HttpResponse.json({}, { status: 500 });
-    }),
-  );
-  return forbidden;
-}
+const stageResult: RuntimeStageResponse = {
+  plan,
+  staged: {
+    selection_revision: 3,
+    manifest_digest: DIGEST,
+    target: TARGET,
+    runtime_sha256: "c".repeat(64),
+    runtime_size: 1024,
+  },
+};
 
 describe("RuntimeCoordinatorSection", () => {
-  let statusUrls: string[];
-  let posts: { path: string; body: unknown }[];
+  it("renders bare observations and replaces them from the daemon runtime topic without REST reads", async () => {
+    const requests = recordUnexpectedRequests();
+    const { bus } = renderSection();
+    expect(screen.getByText("Loading runtime status")).toBeVisible();
+    expectChangesDisabled();
+    await waitFor(() => expect(bus.has(runtimeKey)).toBe(true));
 
-  beforeEach(() => {
-    statusUrls = [];
-    posts = [];
-  });
+    bus.snapshot(runtimeKey, observedStatus(selectedStable));
+    expect(
+      await screen.findByText("JegernOUTT/refact · stable channel"),
+    ).toBeVisible();
+    expect(
+      screen.getByText(`PID 4242 · runtime ${RUNNING_BUILD.version}`),
+    ).toBeVisible();
+    expect(screen.getAllByText("Unknown")).toHaveLength(2);
+    expect(
+      screen.queryByText("Loading runtime status"),
+    ).not.toBeInTheDocument();
 
-  function useStatus(body: unknown, init?: ResponseInit) {
-    server.use(
-      http.get("*/daemon/v1/runtime/status", ({ request }) => {
-        statusUrls.push(request.url);
-        return HttpResponse.json(body as Record<string, unknown>, init);
-      }),
-    );
-  }
-
-  function usePost(path: string, respond: () => Response | Promise<Response>) {
-    server.use(
-      http.post(`*/daemon/v1/runtime/${path}`, async ({ request }) => {
-        posts.push({ path, body: await request.json() });
-        return respond();
-      }),
-    );
-  }
-
-  it.each(["auth_unconfigured", "unauthenticated"] as const)(
-    "disables changes up front for %s and provides current CLI commands",
-    async (reason) => {
-      const unavailable = { available: false, reason };
-      useStatus(
-        statusResponse(selectedStable, {
-          actions: {
-            select: unavailable,
-            resolve: unavailable,
-            stage: unavailable,
-          },
-        }),
-      );
-      usePost("select", () => HttpResponse.json({}));
-      usePost("resolve", () => HttpResponse.json({}));
-      usePost("stage", () => HttpResponse.json({}));
-      const { user } = renderSection();
-      const guidance = await screen.findByRole("note", {
-        name: "Runtime action guidance",
-      });
-      if (reason === "auth_unconfigured") {
-        expect(guidance).toHaveTextContent(
-          "username and password in the Daemon settings section",
-        );
-        expect(guidance).toHaveTextContent("saving there restarts the daemon");
-      } else {
-        expect(guidance).toHaveTextContent(
-          "This view is not signed in as the daemon user",
-        );
-        expect(guidance).toHaveTextContent(
-          "refact CLI uses the daemon credentials from its configuration",
-        );
-        expect(guidance).not.toHaveTextContent("restarts the daemon");
-      }
-      expect(guidance).toHaveTextContent(
-        "in a terminal on the machine running the daemon",
-      );
-      const input = screen.getByRole("textbox", { name: "Runtime source URL" });
-      await user.clear(input);
-      await user.type(input, "https://github.com/JegernOUTT/refact/releases");
-      screen.getByRole("combobox", { name: "Runtime channel" }).focus();
-      await user.keyboard("{ArrowDown}");
-      await user.keyboard("{End}{Enter}");
-      expect(guidance).toHaveTextContent(
-        "refact runtime select --revision 3 --source https://github.com/JegernOUTT/refact/releases --channel nightly",
-      );
-      expect(guidance).toHaveTextContent("refact runtime resolve --revision 3");
-      expect(guidance).toHaveTextContent("refact runtime stage --revision 3");
-      expect(guidance).not.toHaveTextContent("<revision printed by select>");
-      const text = guidance.textContent ?? "";
-      const currentSelection = text.indexOf(
-        "For the current selection (revision 3):",
-      );
-      const reselect = text.indexOf(
-        "To choose a different source instead, run select; it prints the new revision to use with resolve and stage:",
-      );
-      expect(currentSelection).toBeGreaterThanOrEqual(0);
-      expect(currentSelection).toBeLessThan(
-        text.indexOf("refact runtime resolve --revision 3"),
-      );
-      expect(text.indexOf("refact runtime stage --revision 3")).toBeLessThan(
-        reselect,
-      );
-      expect(reselect).toBeLessThan(text.indexOf("refact runtime select"));
-      for (const name of [
-        "Select source",
-        "Resolve update plan",
-        "Stage runtime",
-      ]) {
-        const button = screen.getByRole("button", { name });
-        expect(button).toBeDisabled();
-        await user.click(button);
-      }
-      expect(posts).toEqual([]);
-    },
-  );
-
-  it("shows select's revision placeholder for later actions and validates source commands", async () => {
-    const unavailable = { available: false, reason: "unauthenticated" };
-    useStatus(
-      statusResponse(
-        {},
-        {
-          actions: {
-            select: unavailable,
-            resolve: unavailable,
-            stage: unavailable,
+    bus.snapshot(
+      runtimeKey,
+      observedStatus({
+        ...selectedStable,
+        selection_revision: 4,
+        selected: {
+          state: "known",
+          value: {
+            kind: "pinned",
+            repository: REPOSITORY,
+            source: { kind: "run", id: 9001, attempt: 2 },
           },
         },
-      ),
+        running: UNKNOWN,
+        staged: { state: "known", value: IDENTITY },
+      }),
     );
-    const { user } = renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
+    expect(
+      await screen.findByText("JegernOUTT/refact · Actions run 9001 attempt 2"),
+    ).toBeVisible();
+    expect(screen.getByText(/\(cached stage\)$/)).toBeVisible();
+    expect(
+      screen.queryByText(/stable channel|PID 4242/),
+    ).not.toBeInTheDocument();
+    expect(await findGuidance()).toHaveTextContent(
+      "refact runtime stage --revision 4",
+    );
+    expectChangesDisabled();
+    expect(requests).toEqual([]);
+  });
+
+  it("treats delivered null as unavailable, clears prior facts and recovers on a later snapshot", async () => {
+    const requests = recordUnexpectedRequests();
+    const { bus } = renderSection(null);
+    expect(
+      await screen.findByText(/Runtime status is unavailable/i),
+    ).toBeVisible();
+    expect(
+      screen.queryByText("Loading runtime status"),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByText("Unknown")).toHaveLength(4);
+    expectChangesDisabled();
+
+    bus.snapshot(runtimeKey, observedStatus(selectedStable));
+    expect(await findGuidance()).toHaveTextContent(
+      "refact runtime resolve --revision 3",
+    );
+    expect(
+      screen.queryByText(/Runtime status is unavailable/i),
+    ).not.toBeInTheDocument();
+
+    bus.snapshot(runtimeKey, null);
+    expect(
+      await screen.findByText(/Runtime status is unavailable/i),
+    ).toBeVisible();
+    expect(screen.getAllByText("Unknown")).toHaveLength(4);
+    expect(
+      screen.queryByText(/stable channel|PID 4242|--revision 3/),
+    ).not.toBeInTheDocument();
+    expectChangesDisabled();
+    expect(requests).toEqual([]);
+  });
+
+  it("never grants runtime actions from shared snapshots, even if legacy flags claim availability", async () => {
+    const requests = recordUnexpectedRequests();
+    const { user, bus } = renderSection(observedStatus(selectedStable));
+    const guidance = await findGuidance();
+    expect(guidance).toHaveTextContent(
+      /cannot verify daemon-user authorization/i,
+    );
+    expect(guidance).not.toHaveTextContent("saving there restarts the daemon");
+    expect(guidance).toHaveTextContent(
+      /authenticated Refact CLI on the machine running the daemon/i,
+    );
+    expectChangesDisabled();
+
+    bus.snapshot(runtimeKey, {
+      ...observedStatus({ ...selectedStable, selection_revision: 6 }),
+      actions: ACTIONS,
     });
+    await waitFor(() =>
+      expect(guidance).toHaveTextContent("refact runtime resolve --revision 6"),
+    );
+    for (const name of CHANGE_BUTTONS) {
+      const button = screen.getByRole("button", { name });
+      expect(button).toBeDisabled();
+      await user.click(button);
+    }
+    expect(requests).toEqual([]);
+  });
+
+  it("builds current-selection and reselection CLI guidance with the requested channel", async () => {
+    const { user } = renderSection(observedStatus(selectedStable));
+    const guidance = await findGuidance();
+    const input = screen.getByRole("textbox", { name: "Runtime source URL" });
+    await user.clear(input);
+    await user.type(input, "https://github.com/JegernOUTT/refact/releases");
+    screen.getByRole("combobox", { name: "Runtime channel" }).focus();
+    await user.keyboard("{ArrowDown}");
+    await user.keyboard("{End}{Enter}");
+
+    expect(guidance).toHaveTextContent(
+      "refact runtime select --revision 3 --source https://github.com/JegernOUTT/refact/releases --channel nightly",
+    );
+    expect(guidance).toHaveTextContent("refact runtime resolve --revision 3");
+    expect(guidance).toHaveTextContent("refact runtime stage --revision 3");
+    expect(guidance).not.toHaveTextContent("<revision printed by select>");
+    const text = guidance.textContent ?? "";
+    const currentSelection = text.indexOf(
+      "For the current selection (revision 3):",
+    );
+    const reselect = text.indexOf("To choose a different source instead");
+    expect(currentSelection).toBeGreaterThanOrEqual(0);
+    expect(currentSelection).toBeLessThan(
+      text.indexOf("refact runtime resolve --revision 3"),
+    );
+    expect(text.indexOf("refact runtime stage --revision 3")).toBeLessThan(
+      reselect,
+    );
+    expect(reselect).toBeLessThan(text.indexOf("refact runtime select"));
+    expect(guidance).toHaveTextContent(
+      "prints the new revision to use with resolve and stage",
+    );
+  });
+
+  it("uses the select revision placeholder until a managed source is selected and validates CLI sources", async () => {
+    const requests = recordUnexpectedRequests();
+    const { user } = renderSection(observedStatus());
+    const guidance = await findGuidance();
     expect(guidance).toHaveTextContent(
       "refact runtime resolve --revision <revision printed by select>",
     );
     expect(guidance).toHaveTextContent(
       "refact runtime stage --revision <revision printed by select>",
     );
-    expect(guidance).not.toHaveTextContent("resolve --revision 0");
-    expect(guidance).not.toHaveTextContent("stage --revision 0");
+    expect(guidance).not.toHaveTextContent(/(?:resolve|stage) --revision 0/);
     const initial = guidance.textContent ?? "";
     expect(initial.indexOf("refact runtime select --revision 0")).toBeLessThan(
       initial.indexOf("refact runtime resolve"),
@@ -267,151 +341,35 @@ describe("RuntimeCoordinatorSection", () => {
         `refact runtime select --revision 0 --source ${source} --channel stable`,
       );
     }
-    await user.clear(input);
-    await user.type(input, "invalid; echo unsafe");
-    expect(guidance).toHaveTextContent(
-      "Enter a valid runtime source URL to see the select command.",
-    );
-    expect(guidance).not.toHaveTextContent("refact runtime select");
-    expect(guidance).not.toHaveTextContent("echo unsafe");
-  });
-
-  it("deduplicates authentication guidance and reports each unsupported action", async () => {
-    useStatus(
-      statusResponse(selectedStable, {
-        actions: {
-          select: { available: false, reason: "auth_unconfigured" },
-          resolve: { available: false, reason: "unauthenticated" },
-          stage: { available: false, reason: "platform_unsupported" },
-        },
-      }),
-    );
-    renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
-    });
-    expect(
-      screen.getAllByRole("note", { name: "Runtime action guidance" }),
-    ).toHaveLength(1);
-    expect(guidance).toHaveTextContent(
-      "Runtime changes need daemon user authentication, which is not configured.",
-    );
-    expect(guidance).not.toHaveTextContent("This view is not signed in");
-    expect(guidance).toHaveTextContent(
-      "Runtime staging is not supported on this daemon's platform (x86_64-unknown-linux-gnu).",
-    );
-    expect(guidance).not.toHaveTextContent("refact runtime stage");
-  });
-
-  it("disables only unsupported staging and omits its CLI command", async () => {
-    useStatus(
-      statusResponse(selectedStable, {
-        target: "aarch64-apple-darwin",
-        actions: {
-          ...ACTIONS,
-          stage: { available: false, reason: "platform_unsupported" },
-        },
-      }),
-    );
-    usePost("stage", () => HttpResponse.json({}));
-    const { user } = renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
-    });
-    expect(guidance).toHaveTextContent(
-      "Runtime staging is not supported on this daemon's platform (aarch64-apple-darwin).",
-    );
-    expect(guidance).not.toHaveTextContent("refact runtime stage");
-    expect(guidance).not.toHaveTextContent("refact runtime");
-    expect(guidance).not.toHaveTextContent("run these commands");
-    expect(screen.getByRole("button", { name: "Select source" })).toBeEnabled();
-    expect(
-      screen.getByRole("button", { name: "Resolve update plan" }),
-    ).toBeEnabled();
-    const stage = screen.getByRole("button", { name: "Stage runtime" });
-    expect(stage).toBeDisabled();
-    await user.click(stage);
-    expect(posts).toEqual([]);
-  });
-
-  it("offers no CLI commands when selection is unsupported and none exists", async () => {
-    useStatus(
-      statusResponse(
-        {},
-        {
-          target: "x86_64-pc-windows-msvc",
-          actions: {
-            select: { available: false, reason: "platform_unsupported" },
-            resolve: { available: false, reason: "auth_unconfigured" },
-            stage: { available: false, reason: "platform_unsupported" },
-          },
-        },
-      ),
-    );
-    renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
-    });
-    expect(guidance).toHaveTextContent(
-      "Runtime selection is not supported on this daemon's platform (x86_64-pc-windows-msvc).",
-    );
-    expect(guidance).toHaveTextContent(
-      "Runtime staging is not supported on this daemon's platform (x86_64-pc-windows-msvc).",
-    );
-    expect(guidance).not.toHaveTextContent("refact runtime");
-    expect(guidance).not.toHaveTextContent("run these commands");
-  });
-
-  it("keeps current-selection commands when selection itself is unsupported", async () => {
-    useStatus(
-      statusResponse(selectedStable, {
-        target: "x86_64-pc-windows-msvc",
-        actions: {
-          select: { available: false, reason: "platform_unsupported" },
-          resolve: { available: false, reason: "unauthenticated" },
-          stage: { available: false, reason: "platform_unsupported" },
-        },
-      }),
-    );
-    renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
-    });
-    expect(guidance).toHaveTextContent(
-      "For the current selection (revision 3):",
-    );
-    expect(guidance).toHaveTextContent("refact runtime resolve --revision 3");
-    expect(guidance).not.toHaveTextContent("refact runtime select");
-    expect(guidance).not.toHaveTextContent("refact runtime stage");
-    expect(guidance).not.toHaveTextContent("To choose a different source");
-    expect(guidance).toHaveTextContent(
-      "Runtime selection is not supported on this daemon's platform (x86_64-pc-windows-msvc).",
-    );
+    for (const invalid of [
+      "https://github.com/other/refact",
+      "invalid; echo unsafe",
+    ]) {
+      await user.clear(input);
+      await user.type(input, invalid);
+      expect(guidance).toHaveTextContent(
+        "Enter a valid runtime source URL to see the select command.",
+      );
+      expect(guidance).not.toHaveTextContent("refact runtime select");
+      expect(guidance).not.toHaveTextContent(invalid);
+    }
+    expect(requests).toEqual([]);
   });
 
   it("treats a local selection as unmanaged when building CLI commands", async () => {
-    useStatus(
-      statusResponse(
-        {
-          selection_revision: 5,
-          selected: {
-            state: "known",
-            value: { kind: "local", absolute_path: "/opt/refact/bin/refact" },
-          },
+    renderSection(
+      observedStatus({
+        selection_revision: 5,
+        selected: {
+          state: "known",
+          value: { kind: "local", absolute_path: "/opt/refact/bin/refact" },
         },
-        {
-          actions: {
-            select: { available: false, reason: "unauthenticated" },
-            resolve: { available: false, reason: "unauthenticated" },
-            stage: { available: false, reason: "unauthenticated" },
-          },
-        },
-      ),
+      }),
     );
-    renderSection();
-    const guidance = await screen.findByRole("note", {
-      name: "Runtime action guidance",
-    });
+    const guidance = await findGuidance();
+    expect(
+      screen.getByText(/Local runtime \/opt\/refact\/bin\/refact/),
+    ).toBeVisible();
     expect(guidance).toHaveTextContent(
       "refact runtime select --revision 5 --source https://github.com/JegernOUTT/refact --channel stable",
     );
@@ -425,8 +383,8 @@ describe("RuntimeCoordinatorSection", () => {
   it.each([true, false])(
     "renders unmanaged builds with dev_build=%s and daemon-known staged status",
     async (devBuild) => {
-      useStatus(
-        statusResponse(
+      renderSection(
+        observedStatus(
           { ...selectedStable, staged: { state: "known", value: IDENTITY } },
           {
             running_build: {
@@ -437,7 +395,6 @@ describe("RuntimeCoordinatorSection", () => {
           },
         ),
       );
-      renderSection();
       expect(await screen.findByText("Unmanaged")).toBeVisible();
       expect(screen.queryByText("Dev build") !== null).toBe(devBuild);
       expect(
@@ -445,26 +402,17 @@ describe("RuntimeCoordinatorSection", () => {
           `${RUNNING_BUILD.executable} is not installed by the runtime coordinator.`,
         ),
       ).toBeVisible();
-      expect(
-        screen.getByText(`PID 4242 · runtime ${RUNNING_BUILD.version}`),
-      ).toBeVisible();
       expect(screen.getByText(/\(cached stage\)$/)).toBeVisible();
-      expect(screen.queryByText("Unknown")).toBeNull();
-      expect(statusUrls).toHaveLength(1);
-      expect(new URL(statusUrls[0]).search).toBe("");
-      expect(
-        screen.queryByRole("note", { name: "Runtime action guidance" }),
-      ).toBeNull();
+      expect(screen.queryByText("Unknown")).not.toBeInTheDocument();
     },
   );
 
   it("uses generic unmanaged copy when the executable is unavailable", async () => {
-    useStatus(
-      statusResponse(selectedStable, {
+    renderSection(
+      observedStatus(selectedStable, {
         running_build: { ...RUNNING_BUILD, managed: false, executable: null },
       }),
     );
-    renderSection();
     expect(
       await screen.findByText(
         "The running runtime is not installed by the runtime coordinator.",
@@ -473,8 +421,8 @@ describe("RuntimeCoordinatorSection", () => {
   });
 
   it("keeps known installed and running component identities", async () => {
-    useStatus(
-      statusResponse(
+    renderSection(
+      observedStatus(
         {
           ...selectedStable,
           installed: {
@@ -494,7 +442,6 @@ describe("RuntimeCoordinatorSection", () => {
         },
       ),
     );
-    renderSection();
     expect(
       await screen.findByText(/manifest .* · \/managed\/refact/),
     ).toBeVisible();
@@ -503,329 +450,132 @@ describe("RuntimeCoordinatorSection", () => {
         "PID 4242 · runtime 1.2.3 · GUI 1.2.3 · VS Code 1.2.3 · JetBrains 1.2.3",
       ),
     ).toBeVisible();
-    expect(screen.queryByText("Unmanaged")).toBeNull();
+    expect(screen.queryByText("Unmanaged")).not.toBeInTheDocument();
   });
 
-  it("renders every observation as Unknown and performs no writes on load", async () => {
-    useStatus(statusResponse());
-    const forbidden = countForbidden();
-    renderSection();
-
+  it("renders four unknown observations plus diagnostics without reads or writes", async () => {
+    const requests = recordUnexpectedRequests();
+    renderSection(observedStatus());
     const list = await screen.findByRole("list", {
       name: "Runtime diagnostics",
     });
     expect(list).toHaveTextContent("runtime selection absent");
     expect(screen.getAllByText("Unknown")).toHaveLength(4);
-    expect(
-      screen.getByRole("button", { name: "Resolve update plan" }),
-    ).toBeDisabled();
-    expect(
-      screen.getByRole("button", { name: "Stage runtime" }),
-    ).toBeDisabled();
+    expectChangesDisabled();
     expect(screen.getByText(/Activation is unavailable/)).toBeVisible();
-    expect(
-      screen.queryByRole("note", { name: "Runtime action guidance" }),
-    ).toBeNull();
-    expect(posts).toEqual([]);
-    expect(forbidden).toEqual([]);
-    expect(statusUrls).toHaveLength(1);
-    expect(new URL(statusUrls[0]).search).toBe("");
+    expect(requests).toEqual([]);
   });
+});
 
-  it("shows running PID without inferring component versions", async () => {
-    useStatus(statusResponse(selectedStable));
-    renderSection();
+describe("runtimeCoordinatorApi commands", () => {
+  const {
+    getRuntimeStagedReceipt,
+    selectRuntime,
+    resolveRuntime,
+    stageRuntime,
+  } = runtimeCoordinatorApi.endpoints;
 
-    expect(
-      await screen.findByText(`PID 4242 · runtime ${RUNNING_BUILD.version}`),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("JegernOUTT/refact · stable channel"),
-    ).toBeInTheDocument();
-    expect(screen.getAllByText("Unknown")).toHaveLength(2);
-  });
-
-  it("selects the fixed repository channel with the current revision", async () => {
-    useStatus(statusResponse({ selection_revision: 3 }));
-    usePost("select", () =>
-      HttpResponse.json({
-        schema_version: 1,
-        revision: 4,
-        selection: {
-          kind: "channel",
-          repository: REPOSITORY,
-          channel: "stable",
-        },
+  it("sends revision-fenced commands without requerying an explicit staged-receipt lookup", async () => {
+    const unexpected = recordUnexpectedRequests();
+    const receipts: string[] = [];
+    const posts: { path: string; body: unknown }[] = [];
+    const stageKey = { manifest_digest: DIGEST, selection_revision: 3 };
+    const receipt: RuntimeStatusResponse = {
+      ...observedStatus({
+        ...selectedStable,
+        staged: { state: "known", value: IDENTITY },
+      }),
+      actions: ACTIONS,
+    };
+    const selectionSnapshot = {
+      schema_version: 1,
+      revision: 4,
+      selection: stableSelection,
+    };
+    const conflict = { error: "selection revision conflict" };
+    let stageCalls = 0;
+    server.use(
+      http.get("*/daemon/v1/runtime/staged-receipt", ({ request }) => {
+        receipts.push(request.url);
+        return HttpResponse.json(receipt);
+      }),
+      http.post("*/daemon/v1/runtime/select", async ({ request }) => {
+        posts.push({ path: "select", body: await request.json() });
+        return HttpResponse.json(selectionSnapshot);
+      }),
+      http.post("*/daemon/v1/runtime/resolve", async ({ request }) => {
+        posts.push({ path: "resolve", body: await request.json() });
+        return HttpResponse.json(plan);
+      }),
+      http.post("*/daemon/v1/runtime/stage", async ({ request }) => {
+        posts.push({ path: "stage", body: await request.json() });
+        return ++stageCalls === 1
+          ? HttpResponse.json(stageResult)
+          : HttpResponse.json(conflict, { status: 409 });
       }),
     );
-    const { user } = renderSection();
+    const { dispatch } = setUpStore(CONFIG_STATE);
+    const lookup = dispatch(getRuntimeStagedReceipt.initiate(stageKey));
+    try {
+      await expect(lookup.unwrap()).resolves.toEqual(receipt);
+      const revision = { expected_revision: 3 };
+      await expect(
+        dispatch(resolveRuntime.initiate(revision)).unwrap(),
+      ).resolves.toEqual(plan);
+      await expect(
+        dispatch(stageRuntime.initiate(revision)).unwrap(),
+      ).resolves.toEqual(stageResult);
+      const selectionRequest = { ...revision, selection: stableSelection };
+      await expect(
+        dispatch(selectRuntime.initiate(selectionRequest)).unwrap(),
+      ).resolves.toEqual(selectionSnapshot);
+      await expect(
+        dispatch(stageRuntime.initiate(revision)).unwrap(),
+      ).rejects.toMatchObject({ status: 409, data: conflict });
+      await Promise.all(
+        dispatch(runtimeCoordinatorApi.util.getRunningQueriesThunk()),
+      );
 
-    await user.click(
-      await screen.findByRole("button", { name: "Select source" }),
-    );
-
-    await waitFor(() => {
       expect(posts).toEqual([
+        { path: "resolve", body: { expected_revision: 3 } },
+        { path: "stage", body: { expected_revision: 3 } },
         {
           path: "select",
-          body: {
-            expected_revision: 3,
-            selection: {
-              kind: "channel",
-              repository: REPOSITORY,
-              channel: "stable",
-            },
-          },
+          body: { expected_revision: 3, selection: stableSelection },
         },
+        { path: "stage", body: { expected_revision: 3 } },
       ]);
-    });
-    await waitFor(() => expect(statusUrls.length).toBe(2));
-  });
-
-  it("rejects invalid sources locally without calling the daemon", async () => {
-    useStatus(statusResponse());
-    const { user } = renderSection();
-    const input = await screen.findByRole("textbox", {
-      name: "Runtime source URL",
-    });
-
-    await user.clear(input);
-    await user.type(input, "https://github.com/other/refact");
-    await user.click(screen.getByRole("button", { name: "Select source" }));
-
-    expect(await screen.findByText(/Invalid source/)).toBeInTheDocument();
-    expect(posts).toEqual([]);
-  });
-
-  it("reports daemon authentication without changing auth settings", async () => {
-    useStatus(statusResponse(selectedStable));
-    usePost("resolve", () => new HttpResponse(null, { status: 401 }));
-    const forbidden = countForbidden();
-    const { user } = renderSection();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Resolve update plan" }),
-    );
-
-    expect(
-      await screen.findByText(
-        "The daemon rejected this change: this view is not signed in as the daemon user. Use the refact runtime CLI in a terminal on the machine running the daemon instead.",
-      ),
-    ).toBeInTheDocument();
-    expect(posts).toHaveLength(1);
-    expect(forbidden).toEqual([]);
-  });
-
-  it("shows the backend Actions authentication 409 with refresh guidance", async () => {
-    useStatus(
-      statusResponse({
-        ...selectedStable,
-        selected: {
-          state: "known",
-          value: {
-            kind: "pinned",
-            repository: REPOSITORY,
-            source: { kind: "run", id: 9001, attempt: 1 },
-          },
-        },
-      }),
-    );
-    usePost("resolve", () =>
-      HttpResponse.json(
-        { error: "public resolution failed: AuthenticationRequired" },
-        { status: 409 },
-      ),
-    );
-    const { user } = renderSection();
-
-    expect(
-      await screen.findByText("JegernOUTT/refact · Actions run 9001 attempt 1"),
-    ).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("button", { name: "Resolve update plan" }),
-    );
-
-    expect(
-      await screen.findByText(
-        "public resolution failed: AuthenticationRequired. Runtime status was refreshed; review it before retrying.",
-      ),
-    ).toBeInTheDocument();
-    expect(screen.queryByLabelText("Update plan")).toBeNull();
-    await waitFor(() => expect(statusUrls.length).toBe(2));
-    expect(posts).toHaveLength(1);
-  });
-
-  it("invalidates status on a stale 409 without retrying the mutation", async () => {
-    useStatus(statusResponse(selectedStable));
-    usePost("stage", () =>
-      HttpResponse.json(
-        { error: "selection revision conflict" },
-        { status: 409 },
-      ),
-    );
-    const { user } = renderSection();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Stage runtime" }),
-    );
-
-    expect(
-      await screen.findByText(
-        "selection revision conflict. Runtime status was refreshed; review it before retrying.",
-      ),
-    ).toBeInTheDocument();
-    await waitFor(() => expect(statusUrls.length).toBe(2));
-    expect(posts.filter((post) => post.path === "stage")).toHaveLength(1);
-  });
-
-  it("clears the stage notice and plan after a stale 409", async () => {
-    let stagedKnown = false;
-    server.use(
-      http.get("*/daemon/v1/runtime/status", ({ request }) => {
-        statusUrls.push(request.url);
-        return HttpResponse.json(
-          statusResponse(
-            stagedKnown
-              ? {
-                  ...selectedStable,
-                  staged: { state: "known", value: IDENTITY },
-                }
-              : selectedStable,
-          ),
-        );
-      }),
-    );
-    let stageCalls = 0;
-    usePost("stage", () => {
-      stageCalls += 1;
-      if (stageCalls > 1) {
-        stagedKnown = false;
-        return HttpResponse.json(
-          { error: "selection revision conflict" },
-          { status: 409 },
-        );
-      }
-      stagedKnown = true;
-      return HttpResponse.json({
-        plan,
-        staged: {
-          selection_revision: 3,
-          manifest_digest: DIGEST,
-          target: "x86_64-unknown-linux-gnu",
-          runtime_sha256: "c".repeat(64),
-          runtime_size: 1024,
-        },
+      expect(receipts).toHaveLength(1);
+      expect(Object.fromEntries(new URL(receipts[0]).searchParams)).toEqual({
+        manifest_digest: DIGEST,
+        selection_revision: "3",
       });
-    });
-    const { user } = renderSection();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Stage runtime" }),
-    );
-    expect(await screen.findByText(/\(cached stage\)$/)).toBeVisible();
-    expect(screen.getByLabelText("Update plan")).toBeVisible();
-
-    await user.click(screen.getByRole("button", { name: "Stage runtime" }));
-
-    expect(
-      await screen.findByText(
-        "selection revision conflict. Runtime status was refreshed; review it before retrying.",
-      ),
-    ).toBeInTheDocument();
-    await waitFor(() =>
-      expect(new URL(statusUrls[statusUrls.length - 1]).search).toBe(""),
-    );
-    expect(screen.queryByLabelText("Update plan")).toBeNull();
-    expect(screen.queryByText(/Cached only;/)).toBeNull();
-    await waitFor(() => expect(screen.getAllByText("Unknown")).toHaveLength(2));
-    expect(stageCalls).toBe(2);
+      expect(unexpected).toEqual([]);
+    } finally {
+      lookup.unsubscribe();
+      dispatch(runtimeCoordinatorApi.util.resetApiState());
+    }
   });
 
-  it("shows the plan, then stages without claiming installation and requeries daemon status", async () => {
-    let stagedKnown = false;
+  it("preserves command auth denials without retry, status lookup, or auth writes", async () => {
+    const unexpected = recordUnexpectedRequests();
+    let calls = 0;
     server.use(
-      http.get("*/daemon/v1/runtime/status", ({ request }) => {
-        statusUrls.push(request.url);
-        return HttpResponse.json(
-          statusResponse(
-            stagedKnown
-              ? {
-                  ...selectedStable,
-                  staged: { state: "known", value: IDENTITY },
-                }
-              : selectedStable,
-          ),
-        );
+      http.post("*/daemon/v1/runtime/resolve", () => {
+        calls++;
+        return new HttpResponse(null, { status: 401 });
       }),
     );
-    usePost("resolve", () => HttpResponse.json(plan));
-    let releaseStage: () => void = () => undefined;
-    usePost(
-      "stage",
-      () =>
-        new Promise<Response>((resolve) => {
-          releaseStage = () => {
-            stagedKnown = true;
-            resolve(
-              HttpResponse.json({
-                plan,
-                staged: {
-                  selection_revision: 3,
-                  manifest_digest: DIGEST,
-                  target: "x86_64-unknown-linux-gnu",
-                  runtime_sha256: "c".repeat(64),
-                  runtime_size: 1024,
-                },
-              }),
-            );
-          };
-        }),
-    );
-    const forbidden = countForbidden();
-    const { user } = renderSection();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Resolve update plan" }),
-    );
-    expect(await screen.findByText("Untested")).toBeInTheDocument();
-    expect(
-      screen.getByText("No public qualification evidence"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("Manifest tests: not run")).toBeInTheDocument();
-    expect(screen.getByText(new RegExp(`commit ${SHA}`))).toBeInTheDocument();
-    expect(screen.getByText(/run 9001 attempt 2/)).toBeInTheDocument();
-    expect(
-      screen.getByText("runtime_cli, daemon, workers, embedded_gui"),
-    ).toBeInTheDocument();
-    expect(screen.getByText("vscode, jetbrains")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Stage runtime" }));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Resolve update plan" }),
-      ).toBeDisabled(),
-    );
-    expect(
-      screen.getByRole("button", { name: "Select source" }),
-    ).toBeDisabled();
-    releaseStage();
-
-    expect(
-      await screen.findByText(
-        "Cached x86_64-unknown-linux-gnu runtime (sha256 " +
-          "c".repeat(64) +
-          ", 1024 bytes). Cached only; this action did not install or restart the runtime.",
-      ),
-    ).toBeInTheDocument();
-    expect(await screen.findByText(/\(cached stage\)$/)).toBeInTheDocument();
-    expect(new URL(statusUrls[statusUrls.length - 1]).search).toBe("");
-    expect(screen.queryByText(/^Installed$/)).toBeInTheDocument();
-    expect(
-      screen.queryByText(/not installed|not running|successfully installed/i),
-    ).toBeNull();
-    expect(posts.map((post) => post.path)).toEqual(["resolve", "stage"]);
-    expect(posts[1].body).toEqual({ expected_revision: 3 });
-    expect(forbidden).toEqual([]);
+    const { dispatch } = setUpStore(CONFIG_STATE);
+    try {
+      await expect(
+        dispatch(resolveRuntime.initiate({ expected_revision: 3 })).unwrap(),
+      ).rejects.toMatchObject({ status: 401 });
+      expect(calls).toBe(1);
+      expect(unexpected).toEqual([]);
+    } finally {
+      dispatch(runtimeCoordinatorApi.util.resetApiState());
+    }
   });
 });
 

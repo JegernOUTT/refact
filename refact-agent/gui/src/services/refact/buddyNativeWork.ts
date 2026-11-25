@@ -1,6 +1,3 @@
-import { buddyApi } from "./buddy";
-import { buildApiUrlFromState, type EngineApiConfig } from "./apiUrl";
-
 export type NativeGoalView = {
   version: number;
   content: string;
@@ -150,7 +147,7 @@ export function parseNativeWork(value: unknown): NativeWorkSnapshot {
   const v = object(value);
   if (v.schema_version !== 1 || v.coverage !== "loaded_native_sessions")
     throw new Error("Unsupported native work snapshot");
-  const sessions = list(v.sessions, 20, session);
+  const sessions = list(v.sessions, 100, session);
   if (
     new Set(sessions.map((row) => row.chat_id)).size !== sessions.length ||
     sessions.some((row) => !row.chat_id.trim())
@@ -166,34 +163,3 @@ export function parseNativeWork(value: unknown): NativeWorkSnapshot {
     sessions,
   };
 }
-
-export const buddyNativeWorkApi = buddyApi.injectEndpoints({
-  endpoints: (builder) => ({
-    getBuddyNativeWork: builder.query<
-      NativeWorkSnapshot,
-      { endpoint_identity: string; after?: string }
-    >({
-      queryFn: async (args, api, _options, baseQuery) => {
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            api.getState() as { config: EngineApiConfig },
-            "/v1/buddy/native-work",
-            { after: args.after },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          return { data: parseNativeWork(result.data) };
-        } catch {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Invalid native work snapshot",
-            },
-          };
-        }
-      },
-    }),
-  }),
-});
-export const { useGetBuddyNativeWorkQuery } = buddyNativeWorkApi;

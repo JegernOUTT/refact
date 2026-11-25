@@ -1,9 +1,11 @@
-use axum::extract::{Path, Query, State};
-use axum::http::{Response, StatusCode};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,6 +44,9 @@ pub(crate) async fn invalidate_caps(gcx: Arc<GlobalContext>) {
     caps_state.caps = None;
     caps_state.last_attempted_ts = 0;
     gcx.tool_catalog_generations.advance_capabilities();
+    *gcx.caps_config_probe.lock().unwrap() = None;
+    gcx.client_state_refresh.caps_changed();
+    crate::event_bus::metadata::changed(&gcx);
 }
 use crate::providers::config::ProviderDefaults;
 use refact_core::provider_types::{ProjectModelDefaults, project_model_defaults_path};
@@ -59,8 +64,8 @@ use super::claude_code::ClaudeCodeProvider;
 use super::openai_codex::{OpenAICodexProvider, UsageRequestError};
 use super::opencode::OpenCodeProvider;
 use crate::providers::quota::{
-    ProviderQuotaCache, ProviderQuotaFact, ProviderQuotaFactValue, ProviderQuotaSnapshot,
-    ProviderQuotaSource, ProviderQuotaWindow,
+    ProviderQuotaCache, ProviderQuotaFact, ProviderQuotaFactValue, ProviderQuotaIdentity,
+    ProviderQuotaSnapshot, ProviderQuotaSource, ProviderQuotaWindow,
 };
 use crate::providers::google_antigravity::{
     GoogleAntigravityProvider, GoogleAntigravityQuotaRequestError,
@@ -139,7 +144,7 @@ fn provider_display_name(base_provider: &str) -> Result<String, ScratchError> {
         })
 }
 
-fn oauth_supported_for_base(base_provider: &str) -> bool {
+pub(crate) fn oauth_supported_for_base(base_provider: &str) -> bool {
     matches!(
         base_provider,
         "claude_code" | "openai_codex" | "github_copilot" | "xai_oauth" | "google_antigravity"
@@ -435,19 +440,20 @@ async fn ensure_claude_subscription(
     Ok(())
 }
 
-fn provider_list_item(provider: &dyn ProviderTrait) -> ProviderListItem {
+pub(crate) fn provider_list_item(provider: &dyn ProviderTrait) -> ProviderListItem {
     let (enabled, readonly) = match provider.build_runtime() {
         Ok(runtime) => (runtime.enabled, provider.is_readonly()),
         Err(_) => (false, provider.is_readonly()),
     };
     let has_creds = provider.has_credentials();
     let model_count = provider.selected_model_count();
+    use refact_runtime_api::event_bus::metadata_payloads::ProviderReadinessState;
     let status = if has_creds && model_count > 0 && enabled {
-        "active"
+        ProviderReadinessState::Active
     } else if has_creds {
-        "configured"
+        ProviderReadinessState::Configured
     } else {
-        "not_configured"
+        ProviderReadinessState::NotConfigured
     };
     ProviderListItem {
         name: provider.name().to_string(),
@@ -634,13 +640,13 @@ fn provider_from_yaml(
 
 #[derive(Serialize)]
 pub(crate) struct ProviderListItem {
-    name: String,
-    base_provider: String,
+    pub(crate) name: String,
+    pub(crate) base_provider: String,
     display_name: String,
-    enabled: bool,
+    pub(crate) enabled: bool,
     readonly: bool,
-    has_credentials: bool,
-    status: &'static str,
+    pub(crate) has_credentials: bool,
+    pub(crate) status: refact_runtime_api::event_bus::metadata_payloads::ProviderReadinessState,
     model_count: usize,
 }
 
@@ -659,13 +665,19 @@ pub async fn handle_v1_providers_list(
 }
 
 pub(crate) async fn providers_list(gcx: Arc<GlobalContext>) -> Vec<ProviderListItem> {
-    let registry = gcx.providers.read().await;
+    provider_list_from_registry(&*gcx.providers.read().await)
+}
 
+pub(crate) fn provider_list_from_registry(
+    registry: &crate::providers::ProviderRegistry,
+) -> Vec<ProviderListItem> {
     let mut providers = Vec::new();
     let mut seen = HashSet::new();
     for (_, provider) in registry.iter() {
         seen.insert(provider.name().to_string());
-        providers.push(provider_list_item(provider));
+        if !provider.is_hidden_from_list() {
+            providers.push(provider_list_item(provider));
+        }
     }
     for name in PROVIDER_NAMES {
         if seen.contains(*name) {
@@ -728,6 +740,7 @@ struct LegacyProviderRuntimeOutput {
 #[derive(Serialize)]
 pub(crate) struct ProviderDetailResponse {
     name: String,
+    revision: Option<u64>,
     base_provider: String,
     display_name: String,
     enabled: bool,
@@ -775,11 +788,12 @@ pub(crate) async fn provider_detail(
     name: &str,
 ) -> Result<ProviderDetailResponse, ScratchError> {
     validate_instance_id_for_http(name)?;
-    let (registry_provider, config_dir) = {
+    let (registry_provider, config_dir, revision) = {
         let registry = gcx.providers.read().await;
         (
             registry.get(name).map(|provider| provider.clone_box()),
             gcx.config_dir.clone(),
+            registry.instance_revisions().get(name).copied(),
         )
     };
     let provider: Box<dyn ProviderTrait> = if let Some(provider) = registry_provider {
@@ -807,6 +821,7 @@ pub(crate) async fn provider_detail(
         "not_configured"
     };
     let response = ProviderDetailResponse {
+        revision,
         name: provider.name().to_string(),
         base_provider: provider.base_provider_name().to_string(),
         display_name: provider.display_name().to_string(),
@@ -885,8 +900,12 @@ pub async fn handle_v1_provider_update(
                 )
             })?
         };
-    update_provider_settings(gcx, &params.name, settings).await?;
-    json_response(StatusCode::OK, &json!({"success": true}))
+    update_provider_settings(gcx.clone(), &params.name, settings).await?;
+    let provider = provider_detail(gcx, &params.name).await.ok();
+    json_response(
+        StatusCode::OK,
+        &json!({"success": true, "provider": provider}),
+    )
 }
 
 /// The update path of `POST /v1/providers/:name`: merge, validate, write, reload and invalidate.
@@ -1037,7 +1056,7 @@ pub(crate) async fn update_provider_settings(
 
     reload_provider_from_disk(gcx.clone(), &identity.instance_id, &config_dir).await?;
     refact_providers::credential::invalidate(&identity.instance_id);
-    invalidate_provider_quota(&gcx, &identity.instance_id).await;
+    super::litellm_http::invalidate(&gcx, &identity.instance_id);
     if identity.base_provider == "litellm" {
         super::litellm_mcp::on_provider_saved(gcx.clone(), &identity.instance_id).await;
     }
@@ -1112,16 +1131,22 @@ pub async fn handle_v1_provider_delete(
         None
     };
 
-    delete_provider_config(&config_dir, &params.name)
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-
     {
+        let _deleting = {
+            let registry = gcx.providers.read().await;
+            let mut cache = gcx.quota_cache.lock().await;
+            let guard = cache.begin_delete(&params.name);
+            crate::event_bus::providers::publish_quota(&gcx, &registry, &cache, true);
+            guard
+        };
+        delete_provider_config(&config_dir, &params.name)
+            .await
+            .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let mut registry = gcx.providers.write().await;
         registry.remove(&params.name);
     }
     refact_providers::credential::invalidate(&params.name);
-    invalidate_provider_quota(&gcx, &params.name).await;
+    super::litellm_http::invalidate(&gcx, &params.name);
     if base_provider == "litellm" {
         super::litellm_mcp::on_provider_deleted(gcx.clone(), &params.name).await;
     }
@@ -1457,6 +1482,36 @@ impl From<&ProviderModel> for SimplifiedModel {
             user_configured: model.user_configured,
         }
     }
+}
+
+pub(crate) fn models_projection(registry: &crate::providers::ProviderRegistry) -> impl Serialize {
+    let mut result = std::collections::BTreeMap::new();
+    for item in provider_list_from_registry(registry) {
+        let fallback;
+        let provider = if let Some(provider) = registry.get(&item.name) {
+            provider
+        } else {
+            fallback = create_provider(&item.name);
+            let Some(provider) = fallback.as_deref() else {
+                continue;
+            };
+            provider
+        };
+        if let Ok(runtime) = provider.build_runtime() {
+            result.insert(
+                item.name,
+                ModelsResponse {
+                    chat_models: runtime
+                        .chat_models
+                        .iter()
+                        .map(SimplifiedModel::from)
+                        .collect(),
+                    legacy: Default::default(),
+                },
+            );
+        }
+    }
+    result
 }
 
 pub async fn handle_v1_models(
@@ -2587,27 +2642,28 @@ async fn reload_provider_from_disk(
             )
         })?;
 
-    let provider_path = provider_file_path(config_dir, provider_name);
-    let content = tokio::fs::read_to_string(provider_path)
+    let file_guard = config_store::lock_provider_config_observation(config_dir, provider_name)
         .await
-        .map_err(|e| {
-            ScratchError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to reload config: {}", e),
-            )
-        })?;
-
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&content).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Invalid YAML after save: {}", e),
-        )
-    })?;
-
-    let mut registry = gcx.providers.write().await;
-
+        .map_err(provider_config_store_error)?;
+    let Some((yaml, observed)) =
+        config_store::read_provider_config_observation(config_dir, provider_name, &file_guard)
+            .await
+            .map_err(provider_config_store_error)?
+    else {
+        return Ok(());
+    };
     let provider = provider_from_yaml(provider_name, yaml)?;
-    registry.add(provider);
+    {
+        let mut registry = gcx.providers.write().await;
+        registry.add(provider);
+        registry.record_disk_digest(provider_name, observed);
+    }
+    drop(file_guard);
+    let registry = gcx.providers.read().await;
+    let mut cache = gcx.quota_cache.lock().await;
+    if cache.forget_observations(provider_name) {
+        crate::event_bus::providers::publish_quota(&gcx, &registry, &cache, true);
+    }
 
     Ok(())
 }
@@ -2680,11 +2736,34 @@ pub(crate) async fn oauth_base_provider_for_instance(
     Ok(identity.base_provider)
 }
 
+fn authorize_oauth_operator(
+    app: &AppState,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> Result<(), ScratchError> {
+    use crate::http::routers::v1::work;
+    if headers.contains_key("x-refact-observation") || !work::protected_origin_allowed(headers) {
+        return Err(ScratchError::new(
+            StatusCode::FORBIDDEN,
+            "OAuth operator authorization required".into(),
+        ));
+    }
+    work::authorize(app, headers, peer.map(|peer| peer.0)).map_err(|_| {
+        ScratchError::new(
+            StatusCode::UNAUTHORIZED,
+            "OAuth operator authorization required".into(),
+        )
+    })
+}
+
 pub async fn handle_v1_provider_oauth_start(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    authorize_oauth_operator(&app, peer, &headers)?;
     let gcx = app.gcx.clone();
     validate_instance_id_for_http(&params.name)?;
     let base_provider = oauth_base_provider_for_instance(&gcx, &params.name).await?;
@@ -2694,13 +2773,51 @@ pub async fn handle_v1_provider_oauth_start(
                 resolve_provider_for_base(&gcx, &params.name, "claude_code").await?;
             let claude = downcast_provider::<ClaudeCodeProvider>(provider.as_ref(), "Claude Code")?;
             if claude.oauth_mode().is_none() {
-                let result = super::native_auth::start(
-                    &params.name,
-                    &claude.resolved_transport(),
-                    gcx.shutdown_flag.clone(),
-                )
-                .await
-                .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+                use crate::event_bus::provider_state::OAuthPhase;
+                let transport = claude.resolved_transport();
+                let mut result =
+                    super::native_auth::start(&params.name, &transport, gcx.shutdown_flag.clone())
+                        .await
+                        .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+                let session = result["session_id"].as_str().unwrap_or_default().to_owned();
+                let Some(mut completed) =
+                    super::native_auth::completion(&params.name, &transport, &session).await
+                else {
+                    return Err(ScratchError::new(
+                        StatusCode::CONFLICT,
+                        "Native sign-in was replaced".into(),
+                    ));
+                };
+                let attempt = gcx
+                    .provider_oauth_attempts
+                    .start(
+                        &gcx,
+                        params.name.clone(),
+                        session.clone(),
+                        async move {
+                            loop {
+                                if let Some(ok) = *completed.borrow_and_update() {
+                                    return if ok { Ok(()) } else { Err(OAuthPhase::Failed) };
+                                }
+                                if completed.changed().await.is_err() {
+                                    return Err(OAuthPhase::Failed);
+                                }
+                            }
+                        },
+                        |gcx, ()| async move {
+                            invalidate_caps(gcx).await;
+                            true
+                        },
+                    )
+                    .await;
+                let attempt = match attempt {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let _ = super::native_auth::cancel(&params.name, Some(&session)).await;
+                        return Err(ScratchError::new(StatusCode::CONFLICT, error.into()));
+                    }
+                };
+                result["attempt_id"] = json!(attempt);
                 return json_response(StatusCode::OK, &result);
             }
             let mode = claude.oauth_mode().unwrap();
@@ -2920,6 +3037,15 @@ pub async fn handle_v1_provider_oauth_start(
                     "GitHub Enterprise login requires enterprise_url".to_string(),
                 ));
             }
+            use crate::event_bus::provider_state::OAuthPhase;
+            use crate::providers::github_copilot_oauth::{poll_oauth_session, DevicePollOutcome};
+            let revision = gcx
+                .providers
+                .read()
+                .await
+                .instance_revisions()
+                .get(&params.name)
+                .copied();
             let http_client = gcx.http_client.clone();
             let start = crate::providers::github_copilot_oauth::start_oauth_session(
                 &http_client,
@@ -2927,7 +3053,72 @@ pub async fn handle_v1_provider_oauth_start(
             )
             .await
             .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
-            json_response(StatusCode::OK, &start)
+            let session = start.session_id.clone();
+            let mut interval = start.poll_interval;
+            let provider = params.name;
+            let attempt_id = gcx
+                .provider_oauth_attempts
+                .start(
+                    &gcx,
+                    provider.clone(),
+                    session.clone(),
+                    async move {
+                        loop {
+                            tokio::time::sleep(std::time::Duration::from_secs(interval.max(1)))
+                                .await;
+                            match poll_oauth_session(&http_client, &session).await {
+                                Ok(DevicePollOutcome::Success(tokens)) => return Ok(tokens),
+                                Ok(
+                                    DevicePollOutcome::AuthorizationPending {
+                                        poll_interval,
+                                    }
+                                    | DevicePollOutcome::SlowDown {
+                                        poll_interval,
+                                    },
+                                ) => interval = poll_interval,
+                                Ok(DevicePollOutcome::ExpiredToken {
+                                    ..
+                                }) => return Err(OAuthPhase::Expired),
+                                _ => return Err(OAuthPhase::Failed),
+                            }
+                        }
+                    },
+                    move |gcx, tokens| async move {
+                        if gcx
+                            .providers
+                            .read()
+                            .await
+                            .instance_revisions()
+                            .get(&provider)
+                            .copied()
+                            != revision
+                        {
+                            return false;
+                        }
+                        let Ok(value) = serde_yaml::to_value(tokens) else {
+                            return false;
+                        };
+                        save_provider_oauth_tokens(
+                            &gcx,
+                            &gcx.config_dir,
+                            &provider,
+                            "github_copilot",
+                            &value,
+                        )
+                        .await
+                        .is_ok()
+                    },
+                )
+                .await
+                .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e.into()))?;
+            let mut result = serde_json::to_value(start).map_err(|_| {
+                ScratchError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Failed to serialize OAuth start".into(),
+                )
+            })?;
+            result["attempt_id"] = json!(attempt_id);
+            json_response(StatusCode::OK, &result)
         }
         _ => Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -2946,8 +3137,11 @@ pub struct OAuthExchangeRequest {
 pub async fn handle_v1_provider_oauth_exchange(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    authorize_oauth_operator(&app, peer, &headers)?;
     let gcx = app.gcx.clone();
     let request: OAuthExchangeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -2970,7 +3164,7 @@ pub async fn handle_v1_provider_oauth_exchange(
                 if !request.code.is_empty() {
                     return Err(ScratchError::new(
                         StatusCode::BAD_REQUEST,
-                        "Native sign-in accepts polling only; do not submit an OAuth code".into(),
+                        "Native sign-in status does not accept an OAuth code".into(),
                     ));
                 }
                 let result = super::native_auth::poll(
@@ -2980,9 +3174,6 @@ pub async fn handle_v1_provider_oauth_exchange(
                 )
                 .await
                 .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
-                if result["status"] == "completed" {
-                    invalidate_caps(gcx.clone()).await;
-                }
                 return json_response(StatusCode::OK, &result);
             };
             let (tokens, session_provider_name) =
@@ -3119,62 +3310,10 @@ pub async fn handle_v1_provider_oauth_exchange(
             .await?;
         }
         "github_copilot" => {
-            let outcome = crate::providers::github_copilot_oauth::poll_oauth_session(
-                &http_client,
-                &request.session_id,
-            )
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
-            match outcome {
-                crate::providers::github_copilot_oauth::DevicePollOutcome::Success(tokens) => {
-                    save_provider_oauth_tokens(
-                        &gcx,
-                        &config_dir,
-                        &params.name,
-                        "github_copilot",
-                        &serde_yaml::to_value(&tokens).map_err(|e| {
-                            ScratchError::new(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                format!("Failed to serialize tokens: {}", e),
-                            )
-                        })?,
-                    )
-                    .await?;
-                }
-                crate::providers::github_copilot_oauth::DevicePollOutcome::AuthorizationPending {
-                    poll_interval,
-                } => {
-                    return json_response(
-                        StatusCode::OK,
-                        &json!({
-                            "success": false,
-                            "status": "authorization_pending",
-                            "poll_interval": poll_interval,
-                            "auth_status": "Waiting for GitHub device authorization",
-                        }),
-                    );
-                }
-                crate::providers::github_copilot_oauth::DevicePollOutcome::SlowDown {
-                    poll_interval,
-                } => {
-                    return json_response(
-                        StatusCode::OK,
-                        &json!({
-                            "success": false,
-                            "status": "slow_down",
-                            "poll_interval": poll_interval,
-                            "auth_status": "GitHub requested a slower polling interval",
-                        }),
-                    );
-                }
-                crate::providers::github_copilot_oauth::DevicePollOutcome::ExpiredToken { message }
-                | crate::providers::github_copilot_oauth::DevicePollOutcome::AccessDenied {
-                    message,
-                }
-                | crate::providers::github_copilot_oauth::DevicePollOutcome::Error { message } => {
-                    return Err(ScratchError::new(StatusCode::BAD_REQUEST, message));
-                }
-            }
+            return Err(ScratchError::new(
+                StatusCode::BAD_REQUEST,
+                "GitHub device sign-in progresses through the active OAuth attempt".into(),
+            ));
         }
         _ => {
             return Err(ScratchError::new(
@@ -3196,8 +3335,11 @@ pub async fn handle_v1_provider_oauth_exchange(
 pub async fn handle_v1_provider_oauth_logout(
     State(app): State<AppState>,
     Path(params): Path<ProviderPathParams>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    authorize_oauth_operator(&app, peer, &headers)?;
     let gcx = app.gcx.clone();
     validate_instance_id_for_http(&params.name)?;
     let base_provider = oauth_base_provider_for_instance(&gcx, &params.name).await?;
@@ -3208,11 +3350,19 @@ pub async fn handle_v1_provider_oauth_logout(
             .map_err(|_| ScratchError::new(StatusCode::BAD_REQUEST, "Invalid logout JSON".into()))?
     };
     if let Some(session_id) = request.get("session_id").and_then(Value::as_str) {
-        super::native_auth::cancel(&params.name, Some(session_id))
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+        gcx.provider_oauth_attempts
+            .cancel(&gcx, &params.name, Some(session_id))
+            .await;
+        if base_provider == "claude_code" {
+            super::native_auth::cancel(&params.name, Some(session_id))
+                .await
+                .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, e))?;
+        }
         return json_response(StatusCode::OK, &json!({"success":true}));
     }
+    gcx.provider_oauth_attempts
+        .cancel(&gcx, &params.name, None)
+        .await;
     if !provider_sign_out(&gcx, &params.name, &base_provider).await? {
         return json_response(StatusCode::OK, &json!({"success":true}));
     }
@@ -3523,7 +3673,7 @@ async fn claude_code_usage_value(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<Value, ScratchError> {
-    let result = fetch_claude_code_usage_with_refresh(gcx, provider_name).await;
+    let result = fetch_claude_code_usage_with_refresh(gcx, provider_name, None).await;
 
     match result {
         Ok(usage) => Ok(json!({"data": usage})),
@@ -3534,12 +3684,16 @@ async fn claude_code_usage_value(
 async fn fetch_claude_code_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
+    captured: Option<Box<dyn ProviderTrait>>,
 ) -> Result<crate::providers::claude_code::ClaudeCodeUsage, String> {
     use crate::providers::claude_code::ClaudeCodeUsageRequestError;
 
-    let (provider, http_client) = resolve_provider_for_base(&gcx, provider_name, "claude_code")
-        .await
-        .map_err(|error| error.message)?;
+    let (provider, http_client) = match captured {
+        Some(provider) => (provider, gcx.http_client.clone()),
+        None => resolve_provider_for_base(&gcx, provider_name, "claude_code")
+            .await
+            .map_err(|error| error.message)?,
+    };
     let mut request_provider =
         downcast_provider::<ClaudeCodeProvider>(provider.as_ref(), "Claude Code")
             .map_err(|error| error.message)?
@@ -3772,7 +3926,7 @@ async fn google_antigravity_usage_value(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<Value, ScratchError> {
-    let result = fetch_google_antigravity_usage_with_refresh(gcx, provider_name).await;
+    let result = fetch_google_antigravity_usage_with_refresh(gcx, provider_name, None).await;
     match result {
         Ok(usage) => Ok(json!({"data": usage})),
         Err(error) => Ok(json!({"error": error})),
@@ -3782,11 +3936,14 @@ async fn google_antigravity_usage_value(
 async fn fetch_google_antigravity_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
+    captured: Option<Box<dyn ProviderTrait>>,
 ) -> Result<crate::providers::google_antigravity::GoogleAntigravityQuotaSummary, String> {
-    let (provider, http_client) =
-        resolve_provider_for_base(&gcx, provider_name, "google_antigravity")
+    let (provider, http_client) = match captured {
+        Some(provider) => (provider, gcx.http_client.clone()),
+        None => resolve_provider_for_base(&gcx, provider_name, "google_antigravity")
             .await
-            .map_err(|error| error.message)?;
+            .map_err(|error| error.message)?,
+    };
     let request_provider =
         downcast_provider::<GoogleAntigravityProvider>(provider.as_ref(), "Google Antigravity")
             .map_err(|error| error.message)?
@@ -4152,128 +4309,162 @@ fn quota_snapshot_from_details(
     }
 }
 
+pub(crate) fn project_xai_quota(
+    provider_name: &str,
+    observed_at_ms: i64,
+    details: crate::providers::xai_oauth::XAIOAuthUsage,
+) -> Option<ProviderQuotaSnapshot> {
+    let observed_at = chrono::DateTime::from_timestamp_millis(observed_at_ms)?;
+    let mut snapshot = quota_snapshot_from_details(
+        provider_name,
+        "xai_oauth",
+        ProviderQuotaSource::XaiOauth,
+        quota_details_json(details).ok()?,
+    );
+    snapshot.fetched_at = observed_at.to_rfc3339();
+    Some(snapshot)
+}
+
+fn quota_auth_revision(provider: &dyn ProviderTrait) -> Option<Vec<u8>> {
+    use crate::providers::litellm::LiteLLMProvider;
+    use refact_core::provider_types::resolve_env_var;
+
+    let provider = provider.as_any();
+    if let Some(provider) = provider.downcast_ref::<ClaudeCodeProvider>() {
+        serde_json::to_vec(&(provider.is_subscription(), &provider.oauth_tokens)).ok()
+    } else if let Some(provider) = provider.downcast_ref::<OpenAICodexProvider>() {
+        serde_json::to_vec(&provider.oauth_tokens).ok()
+    } else if let Some(provider) = provider.downcast_ref::<GoogleAntigravityProvider>() {
+        serde_json::to_vec(&provider.oauth_tokens).ok()
+    } else if let Some(provider) = provider.downcast_ref::<XAIOAuthProvider>() {
+        serde_json::to_vec(&provider.oauth_tokens).ok()
+    } else if let Some(provider) = provider.downcast_ref::<OpenRouterProvider>() {
+        serde_json::to_vec(&resolve_env_var(
+            &provider.api_key,
+            "",
+            "openrouter api_key",
+        ))
+        .ok()
+    } else if let Some(provider) = provider.downcast_ref::<OpenCodeProvider>() {
+        serde_json::to_vec(&(
+            resolve_env_var(&provider.api_key, "", "opencode api_key"),
+            provider.usage_endpoint.trim(),
+        ))
+        .ok()
+    } else if let Some(provider) = provider.downcast_ref::<LiteLLMProvider>() {
+        let headers: std::collections::BTreeMap<_, _> = provider.extra_headers.iter().collect();
+        serde_json::to_vec(&(
+            &provider.endpoint,
+            &provider.api_key,
+            &provider.credential,
+            headers,
+        ))
+        .ok()
+    } else {
+        Some(Vec::new())
+    }
+}
+
+struct QuotaProviderFile {
+    revision: Option<[u8; 32]>,
+    provider: Option<Box<dyn ProviderTrait>>,
+    canonical: bool,
+    codex_session: Option<String>,
+}
+
+async fn read_quota_provider_file(
+    gcx: &GlobalContext,
+    provider_name: &str,
+) -> Option<QuotaProviderFile> {
+    let path = provider_file_path(&gcx.config_dir, provider_name);
+    let (content, canonical) = match tokio::fs::read(&path).await {
+        Ok(content) => (content, true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Startup also accepts .yml. Observe it for registered providers but
+            // don't use it to broaden HTTP's fallback provider resolution.
+            match tokio::fs::read(path.with_extension("yml")).await {
+                Ok(content) => (content, false),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Some(QuotaProviderFile {
+                        revision: None,
+                        provider: None,
+                        canonical: true,
+                        codex_session: None,
+                    });
+                }
+                Err(_) => return None,
+            }
+        }
+        Err(_) => return None,
+    };
+    let yaml: serde_yaml::Value = serde_yaml::from_slice(&content).ok()?;
+    let codex_session = yaml
+        .get("session_id")
+        .and_then(serde_yaml::Value::as_str)
+        .filter(|session| !session.is_empty())
+        .map(str::to_string);
+    Some(QuotaProviderFile {
+        revision: Some(Sha256::digest(&content).into()),
+        provider: Some(provider_from_yaml(provider_name, yaml).ok()?),
+        canonical,
+        codex_session,
+    })
+}
+
+fn quota_identity(
+    registered: Option<&dyn ProviderTrait>,
+    file: &QuotaProviderFile,
+    base_provider: &str,
+) -> Option<ProviderQuotaIdentity> {
+    static PRIVATE_SALT: std::sync::OnceLock<uuid::Uuid> = std::sync::OnceLock::new();
+    let mut hash = Sha256::new();
+    hash.update(PRIVATE_SALT.get_or_init(uuid::Uuid::new_v4).as_bytes());
+    hash.update([u8::from(registered.is_some()), u8::from(file.canonical)]);
+    hash.update(base_provider.as_bytes());
+    hash.update([0]);
+    if let Some(file_revision) = file.revision {
+        hash.update([1]);
+        hash.update(file_revision);
+    } else {
+        hash.update([0]);
+    }
+    let on_disk = file.provider.as_deref();
+    if let Some(provider) = registered.or(on_disk) {
+        if provider.base_provider_name() != base_provider {
+            return None;
+        }
+        let auth = quota_auth_revision(provider)?;
+        // An atomic config write can precede the live registry swap. Never label
+        // the old live credentials with a revision from that new file.
+        if let Some(on_disk) = on_disk {
+            if on_disk.base_provider_name() != base_provider
+                || quota_auth_revision(on_disk)? != auth
+            {
+                return None;
+            }
+        }
+        if let Some(codex) =
+            registered.and_then(|p| p.as_any().downcast_ref::<OpenAICodexProvider>())
+        {
+            if file
+                .codex_session
+                .as_ref()
+                .is_some_and(|persisted| persisted != &codex.session_id)
+            {
+                return None;
+            }
+            hash.update(Sha256::digest(codex.session_id.as_bytes()));
+        }
+        hash.update(auth);
+    }
+    Some(ProviderQuotaIdentity(hash.finalize().into()))
+}
+
 async fn fetch_provider_quota(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
     base_provider: &str,
-) -> ProviderQuotaSnapshot {
-    if base_provider == "litellm" {
-        return match super::litellm_http::account(&gcx, provider_name, false).await {
-            Ok(details) => super::litellm_http::quota(provider_name, details),
-            Err(error) => ProviderQuotaSnapshot::error(
-                provider_name,
-                base_provider,
-                ProviderQuotaSource::Litellm,
-                error.message,
-            ),
-        };
-    }
-    let result: Result<(ProviderQuotaSource, Value), String> = match base_provider {
-        "claude_code" => fetch_claude_code_usage_with_refresh(gcx, provider_name)
-            .await
-            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
-            .map(|value| (ProviderQuotaSource::ClaudeCode, value)),
-        "openai_codex" => fetch_openai_codex_usage_with_refresh(gcx, provider_name)
-            .await
-            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
-            .map(|value| (ProviderQuotaSource::OpenaiCodex, value)),
-        "openrouter" => {
-            let resolved = resolve_provider_for_base(&gcx, provider_name, "openrouter").await;
-            match resolved {
-                Ok((provider, client)) => {
-                    match downcast_provider::<OpenRouterProvider>(provider.as_ref(), "OpenRouter") {
-                        Ok(provider) => provider
-                            .fetch_quota_info(&client)
-                            .await
-                            .and_then(|value| {
-                                serde_json::to_value(value).map_err(|error| error.to_string())
-                            })
-                            .map(|value| (ProviderQuotaSource::OpenRouter, value)),
-                        Err(error) => Err(error.message),
-                    }
-                }
-                Err(error) => Err(error.message),
-            }
-        }
-        "google_antigravity" => fetch_google_antigravity_usage_with_refresh(gcx, provider_name)
-            .await
-            .and_then(|value| serde_json::to_value(value).map_err(|error| error.to_string()))
-            .map(|value| (ProviderQuotaSource::GoogleAntigravity, value)),
-        "opencode" => {
-            let resolved = resolve_provider_for_base(&gcx, provider_name, "opencode").await;
-            match resolved {
-                Ok((provider, client)) => {
-                    match downcast_provider::<OpenCodeProvider>(provider.as_ref(), "OpenCode") {
-                        Ok(provider) if provider.usage_endpoint.trim().is_empty() => {
-                            return ProviderQuotaSnapshot::unavailable(
-                                provider_name,
-                                base_provider,
-                            );
-                        }
-                        Ok(provider) => provider
-                            .fetch_usage(&client)
-                            .await
-                            .and_then(|value| {
-                                serde_json::to_value(value).map_err(|error| error.to_string())
-                            })
-                            .map(|value| (ProviderQuotaSource::Opencode, value)),
-                        Err(error) => Err(error.message),
-                    }
-                }
-                Err(error) => Err(error.message),
-            }
-        }
-        "xai_oauth" => {
-            let provider = {
-                let registry = gcx.providers.read().await;
-                registry
-                    .get(provider_name)
-                    .map(|provider| provider.clone_box())
-            };
-            match provider.and_then(|provider| {
-                provider
-                    .as_any()
-                    .downcast_ref::<XAIOAuthProvider>()
-                    .cloned()
-            }) {
-                Some(provider) => provider
-                    .fetch_usage()
-                    .await
-                    .and_then(|value| {
-                        serde_json::to_value(value).map_err(|error| error.to_string())
-                    })
-                    .map(|value| (ProviderQuotaSource::XaiOauth, value)),
-                None => Err(format!("Provider '{provider_name}' is not available")),
-            }
-        }
-        _ => return ProviderQuotaSnapshot::unavailable(provider_name, base_provider),
-    };
-    match result {
-        Ok((source, details)) => {
-            quota_snapshot_from_details(provider_name, base_provider, source, details)
-        }
-        Err(error) => ProviderQuotaSnapshot::error(
-            provider_name,
-            base_provider,
-            match base_provider {
-                "claude_code" => ProviderQuotaSource::ClaudeCode,
-                "openai_codex" => ProviderQuotaSource::OpenaiCodex,
-                "openrouter" => ProviderQuotaSource::OpenRouter,
-                "opencode" => ProviderQuotaSource::Opencode,
-                "google_antigravity" => ProviderQuotaSource::GoogleAntigravity,
-                "xai_oauth" => ProviderQuotaSource::XaiOauth,
-                "litellm" => ProviderQuotaSource::Litellm,
-                _ => ProviderQuotaSource::Unavailable,
-            },
-            error,
-        ),
-    }
-}
-
-pub(crate) async fn provider_quota_cached(
-    gcx: Arc<GlobalContext>,
-    provider_name: &str,
-    base_provider: &str,
+    provider: Box<dyn ProviderTrait>,
     refresh: bool,
 ) -> ProviderQuotaSnapshot {
     if base_provider == "litellm" {
@@ -4287,39 +4478,250 @@ pub(crate) async fn provider_quota_cached(
             ),
         };
     }
-    if base_provider == "claude_code"
-        && ensure_claude_subscription(&gcx, provider_name)
-            .await
-            .is_err()
-    {
-        invalidate_provider_quota(&gcx, provider_name).await;
-        return ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
-    }
-    let (cached, prior) = {
-        let cache = gcx.quota_cache.lock().await;
-        (
-            if refresh {
-                None
-            } else {
-                cache.get_fresh(provider_name, ProviderQuotaCache::now_timestamp())
+    let client = &gcx.http_client;
+    let (source, result) = match base_provider {
+        "claude_code" => (
+            ProviderQuotaSource::ClaudeCode,
+            match downcast_provider::<ClaudeCodeProvider>(provider.as_ref(), "Claude Code") {
+                Ok(provider) => match provider.resolve_auth() {
+                    Ok(access) => provider
+                        .fetch_usage_once(client, &access)
+                        .await
+                        .map_err(|_| "Quota probe failed".to_owned())
+                        .and_then(quota_details_json),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error.message),
             },
-            cache.get_stale(provider_name),
-        )
+        ),
+        "openai_codex" => (
+            ProviderQuotaSource::OpenaiCodex,
+            match downcast_provider::<OpenAICodexProvider>(provider.as_ref(), "OpenAI Codex") {
+                Ok(provider) => provider
+                    .fetch_usage(client)
+                    .await
+                    .and_then(quota_details_json),
+                Err(error) => Err(error.message),
+            },
+        ),
+        "openrouter" => (
+            ProviderQuotaSource::OpenRouter,
+            match downcast_provider::<OpenRouterProvider>(provider.as_ref(), "OpenRouter") {
+                Ok(provider) => provider
+                    .fetch_quota_info(client)
+                    .await
+                    .and_then(quota_details_json),
+                Err(error) => Err(error.message),
+            },
+        ),
+        "google_antigravity" => (
+            ProviderQuotaSource::GoogleAntigravity,
+            match downcast_provider::<GoogleAntigravityProvider>(
+                provider.as_ref(),
+                "Google Antigravity",
+            ) {
+                Ok(provider) => provider
+                    .fetch_quota_summary_once(client, &provider.oauth_tokens.access_token)
+                    .await
+                    .map_err(|_| "Quota probe failed".to_owned())
+                    .and_then(quota_details_json),
+                Err(error) => Err(error.message),
+            },
+        ),
+        "opencode" => (
+            ProviderQuotaSource::Opencode,
+            match downcast_provider::<OpenCodeProvider>(provider.as_ref(), "OpenCode") {
+                Ok(provider) if provider.usage_endpoint.trim().is_empty() => {
+                    return ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
+                }
+                Ok(provider) => provider
+                    .fetch_usage(client)
+                    .await
+                    .and_then(quota_details_json),
+                Err(error) => Err(error.message),
+            },
+        ),
+        "xai_oauth" => (
+            ProviderQuotaSource::XaiOauth,
+            match downcast_provider::<XAIOAuthProvider>(provider.as_ref(), "xAI OAuth") {
+                Ok(provider) => provider.fetch_usage().await.and_then(quota_details_json),
+                Err(error) => Err(error.message),
+            },
+        ),
+        _ => return ProviderQuotaSnapshot::unavailable(provider_name, base_provider),
     };
-    if !refresh {
-        if let Some(snapshot) = cached {
-            return snapshot;
+    match result {
+        Ok(details) => quota_snapshot_from_details(provider_name, base_provider, source, details),
+        Err(error) => ProviderQuotaSnapshot::error(provider_name, base_provider, source, error),
+    }
+}
+
+fn quota_details_json(value: impl Serialize) -> Result<Value, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+pub(crate) async fn provider_quota_cached(
+    gcx: Arc<GlobalContext>,
+    provider_name: &str,
+    base_provider: &str,
+    refresh: bool,
+) -> ProviderQuotaSnapshot {
+    provider_quota_with_fetch(&gcx, provider_name, base_provider, refresh, |provider| {
+        fetch_provider_quota(gcx.clone(), provider_name, base_provider, provider, refresh)
+    })
+    .await
+}
+
+async fn provider_quota_with_fetch<F, Fut>(
+    gcx: &Arc<GlobalContext>,
+    provider_name: &str,
+    base_provider: &str,
+    refresh: bool,
+    fetch: F,
+) -> ProviderQuotaSnapshot
+where
+    F: FnOnce(Box<dyn ProviderTrait>) -> Fut,
+    Fut: std::future::Future<Output = ProviderQuotaSnapshot>,
+{
+    let unavailable = || ProviderQuotaSnapshot::unavailable(provider_name, base_provider);
+    if validate_provider_instance_id(provider_name).is_err() {
+        return unavailable();
+    }
+    let Some(generation) = gcx
+        .quota_cache
+        .lock()
+        .await
+        .request_generation(provider_name)
+    else {
+        return unavailable();
+    };
+    let (identity, provider) = {
+        let Ok(_file_guard) =
+            config_store::lock_provider_config_observation(&gcx.config_dir, provider_name).await
+        else {
+            return unavailable();
+        };
+        let Some(mut file) = read_quota_provider_file(gcx, provider_name).await else {
+            return unavailable();
+        };
+        let registry = gcx.providers.read().await;
+        let registered = registry.get(provider_name);
+        let Some(identity) = quota_identity(registered, &file, base_provider) else {
+            return unavailable();
+        };
+        let provider = registered.map(|p| p.clone_box()).or_else(|| {
+            if file.canonical {
+                file.provider.take()
+            } else {
+                None
+            }
+        });
+        let provider = match provider {
+            Some(provider) => provider,
+            None if provider_name == base_provider => match create_provider(base_provider) {
+                Some(provider) => provider,
+                None => return unavailable(),
+            },
+            None => return unavailable(),
+        };
+        if base_provider == "claude_code"
+            && !provider
+                .as_any()
+                .downcast_ref::<ClaudeCodeProvider>()
+                .is_some_and(|provider| provider.is_subscription())
+        {
+            return unavailable();
         }
+        let cache = gcx.quota_cache.lock().await;
+        if !cache.request_is_current(provider_name, &generation) {
+            return unavailable();
+        }
+        // LiteLLM retains its own resolved credential identity/cache checks.
+        if !refresh && base_provider != "litellm" {
+            if let Some(snapshot) = cache.get_fresh(
+                provider_name,
+                &identity,
+                ProviderQuotaCache::now_timestamp(),
+            ) {
+                return snapshot;
+            }
+        }
+        (identity, provider)
+    };
+
+    let Some(_flight) = gcx
+        .quota_cache
+        .lock()
+        .await
+        .start_flight(provider_name, &identity)
+    else {
+        let cache = gcx.quota_cache.lock().await;
+        return cache
+            .get_stale(provider_name, &identity)
+            .unwrap_or_else(unavailable);
+    };
+    let snapshot = match tokio::time::timeout(Duration::from_secs(20), fetch(provider)).await {
+        Ok(snapshot) => snapshot,
+        Err(_) => ProviderQuotaSnapshot::error(
+            provider_name,
+            base_provider,
+            ProviderQuotaSource::Unavailable,
+            "Quota probe timed out",
+        ),
+    };
+    let Ok(_file_guard) =
+        config_store::lock_provider_config_observation(&gcx.config_dir, provider_name).await
+    else {
+        return unavailable();
+    };
+    let Some(file) = read_quota_provider_file(gcx, provider_name).await else {
+        return unavailable();
+    };
+    // Keep the registry read guard through publication; auth writers replace or
+    // mutate that entry under its write guard. No provider lock spans the fetch.
+    let registry = gcx.providers.read().await;
+    let mut cache = gcx.quota_cache.lock().await;
+    if !cache.request_is_current(provider_name, &generation)
+        || quota_identity(registry.get(provider_name), &file, base_provider).as_ref()
+            != Some(&identity)
+    {
+        return unavailable();
     }
-    let snapshot = fetch_provider_quota(gcx.clone(), provider_name, base_provider).await;
-    if let Some(fallback) = stale_quota_fallback(&snapshot, prior) {
-        return fallback;
+    let fallback = stale_quota_fallback(&snapshot, cache.get_stale(provider_name, &identity));
+    if fallback.is_none() && (base_provider != "litellm" || snapshot.available) {
+        cache.insert(provider_name.to_string(), identity, snapshot.clone());
     }
+    let snapshot = fallback.unwrap_or(snapshot);
+    if base_provider != "xai_oauth"
+        && registry
+            .get(provider_name)
+            .is_some_and(|provider| !provider.is_hidden_from_list())
+    {
+        let reset = cache.record_observation(
+            &snapshot,
+            registry.instance_revisions().get(provider_name).copied(),
+        );
+        crate::event_bus::providers::publish_quota(gcx, &registry, &cache, reset);
+    }
+    snapshot
+}
+
+#[cfg(test)]
+pub(crate) async fn seed_provider_quota(gcx: &Arc<GlobalContext>, snapshot: ProviderQuotaSnapshot) {
+    let file = read_quota_provider_file(gcx, &snapshot.provider_name)
+        .await
+        .unwrap();
+    let registry = gcx.providers.read().await;
+    let identity = quota_identity(
+        registry.get(&snapshot.provider_name),
+        &file,
+        &snapshot.base_provider,
+    )
+    .unwrap();
     gcx.quota_cache
         .lock()
         .await
-        .insert(provider_name.to_string(), snapshot.clone());
-    snapshot
+        .insert(snapshot.provider_name.clone(), identity, snapshot);
 }
 
 fn stale_quota_fallback(
@@ -4334,11 +4736,6 @@ fn stale_quota_fallback(
     prior.error = Some(error.clone());
     prior.stale = true;
     Some(prior)
-}
-
-async fn invalidate_provider_quota(gcx: &Arc<GlobalContext>, provider_name: &str) {
-    gcx.quota_cache.lock().await.invalidate(provider_name);
-    super::litellm_http::invalidate(gcx, provider_name);
 }
 
 pub async fn handle_v1_provider_quota(
@@ -4537,34 +4934,17 @@ pub async fn handle_v1_provider_usage_redeem(
 async fn current_openai_codex_provider(
     gcx: &Arc<GlobalContext>,
     provider_name: &str,
-) -> Result<(OpenAICodexProvider, reqwest::Client, std::path::PathBuf), String> {
-    let (provider, http_client, config_dir) = {
-        let registry = gcx.providers.read().await;
-        (
-            registry
-                .get(provider_name)
-                .map(|provider| provider.clone_box()),
-            gcx.http_client.clone(),
-            gcx.config_dir.clone(),
-        )
-    };
-    let provider = if let Some(provider) = provider {
-        provider
-    } else if provider_file_exists(&config_dir, provider_name) {
-        let settings = read_existing_provider_settings(&config_dir, provider_name)
-            .await
-            .map_err(|e| e.message)?
-            .ok_or_else(|| format!("OpenAI Codex provider '{}' is not available", provider_name))?;
-        provider_from_yaml(provider_name, settings).map_err(|e| e.message)?
-    } else if provider_name == "openai_codex" {
-        create_provider("openai_codex")
-            .ok_or_else(|| "OpenAI Codex provider is not available".to_string())?
-    } else {
-        return Err(format!(
-            "OpenAI Codex provider '{}' is not available",
-            provider_name
-        ));
-    };
+) -> Result<(OpenAICodexProvider, reqwest::Client, u64), String> {
+    ensure_provider_for_model_management(gcx.clone(), provider_name)
+        .await
+        .map_err(|error| error.message)?;
+    let registry = gcx.providers.read().await;
+    let provider = registry
+        .get(provider_name)
+        .ok_or_else(|| format!("OpenAI Codex provider '{provider_name}' is not available"))?;
+    let epoch = registry
+        .auth_epoch(provider_name)
+        .ok_or_else(|| format!("OpenAI Codex provider '{provider_name}' is not available"))?;
     if provider.base_provider_name() != "openai_codex" {
         return Err(format!(
             "Provider '{}' is not an OpenAI Codex instance",
@@ -4574,7 +4954,7 @@ async fn current_openai_codex_provider(
     let Some(codex) = provider.as_any().downcast_ref::<OpenAICodexProvider>() else {
         return Err("Failed to resolve OpenAI Codex provider type".to_string());
     };
-    Ok((codex.clone(), http_client, config_dir))
+    Ok((codex.clone(), gcx.http_client.clone(), epoch))
 }
 
 async fn force_refresh_openai_codex_usage_for_retry(
@@ -4583,58 +4963,37 @@ async fn force_refresh_openai_codex_usage_for_retry(
     provider_name: &str,
     rejected_access_token: &str,
     rejected_status: Option<reqwest::StatusCode>,
+    epoch: u64,
 ) -> Result<Option<OpenAICodexProvider>, String> {
-    let _guard = OpenAICodexProvider::lock_refresh_guard().await?;
-    let (mut provider, _, config_dir) = current_openai_codex_provider(&gcx, provider_name).await?;
-
-    if provider
-        .access_token_changed_since_rejection(rejected_access_token)
-        .is_some()
+    if crate::providers::oauth_refresh::refresh_codex_for_dispatch(
+        &gcx,
+        http_client,
+        provider_name,
+        rejected_status,
+        rejected_access_token,
+        Some(epoch),
+        || async { Ok(()) },
+    )
+    .await?
+    .is_none()
     {
-        return Ok(Some(provider));
-    }
-
-    if let Some(status) = rejected_status {
-        if !OpenAICodexProvider::should_force_refresh_for_status(
-            status,
-            &provider.oauth_tokens.refresh_token,
-            false,
-        ) {
-            return Ok(None);
-        }
-    } else if provider.oauth_tokens.refresh_token.is_empty() {
         return Ok(None);
     }
-
-    let previous_tokens = provider.oauth_tokens.clone();
-    let previous_session_id = provider.session_id.clone();
-    let refresh_result = provider
-        .force_refresh_after_auth_rejection(http_client, &config_dir, provider_name)
-        .await;
-
-    if !provider.auth_state_matches(&previous_tokens, &previous_session_id) {
-        if sync_openai_codex_auth_state(
-            gcx.clone(),
-            provider_name,
-            &provider,
-            &previous_tokens,
-            &previous_session_id,
-        )
-        .await
-        .map_err(|e| e.message)?
-        {
-            invalidate_caps(gcx.clone()).await;
-        }
+    let registry = gcx.providers.read().await;
+    if registry.auth_epoch(provider_name) != Some(epoch) {
+        return Err("OpenAI Codex credential identity changed; retry the request".into());
     }
-
-    refresh_result.map(|access_token| access_token.map(|_| provider))
+    Ok(registry
+        .get(provider_name)
+        .and_then(|provider| provider.as_any().downcast_ref::<OpenAICodexProvider>())
+        .cloned())
 }
 
 async fn fetch_openai_codex_usage_with_refresh(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
 ) -> Result<crate::providers::openai_codex::OpenAICodexUsage, String> {
-    let (mut request_provider, http_client, _) =
+    let (mut request_provider, http_client, epoch) =
         current_openai_codex_provider(&gcx, provider_name).await?;
     if !request_provider.oauth_tokens.has_refresh_token() {
         return request_provider.fetch_usage(&http_client).await;
@@ -4652,6 +5011,7 @@ async fn fetch_openai_codex_usage_with_refresh(
                 provider_name,
                 &rejected_access_token,
                 None,
+                epoch,
             )
             .await?
             .ok_or_else(|| {
@@ -4685,6 +5045,7 @@ async fn fetch_openai_codex_usage_with_refresh(
                 provider_name,
                 &context.access_token,
                 Some(status),
+                epoch,
             )
             .await?
             else {
@@ -4717,7 +5078,7 @@ async fn redeem_openai_codex_reset_credit_with_refresh(
     provider_name: &str,
     redeem_request_id: &str,
 ) -> Result<crate::providers::openai_codex::OpenAICodexResetRedeem, String> {
-    let (mut request_provider, http_client, _) =
+    let (mut request_provider, http_client, epoch) =
         current_openai_codex_provider(&gcx, provider_name).await?;
     if !request_provider.oauth_tokens.has_refresh_token() {
         return request_provider
@@ -4737,6 +5098,7 @@ async fn redeem_openai_codex_reset_credit_with_refresh(
                 provider_name,
                 &rejected_access_token,
                 None,
+                epoch,
             )
             .await?
             .ok_or_else(|| {
@@ -4771,6 +5133,7 @@ async fn redeem_openai_codex_reset_credit_with_refresh(
                 provider_name,
                 &context.access_token,
                 Some(status),
+                epoch,
             )
             .await?
             else {
@@ -4799,6 +5162,7 @@ async fn redeem_openai_codex_reset_credit_with_refresh(
     }
 }
 
+#[cfg(test)]
 async fn sync_openai_codex_auth_state(
     gcx: Arc<GlobalContext>,
     provider_name: &str,
@@ -4900,6 +5264,16 @@ async fn save_provider_oauth_tokens(
             ));
         }
     }
+    let transaction = if claude_mode.is_some() {
+        Some(
+            gcx.providers
+                .write()
+                .await
+                .begin_oauth_file_transaction(provider_name),
+        )
+    } else {
+        None
+    };
     config_store::update_provider_config_with(
         config_dir,
         provider_name,
@@ -4960,6 +5334,7 @@ async fn save_provider_oauth_tokens(
     .await?;
 
     reload_provider_from_disk(gcx.clone(), provider_name, config_dir).await?;
+    drop(transaction);
 
     let refresh_token =
         match base_provider {
@@ -4989,7 +5364,7 @@ async fn save_provider_oauth_tokens(
         crate::providers::oauth_refresh::clear_invalid_refresh_token(provider_name, &refresh_token);
     }
 
-    invalidate_provider_quota(gcx, provider_name).await;
+    super::litellm_http::invalidate(gcx, provider_name);
     invalidate_caps(gcx.clone()).await;
     Ok(())
 }
@@ -5108,6 +5483,229 @@ mod tests {
 
         let unavailable = ProviderQuotaSnapshot::unavailable("other", "other");
         assert!(stale_quota_fallback(&unavailable, Some(fallback)).is_none());
+    }
+
+    fn test_codex_quota(plan: &str) -> ProviderQuotaSnapshot {
+        quota_snapshot_from_details(
+            "openai_codex",
+            "openai_codex",
+            ProviderQuotaSource::OpenaiCodex,
+            json!({"plan_type": plan}),
+        )
+    }
+
+    #[tokio::test]
+    async fn quota_keeps_last_observed_snapshot_on_same_identity_refresh_failure() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let name = "openai_codex";
+        gcx.providers
+            .write()
+            .await
+            .add(Box::new(OpenAICodexProvider::default()));
+        let prior = test_codex_quota("Observed");
+        seed_provider_quota(&gcx, prior.clone()).await;
+
+        let snapshot = provider_quota_with_fetch(&gcx, name, name, true, |_| async {
+            ProviderQuotaSnapshot::error(
+                name,
+                name,
+                ProviderQuotaSource::OpenaiCodex,
+                "temporary failure",
+            )
+        })
+        .await;
+        assert!(snapshot.available);
+        assert!(snapshot.stale);
+        assert_eq!(snapshot.plan, prior.plan);
+        assert_eq!(snapshot.fetched_at, prior.fetched_at);
+        assert_eq!(snapshot.error.as_deref(), Some("temporary failure"));
+
+        let cached = provider_quota_with_fetch(&gcx, name, name, false, |_| async {
+            panic!("a same-identity failed refresh must not replace the existing entry");
+        })
+        .await;
+        assert_eq!(cached, prior);
+    }
+
+    #[tokio::test]
+    async fn quota_discards_held_result_after_in_place_auth_change() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "old-auth-fixture".into();
+        gcx.providers.write().await.add(Box::new(provider));
+        seed_provider_quota(&gcx, test_codex_quota("Old cached")).await;
+
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let old = tokio::spawn({
+            let gcx = gcx.clone();
+            async move {
+                provider_quota_with_fetch(
+                    &gcx,
+                    "openai_codex",
+                    "openai_codex",
+                    true,
+                    |provider| async move {
+                        let provider = provider
+                            .as_any()
+                            .downcast_ref::<OpenAICodexProvider>()
+                            .unwrap();
+                        assert_eq!(provider.oauth_tokens.access_token, "old-auth-fixture");
+                        sent.send(()).unwrap();
+                        held.await.unwrap();
+                        test_codex_quota("Late old response")
+                    },
+                )
+                .await
+            }
+        });
+        received.await.unwrap();
+        {
+            let mut registry = gcx.providers.write().await;
+            let provider = registry.get_mut("openai_codex").unwrap();
+            provider
+                .as_any_mut()
+                .downcast_mut::<OpenAICodexProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "new-auth-fixture".into();
+        }
+
+        let failed = provider_quota_with_fetch(
+            &gcx,
+            "openai_codex",
+            "openai_codex",
+            false,
+            |provider| async move {
+                let provider = provider
+                    .as_any()
+                    .downcast_ref::<OpenAICodexProvider>()
+                    .unwrap();
+                assert_eq!(provider.oauth_tokens.access_token, "new-auth-fixture");
+                ProviderQuotaSnapshot::error(
+                    "openai_codex",
+                    "openai_codex",
+                    ProviderQuotaSource::OpenaiCodex,
+                    "new account temporarily unavailable",
+                )
+            },
+        )
+        .await;
+        assert!(!failed.available);
+        assert!(failed.plan.is_none());
+        assert!(!failed.stale);
+        let current =
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_| async {
+                test_codex_quota("New response")
+            })
+            .await;
+        assert_eq!(current.plan.as_deref(), Some("New response"));
+
+        release.send(()).unwrap();
+        let displaced = old.await.unwrap();
+        assert!(!displaced.available);
+        assert!(displaced.plan.is_none());
+        assert!(displaced.error.is_none());
+        let cached =
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", false, |_| async {
+                panic!("current cache entry should survive the displaced completion");
+            })
+            .await;
+        assert_eq!(cached, current);
+    }
+
+    #[tokio::test]
+    async fn quota_discards_held_fallback_after_delete_and_recreate() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let provider = OpenAICodexProvider::default();
+        gcx.providers.write().await.add(Box::new(provider.clone()));
+        seed_provider_quota(&gcx, test_codex_quota("Old cached")).await;
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        let old = tokio::spawn({
+            let gcx = gcx.clone();
+            async move {
+                provider_quota_with_fetch(
+                    &gcx,
+                    "openai_codex",
+                    "openai_codex",
+                    true,
+                    |_| async move {
+                        sent.send(()).unwrap();
+                        held.await.unwrap();
+                        ProviderQuotaSnapshot::error(
+                            "openai_codex",
+                            "openai_codex",
+                            ProviderQuotaSource::OpenaiCodex,
+                            "failed old request",
+                        )
+                    },
+                )
+                .await
+            }
+        });
+        received.await.unwrap();
+        let deleting = gcx.quota_cache.lock().await.begin_delete("openai_codex");
+        let blocked =
+            provider_quota_with_fetch(&gcx, "openai_codex", "openai_codex", true, |_| async {
+                panic!("a deleting provider must not use the former credential");
+            })
+            .await;
+        assert!(!blocked.available);
+        gcx.providers.write().await.remove("openai_codex");
+        drop(deleting);
+        gcx.providers.write().await.add(Box::new(provider));
+        release.send(()).unwrap();
+        let displaced = old.await.unwrap();
+        assert!(!displaced.available);
+        assert!(displaced.plan.is_none());
+        assert!(!displaced.stale);
+        assert!(displaced.error.is_none());
+        assert!(gcx.quota_cache.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_rejects_old_registry_state_when_persisted_auth_has_changed() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let name = "openai_codex";
+        let settings = |token: &str| {
+            serde_yaml::to_value(json!({
+                "oauth_tokens": {"access_token": token},
+                "session_id": "quota-fixture-session"
+            }))
+            .unwrap()
+        };
+        config_store::write_provider_config(&gcx.config_dir, name, settings("old-auth-fixture"))
+            .await
+            .unwrap();
+        reload_provider_from_disk(gcx.clone(), name, &gcx.config_dir)
+            .await
+            .unwrap();
+        seed_provider_quota(&gcx, test_codex_quota("Old cached")).await;
+
+        config_store::write_provider_config(&gcx.config_dir, name, settings("new-auth-fixture"))
+            .await
+            .unwrap();
+        let result = provider_quota_with_fetch(&gcx, name, name, false, |_| async {
+            panic!("must not fetch with the live credential displaced on disk");
+        })
+        .await;
+        assert!(!result.available);
+        assert!(result.plan.is_none());
+
+        reload_provider_from_disk(gcx.clone(), name, &gcx.config_dir)
+            .await
+            .unwrap();
+        let result = provider_quota_with_fetch(&gcx, name, name, false, |provider| async move {
+            let codex = provider
+                .as_any()
+                .downcast_ref::<OpenAICodexProvider>()
+                .unwrap();
+            assert_eq!(codex.oauth_tokens.access_token, "new-auth-fixture");
+            test_codex_quota("New response")
+        })
+        .await;
+        assert_eq!(result.plan.as_deref(), Some("New response"));
     }
 
     async fn response_json(response: Response<Body>) -> serde_json::Value {
@@ -6261,6 +6859,66 @@ extra_headers:
     }
 
     #[tokio::test]
+    async fn openai_codex_usage_rotation_preserves_caps_and_auth_epoch() {
+        use crate::providers::oauth_refresh::with_oauth_refresh_url_for_test;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = "openai_codex";
+        let yaml = serde_yaml::from_str("session_id: same-session\noauth_tokens:\n  access_token: old-access\n  refresh_token: old-refresh\n  chatgpt_account_id: same-account\n  expires_at: 1\n").unwrap();
+        config_store::write_provider_config(&gcx.config_dir, id, yaml)
+            .await
+            .unwrap();
+        reload_provider_from_disk(gcx.clone(), id, &gcx.config_dir)
+            .await
+            .unwrap();
+        let (epoch, caps_revision) = {
+            let registry = gcx.providers.read().await;
+            (registry.auth_epoch(id).unwrap(), registry.caps_revision())
+        };
+        let caps = Arc::new(crate::caps::CodeAssistantCaps::default());
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            caps.clone(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let generation = gcx.client_state_refresh.caps_generation();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/refresh", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::Server::from_tcp(listener.into_std().unwrap()).unwrap().serve(
+                axum::Router::new().route("/refresh", axum::routing::post(|| async {
+                    axum::Json(json!({"access_token":"refreshed", "refresh_token":"next-refresh", "expires_in":3600}))
+                })).into_make_service()
+            ).await.unwrap();
+        });
+        let refreshed = with_oauth_refresh_url_for_test(
+            url,
+            force_refresh_openai_codex_usage_for_retry(
+                gcx.clone(),
+                &gcx.http_client,
+                id,
+                "old-access",
+                Some(reqwest::StatusCode::UNAUTHORIZED),
+                epoch,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.abort();
+        assert_eq!(refreshed.oauth_tokens.access_token, "refreshed");
+        assert_eq!(refreshed.session_id, "same-session");
+        assert_eq!(gcx.client_state_refresh.caps_generation(), generation);
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps
+        ));
+        let registry = gcx.providers.read().await;
+        assert_eq!(registry.auth_epoch(id), Some(epoch));
+        assert_eq!(registry.caps_revision(), caps_revision);
+    }
+
+    #[tokio::test]
     async fn openai_codex_usage_no_token_change_does_not_replace_registry_provider() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let mut current = OpenAICodexProvider::default();
@@ -6370,6 +7028,12 @@ extra_headers:
             registry.add(Box::new(current));
         }
         let http_client = gcx.http_client.clone();
+        let epoch = gcx
+            .providers
+            .read()
+            .await
+            .auth_epoch("openai_codex")
+            .unwrap();
 
         let refreshed = force_refresh_openai_codex_usage_for_retry(
             gcx,
@@ -6377,6 +7041,7 @@ extra_headers:
             "openai_codex",
             "stale-access",
             Some(reqwest::StatusCode::UNAUTHORIZED),
+            epoch,
         )
         .await
         .unwrap()

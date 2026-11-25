@@ -1049,7 +1049,7 @@ pub async fn run_goal_verifier(
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
     let gcx = app.gcx.clone();
-    let (thread, messages, goal_text, criteria, chat_id, abort_notify, source_facts) = {
+    let (thread, messages, goal_text, criteria, chat_id, abort_token, source_facts) = {
         let session = session_arc.lock().await;
         let goal_text = goal_text_for_verifier(&session)?;
         (
@@ -1064,7 +1064,7 @@ pub async fn run_goal_verifier(
                 .map(|goal| goal.criteria.clone())
                 .unwrap_or_default(),
             session.chat_id.clone(),
-            session.abort_notify.clone(),
+            session.execution_cancellation.clone(),
             session
                 .goal
                 .as_ref()
@@ -1187,12 +1187,11 @@ pub async fn run_goal_verifier(
         chat_id: None,
         allow_websocket: true,
         abort_flag: Some(verifier_abort_flag),
-        abort_notify: Some(abort_notify),
+        abort_token: Some(abort_token),
         supports_tools: model_rec.supports_tools,
         supports_reasoning: model_rec.has_reasoning_support(),
         reasoning_type: model_rec.reasoning_type_string(),
         supports_temperature: model_rec.supports_temperature,
-        priority: refact_providers::pressure::RequestPriority::Background,
     };
     let mut collector = GoalVerifierCollector;
     let choices = run_llm_stream(app, params, &mut collector)

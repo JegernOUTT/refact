@@ -5,7 +5,8 @@ import {
   dismissBuddySuggestion,
   dismissRuntimeEvent,
   setActiveSpeech,
-  setBuddySnapshot,
+  selectBuddySettings,
+  selectPulse,
 } from "./buddySlice";
 import {
   openChatInModeAndStart,
@@ -23,10 +24,7 @@ import type {
 import type { DiagnosticContext } from "./types";
 import { buddyApi } from "../../services/refact/buddy";
 import type { ActionSpec } from "./operatorTypes";
-import {
-  buddyOperatorApi,
-  buddyOperatorIdentity,
-} from "../../services/refact/buddyOperator";
+import { selectBuddyOperatorStatus } from "./bus/operatorStatus";
 
 // Exact server catalog pairs, not an open-ended "anything mutating" dispatcher.
 const RESOURCE_HANDLERS = [
@@ -258,26 +256,22 @@ async function createWorktreesPulseReport(
   isCurrent: () => boolean,
 ): Promise<BuddyActionOutcome> {
   try {
-    const settings = await dispatch(
-      buddyApi.endpoints.getBuddySettings.initiate(undefined, {
-        subscribe: false,
-        forceRefetch: true,
-      }),
-    ).unwrap();
+    const { settings, pulse } = dispatch((_dispatch, getState) => {
+      const state = getState();
+      return {
+        settings: selectBuddySettings(state),
+        pulse: selectPulse(state),
+      };
+    });
     if (!isCurrent()) return ACTION_OK;
-    if (!settings.enabled || settings.autonomy_level === "read_only") {
+    if (!settings?.enabled || settings.autonomy_level === "read_only") {
       return actionUnavailable(
         dispatch,
         "Buddy must be enabled and allowed to create drafts before creating a pulse report.",
       );
     }
-    const pulse = await dispatch(
-      buddyApi.endpoints.getPulse.initiate(undefined, {
-        subscribe: false,
-        forceRefetch: true,
-      }),
-    ).unwrap();
-    if (!isCurrent()) return ACTION_OK;
+    if (!pulse)
+      return actionUnavailable(dispatch, "Buddy has not loaded a pulse yet.");
     const draft = await dispatch(
       buddyApi.endpoints.createPulseReportDraft.initiate({
         title: "Worktrees pulse report",
@@ -322,16 +316,11 @@ export async function executeBuddyAction(
     ctrl.action === "create_worktrees_pulse" ||
     context?.suggestionId
   ) {
-    const authority = await dispatch(async (send, getState) =>
-      send(
-        buddyOperatorApi.endpoints.getBuddyOperatorStatus.initiate(
-          buddyOperatorIdentity(getState()),
-          { subscribe: false, forceRefetch: true },
-        ),
-      ),
+    const authority = dispatch((_dispatch, getState) =>
+      selectBuddyOperatorStatus(getState()),
     );
     if (!isCurrent()) return ACTION_OK;
-    if (Boolean(authority.error) || authority.data?.mode !== "disabled") {
+    if (authority.failed || authority.status?.mode !== "disabled") {
       return actionUnavailable(
         dispatch,
         "This older control is unavailable. Open Reports for the current actions.",
@@ -452,14 +441,13 @@ export async function executeBuddyAction(
         | "pet"
         | "sleep"
         | "clean";
-      const result = await dispatch(
+      await dispatch(
         buddyApi.endpoints.careBuddy.initiate({
           action,
           toy: ctrl.action_param,
         }),
       ).unwrap();
       if (!isCurrent()) return ACTION_OK;
-      dispatch(setBuddySnapshot(result.snapshot));
       break;
     }
 
@@ -471,20 +459,18 @@ export async function executeBuddyAction(
           "This quest control is missing its quest id.",
         );
       }
-      const result = await dispatch(
+      await dispatch(
         buddyApi.endpoints.acceptBuddyQuest.initiate(suggestionId),
       ).unwrap();
       if (!isCurrent()) return ACTION_OK;
-      dispatch(setBuddySnapshot(result.snapshot));
       break;
     }
 
     case "reroll_personality": {
-      const result = await dispatch(
+      await dispatch(
         buddyApi.endpoints.rerollBuddyPersonality.initiate(undefined),
       ).unwrap();
       if (!isCurrent()) return ACTION_OK;
-      dispatch(setBuddySnapshot(result.snapshot));
       break;
     }
 
@@ -563,7 +549,6 @@ export function routeDraftByKind(
  * Central executor for engine-driven NavigationRequest events.
  *
  * Maps BuddyPage variants to actual GUI page dispatches.
- * Every NavigationRequest from the sidebar SSE must route through here.
  */
 export function executeBuddyNavigation(
   page: BuddyPage,

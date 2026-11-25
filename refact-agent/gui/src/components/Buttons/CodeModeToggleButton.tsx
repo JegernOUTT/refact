@@ -8,10 +8,12 @@ import { useAppSelector } from "../../hooks/useAppSelector";
 import {
   selectCodeModeEnabledById,
   selectCodeModeStatusById,
+  selectRuntimeById,
   setCodeModeEnabled,
   useThreadId,
 } from "../../features/Chat/Thread";
-import { sendChatCommand } from "../../services/refact/chatCommands";
+import { updateVersionedChatSettings } from "../../services/refact/chatCommands";
+import { stageOrdinarySettings } from "../../features/Chat/Thread/versionedSettings";
 import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
 import { setError } from "../../features/Errors/errorsSlice";
 import { ComposerTrigger, KitTooltip } from "../ComposerKit";
@@ -37,21 +39,37 @@ export const CodeModeToggleButton = ({
   );
   const config = useAppSelector(selectConfig);
   const apiKey = useAppSelector(selectApiKey);
+  const runtime = useAppSelector((state) => selectRuntimeById(state, chatId));
   const isUnavailable = isEnabled && status?.active === false;
-  const isDisabled = disabled === true || isUnavailable || isPending;
+  const isDisabled =
+    disabled === true ||
+    isUnavailable ||
+    isPending ||
+    Boolean(
+      runtime?.settings_intent?.active ?? runtime?.settings_intent?.failure,
+    );
 
   const handleClick = useCallback(() => {
     if (!chatId || isDisabled) return;
     const next = !isEnabled;
+    const revision = runtime?.settings_revision;
+    if (!revision) {
+      if (runtime?.settings_last_observed_revision) return;
+      dispatch(setCodeModeEnabled({ chatId, value: next }));
+      stageOrdinarySettings(store, chatId, { code_mode_enabled: next });
+      return;
+    }
     setIsPending(true);
     dispatch(setCodeModeEnabled({ chatId, value: next }));
-    void sendChatCommand(
+    void updateVersionedChatSettings(
       chatId,
+      {
+        expected_revision: revision,
+        mutation_id: uuidv4(),
+        patch: { code_mode_enabled: next },
+      },
       config,
       apiKey ?? undefined,
-      { type: "set_params", patch: { code_mode_enabled: next } },
-      undefined,
-      uuidv4(),
     )
       .catch(() => {
         if (selectCodeModeEnabledById(store.getState(), chatId) === next) {
@@ -60,7 +78,7 @@ export const CodeModeToggleButton = ({
         dispatch(setError("Couldn't update Code mode. Try again."));
       })
       .finally(() => setIsPending(false));
-  }, [chatId, isEnabled, isDisabled, config, apiKey, dispatch, store]);
+  }, [chatId, isEnabled, isDisabled, config, apiKey, dispatch, store, runtime]);
 
   const unavailableLabel = status?.reason
     ? `Code mode unavailable: ${status.reason}`

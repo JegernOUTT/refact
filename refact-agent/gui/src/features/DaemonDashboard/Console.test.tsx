@@ -1,8 +1,9 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
+import { daemonEventBus, daemonKey } from "../../__fixtures__/daemonEventBus";
 import { setUpStore } from "../../app/store";
 import { server } from "../../utils/mockServer";
-import { render, screen, within } from "../../utils/test-utils";
+import { render, screen, waitFor, within } from "../../utils/test-utils";
 import { EnginesPage } from "./EnginesPage";
 import { ActiveChatsPage } from "./ActiveChatsPage";
 import { QuickTour } from "./QuickTour";
@@ -30,22 +31,19 @@ const engine = {
   observed_at_ms: 1,
   error: null,
 };
-function enginesHandler() {
-  return http.get("*/daemon/v1/engines", () =>
-    HttpResponse.json({
-      schema_version: 1,
-      observed_at_ms: 1,
-      engines: [engine],
-    }),
-  );
-}
+const consoleKey = daemonKey("daemon.live_chats");
 
 describe("daemon console observation", () => {
   it("offers loopback-only connect and disconnects only the attachment", async () => {
+    const bus = daemonEventBus();
+    bus.snapshot(consoleKey, {
+      schema_version: 1,
+      engines: [engine],
+      observations: [],
+    });
     const detached = vi.fn();
     const attached = vi.fn();
     server.use(
-      enginesHandler(),
       http.delete("*/daemon/v1/engines/:id", ({ params }) => {
         detached(params.id);
         return HttpResponse.json({ detached: true });
@@ -56,6 +54,7 @@ describe("daemon console observation", () => {
       }),
     );
     const view = render(<EnginesPage />, { store: setUpStore({ config }) });
+    bus.start(view.store);
     await screen.findByText("IDE engine");
     expect(
       screen.queryByRole("button", { name: /Restart|Stop/ }),
@@ -81,39 +80,35 @@ describe("daemon console observation", () => {
   });
 
   it("keeps same chat ids distinct across engines, filters states, and exposes unknown coverage", async () => {
-    server.use(
-      enginesHandler(),
-      http.get("*/daemon/v1/chats/live", () =>
-        HttpResponse.json({
-          schema_version: 1,
-          observed_at_ms: 1,
-          engines: ["one", "two", "three"].map((id, i) => ({
-            engine_id: id,
-            status: i === 2 ? "unsupported" : "available",
-            coverage: "loaded_sessions",
-            observed_at_ms: 1,
-            error: i === 2 ? "Coverage unknown" : null,
-            chats:
-              i < 2
-                ? [
-                    {
-                      id: "same",
-                      title: i === 0 ? "Working chat" : "Waiting chat",
-                      mode: "agent",
-                      session_state:
-                        i === 0 ? "generating" : "waiting_user_input",
-                      paused: false,
-                      project_root: "/workspace",
-                      updated_at_ms: 1,
-                      kind: "chat",
-                    },
-                  ]
-                : [],
-          })),
-        }),
-      ),
-    );
+    const bus = daemonEventBus();
+    bus.snapshot(consoleKey, {
+      schema_version: 1,
+      engines: [engine],
+      observations: ["one", "two", "three"].map((id, i) => ({
+        engine_id: id,
+        status: i === 2 ? "unsupported" : "available",
+        coverage: "loaded_sessions",
+        observed_at_ms: 1,
+        error: i === 2 ? "Coverage unknown" : null,
+        chats:
+          i < 2
+            ? [
+                {
+                  id: "same",
+                  title: i === 0 ? "Working chat" : "Waiting chat",
+                  mode: "agent",
+                  session_state: i === 0 ? "generating" : "waiting_user_input",
+                  paused: false,
+                  project_root: "/workspace",
+                  updated_at_ms: 1,
+                  kind: "chat",
+                },
+              ]
+            : [],
+      })),
+    });
     const view = render(<ActiveChatsPage />, { store: setUpStore({ config }) });
+    bus.start(view.store);
     await screen.findByText("Working chat");
     expect(screen.getByText("Waiting chat")).toBeInTheDocument();
     expect(screen.getAllByText("same")).toHaveLength(2);
@@ -143,35 +138,40 @@ describe("daemon console observation", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  it("never requests logs for an attached target and closes sources on unmount", () => {
-    server.use(enginesHandler());
-    const closed = vi.fn();
-    const opened = vi.fn();
-    class Source {
-      onopen = null;
-      onmessage = null;
-      onerror = null;
-      constructor(url: string) {
-        opened(url);
-      }
-      close() {
-        closed();
-      }
-    }
-    vi.stubGlobal("EventSource", Source);
-    const view = render(
-      <LogTailPane workers={[]} projectIdParam="attached:one" />,
-      { store: setUpStore({ config }) },
-    );
-    expect(screen.getByText(/Live logs unavailable/)).toBeInTheDocument();
-    expect(opened).not.toHaveBeenCalled();
-    view.unmount();
-    const managed = render(<LogTailPane workers={[]} />, {
-      store: setUpStore({ config }),
+  it("never subscribes to logs for an attached engine and releases daemon logs on unmount", async () => {
+    const bus = daemonEventBus();
+    bus.snapshot(consoleKey, {
+      schema_version: 1,
+      engines: [engine],
+      observations: [],
     });
-    expect(opened).toHaveBeenCalledTimes(1);
+    const logKey = daemonKey("daemon.logs");
+    bus.snapshot(logKey, {
+      lines: ["daemon log line"],
+      retention_boundary: false,
+    });
+    const store = setUpStore({ config });
+    function renderTail(projectIdParam?: string) {
+      return render(
+        <LogTailPane workers={[]} projectIdParam={projectIdParam} />,
+        { store },
+      );
+    }
+    const view = renderTail("attached:one");
+    bus.start(store);
+    await waitFor(() => expect(bus.has(consoleKey)).toBe(true));
+    expect(screen.getByText(/Live logs unavailable/)).toBeInTheDocument();
+    expect(bus.has(logKey)).toBe(false);
+    expect(
+      bus.controls
+        .flatMap((control) => control.replace ?? [])
+        .some((key) => key.topic.endsWith(".logs")),
+    ).toBe(false);
+    view.unmount();
+    const managed = renderTail();
+    expect(await screen.findByText("daemon log line")).toBeInTheDocument();
     managed.unmount();
-    expect(closed).toHaveBeenCalledTimes(1);
-    vi.unstubAllGlobals();
+    await waitFor(() => expect(bus.has(logKey)).toBe(false));
+    expect(bus.opens).toHaveLength(1);
   });
 });

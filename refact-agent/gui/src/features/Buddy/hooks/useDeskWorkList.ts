@@ -82,17 +82,14 @@ export function useDeskWorkList({
     setPrevious([]);
     appliedRef.current();
   }, []);
-  const list = useGetBuddyOperatorWorkQuery(
-    {
-      cursor,
-      limit: 50,
-      endpoint_identity: endpointIdentity,
-      view,
-      search: appliedSearch,
-      attention,
-    },
-    { refetchOnMountOrArgChange: true },
-  );
+  const list = useGetBuddyOperatorWorkQuery({
+    cursor,
+    limit: 50,
+    endpoint_identity: endpointIdentity,
+    view,
+    search: appliedSearch,
+    attention,
+  });
   const { currentData, refetch } = list;
   const unreadSkipped = attention === "unread" || !currentData?.data.length;
   const unreadQuery = useGetBuddyOperatorWorkQuery(

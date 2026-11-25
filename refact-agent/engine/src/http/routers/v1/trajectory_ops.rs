@@ -17,13 +17,14 @@ use crate::agentic::mode_transition::{
 };
 #[cfg(test)]
 use crate::agentic::mode_transition::transfer_goal_ownership;
-use crate::chat::types::SessionState;
+use crate::chat::types::{ChatSession, SessionState};
 use crate::chat::trajectories::transitioned_task_meta;
 use crate::tools::tool_handoff_to_mode::{
-    persist_transition, transition_goal, transition_report, TransitionCommitError,
+    persist_transition, transition_goal, transition_report, TransitionCommitError, TransitionPin,
 };
 
 struct TransitionReservation {
+    abort_token: tokio_util::sync::CancellationToken,
     session: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
     marker: serde_json::Value,
     fingerprint: serde_json::Value,
@@ -63,6 +64,7 @@ impl TransitionReservation {
             marker,
             fingerprint,
             abort,
+            abort_token: tokio_util::sync::CancellationToken::new(),
         })
     }
 }
@@ -70,6 +72,7 @@ impl TransitionReservation {
 impl Drop for TransitionReservation {
     fn drop(&mut self) {
         self.abort.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.abort_token.cancel();
         let session = self.session.clone();
         let marker = self.marker.clone();
         tokio::spawn(async move {
@@ -161,25 +164,33 @@ pub async fn handle_refresh_tools(
 
 pub(crate) async fn refresh_session_tools(
     gcx: Arc<GlobalContext>,
-    session_arc: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
+    session_arc: Arc<tokio::sync::Mutex<ChatSession>>,
     expected_version: Option<u64>,
 ) -> Result<(), ScratchError> {
     let conflict = |message: String| ScratchError::new(StatusCode::CONFLICT, message);
     let _transition =
         crate::chat::worktree_lifecycle::try_transition_lock(&session_arc).map_err(conflict)?;
-    let save_mutex = session_arc.lock().await.trajectory_save_mutex.clone();
-    let _save = save_mutex
-        .try_lock()
-        .map_err(|_| conflict("Trajectory save is active; retry when idle".into()))?;
     let mut session = session_arc.lock().await;
+    validate_tool_refresh(&session, expected_version).map_err(conflict)?;
+    apply_tool_refresh(&mut session);
+    drop(session);
+    let app = AppState::from_gcx(gcx).await;
+    crate::chat::trajectories::maybe_save_trajectory_background(app, session_arc);
+    Ok(())
+}
+
+fn validate_tool_refresh(
+    session: &ChatSession,
+    expected_version: Option<u64>,
+) -> Result<(), String> {
     if !matches!(
         session.runtime.state,
         SessionState::Idle | SessionState::Completed | SessionState::Error
-    ) || !crate::chat::context_rebuild::explicit_context_ready(&session)
-        || compression_attempt_active(&session)
+    ) || !crate::chat::context_rebuild::explicit_context_ready(session)
+        || compression_attempt_active(session)
         || session.pending_mode_handoff.is_some()
         || session.pending_context_rebuild.is_some()
-        || !live_tool_call_ids(&session).is_empty()
+        || !live_tool_call_ids(session).is_empty()
         || session.pending_browser_message.is_some()
         || !session.command_queue.is_empty()
         || session
@@ -192,18 +203,12 @@ pub(crate) async fn refresh_session_tools(
         || session.external_reload_pending.is_some()
         || expected_version.is_some_and(|version| version != session.trajectory_version)
     {
-        return Err(conflict(
-            "Chat changed or is busy; resolve pending tools and retry when idle".into(),
-        ));
+        return Err("Chat changed or is busy; resolve pending tools and retry when idle".into());
     }
-    let mut snapshot = crate::chat::trajectories::trajectory_snapshot_from_session(&session);
-    snapshot.messages = session.messages.clone();
-    snapshot.version = session.trajectory_version.saturating_add(1);
-    reset_transition_snapshot_identity(&mut snapshot);
-    // Keep both writer ordering and the idle epoch stable until the reset is durable.
-    crate::chat::trajectories::save_tool_refresh_snapshot(gcx, snapshot)
-        .await
-        .map_err(|error| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    Ok(())
+}
+
+fn apply_tool_refresh(session: &mut ChatSession) {
     session.thread.previous_response_id = None;
     session.thread.frozen_request_prefix = None;
     session.thread.claude_code_identity = None;
@@ -213,12 +218,8 @@ pub(crate) async fn refresh_session_tools(
     session.release_turn_only_state();
     session.provider_usage_stale = true;
     session.increment_version();
-    let version = session.trajectory_version;
-    session.complete_trajectory_commit(version);
-    session.trajectory_commit_notify.notify_waiters();
     let event = session.snapshot();
     session.emit(event);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -276,12 +277,6 @@ async fn persist_live_source_goal_transfer(
             session.set_goal_projection(transferred_goal.source_goal.clone());
             session.emit_goal_status();
         }
-        crate::chat::trajectories::try_save_trajectory_with_intent(
-            AppState::from_gcx(gcx.clone()).await,
-            session_arc,
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await?;
     }
     Ok(())
 }
@@ -438,14 +433,6 @@ pub async fn handle_llm_compress_apply(
         req.options.expected_trajectory_version,
     )
     .await;
-    if result.applied {
-        let _ = crate::chat::trajectories::try_save_trajectory_with_intent(
-            AppState::from_gcx(gcx).await,
-            session_arc,
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await;
-    }
     json_response(&LlmCompressApplyResponse::from(result))
 }
 
@@ -696,6 +683,7 @@ pub async fn handle_transform_apply(
                     .any(|old| old.message_id == m.message_id)
         });
         session.messages = messages;
+        session.refresh_persistence_history();
         if let (Some(at), Some(index)) = (added_at, session.runtime.paused_message_index.as_mut()) {
             if *index >= at {
                 *index += 1;
@@ -715,12 +703,10 @@ pub async fn handle_transform_apply(
         stats
     };
 
-    crate::chat::trajectories::maybe_save_trajectory_with_intent(
+    crate::chat::trajectories::maybe_save_trajectory_background(
         AppState::from_gcx(gcx.clone()).await,
         session_arc,
-        crate::chat::types::TrajectoryCommitIntent::Required,
-    )
-    .await;
+    );
 
     let response = TransformApplyResponse {
         stats,
@@ -735,8 +721,6 @@ pub async fn handle_transform_apply(
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
-/// Hold the source epoch stable until the destination is durable, then transfer
-/// ownership. A failed reconstruction/save never overwrites newer source messages.
 async fn commit_transition_snapshot(
     gcx: Arc<GlobalContext>,
     session_arc: Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
@@ -745,7 +729,7 @@ async fn commit_transition_snapshot(
     transferred_goal: &GoalTransferResult,
     reservation: Option<&TransitionReservation>,
 ) -> Result<(), TransitionCommitError> {
-    let mut session = session_arc.lock().await;
+    let session = session_arc.lock().await;
     if session.trajectory_version != source_version
         || !crate::chat::context_rebuild::explicit_context_ready(&session)
         || compression_attempt_active(&session)
@@ -763,8 +747,9 @@ async fn commit_transition_snapshot(
         ));
     }
     let source_id = session.chat_id.clone();
-    persist_transition(gcx.clone(), &mut session, &snapshot, transferred_goal).await?;
+    let pin = TransitionPin::capture(&session);
     drop(session);
+    persist_transition(gcx.clone(), session_arc, pin, &snapshot, transferred_goal).await?;
     let app = AppState::from_gcx(gcx).await;
     let outcome =
         crate::python_tool::workspace::PythonWorkspace::fork(&app, &source_id, &snapshot.chat_id)
@@ -897,6 +882,7 @@ pub async fn handle_mode_transition_apply(
             model_override: None,
             chat_model: Some(thread.model.clone()),
             abort_flag: Some(reservation.abort.clone()),
+            abort_token: Some(reservation.abort_token.clone()),
             hints: None,
             target_budget_symbols: None,
             preserve_goal_messages: false,
@@ -939,6 +925,7 @@ pub async fn handle_mode_transition_apply(
         .or_else(|| Some(chat_id.clone()));
 
     let mut snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -960,8 +947,7 @@ pub async fn handle_mode_transition_apply(
         tool_use: thread.tool_use.clone(),
         messages: new_messages.clone(),
         created_at: now,
-        boost_reasoning: thread.boost_reasoning.unwrap_or(false),
-        checkpoints_enabled: thread.checkpoints_enabled,
+        boost_reasoning: thread.boost_reasoning,
         context_tokens_cap: thread.context_tokens_cap,
         auto_compression_cap: thread.auto_compression_cap,
         auto_compression_cap_pending: thread.auto_compression_cap.is_none(),
@@ -1123,6 +1109,7 @@ pub async fn handle_planner_from_transition(
             model_override: None,
             chat_model: Some(thread.model.clone()),
             abort_flag: Some(reservation.abort.clone()),
+            abort_token: Some(reservation.abort_token.clone()),
             hints: None,
             target_budget_symbols: None,
             preserve_goal_messages: false,
@@ -1172,6 +1159,7 @@ pub async fn handle_planner_from_transition(
     let root_chat_id = Some(new_chat_id.clone());
 
     let mut snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -1197,8 +1185,7 @@ pub async fn handle_planner_from_transition(
         tool_use: thread.tool_use.clone(),
         messages: new_messages.clone(),
         created_at: now,
-        boost_reasoning: thread.boost_reasoning.unwrap_or(false),
-        checkpoints_enabled: thread.checkpoints_enabled,
+        boost_reasoning: thread.boost_reasoning,
         context_tokens_cap: thread.context_tokens_cap,
         auto_compression_cap: thread.auto_compression_cap,
         auto_compression_cap_pending: thread.auto_compression_cap.is_none(),
@@ -1306,6 +1293,12 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_tools_persists_reset_without_changing_history_or_permissions() {
+        use crate::chat::trajectories::{
+            bind_saved_live_writer_for_test, find_trajectory_path, hold_live_writer_for_test, save_tool_refresh_snapshot,
+            wait_live_writer_for_test, trajectory_snapshot_from_session,
+        };
+        use std::time::Duration;
+
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -1329,30 +1322,56 @@ mod tests {
         source.tool_catalog = Some(catalog);
         let history = serde_json::to_value(&source.messages).unwrap();
         let goal = serde_json::to_value(&source.goal).unwrap();
-        let mut expected = crate::chat::trajectories::trajectory_snapshot_from_session(&source);
+        let original = trajectory_snapshot_from_session(&source);
+        save_tool_refresh_snapshot(gcx.clone(), original.clone())
+            .await
+            .unwrap();
+        let path = find_trajectory_path(gcx.clone(), &source.chat_id)
+            .await
+            .unwrap();
+        let original_bytes = tokio::fs::read(&path).await.unwrap();
+        let original_json: serde_json::Value = serde_json::from_slice(&original_bytes).unwrap();
+        assert_eq!(original_json["previous_response_id"], "old-response");
+        for field in ["frozen_request_prefix", "claude_code_identity"] {
+            assert!(original_json[field].is_object());
+        }
+        let mut expected = original;
         expected.messages = source.messages.clone();
         expected.version += 1;
         reset_transition_snapshot_identity(&mut expected);
+        let mut events = source.subscribe();
         let session = Arc::new(tokio::sync::Mutex::new(source));
         gcx.chat_sessions
             .write()
             .await
             .insert("refresh-tools".into(), session.clone());
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            refresh_session_tools(gcx.clone(), session.clone(), None),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+
+        bind_saved_live_writer_for_test(&app, &session).await;
+        let (writer, _) = hold_live_writer_for_test(&app, "refresh-tools").await;
+        tokio::time::timeout(Duration::from_secs(10), refresh_session_tools(gcx.clone(), session.clone(), None))
+            .await
+            .expect("refresh must complete while the writer is held")
+            .unwrap();
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), original_bytes);
+
+        let event = events
+            .try_recv()
+            .expect("refresh must publish the live snapshot");
+        let event: refact_chat_api::EventEnvelope = serde_json::from_str(event.as_str()).unwrap();
+        let refact_chat_api::ChatEvent::Snapshot {
+            thread, messages, ..
+        } = event.event
+        else {
+            panic!("expected the refresh Snapshot");
+        };
+        assert_eq!(event.chat_id, "refresh-tools");
+        assert!(thread.previous_response_id.is_none());
+        assert_eq!(serde_json::to_value(messages).unwrap(), history);
         let source = session.lock().await;
         assert_eq!(serde_json::to_value(&source.messages).unwrap(), history);
         assert_eq!(serde_json::to_value(&source.goal).unwrap(), goal);
         assert_eq!(
-            serde_json::to_value(crate::chat::trajectories::trajectory_snapshot_from_session(
-                &source
-            ))
-            .unwrap(),
+            serde_json::to_value(trajectory_snapshot_from_session(&source)).unwrap(),
             serde_json::to_value(expected).unwrap()
         );
         assert!(source.thread.frozen_request_prefix.is_none());
@@ -1378,6 +1397,8 @@ mod tests {
             .tools
             .iter()
             .any(|tool| tool.name == "worktree_sync"));
+        drop(writer);
+        wait_live_writer_for_test(&app, &session).await;
         let loaded = crate::chat::trajectories::load_trajectory_for_chat(gcx, "refresh-tools")
             .await
             .unwrap();
@@ -1431,36 +1452,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refresh_tools_save_failure_keeps_memory_and_ack_unchanged() {
+    async fn refresh_tools_keeps_the_live_reset_on_writer_conflict() {
+        use crate::chat::trajectories::{bind_saved_live_writer_for_test, hold_live_writer_for_test, save_tool_refresh_snapshot, trajectory_snapshot_from_session, wait_live_writer_conflict_for_test};
         let dir = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            dir.path().join("cache"),
-            dir.path().join("config"),
-        )
-        .await;
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
-        std::fs::write(dir.path().join(".refact"), "not a directory").unwrap();
+        let app = AppState::from_gcx(gcx.clone()).await;
         let source = stale_tools_session();
-        let before = serde_json::to_value(
-            crate::chat::trajectories::trajectory_snapshot_from_session(&source),
-        )
-        .unwrap();
-        let seq = source.event_seq;
+        save_tool_refresh_snapshot(gcx.clone(), trajectory_snapshot_from_session(&source)).await.unwrap();
+        let mut events = source.subscribe();
         let session = Arc::new(tokio::sync::Mutex::new(source));
-        let error = refresh_session_tools(gcx, session.clone(), None)
-            .await
-            .unwrap_err();
-        assert_eq!(error.status_code, StatusCode::INTERNAL_SERVER_ERROR);
-        let source = session.lock().await;
-        assert_eq!(
-            serde_json::to_value(crate::chat::trajectories::trajectory_snapshot_from_session(
-                &source
-            ))
-            .unwrap(),
-            before
-        );
-        assert_eq!(source.event_seq, seq);
-        assert!(source.cache_guard_snapshot.is_some());
+        bind_saved_live_writer_for_test(&app, &session).await;
+        let (writer, path) = hold_live_writer_for_test(&app, "refresh-tools").await;
+        let mut external = tokio::fs::read(&path).await.unwrap();
+        external.push(b'\n');
+        tokio::fs::write(&path, &external).await.unwrap();
+        refresh_session_tools(gcx, session.clone(), None).await.unwrap();
+        drop(writer);
+        wait_live_writer_conflict_for_test(&session).await;
+        let live = session.lock().await;
+        assert!(live.thread.previous_response_id.is_none());
+        assert!(live.cache_guard_snapshot.is_none());
+        assert!(live.trajectory_dirty);
+        assert!(events.try_recv().is_ok(), "the applied reset must be published");
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), external);
     }
 
     #[tokio::test]
@@ -1523,6 +1538,22 @@ mod tests {
         );
     }
 
+    async fn persist_transition_fixture(
+        gcx: Arc<GlobalContext>,
+        source: &mut ChatSession,
+        snapshot: &TrajectorySnapshot,
+        transfer: &GoalTransferResult,
+    ) -> Result<(), TransitionCommitError> {
+        let id = source.chat_id.clone();
+        let owner = Arc::new(tokio::sync::Mutex::new(std::mem::replace(source, ChatSession::new(id.clone()))));
+        gcx.chat_sessions.write().await.insert(id.clone(), owner.clone());
+        let pin = TransitionPin::capture(&*owner.lock().await);
+        let result = persist_transition(gcx.clone(), owner.clone(), pin, snapshot, transfer).await;
+        gcx.chat_sessions.write().await.remove(&id);
+        *source = std::mem::replace(&mut *owner.lock().await, ChatSession::new(id));
+        result
+    }
+
     #[tokio::test]
     async fn linked_transition_is_persisted_and_listed_without_planner_binding() {
         let dir = tempfile::tempdir().unwrap();
@@ -1561,7 +1592,7 @@ mod tests {
         assert!(!transfer.transferred());
         assert!(transfer.target_goal.is_none());
         assert!(transfer.target_messages.is_empty());
-        persist_transition(gcx.clone(), &mut source, &snapshot, &transfer)
+        persist_transition_fixture(gcx.clone(), &mut source, &snapshot, &transfer)
             .await
             .unwrap();
         assert_eq!(
@@ -1800,7 +1831,7 @@ mod tests {
         )
         .unwrap();
         let TransitionCommitError::Failed(error) =
-            persist_transition(gcx.clone(), &mut source, &snapshot, &transfer)
+            persist_transition_fixture(gcx.clone(), &mut source, &snapshot, &transfer)
                 .await
                 .unwrap_err()
         else {
@@ -1857,7 +1888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staged_commit_under_source_lock_saves_single_owner_and_archive() {
+    async fn staged_commit_saves_single_owner_and_archive_without_source_lock() {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -1911,14 +1942,15 @@ mod tests {
             .write()
             .await
             .insert("durable-source".into(), session.clone());
-        let mut source = session.lock().await;
+        let pin = TransitionPin::capture(&*session.lock().await);
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            persist_transition(gcx.clone(), &mut source, &snapshot, &transfer),
+            persist_transition(gcx.clone(), session.clone(), pin, &snapshot, &transfer),
         )
         .await
         .expect("source lock must not deadlock persistence")
         .unwrap();
+        let source = session.lock().await;
         assert_eq!(serde_json::to_vec(&source.messages).unwrap(), before);
         assert_eq!(
             source.goal.as_ref().unwrap().status,
@@ -1985,6 +2017,7 @@ mod tests {
 
     fn transition_identity_snapshot(link_type: &str) -> TrajectorySnapshot {
         let mut snapshot = TrajectorySnapshot {
+            persistence: None,
             recovery: None,
             recovery_policy: None,
             pending_browser_decision: None,
@@ -2003,8 +2036,7 @@ mod tests {
                 "hello".to_string(),
             )],
             created_at: chrono::Utc::now().to_rfc3339(),
-            boost_reasoning: false,
-            checkpoints_enabled: true,
+            boost_reasoning: Some(false),
             context_tokens_cap: None,
             auto_compression_cap: None,
             auto_compression_cap_pending: true,
@@ -2539,11 +2571,19 @@ mod tests {
         let (_dir, app, task, source) = planner_restart_fixture().await;
         let messages = serde_json::to_value(&source.lock().await.messages).unwrap();
         let (owner_tx, owner_rx) = tokio::sync::oneshot::channel();
-        let (race_app, race_task) = (app.clone(), task.clone());
+        let (race_app, race_task, race_source) = (app.clone(), task.clone(), source.clone());
         let staged_race: futures::future::BoxFuture<'static, ()> = Box::pin(async move {
-            owner_tx
-                .send(transfer_to_concurrent_planner(race_app, race_task).await)
-                .unwrap();
+            assert!(race_source.try_lock().is_ok(), "staging must not hold the live chat lock");
+            let planners = crate::tasks::storage::list_task_trajectories(race_app.gcx.clone(), &race_task, "planner", None).await.unwrap();
+            assert_eq!(planners.len(), 1);
+            let staged = &planners[0].id;
+            let board = crate::tasks::storage::load_board(race_app.gcx.clone(), &race_task).await.unwrap();
+            assert!(board.require_owner("restart-source").is_ok());
+            assert!(board.require_owner(staged).is_err());
+            assert!(crate::chat::session_runtime::get_or_create_session_with_trajectory(
+                race_app.clone(), &race_app.chat.sessions, staged,
+            ).await.is_err());
+            owner_tx.send(transfer_to_concurrent_planner(race_app, race_task).await).unwrap();
         });
         let error = crate::tools::tool_handoff_to_mode::AFTER_PLANNER_STAGED
             .scope(
@@ -2580,6 +2620,10 @@ mod tests {
             crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &retained[0].id)
                 .await
                 .unwrap();
+        assert!(staged.transition_inactive);
+        assert!(board.require_owner("restart-source").is_err());
+        assert!(board.require_owner(&retained[0].id).is_err());
+        assert!(board.require_owner(&new_owner).is_ok());
         assert!(staged.goal.is_none());
         assert_restart_source_released(&source, &messages).await;
     }
@@ -2634,6 +2678,7 @@ mod tests {
             *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
         }
         let snapshot = TrajectorySnapshot {
+            persistence: None,
             recovery: None,
             recovery_policy: None,
             pending_browser_decision: None,
@@ -2652,8 +2697,7 @@ mod tests {
                 "hello".to_string(),
             )],
             created_at: chrono::Utc::now().to_rfc3339(),
-            boost_reasoning: false,
-            checkpoints_enabled: true,
+            boost_reasoning: Some(false),
             context_tokens_cap: None,
             auto_compression_cap: None,
             auto_compression_cap_pending: true,

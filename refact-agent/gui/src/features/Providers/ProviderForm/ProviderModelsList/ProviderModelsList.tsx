@@ -11,11 +11,8 @@ import {
   Icon,
 } from "../../../../components/ui";
 import type { ProviderListItem } from "../../../../services/refact";
-import {
-  useGetAvailableModelsQuery,
-  useGetOpenRouterAccountInfoQuery,
-  type AvailableModel,
-} from "../../../../services/refact";
+import { providersApi, type AvailableModel } from "../../../../services/refact";
+import { useOpenRouterAccount } from "../../../../services/refact/providerUsage";
 import { toPascalCase } from "../../../../utils/toPascalCase";
 
 import { Spinner } from "../../../../components/Spinner";
@@ -33,24 +30,29 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const baseProvider = provider.base_provider;
   const isCustomProvider = baseProvider === "custom";
-  const {
-    data: modelsData,
-    isSuccess,
-    isLoading,
-    isError,
-    error,
-  } = useGetAvailableModelsQuery({ providerName: provider.name });
+  const [
+    loadModels,
+    {
+      currentData: modelsData,
+      isLoading,
+      isFetching,
+      isError,
+      isUninitialized,
+      error,
+    },
+  ] = providersApi.useLazyGetAvailableModelsQuery();
+  const modelsStale =
+    modelsData !== undefined && modelsData.revision !== provider.revision;
+  const load = () => void loadModels({ providerName: provider.name });
 
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [editingModel, setEditingModel] = useState<
     AvailableModel | undefined
   >();
-  const { data: openRouterAccount } = useGetOpenRouterAccountInfoQuery(
-    { providerName: provider.name, useInstanceRoute: true },
-    {
-      skip: baseProvider !== "openrouter",
-    },
+  const account = useOpenRouterAccount(
+    baseProvider === "openrouter" ? provider.name : undefined,
   );
+  const credits = account?.windows?.find((window) => window.id === "credits");
 
   const handleOpenCreateModal = () => {
     setEditingModel(undefined);
@@ -98,7 +100,25 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
     return Array.from(groups.entries()).sort(([a], [b]) => a.localeCompare(b));
   }, [baseProvider, filteredModels]);
 
-  if (isLoading) return <Spinner spinning />;
+  if (isLoading || (modelsStale && isFetching)) return <Spinner spinning />;
+
+  if (isUninitialized || modelsStale) {
+    return (
+      <section className={styles.modelsSection}>
+        {modelsStale ? (
+          <div role="status">
+            Provider settings changed. Reload available models to see their
+            current configuration.
+          </div>
+        ) : null}
+        <Button size="sm" variant="soft" onClick={load}>
+          {modelsStale
+            ? "Reload available models"
+            : "Discover available models"}
+        </Button>
+      </section>
+    );
+  }
 
   if (isError) {
     const err = error as
@@ -111,14 +131,19 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
       : "Failed to load models";
 
     return (
-      <ErrorState
-        title="Failed to load models"
-        description={`Failed to load models: ${errorMessage}`}
-      />
+      <section className={styles.modelsSection}>
+        <ErrorState
+          title="Failed to load models"
+          description={`Failed to load models: ${errorMessage}`}
+        />
+        <Button size="sm" variant="soft" onClick={load}>
+          Retry discovery
+        </Button>
+      </section>
     );
   }
 
-  if (!isSuccess) {
+  if (!modelsData) {
     return (
       <EmptyState
         title="No model data available"
@@ -135,6 +160,14 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
       <div className={styles.modelsHeader}>
         <div className={styles.modelsHeaderCopy}>
           <h3 className={styles.modelsTitle}>Available Models</h3>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={load}
+            disabled={isFetching}
+          >
+            Refresh models
+          </Button>
           <Badge tone="muted">
             {isCustomProvider && totalModels === 0
               ? "None"
@@ -169,16 +202,14 @@ export const ProviderModelsList: FC<ProviderModelsListProps> = ({
         </div>
       ) : null}
 
-      {baseProvider === "openrouter" && openRouterAccount?.data ? (
+      {credits && typeof credits.remaining === "number" ? (
         <div className={styles.notice} role="status">
           <Icon icon={Info} size="sm" tone="accent" />
-          OpenRouter balance:{" "}
-          {openRouterAccount.data.remaining?.toFixed(2) ?? "0.00"}
-          {" / "}
-          {openRouterAccount.data.limit?.toFixed(2) ?? "0.00"} USD
-          {openRouterAccount.data.key_label
-            ? ` · Key: ${openRouterAccount.data.key_label}`
-            : ""}
+          OpenRouter balance: {credits.remaining.toFixed(2)}
+          {typeof credits.limit === "number"
+            ? ` / ${credits.limit.toFixed(2)}`
+            : ""}{" "}
+          USD
         </div>
       ) : null}
 

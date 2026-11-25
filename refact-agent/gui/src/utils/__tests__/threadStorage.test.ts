@@ -52,6 +52,20 @@ describe("threadStorage", () => {
         boost_reasoning: true,
       });
     });
+
+    it("drops a retired checkpoint preference without losing other saved defaults", () => {
+      const key = "refact_mode_params_agent";
+      localStorage.setItem(
+        key,
+        JSON.stringify({ model: "gpt-4", checkpoints_enabled: true }),
+      );
+
+      expect(getModeParams("agent")).toEqual({ model: "gpt-4" });
+      saveModeParams("agent", { boost_reasoning: true });
+      expect(localStorage.getItem(key)).toBe(
+        JSON.stringify({ model: "gpt-4", boost_reasoning: true }),
+      );
+    });
   });
 
   describe("draft messages", () => {

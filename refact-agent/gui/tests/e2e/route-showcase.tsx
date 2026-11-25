@@ -1,9 +1,16 @@
-import { organizationApi } from "../../src/services/refact/organization";
-import type {
-  Assignment,
-  OrganizationItem,
-  OrganizationOperation,
-  Taxon,
+import {
+  topicKeyId,
+  type ControlRequest,
+  type TopicKey,
+} from "../../src/services/refact/eventBus/protocol";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
+import { workFixture } from "../../src/services/refact/workFixtures";
+import {
+  ORGANIZATION_ASSIGNMENTS_VARIANT,
+  type Assignment,
+  type OrganizationItem,
+  type OrganizationOperation,
+  type Taxon,
 } from "../../src/services/refact/organization";
 import React from "react";
 import { createRoot } from "react-dom/client";
@@ -11,6 +18,7 @@ import { Provider, useSelector } from "react-redux";
 import { Badge, Button as UiButton } from "../../src/components/ui";
 import { Button, Flex, Text } from "@radix-ui/themes";
 
+import { execRow, execSnapshot } from "../../src/__fixtures__/execEventBus";
 import { setUpStore, type RootState } from "../../src/app/store";
 import { workspaceSaveStatus } from "../../src/features/Apps/appWorkspacePersistence";
 import { Theme } from "../../src/components/Theme";
@@ -47,6 +55,8 @@ import {
 } from "../../src/components/ui/ModelSelector";
 import { BuddyHome } from "../../src/features/Buddy";
 import { setBuddySnapshot } from "../../src/features/Buddy/buddySlice";
+import type { BuddyTopic } from "../../src/features/Buddy/bus/envelope";
+import { useBuddyStateBridge } from "../../src/features/Buddy/bus/useBuddyStateBridge";
 import {
   SETTINGS_SECTIONS,
   SettingsHub,
@@ -66,7 +76,7 @@ import { selectMessagesById } from "../../src/features/Chat/Thread/selectors";
 import type { EventEnvelope } from "../../src/services/refact/chatSubscription";
 import { isPushMode } from "../../src/services/refact/chatSubscription";
 import { sidebarSectionSnapshotReceived } from "../../src/features/Sidebar/sidebarSlice";
-import { tasksApi, type TaskMeta } from "../../src/services/refact/tasks";
+import type { TaskMeta } from "../../src/services/refact/tasks";
 import type { OperatorStatus } from "../../src/services/refact/buddyOperator";
 import type { ChatHistoryItem } from "../../src/features/History/historySlice";
 import type { ChatThreadRuntime } from "../../src/features/Chat/Thread";
@@ -101,8 +111,13 @@ import {
   selectedWorktree,
   worktreeFileContent,
   worktreeFixtureResponse,
+  worktreeInventory,
   worktreeRecords,
 } from "./worktreesFixture";
+import {
+  BUDDY_TOPIC_UNAVAILABLE,
+  nativeBuddyBodies,
+} from "./buddy-event-bus-fixture";
 import "../../src/lib/render/web.css";
 
 const now = "2026-06-07T10:00:00Z";
@@ -636,64 +651,12 @@ const homeActivityChats = [
   },
 ];
 
-// Legacy layout is the default so an absent/failed status never implies
-// compatibility. `?operator=enabled|unavailable` opts into the operator surface
-// so browser specs can exercise the Desk and the degraded collapse.
-const operatorParam = new URLSearchParams(window.location.search).get(
-  "operator",
-);
 const sceneSpeechParam = new URLSearchParams(window.location.search).has(
   "scene_speech",
 );
 const recentErrorsFixtureParam = new URLSearchParams(
   window.location.search,
 ).has("recent_errors_fixture");
-const showcaseProject = {
-  project_id: "showcase",
-  canonical_root: "/workspace/refact",
-};
-const buddyOperatorStatus: OperatorStatus =
-  operatorParam === "enabled"
-    ? {
-        schema_version: 1,
-        mode: "enabled",
-        features: {
-          storage: true,
-          actions: true,
-          supervision: false,
-          improvement: false,
-          editorial: false,
-        },
-        project: showcaseProject,
-        worker: {
-          worker_id: "showcase-worker",
-          engine_instance_id: "showcase-engine",
-          epoch: 1,
-        },
-      }
-    : {
-        schema_version: 1,
-        mode: operatorParam === "unavailable" ? "unavailable" : "disabled",
-        features: {
-          storage: false,
-          actions: false,
-          supervision: false,
-          improvement: false,
-          editorial: false,
-        },
-        project: null,
-        worker: null,
-        ...(operatorParam === "unavailable"
-          ? {
-              unavailable_reason: {
-                kind: "already_owned",
-                detail:
-                  "operator store is already owned by another writer (pid 2810136 (refact-lsp 0.1.0) on svakhreev-work, started 2026-09-15 09:36:52 UTC, cmd: refact-lsp --http-port 8001)",
-                retry_in_seconds: 900,
-              },
-            }
-          : {}),
-      };
 
 const buddySettings: BuddySettings = {
   enabled: true,
@@ -1127,6 +1090,80 @@ const buddySnapshot: BuddySnapshot = {
     counts_by_result: { emitted: 2, skipped: 1 },
     last_skip_reason: null,
     last_emitted_at: now,
+  },
+};
+
+const buddyProject = {
+  project_id: "showcase",
+  canonical_root: "/workspace/refact",
+};
+const buddyWorker = {
+  worker_id: "showcase-worker",
+  engine_instance_id: "showcase-engine",
+  epoch: 1,
+};
+const buddyOperatorMode = new URLSearchParams(location.search).get("operator");
+const buddyOperatorStatus: OperatorStatus = {
+  schema_version: 1,
+  mode:
+    buddyOperatorMode === "enabled"
+      ? "enabled"
+      : buddyOperatorMode === "unavailable"
+        ? "unavailable"
+        : "disabled",
+  features: {
+    storage: buddyOperatorMode === "enabled",
+    actions: buddyOperatorMode === "enabled",
+    supervision: false,
+    improvement: false,
+    editorial: false,
+  },
+  project: buddyOperatorMode === "enabled" ? buddyProject : null,
+  worker: buddyOperatorMode === "enabled" ? buddyWorker : null,
+  ...(buddyOperatorMode === "unavailable" && {
+    unavailable_reason: {
+      kind: "already_owned",
+      detail:
+        "operator store is already owned by another writer (pid 2810136, cmd: refact-lsp --http-port 8001)",
+      retry_in_seconds: 900,
+    },
+  }),
+};
+const emptyBuddyWorkPage = {
+  schema_version: 1,
+  project: buddyProject,
+  data: [],
+  next_cursor: null,
+};
+const buddyBodies: Partial<Record<BuddyTopic, Record<string, unknown>>> = {
+  ...nativeBuddyBodies(
+    buddyProject.canonical_root,
+    buddyWorker.engine_instance_id,
+  ),
+  "buddy.state": {
+    enabled: true,
+    service: "ready",
+    snapshot: buddySnapshot,
+    speech_decisions: [],
+    activities: buddyActivities,
+    diagnostics: buddySnapshot.recent_diagnostics,
+    conversations: { entries: buddyActivityConversations, diagnostics: null },
+    receipts: { receipts: [], next_after: null, authority: "legacy" },
+    briefing: { briefing: null, authority: "legacy" },
+    opportunities: {
+      opportunities: [buddyOpportunity],
+      next_after: null,
+      authority: "legacy",
+    },
+  },
+  "buddy.operator": {
+    status: buddyOperatorStatus,
+    home: { needs_you: emptyBuddyWorkPage, delivered: emptyBuddyWorkPage },
+  },
+  "buddy.supervision": {
+    privileged: false,
+    context: { ...buddyOperatorStatus, authenticated_owner: null },
+    mandates: [],
   },
 };
 
@@ -1673,7 +1710,7 @@ const caps: CapsResponse = {
   running_models: [],
   tokenizer_path_template: "",
   tokenizer_rewrite_path: {},
-  metadata: { pricing: {} },
+  metadata: { features: [] },
   customization: "",
 };
 
@@ -1731,7 +1768,6 @@ const chatModesResponse = {
       tools_count: 12,
       thread_defaults: {
         include_project_info: true,
-        checkpoints_enabled: true,
         auto_approve_editing_tools: false,
         auto_approve_dangerous_commands: false,
       },
@@ -1744,14 +1780,12 @@ const chatModesResponse = {
       tools_count: 0,
       thread_defaults: {
         include_project_info: true,
-        checkpoints_enabled: false,
         auto_approve_editing_tools: false,
         auto_approve_dangerous_commands: false,
       },
       ui: { order: 2, tags: ["chat"] },
     },
   ],
-  errors: [],
 };
 
 const configItem = (
@@ -2057,7 +2091,6 @@ function jsonResponse(data: unknown) {
 
 let organizationMode =
   new URLSearchParams(window.location.search).get("organization") ?? "ready";
-const organizationWaiters: (() => void)[] = [];
 let organizationRevision = 1;
 const organizationTopics: Taxon[] = [
   { id: "topic-gui", name: "Interface", archived: false },
@@ -2069,6 +2102,436 @@ const organizationTags: Taxon[] = [
   { id: "tag-polish", name: "Polish", archived: false },
 ];
 const organizationAssignments = new Map<string, Assignment>();
+const dockRosterBus = new URLSearchParams(window.location.search).has(
+  "dock_roster_bus",
+);
+const showcaseBusEnabled =
+  !dockRosterBus &&
+  (route === "work" ||
+    route === "dashboard" ||
+    route === "buddy" ||
+    route === "settings" ||
+    homeActivityRoute ||
+    chatRoute ||
+    chatDndRoute ||
+    performanceRoute);
+const showcaseWorkCursor = "w1.89a61160-0064-4e63-82fc-e1248eff3458";
+const showcaseBusProject =
+  route === "buddy" ? buddyProject.project_id : "showcase-project";
+const showcaseBusEncoder = new TextEncoder();
+let showcaseBusController:
+  | ReadableStreamDefaultController<Uint8Array>
+  | undefined;
+let showcaseBusConnection = 0;
+let showcaseBusRevision = 0;
+let showcaseWorkRecovered = false;
+let showcaseBusKeys: TopicKey[] = [];
+const showcaseBusSeq = new Map<string, number>();
+
+function sendShowcaseBus(frame: object) {
+  showcaseBusController?.enqueue(
+    showcaseBusEncoder.encode(`data: ${JSON.stringify(frame)}\n\n`),
+  );
+}
+
+function sendShowcaseProjection(
+  key: TopicKey,
+  type: "snapshot" | "unavailable" | "gap",
+  payload: object,
+) {
+  const id = topicKeyId(key);
+  const seq = (showcaseBusSeq.get(id) ?? 0) + 1;
+  showcaseBusSeq.set(id, seq);
+  sendShowcaseBus({
+    v: 1,
+    ...key,
+    type,
+    payload,
+    epoch: `showcase-epoch-${showcaseBusConnection}`,
+    seq: String(seq),
+    subscription_revision: showcaseBusRevision,
+  });
+}
+
+function showcaseParams(variant: string, prefix: string): unknown {
+  const encoded = variant
+    .slice(prefix.length)
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  return JSON.parse(
+    new TextDecoder().decode(
+      Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0)),
+    ),
+  ) as unknown;
+}
+
+function publishShowcaseKey(key: TopicKey) {
+  if (
+    key.scope.kind !== "project" ||
+    key.scope.project_id !== showcaseBusProject
+  )
+    return;
+  if (route === "buddy" && key.topic.startsWith("buddy.")) {
+    const topic = key.topic as BuddyTopic;
+    const body = window.buddyFixtureBus?.bodies[topic] ?? buddyBodies[topic];
+    if (!body) return;
+    if (body.unavailable === BUDDY_TOPIC_UNAVAILABLE.unavailable) {
+      sendShowcaseProjection(key, "unavailable", { code: "unavailable" });
+      return;
+    }
+    sendShowcaseProjection(key, "snapshot", {
+      status: "ready",
+      truncated: false,
+      ...body,
+      schema_version: 1,
+      revision: (showcaseBusSeq.get(topicKeyId(key)) ?? 0) + 1,
+    });
+    return;
+  }
+  const { variant } = key.scope;
+  switch (key.topic) {
+    case "exec.list":
+      sendShowcaseProjection(key, "snapshot", { processes: [] });
+      return;
+    case "exec.process":
+      if (key.scope.resource_id)
+        sendShowcaseProjection(
+          key,
+          "snapshot",
+          execSnapshot(
+            execRow(key.scope.resource_id),
+            variant === "raw" ? "raw" : "transcript",
+          ),
+        );
+      return;
+    case "voice.status":
+      sendShowcaseProjection(key, "snapshot", {
+        enabled: false,
+        model_loaded: false,
+        model_name: "",
+        is_downloading: false,
+        download_progress: 0,
+      });
+      return;
+    case "catalog.caps":
+      sendShowcaseProjection(key, "snapshot", {
+        schema_version: 1,
+        sections: { caps },
+      });
+      return;
+    case "catalog.modes":
+      sendShowcaseProjection(key, "snapshot", {
+        schema_version: 1,
+        sections: { modes: chatModesResponse },
+      });
+      return;
+    case "workspace.indexing":
+      sendShowcaseProjection(key, "snapshot", {
+        schema_version: 1,
+        sections: { indexing: null },
+      });
+      return;
+    case "workspace.roots":
+      sendShowcaseProjection(key, "snapshot", {
+        workspace_roots: ["/workspace/refact"],
+        project_root: "/workspace/refact",
+      });
+      return;
+    case "workspace.files": {
+      if (variant && !variant.startsWith("tree-")) return;
+      const { path } = variant
+        ? (showcaseParams(variant, "tree-") as { path?: string })
+        : {};
+      sendShowcaseProjection(key, "snapshot", {
+        path: path ?? "",
+        entries: [
+          {
+            name: "src",
+            path: "/workspace/refact/src",
+            kind: "dir",
+            size: null,
+          },
+          {
+            name: "README.md",
+            path: "/workspace/refact/README.md",
+            kind: "file",
+            size: 1024,
+          },
+        ],
+        truncated: false,
+      });
+      return;
+    }
+    case "workspace.git": {
+      if (variant?.startsWith("branches-")) {
+        sendShowcaseProjection(key, "snapshot", { roots: [showcaseBranches] });
+        return;
+      }
+      if (variant?.startsWith("diff-")) {
+        const { root, paths } = showcaseParams(variant, "diff-") as {
+          root: string;
+          paths: string[];
+        };
+        sendShowcaseProjection(key, "snapshot", {
+          roots: [
+            {
+              root,
+              patch: "",
+              truncated: false,
+              file_identities: Object.fromEntries(
+                paths.map((path) => [
+                  path,
+                  {
+                    head: `showcase-head:${path}`,
+                    index: `showcase-index:${path}`,
+                    worktree: `showcase-worktree:${path}`,
+                  },
+                ]),
+              ),
+            },
+          ],
+        });
+        return;
+      }
+      if (variant && !variant.startsWith("status-")) return;
+      const { roots } = variant
+        ? (showcaseParams(variant, "status-") as { roots?: string[] })
+        : {};
+      sendShowcaseProjection(key, "snapshot", {
+        roots: [
+          worktreesRoute
+            ? {
+                ...showcaseGitStatus,
+                root: roots?.[0] ?? selectedWorktree.meta.root,
+                head_oid: selectedWorktree.status.head_commit,
+              }
+            : workspaceGitActionsRoute
+              ? showcaseGitActionsStatus
+              : showcaseGitStatus,
+        ],
+      });
+      return;
+    }
+    case "workspace.worktrees": {
+      if (!variant || variant.startsWith("list-")) {
+        sendShowcaseProjection(key, "snapshot", {
+          list: {
+            project_hash: "route-showcase",
+            source_workspace_root: "/workspace/refact",
+            source_current_branch: "main",
+            source_branches: ["main"],
+            worktrees: worktreesRoute ? worktreeRecords : [],
+          },
+          summary: worktreesRoute
+            ? worktreeInventory
+            : {
+                ...worktreeInventory,
+                summary: Object.fromEntries(
+                  Object.keys(worktreeInventory.summary).map((key) => [key, 0]),
+                ),
+                worktrees: [],
+                cleanup_candidates: [],
+              },
+        });
+        return;
+      }
+      const prefix = variant.startsWith("diff-") ? "diff-" : "detail-";
+      if (!worktreesRoute || !variant.startsWith(prefix)) return;
+      const { id } = showcaseParams(variant, prefix) as { id: string };
+      const fixture = worktreeFixtureResponse(
+        new URL(
+          `/v1/worktrees/${encodeURIComponent(id)}${
+            prefix === "diff-" ? "/diff" : ""
+          }`,
+          window.location.origin,
+        ),
+      );
+      if (fixture && typeof fixture === "object") {
+        sendShowcaseProjection(key, "snapshot", fixture);
+      } else {
+        sendShowcaseProjection(key, "unavailable", { code: "not_found" });
+      }
+      return;
+    }
+    case "settings.defaults":
+      sendShowcaseProjection(key, "snapshot", defaults);
+      return;
+    case "setup.status":
+      sendShowcaseProjection(key, "snapshot", {
+        configured: true,
+        reasons: [],
+        detail: {
+          project_root: "/workspace/refact",
+          has_agents_md: true,
+          has_knowledge: true,
+          has_trajectories: true,
+        },
+      });
+      return;
+    case "provider.catalog":
+      sendShowcaseProjection(key, "snapshot", providerList);
+      return;
+    case "provider.readiness":
+      sendShowcaseProjection(key, "snapshot", {
+        providers: providerList.providers.map(
+          ({ name, base_provider, enabled, has_credentials, status }) => ({
+            name,
+            base_provider,
+            enabled,
+            has_credentials,
+            status,
+          }),
+        ),
+      });
+      return;
+    case "catalog.customization":
+      sendShowcaseProjection(key, "snapshot", registry);
+      return;
+    case "integrations.catalog":
+      sendShowcaseProjection(key, "snapshot", {
+        ...integrations,
+        project_configs: [],
+        truncated: false,
+      });
+      return;
+    case "settings.privacy-policy":
+      sendShowcaseProjection(key, "snapshot", {
+        ...privacyPolicyResponse,
+        policy: privacyPolicy,
+      });
+      return;
+    case "settings.privacy-status":
+      sendShowcaseProjection(key, "snapshot", privacyStatusResponse);
+      return;
+    case "chat.activity":
+      sendShowcaseProjection(key, "snapshot", {
+        chats: homeActivityRoute ? homeActivityChats : [],
+      });
+      return;
+    case "tasks.list":
+      sendShowcaseProjection(key, "snapshot", { type: "snapshot", tasks });
+      return;
+  }
+  if (
+    key.topic === "metrics.overview" &&
+    variant?.startsWith("usage-summary-")
+  ) {
+    sendShowcaseProjection(key, "snapshot", {
+      date_range: { from: "2026-06-01", to: "2026-06-07" },
+      totals: {
+        total_calls: 42,
+        successful_calls: 39,
+        failed_calls: 3,
+        total_prompt_tokens: 12000,
+        total_completion_tokens: 4000,
+        total_tokens: 16000,
+        total_cache_read_tokens: 0,
+        total_cache_creation_tokens: 0,
+        total_cost_usd: 0.12,
+        total_duration_ms: 42000,
+        avg_duration_ms: 1000,
+        total_conversations: 8,
+        total_messages_sent: 55,
+      },
+      by_model: [],
+      by_provider: [],
+      by_day: [],
+      by_mode: [],
+      top_conversations: [],
+    });
+    return;
+  }
+  if (key.topic === "scheduler.cron") {
+    sendShowcaseProjection(key, "snapshot", cronTasks);
+    return;
+  }
+  if (key.topic === "scheduler.automation") {
+    sendShowcaseProjection(key, "snapshot", {
+      catalog_revision: 0,
+      definitions: [],
+    });
+    return;
+  }
+  if (key.topic === "work.overview") {
+    const second =
+      variant?.startsWith("work-list-") &&
+      (showcaseParams(variant, "work-list-") as { cursor?: string }).cursor ===
+        showcaseWorkCursor;
+    sendShowcaseProjection(key, "snapshot", {
+      ...workFixture,
+      total: 2,
+      truncated: !second,
+      next_cursor: second ? undefined : showcaseWorkCursor,
+      rows: [
+        {
+          ...workFixture.rows[0],
+          title: showcaseWorkRecovered
+            ? "Fresh work"
+            : second
+              ? "Parked child"
+              : "Queued board",
+          state: second ? "parked" : "queued",
+          attention: Boolean(second),
+        },
+      ],
+    });
+    return;
+  }
+  if (
+    key.topic !== "workspace.organization" ||
+    !variant ||
+    organizationMode === "delayed"
+  )
+    return;
+  if (organizationMode === "error") {
+    sendShowcaseProjection(key, "unavailable", { code: "unavailable" });
+    return;
+  }
+  if (variant.startsWith("org-taxonomy-")) {
+    const { kind } = showcaseParams(variant, "org-taxonomy-") as {
+      kind: string;
+    };
+    sendShowcaseProjection(key, "snapshot", {
+      revision: organizationRevision,
+      items:
+        organizationMode === "empty"
+          ? []
+          : kind === "topics"
+            ? organizationTopics
+            : organizationTags,
+      next_cursor: null,
+    });
+  } else if (variant === ORGANIZATION_ASSIGNMENTS_VARIANT) {
+    const items: OrganizationItem[] = [
+      { kind: "chat", id: "alpha" },
+      { kind: "chat", id: "beta" },
+      ...tasks.map((task): OrganizationItem => ({ kind: "task", id: task.id })),
+    ];
+    sendShowcaseProjection(key, "snapshot", {
+      revision: organizationRevision,
+      truncated: false,
+      assignments: items.map((item, index) => {
+        const key = `${item.kind}:${item.id}`;
+        const assignment = organizationAssignments.get(key) ?? {
+          item,
+          topic_id:
+            organizationMode === "empty" || index % 3 === 0
+              ? null
+              : organizationTopics[index % 2].id,
+          tag_ids:
+            organizationMode !== "empty" && index % 2
+              ? organizationTags.map((tag) => tag.id)
+              : [],
+          topic_locked: false,
+          tags_locked: false,
+        };
+        organizationAssignments.set(key, assignment);
+        return assignment;
+      }),
+    });
+  }
+}
+
 const nativeFetch = window.fetch.bind(window);
 const showcaseCommandLog: unknown[] = [];
 const showcaseClipboardWrites: string[] = [];
@@ -2127,46 +2590,115 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   showcaseRequests.push({ path, method, body });
-  if (path.startsWith("/v1/organization/")) {
-    if (organizationMode === "delayed")
-      await new Promise<void>((resolve) => organizationWaiters.push(resolve));
-    if (organizationMode === "error")
-      return new Response("Unavailable", { status: 503 });
-  }
-  if (path === "/v1/organization/taxonomy")
-    return jsonResponse({
-      revision: organizationRevision,
-      items:
-        organizationMode === "empty"
-          ? []
-          : url.searchParams.get("kind") === "topics"
-            ? organizationTopics
-            : organizationTags,
-      next_cursor: null,
-    });
-  if (path === "/v1/organization/items") {
-    const { items } = body as { items: OrganizationItem[] };
-    return jsonResponse({
-      revision: organizationRevision,
-      assignments: items.map((item, index) => {
-        const key = `${item.kind}:${item.id}`;
-        const assignment = organizationAssignments.get(key) ?? {
-          item,
-          topic_id:
-            organizationMode === "empty" || index % 3 === 0
-              ? null
-              : organizationTopics[index % 2].id,
-          tag_ids:
-            organizationMode !== "empty" && index % 2
-              ? organizationTags.map((tag) => tag.id)
-              : [],
-          topic_locked: false,
-          tags_locked: false,
-        };
-        organizationAssignments.set(key, assignment);
-        return assignment;
+  if (showcaseBusEnabled && path === "/v1/event-bus" && method === "GET") {
+    const connectionId = `showcase-bus-${++showcaseBusConnection}`;
+    const signal =
+      init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    let dispose: () => void;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          showcaseBusController = controller;
+          showcaseBusRevision = 0;
+          showcaseBusKeys = [];
+          showcaseBusSeq.clear();
+          const heartbeat = window.setInterval(() => {
+            if (showcaseBusController === controller)
+              sendShowcaseBus({
+                v: 1,
+                topic: "_bus",
+                type: "heartbeat",
+                payload: {},
+              });
+          }, 15000);
+          dispose = () => {
+            window.clearInterval(heartbeat);
+            signal?.removeEventListener("abort", close);
+            window.removeEventListener("pagehide", close);
+            if (showcaseBusController === controller)
+              showcaseBusController = undefined;
+            if (window.buddyFixtureBus?.disconnect === close)
+              delete window.buddyFixtureBus.disconnect;
+          };
+          const close = () => {
+            dispose();
+            controller.close();
+          };
+          signal?.addEventListener("abort", close, { once: true });
+          window.addEventListener("pagehide", close, { once: true });
+          if (window.buddyFixtureBus) window.buddyFixtureBus.disconnect = close;
+          sendShowcaseBus({
+            v: 1,
+            topic: "_bus",
+            type: "hello",
+            payload: {
+              connection_id: connectionId,
+              identity: {
+                kind: "worker",
+                instance_id: "showcase-worker",
+                project_id: showcaseBusProject,
+              },
+              heartbeat_interval_ms: 15000,
+              heartbeat_deadline_ms: 45000,
+            },
+          });
+        },
+        cancel() {
+          dispose();
+        },
       }),
+      { headers: { "Content-Type": "text/event-stream" } },
+    );
+  }
+  if (
+    showcaseBusEnabled &&
+    path === "/v1/event-bus/control" &&
+    method === "POST"
+  ) {
+    const request = body as ControlRequest;
+    if (
+      !showcaseBusController ||
+      request.connection_id !== `showcase-bus-${showcaseBusConnection}`
+    )
+      return new Response(null, { status: 404 });
+    window.buddyFixtureBus?.controls.push(request);
+    const previous = showcaseBusKeys;
+    const replacement = request.replace?.filter(
+      ({ scope }) =>
+        scope.kind === "project" && scope.project_id === showcaseBusProject,
+    );
+    if (replacement)
+      showcaseBusKeys = replacement.map(({ topic, scope }) => ({
+        topic,
+        scope,
+      }));
+    const ack = {
+      request_id: request.request_id,
+      subscription_revision: ++showcaseBusRevision,
+    };
+    sendShowcaseBus({
+      v: 1,
+      topic: "_bus",
+      type: "subscription_ack",
+      payload: ack,
     });
+    const requested = new Map<string, TopicKey>();
+    for (const { topic, scope, cursor } of replacement ?? []) {
+      const key = { topic, scope };
+      const id = topicKeyId(key);
+      const newlySubscribed = !previous.some(
+        (previousKey) => topicKeyId(previousKey) === id,
+      );
+      if (newlySubscribed || (!cursor && !topic.startsWith("buddy.")))
+        requested.set(id, key);
+    }
+    for (const key of request.reset ?? []) {
+      const id = topicKeyId(key);
+      if (showcaseBusKeys.some((activeKey) => topicKeyId(activeKey) === id))
+        requested.set(id, key);
+    }
+    requested.forEach(publishShowcaseKey);
+    return jsonResponse(ack);
   }
   if (path === "/v1/organization/apply") {
     const payload = body as {
@@ -2191,12 +2723,12 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       return { op_index, id };
     });
     organizationRevision++;
+    showcaseBusKeys
+      .filter(({ topic }) => topic === "workspace.organization")
+      .forEach(publishShowcaseKey);
     return jsonResponse({ revision: organizationRevision, results });
   }
 
-  if (path === "/v1/chats/activity") {
-    return jsonResponse({ chats: homeActivityRoute ? homeActivityChats : [] });
-  }
   if (path.startsWith("/v1/chats/")) {
     if (init?.body) {
       try {
@@ -2225,28 +2757,6 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     applyShowcaseQueueMutation(path, method, body);
     return Promise.resolve(jsonResponse({ ok: true }));
   }
-  if (path === "/v1/files/tree") {
-    return Promise.resolve(
-      jsonResponse({
-        path: url.searchParams.get("path") ?? "",
-        entries: [
-          {
-            name: "src",
-            path: "/workspace/refact/src",
-            kind: "dir",
-            size: null,
-          },
-          {
-            name: "README.md",
-            path: "/workspace/refact/README.md",
-            kind: "file",
-            size: 1024,
-          },
-        ],
-        truncated: false,
-      }),
-    );
-  }
   if (path === "/v1/git/file") {
     const rev = url.searchParams.get("rev") ?? "HEAD";
     const filePath = url.searchParams.get("path") ?? "";
@@ -2265,25 +2775,6 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
         truncated: false,
         size: content.length,
         content,
-      }),
-    );
-  }
-  if (path === "/v1/git/status") {
-    return Promise.resolve(
-      jsonResponse({
-        roots: [
-          worktreesRoute
-            ? {
-                ...showcaseGitStatus,
-                root:
-                  url.searchParams.getAll("roots")[0] ??
-                  selectedWorktree.meta.root,
-                head_oid: selectedWorktree.status.head_commit,
-              }
-            : workspaceGitActionsRoute
-              ? showcaseGitActionsStatus
-              : showcaseGitStatus,
-        ],
       }),
     );
   }
@@ -2342,9 +2833,6 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       }),
     );
   }
-  if (path === "/v1/git/branches") {
-    return Promise.resolve(jsonResponse({ roots: [showcaseBranches] }));
-  }
   if (path === "/v1/git/commit" && method === "GET") {
     return Promise.resolve(
       jsonResponse(showcaseCommitDetails(url.searchParams.get("oid") ?? "")),
@@ -2372,39 +2860,8 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       }),
     );
   }
-  if (path === "/v1/exec/list") {
-    if (terminalDisabledRoute) {
-      return Promise.resolve(
-        new Response("exec HTTP is disabled", { status: 403 }),
-      );
-    }
-    return Promise.resolve(jsonResponse({ processes: [] }));
-  }
-  if (path === "/v1/worktrees") {
-    return Promise.resolve(
-      jsonResponse({
-        project_hash: "route-showcase",
-        source_workspace_root: "/workspace/refact",
-        source_current_branch: "main",
-        source_branches: ["main"],
-        worktrees: worktreesRoute ? worktreeRecords : [],
-      }),
-    );
-  }
-  if (worktreesRoute) {
-    const response = worktreeFixtureResponse(url);
-    if (response !== undefined) return jsonResponse(response);
-  }
-  if (path === "/v1/voice/status") {
-    return Promise.resolve(
-      jsonResponse({
-        enabled: false,
-        model_loaded: false,
-        model_name: "",
-        is_downloading: false,
-        download_progress: 0,
-      }),
-    );
+  if (path === "/v1/exec/spawn" && method === "POST" && terminalDisabledRoute) {
+    return new Response("exec HTTP is disabled", { status: 403 });
   }
   if (path === "/v1/at-command-completion") {
     return Promise.resolve(
@@ -2415,41 +2872,26 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       }),
     );
   }
-  if (path === "/v1/buddy/operator/status") {
-    return Promise.resolve(jsonResponse(buddyOperatorStatus));
+  if (path === "/v1/buddy/operator/reopen" && method === "POST") {
+    return jsonResponse(buddyOperatorStatus);
   }
-  if (path === "/v1/buddy/operator/reopen") {
-    return Promise.resolve(jsonResponse(buddyOperatorStatus));
+  if (path === "/v1/buddy/settings" && method === "POST" && init?.body) {
+    const patch = JSON.parse(String(init.body)) as Partial<BuddySettings>;
+    return Promise.resolve(jsonResponse({ ...buddySettings, ...patch }));
   }
-  if (path === "/v1/buddy") return Promise.resolve(jsonResponse(buddySnapshot));
-  if (path === "/v1/buddy/settings") {
-    if (init?.method === "POST" && init.body) {
-      const patch = JSON.parse(String(init.body)) as Partial<BuddySettings>;
-      return Promise.resolve(jsonResponse({ ...buddySettings, ...patch }));
-    }
-    return Promise.resolve(jsonResponse(buddySettings));
+  if (path === "/v1/buddy/conversations" && method === "POST") {
+    return Promise.resolve(
+      jsonResponse({
+        chat_id: "showcase-new-buddy-chat",
+        title: "New Buddy showcase chat",
+        created_at: now,
+      }),
+    );
   }
-  if (path === "/v1/buddy/opportunities") {
-    return Promise.resolve(jsonResponse({ opportunities: [buddyOpportunity] }));
-  }
-  if (path === "/v1/buddy/conversations") {
-    if (init?.method === "POST") {
-      return Promise.resolve(
-        jsonResponse({
-          chat_id: "showcase-new-buddy-chat",
-          title: "New Buddy showcase chat",
-          created_at: now,
-        }),
-      );
-    }
-    return Promise.resolve(jsonResponse(buddyActivityConversations));
-  }
-  if (path === "/v1/buddy/pulse")
-    return Promise.resolve(jsonResponse(buddyPulse));
-  if (path.startsWith("/v1/buddy/runtime/")) {
+  if (method === "POST" && path.startsWith("/v1/buddy/runtime/")) {
     return Promise.resolve(jsonResponse({ dismissed: true }));
   }
-  if (path.startsWith("/v1/buddy/opportunities/")) {
+  if (method === "POST" && path.startsWith("/v1/buddy/opportunities/")) {
     return Promise.resolve(
       jsonResponse({
         snapshot: buddySnapshot,
@@ -2457,66 +2899,18 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
       }),
     );
   }
-  if (path.startsWith("/v1/buddy/care")) {
+  if (method === "POST" && path === "/v1/buddy/care") {
     return Promise.resolve(
       jsonResponse({ message: "ok", snapshot: buddySnapshot }),
     );
   }
   if (path === "/v1/ping") return Promise.resolve(new Response("pong"));
-  if (path === "/v1/setup/status") {
-    return Promise.resolve(
-      jsonResponse({
-        configured: true,
-        reasons: [],
-        detail: {
-          project_root: "/workspace/refact",
-          has_agents_md: true,
-          has_knowledge: true,
-          has_trajectories: true,
-        },
-      }),
-    );
+  if (path === "/v1/indexing/refresh" && method === "POST") {
+    showcaseBusKeys
+      .filter(({ topic }) => topic === "workspace.indexing")
+      .forEach(publishShowcaseKey);
+    return new Response(null, { status: 202 });
   }
-  if (path === "/v1/stats/llm/summary") {
-    return Promise.resolve(
-      jsonResponse({
-        date_range: { from: "2026-06-01", to: "2026-06-07" },
-        totals: {
-          total_calls: 42,
-          successful_calls: 39,
-          failed_calls: 3,
-          total_prompt_tokens: 12000,
-          total_completion_tokens: 4000,
-          total_tokens: 16000,
-          total_cache_read_tokens: 0,
-          total_cache_creation_tokens: 0,
-          total_cost_usd: 0.12,
-          total_duration_ms: 42000,
-          avg_duration_ms: 1000,
-          total_conversations: 8,
-          total_messages_sent: 55,
-        },
-        by_model: [],
-        by_provider: [],
-        by_day: [],
-        by_mode: [],
-        top_conversations: [],
-      }),
-    );
-  }
-  if (path === "/v1/providers")
-    return Promise.resolve(jsonResponse(providerList));
-  if (path === "/v1/chat-modes")
-    return Promise.resolve(jsonResponse(chatModesResponse));
-  if (path === "/v1/caps") return Promise.resolve(jsonResponse(caps));
-  if (path === "/v1/defaults") return Promise.resolve(jsonResponse(defaults));
-  if (path === "/v1/customization/registry") {
-    return Promise.resolve(jsonResponse(registry));
-  }
-  if (path === "/v1/integrations")
-    return Promise.resolve(jsonResponse(integrations));
-  if (path === "/v1/scheduler/cron")
-    return Promise.resolve(jsonResponse(cronTasks));
   if (path === "/v1/docs-list") {
     return Promise.resolve(
       jsonResponse([
@@ -2565,17 +2959,18 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     return Promise.resolve(jsonResponse({ installed: [] }));
   if (path === "/v1/plugins/marketplace/responsive-plugins/plugins")
     return Promise.resolve(jsonResponse(pluginList));
-  if (path === "/v1/privacy/policy") {
-    if (method === "POST" && body && typeof body === "object") {
+  if (path === "/v1/privacy/policy" && method === "POST") {
+    if (body && typeof body === "object") {
       privacyPolicy = body as PrivacyPolicyResponse["policy"];
     }
+    showcaseBusKeys
+      .filter(({ topic }) => topic === "settings.privacy-policy")
+      .forEach(publishShowcaseKey);
     return Promise.resolve(
       jsonResponse({ ...privacyPolicyResponse, policy: privacyPolicy }),
     );
   }
-  if (path === "/v1/privacy/status")
-    return Promise.resolve(jsonResponse(privacyStatusResponse));
-  if (path === "/v1/privacy/inspect")
+  if (path === "/v1/privacy/inspect" && method === "POST")
     return Promise.resolve(jsonResponse(privacyInspectResponse));
   if (rebuildRoute) return jsonResponse({});
   if (performanceRoute || worktreesRoute) {
@@ -2590,6 +2985,7 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 };
 
 const preloadedState: Partial<RootState> = {
+  tasksUI: { openTasks: [], list: tasks },
   config: {
     host: "web",
     lspPort: 8001,
@@ -2884,12 +3280,20 @@ if (
 ) {
   store.dispatch(workspaceSaveStatus(chatId, appWorkspaceStatus));
 }
+if (showcaseBusEnabled || dockRosterBus) store.dispatch(startEventBus());
 Object.assign(window, {
+  __workBusGap: () => {
+    const key = showcaseBusKeys.find(({ topic }) => topic === "work.overview");
+    if (!key) return;
+    showcaseWorkRecovered = true;
+    sendShowcaseProjection(key, "gap", { reason: "source_lag" });
+  },
   __setOrganizationFixture: (mode: string) => {
     organizationMode = mode;
     organizationAssignments.clear();
-    organizationWaiters.splice(0).forEach((resolve) => resolve());
-    store.dispatch(organizationApi.util.invalidateTags(["Organization"]));
+    showcaseBusKeys
+      .filter(({ topic }) => topic === "workspace.organization")
+      .forEach(publishShowcaseKey);
   },
 });
 if (performanceRoute) {
@@ -3553,8 +3957,7 @@ if (homeActivityRoute) {
 for (const section of ["workspace", "chats", "tasks", "buddy"] as const) {
   store.dispatch(sidebarSectionSnapshotReceived({ section, status: "ready" }));
 }
-store.dispatch(setBuddySnapshot(buddySnapshot));
-store.dispatch(tasksApi.util.upsertQueryData("listTasks", undefined, tasks));
+if (route !== "buddy") store.dispatch(setBuddySnapshot(buddySnapshot));
 
 const root = document.getElementById("refact-chat");
 
@@ -3634,6 +4037,11 @@ const QueueDemoControls = () => {
       </Button>
     </Flex>
   );
+};
+
+const BuddyShowcase = () => {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
 };
 
 const ShowcaseSurface = () => {
@@ -3784,7 +4192,7 @@ const ShowcaseSurface = () => {
   }
 
   if (route === "buddy") {
-    return <BuddyHome />;
+    return <BuddyShowcase />;
   }
 
   if (route === "work") return <WorkPanel />;

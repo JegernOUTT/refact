@@ -4,8 +4,8 @@ import { fireEvent, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
 import type { Anchor, TourStep } from "../../services/refact/review";
+import { render } from "./authorizedReviewTestRender";
 import { TourStepContent } from "./ReviewTour";
 import { anchor, makeReview } from "./reviewFixtures";
 

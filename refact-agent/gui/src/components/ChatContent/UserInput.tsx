@@ -2,7 +2,6 @@ import { Box, Container, Flex } from "@radix-ui/themes";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { UserMessage } from "../../services/refact";
-import type { Checkpoint } from "../../features/Checkpoints/types";
 import { RetryForm } from "../ChatForm";
 import { DialogImage } from "../DialogImage";
 import { buildImageDataUrl } from "../../utils/imageDataUrl";
@@ -17,7 +16,6 @@ export type UserInputProps = {
   bodyContent?: React.ReactNode;
   messageIndex: number;
   messageId?: string;
-  checkpoints?: Checkpoint[];
   onRetry?: (index: number, question: UserMessage["content"]) => void;
   onBranch?: (messageId: string) => void;
   onDelete?: (messageId: string) => void;
@@ -29,7 +27,6 @@ const LONG_USER_MESSAGE_MIN_LINES = 12;
 const _UserInput: React.FC<UserInputProps> = ({
   messageIndex,
   messageId,
-  checkpoints,
   children,
   bodyContent,
   onRetry,
@@ -129,8 +126,6 @@ const _UserInput: React.FC<UserInputProps> = ({
       return false;
     });
   }, [children]);
-
-  const checkpointsFromMessage = checkpoints ?? null;
 
   const isCompressed = useMemo(() => {
     if (typeof children !== "string") return false;
@@ -250,8 +245,6 @@ const _UserInput: React.FC<UserInputProps> = ({
             onCopy={handleCopy}
             onBranch={onBranch}
             onDelete={onDelete}
-            checkpoints={checkpointsFromMessage}
-            messageIndex={messageIndex}
           />
         </Flex>
       </Container>

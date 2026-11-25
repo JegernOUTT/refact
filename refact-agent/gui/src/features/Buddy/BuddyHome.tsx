@@ -48,7 +48,6 @@ import {
   markBuddyNotificationSeen,
   clearExpiredBuddyNotificationSnooze,
   setActiveSpeech,
-  setBuddySnapshot,
 } from "./buddySlice";
 import {
   openBuddyChat,
@@ -72,10 +71,11 @@ import { computeXpFill } from "./buddyUtils";
 import { buddyFailureLabel, resetBuddyPersistentState } from "./ui";
 import {
   buddyOperatorIdentity,
-  useGetBuddyOperatorStatusQuery,
   useGetBuddyLegacyDraftWorkQuery,
   useReopenBuddyOperatorMutation,
 } from "../../services/refact/buddyOperator";
+import { useBuddyOperatorStatus } from "./bus/operatorStatus";
+import { useBuddyStateLoad } from "./bus/useBuddyStateBridge";
 import { BuddyNativeDecisions } from "./BuddyNativeDecisions";
 import { BuddyPublicationRecovery } from "./BuddyPublicationRecovery";
 import { BuddyNativeApprovals } from "./BuddyNativeApprovals";
@@ -89,7 +89,6 @@ import {
   getOpportunityActionIndexFromControl,
 } from "./buddyOpportunityActions";
 import {
-  buddyApi,
   useDismissBuddyRuntimeEventMutation,
   useUpdateBuddySettingsMutation,
 } from "../../services/refact/buddy";
@@ -198,11 +197,8 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
       resetBuddyPersistentState();
     }
   }, [operatorIdentity]);
-  const operator = useGetBuddyOperatorStatusQuery(operatorIdentity, {
-    refetchOnMountOrArgChange: true,
-    refetchOnFocus: true,
-    refetchOnReconnect: true,
-  });
+  const operator = useBuddyOperatorStatus();
+  const buddyStateLoad = useBuddyStateLoad();
   const [reopenOperator, { isLoading: isReopeningOperator }] =
     useReopenBuddyOperatorMutation();
   const operatorMode: BuddyOperatorMode = operator.error
@@ -233,11 +229,6 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
   const activities = useAppSelector(selectBuddyActivities);
   const nowPlaying = useAppSelector(selectNowPlaying);
   const rawSpeech = useAppSelector(selectActiveSpeech);
-  const editorial = useBuddyEditorialDelivery(
-    rawSpeech && !isBuddySpeechExpired(rawSpeech) ? rawSpeech : null,
-    "panel",
-    enabled && loaded && !!snapshot,
-  );
   const activeSpeech = requiresEditorialClaim(rawSpeech) ? null : rawSpeech;
   const suggestions = useAppSelector(selectBuddySuggestions);
   const recentDiagnostics = useAppSelector(selectBuddyDiagnostics);
@@ -275,13 +266,17 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
     setSelectedWork(null);
     if (deepLinkKey) setSection("reports");
   }
+  const editorial = useBuddyEditorialDelivery(
+    rawSpeech && !isBuddySpeechExpired(rawSpeech) ? rawSpeech : null,
+    "panel",
+    enabled && loaded && !!snapshot && section === "home",
+  );
   const contentRef = useRef<HTMLElement>(null);
   const focusSection = useRef(false);
   const [worldBoundaryKey, setWorldBoundaryKey] = useState(0);
   const verdictReaction = useAppSelector(selectVerdictReaction);
   const [speechIndex, setSpeechIndex] = useState(0);
   const [recentErrorNow, setRecentErrorNow] = useState(() => Date.now());
-  const [isRetryingBuddySnapshot, setIsRetryingBuddySnapshot] = useState(false);
   const [operatorRetryOutcome, setOperatorRetryOutcome] = useState<
     "recovered" | "unavailable" | "failed" | null
   >(null);
@@ -331,9 +326,7 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
         : "loading";
 
   const { data: statsData } = useGetStatsSummaryQuery({});
-  const { data: setupData } = useGetSetupStatusQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
+  const { data: setupData } = useGetSetupStatusQuery();
   const setupNeeded = !setupData?.configured && !setupDismissed;
 
   const paletteIndex =
@@ -378,22 +371,6 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
     void updateSettings({ enabled: true });
   }, [updateSettings]);
 
-  const handleRetryBuddySnapshot = useCallback(async () => {
-    setIsRetryingBuddySnapshot(true);
-    try {
-      const nextSnapshot = await dispatch(
-        buddyApi.endpoints.getBuddySnapshot.initiate(undefined, {
-          forceRefetch: true,
-        }),
-      ).unwrap();
-      dispatch(setBuddySnapshot(nextSnapshot));
-    } catch {
-      return;
-    } finally {
-      setIsRetryingBuddySnapshot(false);
-    }
-  }, [dispatch]);
-
   const handleRetryOperator = useCallback(async () => {
     setOperatorRetryOutcome(null);
     try {
@@ -405,7 +382,7 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
       void error;
       setOperatorRetryOutcome("failed");
     } finally {
-      void operator.refetch();
+      operator.refetch();
     }
   }, [operator, operatorIdentity, reopenOperator]);
 
@@ -1017,7 +994,7 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
     [dispatch, dismissRuntimeMutation],
   );
 
-  if (!loaded) {
+  if (!loaded && !buddyStateLoad.error) {
     return (
       <div className={classNames(styles.page, "rf-enter")}>
         <BuddyNativeDecisions />
@@ -1049,10 +1026,10 @@ const BuddyHomeContent: React.FC<BuddyHomeProps> = ({
             type="button"
             size="sm"
             variant="primary"
-            onClick={() => void handleRetryBuddySnapshot()}
-            disabled={isRetryingBuddySnapshot}
+            onClick={buddyStateLoad.refetch}
+            disabled={buddyStateLoad.isFetching}
           >
-            {isRetryingBuddySnapshot ? "Retrying…" : "Retry"}
+            {buddyStateLoad.isFetching ? "Retrying…" : "Retry"}
           </Button>
         </Flex>
       </div>

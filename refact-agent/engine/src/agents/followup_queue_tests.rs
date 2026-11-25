@@ -158,20 +158,11 @@ async fn message_to_completed_child_is_saved_and_delivered_on_continue() {
                     messages.push(ChatMessage::new("assistant".into(), "done".into()));
                     let chat = config.chat_id.as_deref().unwrap();
                     let session = app.chat.sessions.read().await.get(chat).cloned().unwrap();
-                    let thread = session.lock().await.thread.clone();
-                    crate::chat::trajectories::save_trajectory_as_with_intent_checked(
-                        app.gcx.clone(),
-                        &thread,
-                        &messages,
-                        crate::chat::types::TrajectoryCommitIntent::Required,
-                    )
-                    .await?;
                     crate::subchat::mirror_subchat_messages_into_session(&app, chat, &messages)
                         .await;
+                    session.lock().await.increment_version();
                     crate::subchat::finish_stateful_subchat_session(&app, chat, &config).await;
-                    crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                        .await
-                        .unwrap();
+                    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
                     Ok(SubchatResult {
                         messages,
                         chat_id: config.chat_id,

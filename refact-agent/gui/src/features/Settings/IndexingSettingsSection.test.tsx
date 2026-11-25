@@ -9,7 +9,8 @@ import type {
   IndexingSettingsResponse,
   IndexingSettingsScope,
 } from "../../services/refact/indexingSettings";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
+import { workingIndexingStatus } from "../../services/refact/clientStateFixture";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
 import { render } from "../../utils/test-utils";
 import { IndexingSettingsSection } from "./IndexingSettingsSection";
 
@@ -18,8 +19,9 @@ vi.mock("../../services/refact/indexingSettings", () => ({
   useSaveIndexingSettingsMutation: vi.fn(),
 }));
 
-vi.mock("../../services/refact/ragStatus", () => ({
-  useGetRagStatusQuery: vi.fn(),
+vi.mock("../../services/refact/ragStatus", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../services/refact/ragStatus")>()),
+  useIndexingStatus: vi.fn(),
 }));
 
 const globalSettings: IndexingSettingsResponse = {
@@ -68,14 +70,28 @@ beforeEach(() => {
   (useSaveIndexingSettingsMutation as ReturnType<typeof vi.fn>).mockReturnValue(
     [saveSettings, { isLoading: false }],
   );
-  (useGetRagStatusQuery as ReturnType<typeof vi.fn>).mockReturnValue({
-    data: undefined,
-    error: undefined,
-    isLoading: false,
-  });
+  vi.mocked(useIndexingStatus).mockReturnValue({ status: "unavailable" });
 });
 
 describe("IndexingSettingsSection", () => {
+  it("shows indexing progress even before counts are available", () => {
+    vi.mocked(useIndexingStatus).mockReturnValue({
+      status: "ready",
+      data: {
+        ...workingIndexingStatus,
+        state: "indexing",
+        counts: null,
+        queued: 6,
+      },
+    });
+    render(<IndexingSettingsSection />);
+
+    expect(screen.getByText("6 files queued")).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Live indexing status is unavailable/),
+    ).not.toBeInTheDocument();
+  });
+
   it("disables project scope when no project is available", async () => {
     mockSettingsByScope({
       global: { ...globalSettings, project_available: false },

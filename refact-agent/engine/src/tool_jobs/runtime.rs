@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::call_validation::{ChatMessage, ContextFile};
 
@@ -116,6 +117,18 @@ pub struct JobEvent {
     pub result_available: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct JobBusStatus {
+    pub job_id: String,
+    pub chat_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub model: String,
+    pub turn_id: String,
+    pub status: JobStatus,
+    pub revision: u64,
+}
+
 pub enum Submission {
     Inline(JobResult),
     Accepted(JobReceipt),
@@ -145,6 +158,7 @@ struct Record {
     result: Option<JobResult>,
     owner: Owner,
     cancel: Arc<AtomicBool>,
+    cancellation: CancellationToken,
     task: Option<JoinHandle<()>>,
     consumed: bool,
     unavailable: Option<String>,
@@ -158,7 +172,9 @@ impl Record {
     fn request_cancel(&mut self) {
         if !self.status.terminal() && self.status != JobStatus::CancelRequested {
             self.cancel.store(true, Ordering::Release);
+            self.cancellation.cancel();
             self.status = JobStatus::CancelRequested;
+            self.revision += 1;
         }
     }
 }
@@ -181,10 +197,12 @@ pub struct JobRuntime {
     record_cap: usize,
     undelivered_cap: usize,
     events: broadcast::Sender<JobEvent>,
+    status_changes: broadcast::Sender<(String, String)>,
     changed: tokio::sync::Notify,
     transition: tokio::sync::Mutex<()>,
     bridge: Mutex<Option<(tokio::sync::watch::Sender<bool>, JoinHandle<()>)>>,
     bridge_shutdown: AtomicBool,
+    pub(crate) delivery_destinations: broadcast::Sender<String>,
 }
 
 struct ForegroundClaim {
@@ -218,6 +236,7 @@ impl Drop for ForegroundClaim {
                 record.claiming = false;
                 if record.owner == Owner::Undecided && !self.cancel_if_interrupted(record) {
                     record.owner = Owner::Background;
+                    runtime.status_changed(record);
                     if record.status.terminal() {
                         let _ = runtime.events.send(JobRuntime::event(record));
                     }
@@ -275,10 +294,12 @@ impl JobRuntime {
             record_cap,
             undelivered_cap,
             events,
+            status_changes: broadcast::channel(event_capacity.max(1)).0,
             changed: tokio::sync::Notify::new(),
             transition: tokio::sync::Mutex::new(()),
             bridge: Mutex::new(None),
             bridge_shutdown: AtomicBool::new(false),
+            delivery_destinations: broadcast::channel(event_capacity.max(1)).0,
         })
     }
 
@@ -366,6 +387,7 @@ impl JobRuntime {
         }
         for id in evicted {
             if let Some(record) = state.records.remove(&id) {
+                self.status_changed(&record);
                 if record.result.is_some() {
                     state.retained_bytes = state.retained_bytes.saturating_sub(record.result_bytes);
                 }
@@ -399,7 +421,26 @@ impl JobRuntime {
         }
         record.consumed = true;
         self.enforce_retention(&mut state);
+        #[cfg(test)]
+        self.changed.notify_waiters();
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_background_ack_for_test(&self, chat_id: &str, job_id: &str) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let changed = self.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !self.background_terminal_refs().iter().any(|job| {
+                    job.receipt.job_id == job_id && job.receipt.binding.chat_id == chat_id
+                }) {
+                    return;
+                }
+                changed.await;
+            }
+        }).await.expect("tool-job acknowledgement did not settle");
     }
 
     fn terminal_ref(record: &Record) -> TerminalRef {
@@ -425,6 +466,51 @@ impl JobRuntime {
 
     pub fn subscribe(&self) -> broadcast::Receiver<JobEvent> {
         self.events.subscribe()
+    }
+
+    pub(crate) fn subscribe_status(&self) -> broadcast::Receiver<(String, String)> {
+        self.status_changes.subscribe()
+    }
+
+    fn status_changed(&self, record: &Record) {
+        let _ = self.status_changes.send((
+            record.receipt.binding.chat_id.clone(),
+            record.receipt.job_id.clone(),
+        ));
+    }
+
+    pub(crate) fn bus_status(
+        &self,
+        chat_id: &str,
+        job_id: &str,
+    ) -> Option<(JobBusStatus, Vec<super::ScopeKey>)> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let record = state.records.get(job_id)?;
+        let binding = &record.receipt.binding;
+        if binding.chat_id != chat_id
+            || record.claiming
+            || !matches!(record.owner, Owner::Background | Owner::InternalReadiness)
+            || !binding.scope_keys.contains(&self.chat_scope_key(chat_id))
+        {
+            return None;
+        }
+        Some((JobBusStatus {
+            job_id: record.receipt.job_id.clone(),
+            chat_id: binding.chat_id.clone(),
+            tool_call_id: binding.tool_call_id.clone(),
+            tool_name: binding.tool_name.clone(),
+            model: binding.model.clone(),
+            turn_id: binding.turn_id.clone(),
+            status: record.status,
+            revision: record.revision,
+        }, binding.scope_keys.clone()))
+    }
+
+    pub(crate) fn bus_job_ids(&self) -> Vec<(String, String)> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).records.values()
+            .filter(|record| !record.claiming && matches!(record.owner, Owner::Background | Owner::InternalReadiness))
+            .map(|record| (record.receipt.binding.chat_id.clone(), record.receipt.job_id.clone()))
+            .collect()
     }
 
     fn event(record: &Record) -> JobEvent {
@@ -464,22 +550,22 @@ impl JobRuntime {
             .unwrap_or(Some(budget));
         #[cfg(not(test))]
         let budget = Some(budget);
-        self.submit_owned(binding, budget, false, false, None, None, make)
+        self.submit_owned(binding, budget, false, false, None, None, |flag, _| make(flag))
             .await
     }
 
-    pub(crate) async fn submit_with_abort<F, Make>(
+    pub(crate) async fn submit_with_cancellation<F, Make>(
         self: &Arc<Self>,
         binding: JobBinding,
         budget: Duration,
-        abort: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
+        abort: CancellationToken,
+        shutdown: CancellationToken,
         execution_abort: Option<Arc<AtomicBool>>,
         make: Make,
     ) -> Result<Submission, String>
     where
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
-        Make: FnOnce(Arc<AtomicBool>) -> F,
+        Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
         #[cfg(test)]
         let budget = self
@@ -501,27 +587,18 @@ impl JobRuntime {
         .await
     }
 
-    pub(crate) async fn submit_unbounded_with_abort<F, Make>(
+    pub(crate) async fn submit_unbounded_with_cancellation<F, Make>(
         self: &Arc<Self>,
         binding: JobBinding,
-        abort: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
+        abort: CancellationToken,
+        shutdown: CancellationToken,
         make: Make,
     ) -> Result<Submission, String>
     where
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
-        Make: FnOnce(Arc<AtomicBool>) -> F,
+        Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
-        self.submit_owned(
-            binding,
-            None,
-            false,
-            true,
-            Some((abort, shutdown)),
-            None,
-            make,
-        )
-        .await
+        self.submit_owned(binding, None, false, true, Some((abort, shutdown)), None, make).await
     }
 
     #[cfg(test)]
@@ -535,7 +612,7 @@ impl JobRuntime {
         Make: FnOnce(Arc<AtomicBool>) -> F,
     {
         match self
-            .submit_owned(binding, None, false, false, None, None, make)
+            .submit_owned(binding, None, false, false, None, None, |flag, _| make(flag))
             .await?
         {
             Submission::Accepted(receipt) => Ok(receipt),
@@ -543,14 +620,14 @@ impl JobRuntime {
         }
     }
 
-    pub(crate) async fn submit_readiness<F, Make>(
+    pub(crate) async fn submit_readiness_with_token<F, Make>(
         self: &Arc<Self>,
         binding: JobBinding,
         make: Make,
     ) -> Result<JobReceipt, String>
     where
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
-        Make: FnOnce(Arc<AtomicBool>) -> F,
+        Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
         match self
             .submit_owned(binding, None, true, false, None, None, make)
@@ -580,24 +657,6 @@ impl JobRuntime {
         self.ack_delivered(chat_id, job_id, revision).await
     }
 
-    fn check_admission_abort(
-        &self,
-        abort: Option<&(Arc<AtomicBool>, Arc<AtomicBool>)>,
-    ) -> Result<(), String> {
-        if let Some((abort, shutdown)) = abort {
-            if self.scopes.is_shutdown() {
-                return Err(self.scopes.shutdown_description());
-            }
-            if shutdown.load(Ordering::Relaxed) {
-                return Err("Engine shutdown requested; tool calls are refused. Restart the engine if it does not exit".into());
-            }
-            if abort.load(Ordering::Relaxed) {
-                return Err("Aborted while waiting for tool admission".into());
-            }
-        }
-        Ok(())
-    }
-
     fn scope_error(&self, error: super::scope::ScopeChangeError) -> String {
         if error == super::scope::ScopeChangeError::Closed {
             self.scopes.shutdown_description()
@@ -612,13 +671,13 @@ impl JobRuntime {
         budget: Option<Duration>,
         internal_readiness: bool,
         wait_until_terminal: bool,
-        abort: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+        cancellation: Option<(CancellationToken, CancellationToken)>,
         execution_abort: Option<Arc<AtomicBool>>,
         make: Make,
     ) -> Result<Submission, String>
     where
         F: Future<Output = (JobStatus, JobResult)> + Send + 'static,
-        Make: FnOnce(Arc<AtomicBool>) -> F,
+        Make: FnOnce(Arc<AtomicBool>, CancellationToken) -> F,
     {
         let mut binding = binding;
         let chat_key = self.chat_scope_key(&binding.chat_id);
@@ -634,26 +693,37 @@ impl JobRuntime {
             job_id: job_id.clone(),
             binding,
             status: JobStatus::Accepted,
-            result_url: base.clone(),
+            result_url: format!("{base}/result"),
             cancel_url: format!("{base}/cancel"),
         };
         let cancel = Arc::new(AtomicBool::new(false));
+        let job_cancellation = CancellationToken::new();
         let (tx, mut rx) = oneshot::channel();
-        let (transition, lease) = loop {
-            let waiting = self.scopes.wait_open(&receipt.binding.scope_keys);
-            tokio::pin!(waiting);
-            loop {
-                self.check_admission_abort(abort.as_ref())?;
-                tokio::select! {
-                    result = &mut waiting => {
-                        result.map_err(|error| self.scope_error(error))?;
-                        break;
-                    },
-                    _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-                }
+        let cancelled = async {
+            let Some((abort, shutdown)) = cancellation.as_ref() else {
+                return std::future::pending::<String>().await;
+            };
+            tokio::select! {
+                biased;
+                _ = self.scopes.shutdown_requested() => self.scopes.shutdown_description(),
+                _ = shutdown.cancelled() => "Engine shutdown requested; tool calls are refused. Restart the engine if it does not exit".into(),
+                _ = abort.cancelled() => "Aborted while waiting for tool admission".into(),
             }
-            let transition = self.transition.lock().await;
-            self.check_admission_abort(abort.as_ref())?;
+        };
+        tokio::pin!(cancelled);
+        let (transition, lease) = loop {
+            tokio::select! {
+                biased;
+                error = &mut cancelled => return Err(error),
+                result = self.scopes.wait_open(&receipt.binding.scope_keys) => {
+                    result.map_err(|error| self.scope_error(error))?;
+                },
+            }
+            let transition = tokio::select! {
+                biased;
+                error = &mut cancelled => return Err(error),
+                guard = self.transition.lock() => guard,
+            };
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
                 return Err("tool job runtime is shut down".into());
@@ -665,7 +735,7 @@ impl JobRuntime {
             }
             let lease = match self
                 .scopes
-                .acquire(&receipt.binding.scope_keys, cancel.clone())
+                .acquire_with_cancellation(&receipt.binding.scope_keys, cancel.clone(), Some(job_cancellation.clone()))
             {
                 Ok(lease) => lease,
                 Err(super::scope::ScopeChangeError::Busy) => continue,
@@ -689,6 +759,7 @@ impl JobRuntime {
                         Owner::Undecided
                     },
                     cancel: cancel.clone(),
+                    cancellation: job_cancellation.clone(),
                     task: None,
                     consumed: false,
                     unavailable: None,
@@ -707,7 +778,7 @@ impl JobRuntime {
             // Construction itself may perform effects and panic. Keep that
             // failure inside the same owned terminal path as a polling panic.
             let future =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(cancel.clone())));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(cancel.clone(), job_cancellation.clone())));
             let task = tokio::spawn(async move {
                 use futures::FutureExt;
                 let completed = match future {
@@ -746,6 +817,7 @@ impl JobRuntime {
                         record.finished = finished;
                         retained = result_bytes;
                         record.revision += 1;
+                        runtime.status_changed(record);
                         if record.owner == Owner::Background {
                             let _ = runtime.events.send(Self::event(record));
                         }
@@ -768,14 +840,12 @@ impl JobRuntime {
         let completed_inline = match budget {
             Some(budget) => tokio::time::timeout(budget, &mut rx).await.is_ok(),
             None if wait_until_terminal => {
-                loop {
-                    tokio::select! {
-                        _ = &mut rx => break,
-                        _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                            if self.check_admission_abort(abort.as_ref()).is_err() {
-                                cancel.store(true, Ordering::Release);
-                            }
-                        }
+                tokio::select! {
+                    _ = &mut rx => {},
+                    _ = &mut cancelled => {
+                        cancel.store(true, Ordering::Release);
+                        job_cancellation.cancel();
+                        let _ = rx.await;
                     }
                 }
                 true
@@ -800,6 +870,7 @@ impl JobRuntime {
             if record.status.terminal() && record.owner == Owner::Background {
                 let _ = self.events.send(Self::event(record));
             }
+            self.status_changed(record);
             Submission::Accepted(receipt)
         };
         self.enforce_retention(&mut state);
@@ -891,6 +962,13 @@ impl JobRuntime {
 
     /// Broadcast is only a wake hint. Retained terminal records are the source
     /// of truth, including completion-before-subscribe and lagged receivers.
+    pub(crate) fn background_terminal_ref(&self, event: &JobEvent) -> Option<TerminalRef> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.records.get(&event.job_id)
+            .filter(|record| record.owner == Owner::Background && record.status.terminal() && !record.consumed)
+            .map(Self::terminal_ref)
+    }
+
     pub(crate) fn background_terminal_refs(&self) -> Vec<TerminalRef> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -929,7 +1007,11 @@ impl JobRuntime {
         if record.receipt.binding.chat_id != chat_id {
             return None;
         }
+        let revision = record.revision;
         record.request_cancel();
+        if revision != record.revision {
+            self.status_changed(record);
+        }
         Some(record.status)
     }
 
@@ -939,16 +1021,9 @@ impl JobRuntime {
             self.bridge_shutdown.store(true, Ordering::Release);
             bridge.take()
         };
-        if let Some((stop, mut task)) = bridge {
+        if let Some((stop, task)) = bridge {
             let _ = stop.send(true);
-            loop {
-                tokio::select! {
-                    _ = &mut task => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                        self.scopes.log_blockers(None, "shutdown completion bridge");
-                    }
-                }
-            }
+            let _ = task.await;
         }
         let transition = self.transition.lock().await;
         self.scopes.begin_shutdown();
@@ -960,6 +1035,7 @@ impl JobRuntime {
                 .values_mut()
                 .filter_map(|record| {
                     record.cancel.store(true, Ordering::Release);
+                    record.cancellation.cancel();
                     record.task.take()
                 })
                 .collect::<Vec<_>>()
@@ -967,15 +1043,8 @@ impl JobRuntime {
         drop(transition);
         // Cooperative cancellation only: joining retains spawn_blocking/owned
         // effect lifetimes. Abort is not proof that their side effects ceased.
-        for mut task in tasks {
-            loop {
-                tokio::select! {
-                    _ = &mut task => break,
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                        self.scopes.log_blockers(None, "shutdown tool jobs");
-                    }
-                }
-            }
+        for task in tasks {
+            let _ = task.await;
         }
         let _ = self.scopes.drain_shutdown().await;
     }
@@ -995,6 +1064,7 @@ impl Drop for JobRuntime {
         let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
         for record in state.records.values_mut() {
             record.cancel.store(true, Ordering::Release);
+            record.cancellation.cancel();
             if let Some(task) = record.task.take() {
                 task.abort();
             }
@@ -1029,6 +1099,31 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn token_stop_requests_cancellation_but_still_waits_for_terminal() {
+        let runtime = JobRuntime::new(4, 65536);
+        let abort = CancellationToken::new();
+        let (entered, entered_rx) = oneshot::channel();
+        let (finish, finish_rx) = oneshot::channel();
+        let submit = runtime.submit_unbounded_with_cancellation(
+            binding(), abort.clone(), CancellationToken::new(), move |cancel, _| async move {
+                entered.send(cancel).unwrap();
+                finish_rx.await.unwrap();
+                (JobStatus::Cancelled, result())
+            },
+        );
+        tokio::pin!(submit);
+        assert!(futures::poll!(&mut submit).is_pending());
+        let cancel = entered_rx.await.unwrap();
+        let now = tokio::time::Instant::now();
+        abort.cancel();
+        assert!(futures::poll!(&mut submit).is_pending());
+        assert!(cancel.load(Ordering::Acquire));
+        finish.send(()).unwrap();
+        assert!(matches!(submit.await.unwrap(), Submission::Inline(_)));
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn aborted_turn_waiter_never_constructs_execution() {
         let runtime = JobRuntime::new(4, 65536);
         let binding = binding();
@@ -1037,19 +1132,19 @@ mod tests {
             .begin_scope_change(&binding.scope_keys)
             .await
             .unwrap();
-        let abort = Arc::new(AtomicBool::new(false));
-        let mut pending = Box::pin(runtime.submit_with_abort(
+        let abort = CancellationToken::new();
+        let mut pending = Box::pin(runtime.submit_with_cancellation(
             binding,
             Duration::ZERO,
             abort.clone(),
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             None,
-            |_| async {
+            |_, _| async {
                 panic!("aborted admission must not execute");
             },
         ));
         assert!(futures::poll!(&mut pending).is_pending());
-        abort.store(true, Ordering::Release);
+        abort.cancel();
         assert!(pending
             .await
             .err()
@@ -1063,22 +1158,22 @@ mod tests {
     async fn abort_after_admission_returns_owned_inline_result_only() {
         let runtime = JobRuntime::new(4, 65536);
         runtime.set_test_inline_budget(Some(Duration::from_secs(3600)));
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = CancellationToken::new();
         let (release, released) = oneshot::channel();
-        let mut pending = Box::pin(runtime.submit_with_abort(
+        let mut pending = Box::pin(runtime.submit_with_cancellation(
             binding(),
             Duration::ZERO,
             abort.clone(),
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
             None,
-            |_| async move {
+            |_, _| async move {
                 released.await.unwrap();
                 (JobStatus::Succeeded, result())
             },
         ));
         assert!(futures::poll!(&mut pending).is_pending());
         assert_eq!(runtime.state.lock().unwrap().records.len(), 1);
-        abort.store(true, Ordering::Release);
+        abort.cancel();
         release.send(()).unwrap();
         assert!(matches!(pending.await.unwrap(), Submission::Inline(_)));
         assert!(runtime
@@ -1098,13 +1193,13 @@ mod tests {
             let execution_abort = Arc::new(AtomicBool::new(false));
             let (release, released) = oneshot::channel();
             let mut events = runtime.subscribe();
-            let mut pending = Box::pin(runtime.submit_with_abort(
+            let mut pending = Box::pin(runtime.submit_with_cancellation(
                 binding(),
                 Duration::from_secs(60),
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                CancellationToken::new(),
                 opt_in.then(|| execution_abort.clone()),
-                |cancel| async move {
+                |cancel, _| async move {
                     released.await.unwrap();
                     let status = if cancel.load(Ordering::Acquire) {
                         JobStatus::Cancelled
@@ -1166,13 +1261,13 @@ mod tests {
             let execution_abort = Arc::new(AtomicBool::new(false));
             let (release, released) = oneshot::channel();
             let budget = Duration::from_secs(60);
-            let mut pending = Box::pin(runtime.submit_with_abort(
+            let mut pending = Box::pin(runtime.submit_with_cancellation(
                 binding(),
                 budget,
-                Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicBool::new(false)),
+                CancellationToken::new(),
+                CancellationToken::new(),
                 Some(execution_abort.clone()),
-                |cancel| async move {
+                |cancel, _| async move {
                     released.await.unwrap();
                     let status = if cancel.load(Ordering::Acquire) {
                         JobStatus::Cancelled
@@ -1226,18 +1321,18 @@ mod tests {
         let (enter, entered) = oneshot::channel();
         let nested_runtime = runtime.clone();
         let outer = runtime
-            .submit_background(binding(), move |outer_cancel| async move {
+            .submit_owned(binding(), None, false, false, None, None, move |_, outer_cancel| async move {
                 entered.await.unwrap();
                 let mut nested_binding = binding();
                 nested_binding.tool_call_id = "nested".into();
                 let nested = nested_runtime
-                    .submit_with_abort(
+                    .submit_with_cancellation(
                         nested_binding,
                         Duration::ZERO,
                         outer_cancel,
-                        Arc::new(AtomicBool::new(false)),
+                        CancellationToken::new(),
                         None,
-                        |_| async {
+                        |_, _| async {
                             panic!("cancelled nested admission must not execute");
                         },
                     )
@@ -1250,6 +1345,7 @@ mod tests {
             })
             .await
             .unwrap();
+        let Submission::Accepted(outer) = outer else { panic!("background receipt required") };
         let keys = binding().scope_keys;
         let mut fence = Box::pin(runtime.scopes.begin_scope_change(&keys));
         assert!(futures::poll!(&mut fence).is_pending());
@@ -1311,7 +1407,7 @@ mod tests {
         let mut private = binding();
         private.tool_name = "review_readiness".into();
         let receipt = runtime
-            .submit_readiness(private.clone(), |_| async {
+            .submit_readiness_with_token(private.clone(), |_, _| async {
                 (JobStatus::Succeeded, result())
             })
             .await

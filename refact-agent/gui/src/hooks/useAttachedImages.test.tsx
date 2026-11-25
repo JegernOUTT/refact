@@ -2,27 +2,25 @@ import React from "react";
 import { act } from "react-dom/test-utils";
 import { renderHook, waitFor } from "@testing-library/react";
 import { Provider } from "react-redux";
-import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
-import { setUpStore } from "../app/store";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { setUpStore, type AppStore } from "../app/store";
 import { ChatThreadProvider } from "../features/Chat/Thread";
 import { updateConfig } from "../features/Config/configSlice";
 import { setBackendStatus } from "../features/Connection";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { useAttachedImages } from "./useAttachedImages";
 import { createDefaultChatState } from "../utils/test-utils";
-import { server } from "../utils/mockServer";
 
 describe("useAttachedImages", () => {
+  const stores: AppStore[] = [];
+  afterEach(() => {
+    for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  });
+
   it("keeps the native data URL for a large PNG without canvas re-encoding", async () => {
-    server.use(
-      http.get("*/v1/ping", () => HttpResponse.text("pong")),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
-      http.get("*/v1/chat-modes", () =>
-        HttpResponse.json({ modes: [], errors: [] }),
-      ),
-    );
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     chat.threads[chatId].thread.model = "openai/gpt-4o";
@@ -118,17 +116,12 @@ describe("useAttachedImages", () => {
   ];
 
   function renderWithImages(model: string, capsResolves: boolean) {
-    server.use(
-      http.get("*/v1/ping", () => HttpResponse.text("pong")),
-      http.get("*/v1/caps", () =>
-        capsResolves
-          ? HttpResponse.json(STUB_CAPS_RESPONSE)
-          : new Promise<never>(() => undefined),
-      ),
-      http.get("*/v1/chat-modes", () =>
-        HttpResponse.json({ modes: [], errors: [] }),
-      ),
-    );
+    catalogEventBus({
+      "catalog.caps": {
+        schema_version: 1,
+        sections: { caps: capsResolves ? STUB_CAPS_RESPONSE : null },
+      },
+    });
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     chat.threads[chatId].thread.model = model;
@@ -140,17 +133,28 @@ describe("useAttachedImages", () => {
       config: { host: "web", themeProps: {}, lspPort: 8001, dev: true },
     });
     store.dispatch(setBackendStatus({ status: "online" }));
+    stores.push(store);
     const wrapper = ({ children }: React.PropsWithChildren) => (
       <Provider store={store}>
         <ChatThreadProvider chatId={chatId}>{children}</ChatThreadProvider>
       </Provider>
     );
     renderHook(() => useAttachedImages(), { wrapper });
+    act(() => {
+      store.dispatch(startEventBus());
+    });
     return { store, chatId };
   }
 
   it("keeps attached images while caps are still loading (audit N-40)", async () => {
     const { store, chatId } = renderWithImages("openai/gpt-4o", false);
+    await waitFor(() => {
+      expect(
+        Object.values(store.getState().eventBus.byKey).some(
+          (projection) => projection?.frame?.topic === "catalog.caps",
+        ),
+      ).toBe(true);
+    });
 
     // Give the reset effect a chance to (incorrectly) fire.
     await new Promise((resolve) => setTimeout(resolve, 50));

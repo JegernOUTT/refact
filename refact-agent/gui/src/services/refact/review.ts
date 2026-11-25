@@ -1,9 +1,11 @@
 import { z } from "zod";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
+import { useEffect, useMemo, useState } from "react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 import { isObjectLike } from "../../utils/isObjectLike";
+import { useBusProjection } from "./eventBus/store";
 
 /*
  * Wire types mirror `refact-review-core/src/types.rs` exactly (serde
@@ -654,13 +656,11 @@ export const reviewChatTag = (chatId: string): ReviewTag => ({
   type: "Review",
   id: `chat:${chatId}`,
 });
-export const reviewIdTag = (reviewId: string): ReviewTag => ({
-  type: "Review",
-  id: reviewId,
-});
 
 const reviewPath = (reviewId: string, suffix = "") =>
   `/v1/reviews/${encodeURIComponent(reviewId)}${suffix}`;
+
+type ReviewCacheOwner = { cacheOwner?: string };
 
 export const reviewApi = createApi({
   reducerPath: "reviewApi",
@@ -673,27 +673,6 @@ export const reviewApi = createApi({
   }),
   tagTypes: ["Review"],
   endpoints: (builder) => ({
-    getReviewStackByChat: builder.query<
-      StackManifest | null,
-      { chatId: string }
-    >({
-      queryFn: async ({ chatId }, api, _opts, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            stackPath(chatId),
-          ),
-        });
-        if (result.error) return { error: result.error };
-        if (result.data === null) return { data: null };
-        if (!isStackManifest(result.data))
-          return { error: shapeError("StackManifest", result.data) };
-        return { data: result.data };
-      },
-      providesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
-    }),
     prepareReviewStack: builder.mutation<
       PreparedStack,
       { chatId: string; manifest: StackManifest }
@@ -731,9 +710,6 @@ export const reviewApi = createApi({
           return { error: shapeError("StackManifest", result.data) };
         return { data: result.data };
       },
-      invalidatesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
     }),
     getReviewStackHistory: builder.query<StackManifest[], { chatId: string }>({
       queryFn: async ({ chatId }, api, _opts, baseQuery) => {
@@ -749,9 +725,6 @@ export const reviewApi = createApi({
           return { error: shapeError("StackManifest[]", raw) };
         return { data: raw };
       },
-      providesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
     }),
     /** Browse only: this GET never activates a member or changes execution context. */
     getReviewStackMember: builder.query<
@@ -771,14 +744,10 @@ export const reviewApi = createApi({
           return { error: shapeError("Review", result.data) };
         return { data: result.data };
       },
-      providesTags: (result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-        ...(result ? [reviewIdTag(result.id)] : []),
-      ],
     }),
     getReviewStackCumulative: builder.query<
       ReviewStackCumulative,
-      ReviewStackMemberRequest
+      ReviewStackMemberRequest & ReviewCacheOwner
     >({
       queryFn: async (
         { chatId, memberId, stackRevision },
@@ -800,9 +769,6 @@ export const reviewApi = createApi({
           return { error: shapeError("StackCumulative", result.data) };
         return { data: result.data };
       },
-      providesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
     }),
     /** Explicit local ref refresh only; never polls Graphite or changes execution. */
     refreshReviewStack: builder.mutation<
@@ -823,13 +789,10 @@ export const reviewApi = createApi({
           return { error: shapeError("StackManifest", result.data) };
         return { data: result.data };
       },
-      invalidatesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
     }),
     getReviewStackCumulativeFile: builder.query<
       ReviewFileView,
-      ReviewStackMemberRequest & { path: string }
+      ReviewStackMemberRequest & { path: string } & ReviewCacheOwner
     >({
       queryFn: async (
         { chatId, memberId, path, stackRevision },
@@ -864,11 +827,11 @@ export const reviewApi = createApi({
           },
         };
       },
-      providesTags: (_result, _error, { chatId }) => [
-        reviewStackChatTag(chatId),
-      ],
     }),
-    getReviewHandoff: builder.query<ReviewHandoff, { reviewId: string }>({
+    getReviewHandoff: builder.query<
+      ReviewHandoff,
+      { reviewId: string } & ReviewCacheOwner
+    >({
       queryFn: async ({ reviewId }, api, _opts, baseQuery) => {
         const result = await baseQuery({
           url: buildApiUrlFromState(
@@ -883,45 +846,10 @@ export const reviewApi = createApi({
       },
       keepUnusedDataFor: 0,
     }),
-    getReviewByChat: builder.query<Review | null, { chatId: string }>({
-      queryFn: async ({ chatId }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/reviews/by-chat/${encodeURIComponent(chatId)}`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        const raw: unknown = result.data;
-        if (raw === null || raw === undefined) return { data: null };
-        if (!isReview(raw)) return { error: shapeError("Review", raw) };
-        return { data: raw };
-      },
-      providesTags: (result, _error, { chatId }) =>
-        result
-          ? [reviewChatTag(chatId), reviewIdTag(result.id)]
-          : [reviewChatTag(chatId)],
-    }),
-
-    getReview: builder.query<Review, { reviewId: string }>({
-      queryFn: async ({ reviewId }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, reviewPath(reviewId)),
-        });
-        if (result.error) return { error: result.error };
-        const raw: unknown = result.data;
-        if (!isReview(raw)) return { error: shapeError("Review", raw) };
-        return { data: raw };
-      },
-      providesTags: (_result, _error, { reviewId }) => [reviewIdTag(reviewId)],
-    }),
-
     /** Immutable candidate content; never reads the live worktree. */
     getReviewFile: builder.query<
       ReviewFileView,
-      { reviewId: string; candidateId: string; path: string }
+      { reviewId: string; candidateId: string; path: string } & ReviewCacheOwner
     >({
       queryFn: async (
         { reviewId, candidateId, path },
@@ -952,26 +880,10 @@ export const reviewApi = createApi({
       keepUnusedDataFor: 300,
     }),
 
-    getReviewDeliveries: builder.query<ReviewDelivery[], { reviewId: string }>({
-      queryFn: async ({ reviewId }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            reviewPath(reviewId, "/delivery-status"),
-          ),
-        });
-        if (result.error) return { error: result.error };
-        const raw: unknown = result.data;
-        if (!Array.isArray(raw)) {
-          return { error: shapeError("ReviewDelivery[]", raw) };
-        }
-        return { data: raw as ReviewDelivery[] };
-      },
-      providesTags: (_result, _error, { reviewId }) => [reviewIdTag(reviewId)],
-    }),
-
-    getReviewHistory: builder.query<ObjectRevision[], { reviewId: string }>({
+    getReviewHistory: builder.query<
+      ObjectRevision[],
+      { reviewId: string } & ReviewCacheOwner
+    >({
       queryFn: async ({ reviewId }, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
         const result = await baseQuery({
@@ -984,13 +896,12 @@ export const reviewApi = createApi({
         }
         return { data: raw as ObjectRevision[] };
       },
-      providesTags: (_result, _error, { reviewId }) => [reviewIdTag(reviewId)],
     }),
 
     /** Referenced evidence/material artifact bytes, decoded strictly. */
     getReviewBlob: builder.query<
       ReviewFileSide,
-      { reviewId: string; digest: string }
+      { reviewId: string; digest: string } & ReviewCacheOwner
     >({
       queryFn: async ({ reviewId, digest }, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -1041,9 +952,6 @@ export const reviewApi = createApi({
         if (!isReview(raw)) return { error: shapeError("Review", raw) };
         return { data: raw };
       },
-      invalidatesTags: (_result, _error, { reviewId }) => [
-        reviewIdTag(reviewId),
-      ],
     }),
 
     addReviewComment: builder.mutation<Review, ReviewCommentRequest>({
@@ -1059,15 +967,12 @@ export const reviewApi = createApi({
         if (!isReview(raw)) return { error: shapeError("Review", raw) };
         return { data: raw };
       },
-      invalidatesTags: (_result, _error, { reviewId }) => [
-        reviewIdTag(reviewId),
-      ],
     }),
 
-    /** Every file of one captured comparison; the polled review lists only changed and referenced ones. */
+    /** Every file of one captured comparison; the slim review lists only changed and referenced ones. */
     getReviewCandidateFiles: builder.query<
       CandidateFile[],
-      { reviewId: string; candidateId: string }
+      { reviewId: string; candidateId: string } & ReviewCacheOwner
     >({
       queryFn: async ({ reviewId, candidateId }, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -1109,9 +1014,6 @@ export const reviewApi = createApi({
         if (!isReview(raw)) return { error: shapeError("Review", raw) };
         return { data: raw };
       },
-      invalidatesTags: (_result, _error, { reviewId }) => [
-        reviewIdTag(reviewId),
-      ],
     }),
 
     syncReviewComments: builder.mutation<
@@ -1130,10 +1032,6 @@ export const reviewApi = createApi({
         if (!isSyncReport(raw)) return { error: shapeError("sync", raw) };
         return { data: raw };
       },
-      invalidatesTags: (result, _error, { reviewId }) =>
-        result && result.imported + result.published > 0
-          ? [reviewIdTag(reviewId)]
-          : [],
     }),
 
     reportReviewSelection: builder.mutation<null, ReviewSelectionRequest>({
@@ -1165,22 +1063,11 @@ export const reviewApi = createApi({
         if (!isReview(raw)) return { error: shapeError("Review", raw) };
         return { data: raw };
       },
-      invalidatesTags: (_result, _error, { reviewId }) => [
-        reviewIdTag(reviewId),
-      ],
     }),
   }),
 });
 
-/** Action for SSE/tool-result driven refresh of the review owned by a chat. */
-export const invalidateReviewForChat = (chatId: string) =>
-  reviewApi.util.invalidateTags([
-    reviewChatTag(chatId),
-    reviewStackChatTag(chatId),
-  ]);
-
 export const {
-  useGetReviewStackByChatQuery,
   useGetReviewStackMemberQuery,
   useGetReviewStackHistoryQuery,
   useGetReviewStackCumulativeQuery,
@@ -1189,10 +1076,7 @@ export const {
   useImportReviewStackMutation,
   useRefreshReviewStackMutation,
   useLazyGetReviewHandoffQuery,
-  useGetReviewByChatQuery,
-  useGetReviewQuery,
   useGetReviewFileQuery,
-  useGetReviewDeliveriesQuery,
   useGetReviewHistoryQuery,
   useGetReviewBlobQuery,
   useResolveAnchorMutation,
@@ -1204,3 +1088,114 @@ export const {
   useCancelReviewRunMutation,
   useReportReviewSelectionMutation,
 } = reviewApi;
+
+type ReviewProjectionOptions = { skip?: boolean };
+type ReviewProjectionTopic = "review.status" | "review.deliveries";
+
+function useReviewProjection<T>(
+  topic: ReviewProjectionTopic,
+  id: string,
+  variant: "chat" | "stack" | undefined,
+  skip: boolean | undefined,
+  validate: (value: unknown) => value is T,
+  shape: string,
+) {
+  const enabled = skip !== true && !!id;
+  const interest = useMemo(
+    () => (enabled ? { topic, resource_id: id, variant } : undefined),
+    [enabled, topic, id, variant],
+  );
+  const projection = useBusProjection<unknown>(interest);
+  const [committed, setCommitted] = useState<typeof interest>();
+  useEffect(() => setCommitted(interest), [interest]);
+  const awaitingSubscription = interest !== undefined && committed !== interest;
+  const raw = awaitingSubscription ? undefined : projection.data;
+  const data = validate(raw) ? raw : undefined;
+  const error =
+    (awaitingSubscription ? undefined : projection.error) ??
+    (raw !== undefined && data === undefined
+      ? shapeError(shape, raw)
+      : undefined);
+  return {
+    ...projection,
+    data,
+    currentData: data,
+    isLoading: awaitingSubscription || projection.isLoading,
+    isFetching: awaitingSubscription || projection.isFetching,
+    error,
+    isError: error !== undefined,
+    isSuccess: data !== undefined && error === undefined,
+  };
+}
+
+const isNullableReview = (value: unknown): value is Review | null =>
+  value === null || isReview(value);
+const isNullableStack = (value: unknown): value is StackManifest | null =>
+  value === null || isStackManifest(value);
+const isReviewDeliveries = (value: unknown): value is ReviewDelivery[] =>
+  Array.isArray(value) &&
+  value.every(
+    (item: unknown) =>
+      isObjectLike(item) &&
+      typeof item.id === "string" &&
+      typeof item.review_id === "string" &&
+      typeof item.contribution_id === "string" &&
+      typeof item.owner_chat_id === "string" &&
+      typeof item.delivered === "boolean",
+  );
+
+export function useGetReviewByChatQuery(
+  { chatId }: { chatId: string },
+  { skip }: ReviewProjectionOptions = {},
+) {
+  return useReviewProjection(
+    "review.status",
+    chatId,
+    "chat",
+    skip,
+    isNullableReview,
+    "Review",
+  );
+}
+
+export function useGetReviewQuery(
+  { reviewId }: { reviewId: string },
+  { skip }: ReviewProjectionOptions = {},
+) {
+  return useReviewProjection(
+    "review.status",
+    reviewId,
+    undefined,
+    skip,
+    isReview,
+    "Review",
+  );
+}
+
+export function useGetReviewStackByChatQuery(
+  { chatId }: { chatId: string },
+  { skip }: ReviewProjectionOptions = {},
+) {
+  return useReviewProjection(
+    "review.status",
+    chatId,
+    "stack",
+    skip,
+    isNullableStack,
+    "StackManifest",
+  );
+}
+
+export function useGetReviewDeliveriesQuery(
+  { reviewId }: { reviewId: string },
+  { skip }: ReviewProjectionOptions = {},
+) {
+  return useReviewProjection(
+    "review.deliveries",
+    reviewId,
+    undefined,
+    skip,
+    isReviewDeliveries,
+    "ReviewDelivery[]",
+  );
+}

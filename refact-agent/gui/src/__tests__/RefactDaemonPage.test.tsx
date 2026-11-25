@@ -1,6 +1,7 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { daemonEventBus, daemonKey } from "../__fixtures__/daemonEventBus";
 import { RefactDaemonPage } from "../features/RefactDaemon/RefactDaemonPage";
 import { server } from "../utils/mockServer";
 import { render, screen, waitFor } from "../utils/test-utils";
@@ -49,35 +50,39 @@ function daemonSettings() {
   };
 }
 
-function installBaseHandlers() {
-  server.use(
-    http.get("*/daemon/v1/status", () => HttpResponse.json(daemonStatus())),
-    http.get("*/daemon/v1/workers", () => HttpResponse.json([])),
-    http.get("*/daemon/v1/settings", () => HttpResponse.json(daemonSettings())),
-    http.get("*/daemon/v1/update/status", () =>
-      HttpResponse.json({
-        phase: "idle",
-        detail: null,
-        target_version: null,
-        started_at_ms: null,
-        finished_at_ms: null,
-      }),
-    ),
-  );
-}
-
 function renderPage() {
-  return render(<RefactDaemonPage backFromDaemon={() => undefined} />, {
+  const bus = daemonEventBus();
+  bus.snapshot(daemonKey("daemon.identity"), daemonStatus());
+  bus.snapshot(daemonKey("daemon.workers"), []);
+  bus.snapshot(daemonKey("daemon.settings"), daemonSettings());
+  bus.snapshot(daemonKey("daemon.update"), { phase: "idle" });
+  const view = render(<RefactDaemonPage backFromDaemon={() => undefined} />, {
     preloadedState: CONFIG_STATE,
   });
+  bus.start(view.store);
+  return { ...view, bus };
 }
 
 describe("RefactDaemonPage", () => {
-  beforeEach(() => {
-    installBaseHandlers();
+  it("offers a root dashboard link but does not reach the daemon from workspace web", () => {
+    const requests = vi.fn();
+    server.use(
+      http.all("*/daemon/v1/*", () => {
+        requests();
+        return new HttpResponse(null, { status: 410 });
+      }),
+    );
+    render(<RefactDaemonPage backFromDaemon={() => undefined} />, {
+      preloadedState: CONFIG_STATE,
+    });
+    expect(
+      screen.getByRole("link", { name: "Open daemon dashboard" }),
+    ).toHaveAttribute("href", "http://127.0.0.1:8488/");
+    expect(screen.queryByText("Network & Access")).toBeNull();
+    expect(requests).not.toHaveBeenCalled();
   });
 
-  it("renders daemon settings from the API", async () => {
+  it("renders daemon settings from the daemon bus", async () => {
     renderPage();
 
     expect(await screen.findByText("Network & Access")).toBeInTheDocument();
@@ -191,17 +196,8 @@ describe("RefactDaemonPage", () => {
           { status: 202 },
         );
       }),
-      http.get("*/daemon/v1/update/status", () =>
-        HttpResponse.json({
-          phase: "downloading",
-          detail: "Downloading update",
-          target_version: "1.2.0-beta",
-          started_at_ms: 1_700_000_000_200,
-          finished_at_ms: null,
-        }),
-      ),
     );
-    const { user } = renderPage();
+    const { user, bus } = renderPage();
 
     await user.click(
       await screen.findByRole("button", { name: /check for updates/i }),
@@ -218,6 +214,13 @@ describe("RefactDaemonPage", () => {
 
     await waitFor(() => {
       expect(installBody).toEqual({ version: "1.2.0-beta" });
+    });
+    bus.snapshot(daemonKey("daemon.update"), {
+      phase: "downloading",
+      detail: "Downloading update",
+      target_version: "1.2.0-beta",
+      started_at_ms: 1_700_000_000_200,
+      finished_at_ms: null,
     });
     expect(await screen.findByText("downloading")).toBeInTheDocument();
     expect(screen.getByText("Downloading update")).toBeInTheDocument();

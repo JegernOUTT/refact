@@ -1,38 +1,43 @@
 use std::collections::HashSet;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::Ordering;
-use axum::extract::Path;
+use std::net::SocketAddr;
+use axum::extract::{ConnectInfo, Path};
 use axum::extract::Query;
-use axum::http::{Response, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Json;
 use axum::extract::State;
+#[cfg(test)]
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(test)]
 use tokio::sync::broadcast;
 use chrono::Utc;
 
 use crate::app_state::AppState;
 use crate::global_context::GlobalContext;
-use crate::custom_error::ScratchError;
 use crate::tasks::comments::{self, CreateCardComment};
-use crate::tasks::types::{BoardCard, StatusUpdate, TaskBoard, TaskMeta, TaskStatus, TrajectoryInfo};
+use crate::tasks::types::{BoardCard, StatusUpdate, TaskBoard, TaskMeta, TaskStatus};
+#[cfg(test)]
+use crate::tasks::types::TrajectoryInfo;
 use crate::chat::trajectories::TrajectoryEvent;
-use crate::tasks::events::{TaskEvent, TaskEventEnvelope};
+use crate::tasks::events::TaskEvent;
 use crate::tasks::storage;
 use crate::tools::tool_task_documents::{
     CreateDocumentRequest, TaskDocumentDetail, TaskDocumentHistoryResponse,
-    TaskDocumentListResponse, append_task_document_for_api, create_task_document_for_api,
-    delete_task_document_for_api, get_task_document_for_api, history_task_document_for_api,
-    list_task_documents_for_api, pin_task_document_for_api,
+    append_task_document_for_api, create_task_document_for_api,
+    delete_task_document_for_api, get_task_document_from_dir, history_task_document_from_dir,
+    pin_task_document_for_api,
     update_task_document_for_api_with_version, TaskDocumentUpdateError,
 };
 use crate::tools::tool_task_memory::{
     MemoryKind, MemoryNamespace, TaskMemoriesApiResponse, TaskMemoryArchiveApiResponse,
     TaskMemoryFacetsResponse, TaskMemoryListFilters, TaskMemoryMutationError,
     TaskMemoryPinApiResponse, TaskMemoryTriageApiResponse, archive_task_memory_for_api,
-    list_task_memories_for_api, mark_task_memories_triaged_for_api, set_task_memory_pinned_for_api,
-    task_memory_facets_for_api,
+    list_task_memories_from_dir, mark_task_memories_triaged_for_api, set_task_memory_pinned_for_api,
+    task_memory_facets_from_dir,
 };
 
 #[derive(Deserialize)]
@@ -157,16 +162,6 @@ pub async fn list_tasks_with_session_state(
     Ok(tasks)
 }
 
-pub async fn handle_list_tasks(
-    State(app): State<AppState>,
-) -> Result<Json<Vec<TaskMeta>>, (StatusCode, String)> {
-    let gcx = app.gcx.clone();
-    let tasks = list_tasks_with_session_state(gcx)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(tasks))
-}
-
 pub async fn handle_create_task(
     State(app): State<AppState>,
     Json(req): Json<CreateTaskRequest>,
@@ -222,29 +217,6 @@ pub async fn handle_create_task(
     Ok(Json(meta))
 }
 
-pub async fn handle_get_task(
-    State(app): State<AppState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let gcx = app.gcx.clone();
-    let meta = storage::load_task_meta(gcx.clone(), &task_id)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let board = storage::load_board(gcx.clone(), &task_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let ready = board.get_ready_cards();
-
-    Ok(Json(json!({
-        "meta": meta,
-        "board_summary": {
-            "rev": board.rev,
-            "cards_count": board.cards.len(),
-            "ready": ready,
-        }
-    })))
-}
-
 #[derive(Deserialize, Default)]
 pub struct DeleteTaskQuery {
     #[serde(default)]
@@ -285,11 +257,28 @@ pub async fn handle_delete_task(
     Ok(Json(json!({"deleted": true})))
 }
 
+async fn authorize_explicit_task_read(
+    app: &AppState,
+    headers: &HeaderMap,
+    peer: Option<SocketAddr>,
+    task_id: &str,
+) -> Result<crate::event_bus::task_state::AuthorizedTaskRead, (StatusCode, String)> {
+    if !super::work::protected_origin_allowed(headers) || super::work::authorize(app, headers, peer).is_err() {
+        return Err((StatusCode::FORBIDDEN, "Operator authorization required".into()));
+    }
+    crate::event_bus::task_state::authorize_explicit_task(app, task_id)
+        .await
+        .map_err(|_| (StatusCode::NOT_FOUND, "Task not found".into()))
+}
+
 pub async fn handle_list_task_memories(
     State(app): State<AppState>,
     Path(task_id): Path<String>,
     Query(query): Query<TaskMemoriesQuery>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskMemoriesApiResponse>, (StatusCode, String)> {
+    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
     let since = query
         .since
         .as_deref()
@@ -312,8 +301,8 @@ pub async fn handle_list_task_memories(
         .transpose()
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let search = query.search.filter(|value| !value.trim().is_empty());
-    let result = list_task_memories_for_api(
-        app.gcx.clone(),
+    let result = list_task_memories_from_dir(
+        task.dir(),
         &task_id,
         TaskMemoryListFilters {
             since,
@@ -324,6 +313,7 @@ pub async fn handle_list_task_memories(
     )
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -378,14 +368,19 @@ pub async fn handle_task_memories_triage_done(
 pub async fn handle_task_memory_facets(
     State(app): State<AppState>,
     Path(task_id): Path<String>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskMemoryFacetsResponse>, (StatusCode, String)> {
-    let result = task_memory_facets_for_api(app.gcx.clone(), &task_id)
+    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let result = task_memory_facets_from_dir(task.dir(), &task_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
-pub async fn handle_get_board(
+#[cfg(test)]
+async fn handle_get_board(
     State(app): State<AppState>,
     Path(task_id): Path<String>,
 ) -> Result<Json<TaskBoard>, (StatusCode, String)> {
@@ -699,17 +694,6 @@ pub async fn handle_patch_board(
     Ok(Json(board))
 }
 
-pub async fn handle_get_planner_instructions(
-    State(app): State<AppState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let gcx = app.gcx.clone();
-    let content = storage::load_planner_instructions(gcx, &task_id)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    Ok(Json(json!({"content": content})))
-}
-
 #[derive(Deserialize)]
 pub struct SetPlannerInstructionsRequest {
     pub content: String,
@@ -725,18 +709,6 @@ pub async fn handle_set_planner_instructions(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({"saved": true})))
-}
-
-pub async fn handle_get_ready_cards(
-    State(app): State<AppState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<Value>, (StatusCode, String)> {
-    let gcx = app.gcx.clone();
-    let board = storage::load_board(gcx, &task_id)
-        .await
-        .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let ready = board.get_ready_cards();
-    Ok(Json(json!(ready)))
 }
 
 pub async fn handle_update_task_status(
@@ -897,7 +869,8 @@ pub async fn handle_update_task_meta(
     .map(Json)
 }
 
-pub async fn handle_list_task_trajectories(
+#[cfg(test)]
+async fn handle_list_task_trajectories(
     State(app): State<AppState>,
     Path((task_id, role)): Path<(String, String)>,
 ) -> Result<Json<Vec<TrajectoryInfo>>, (StatusCode, String)> {
@@ -1307,6 +1280,7 @@ pub async fn handle_delete_planner_chat(
     if let Some(tx) = &gcx.trajectory_events_tx {
         let _ = tx.send(TrajectoryEvent {
             event_type: "deleted".to_string(),
+            persistence_pending: None,
             id: chat_id,
             updated_at: None,
             title: None,
@@ -1339,105 +1313,6 @@ pub async fn handle_delete_planner_chat(
     }
 
     Ok(Json(json!({"deleted": true})))
-}
-
-pub async fn handle_tasks_subscribe(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let (tx, rx, seq_counter, snapshot_seq, tasks) = {
-        let tx = match &gcx.task_events_tx {
-            Some(tx) => tx.clone(),
-            None => {
-                return Err(ScratchError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Task events not available".to_string(),
-                ))
-            }
-        };
-        let seq_counter = gcx.task_events_seq.clone().ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Task events seq not available".to_string(),
-            )
-        })?;
-        let snapshot_seq = seq_counter.fetch_add(1, Ordering::SeqCst);
-        let rx = tx.subscribe();
-        let tasks = list_tasks_with_session_state(gcx.clone())
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-        (tx, rx, seq_counter, snapshot_seq, tasks)
-    };
-
-    let stream = async_stream::stream! {
-        let envelope = TaskEventEnvelope { seq: snapshot_seq, event: TaskEvent::Snapshot { tasks } };
-        let json = serde_json::to_string(&envelope).unwrap_or_default();
-        yield Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", json));
-
-        let mut rx = rx;
-        let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + std::time::Duration::from_secs(10),
-            std::time::Duration::from_secs(10),
-        );
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                result = rx.recv() => {
-                    match result {
-                        Ok(envelope) => {
-                            let json = serde_json::to_string(&envelope).unwrap_or_default();
-                            yield Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", json));
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let seq = seq_counter.fetch_add(1, Ordering::SeqCst);
-                            rx = tx.subscribe();
-                            match list_tasks_with_session_state(gcx.clone()).await {
-                                Ok(tasks) => {
-                                    let envelope = TaskEventEnvelope { seq, event: TaskEvent::Snapshot { tasks } };
-                                    let json = serde_json::to_string(&envelope).unwrap_or_default();
-                                    yield Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", json));
-                                }
-                                Err(error) => {
-                                    let payload = serde_json::json!({
-                                        "type": "error",
-                                        "retryable": true,
-                                        "error": error,
-                                    });
-                                    yield Ok::<_, std::convert::Infallible>(format!("event: error\ndata: {}\n\n", payload));
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    let ts = Utc::now().to_rfc3339();
-                    let seq = seq_counter.fetch_add(1, Ordering::SeqCst);
-                    let envelope = TaskEventEnvelope { seq, event: TaskEvent::Heartbeat { ts } };
-                    let json = serde_json::to_string(&envelope).unwrap_or_default();
-                    yield Ok::<_, std::convert::Infallible>(format!("data: {}\n\n", json));
-                }
-
-                _ = async {
-                    let shutdown_flag = gcx.shutdown_flag.clone();
-                    while !shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                } => {
-                    break;
-                }
-            }
-        }
-    };
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/event-stream")
-        .header("Cache-Control", "no-cache")
-        .header("Connection", "keep-alive")
-        .body(Body::wrap_stream(stream))
-        .unwrap())
 }
 
 #[derive(Deserialize)]
@@ -1476,24 +1351,18 @@ fn map_doc_error(e: String) -> (StatusCode, String) {
     }
 }
 
-pub async fn handle_list_task_documents(
-    State(app): State<AppState>,
-    Path(task_id): Path<String>,
-) -> Result<Json<TaskDocumentListResponse>, (StatusCode, String)> {
-    let result = list_task_documents_for_api(app.gcx.clone(), &task_id)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(result))
-}
-
 pub async fn handle_get_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
     Query(query): Query<GetDocumentQuery>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskDocumentDetail>, (StatusCode, String)> {
-    let result = get_task_document_for_api(app.gcx.clone(), &task_id, &slug, query.version)
+    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let result = get_task_document_from_dir(task.dir(), &slug, query.version)
         .await
         .map_err(map_doc_error)?;
+    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
@@ -1589,16 +1458,21 @@ pub async fn handle_pin_task_document(
 pub async fn handle_history_task_document(
     State(app): State<AppState>,
     Path((task_id, slug)): Path<(String, String)>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
 ) -> Result<Json<TaskDocumentHistoryResponse>, (StatusCode, String)> {
-    let result = history_task_document_for_api(app.gcx.clone(), &task_id, &slug)
+    let task = authorize_explicit_task_read(&app, &headers, peer.map(|peer| peer.0), &task_id).await?;
+    let result = history_task_document_from_dir(task.dir(), &task_id, &slug)
         .await
         .map_err(map_doc_error)?;
+    task.validate(&app).await.map_err(|_| (StatusCode::NOT_FOUND, "Task changed during read".into()))?;
     Ok(Json(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::tool_task_documents::{get_task_document_for_api, history_task_document_for_api};
     use crate::chat::trajectories::save_trajectory_snapshot;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use refact_chat_api::{ChatMessage, TaskMeta as ChatTaskMeta};
@@ -2012,6 +1886,7 @@ mod tests {
         planner_chat_id: Option<&str>,
     ) -> TrajectorySnapshot {
         TrajectorySnapshot {
+            persistence: None,
             recovery: None,
             recovery_policy: None,
             pending_browser_decision: None,
@@ -2025,8 +1900,7 @@ mod tests {
             tool_use: "agent".to_string(),
             messages: vec![ChatMessage::new("user".to_string(), "hello".to_string())],
             created_at: Utc::now().to_rfc3339(),
-            boost_reasoning: false,
-            checkpoints_enabled: false,
+            boost_reasoning: Some(false),
             context_tokens_cap: None,
             auto_compression_cap: None,
             auto_compression_cap_pending: true,
@@ -3484,17 +3358,11 @@ mod tests {
         assert_eq!(result.0.content, "v2");
         assert!(!result.0.pinned);
         assert_eq!(result.0.version, 2);
-        let history = handle_history_task_document(
-            State(app(gcx.clone())),
-            Path((
-                "task-doc-update-pin".to_string(),
-                "combined-plan".to_string(),
-            )),
-        )
-        .await
-        .unwrap();
-        assert_eq!(history.0.history.len(), 1);
-        assert_eq!(history.0.history[0].version, 1);
+        let history = history_task_document_for_api(gcx.clone(), "task-doc-update-pin", "combined-plan")
+            .await
+            .unwrap();
+        assert_eq!(history.history.len(), 1);
+        assert_eq!(history.history[0].version, 1);
 
         use crate::at_commands::at_commands::AtCommandsContext;
         use crate::tools::tool_task_documents::ToolDocPin;
@@ -3597,29 +3465,4 @@ mod tests {
         assert_eq!(result.0.content, "legacy body");
         assert!(result.0.pinned);
     }
-}
-
-#[derive(Deserialize, Default)]
-pub struct TaskGoalQuery {
-    #[serde(default)]
-    include_history: bool,
-}
-
-pub async fn handle_get_task_goal(
-    State(app): State<AppState>,
-    Path(task_id): Path<String>,
-    Query(query): Query<TaskGoalQuery>,
-) -> Result<Json<Option<refact_chat_api::GoalSnapshot>>, (StatusCode, String)> {
-    let record = crate::tasks::goal::resolve_task_goal(app.gcx.clone(), &task_id)
-        .await
-        .map_err(|error| (StatusCode::CONFLICT, error))?;
-    Ok(Json(record.and_then(|record| {
-        let mut snapshot = record.snapshot(&task_id)?;
-        snapshot.plan = crate::chat::goal_role::current_goal_plan(
-            &record.messages,
-            crate::runtime_settings::plan_projection_limits(),
-            query.include_history,
-        );
-        Some(snapshot)
-    })))
 }

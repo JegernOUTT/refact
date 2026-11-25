@@ -76,9 +76,8 @@ async fn fixture() -> (
     );
     caps.defaults.chat_default_model = "test/default".into();
     {
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = now_ms() / 1000;
+        crate::global_context::tests::install_stamped_caps(&gcx, Arc::new(caps), now_ms() / 1000)
+            .await;
     }
     gcx.project_registry_cache.write().unwrap().cache.insert(
         project_path.clone(),

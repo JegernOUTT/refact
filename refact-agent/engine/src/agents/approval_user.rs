@@ -45,19 +45,6 @@ pub(crate) async fn apply_user_answer(
         session.emit(snapshot);
         return Ok(());
     }
-    if let Err(error) = crate::chat::trajectories::try_save_trajectory_with_intent(
-        app.clone(),
-        session.clone(),
-        crate::chat::types::TrajectoryCommitIntent::Required,
-    )
-    .await
-    {
-        session
-            .lock()
-            .await
-            .rollback_answered_questions(tool_call_id, resolution_id, None);
-        return Err(format!("failed to persist user approval answer: {error}"));
-    }
     if let Err(error) = answer_from_user(app, session, tool_call_id, resolution_id).await {
         session
             .lock()
@@ -220,19 +207,6 @@ pub(super) async fn ask(
                 response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
                 response: None,
             })?;
-        if let Err(error) = crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            parent.clone(),
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            parent
-                .lock()
-                .await
-                .rollback_pending_question_registration(&tool_call_id);
-            return Err(format!("failed to persist user approval question: {error}"));
-        }
         let mut parent = parent.lock().await;
         let snapshot = parent.snapshot();
         parent.emit(snapshot);
@@ -321,22 +295,8 @@ pub(crate) async fn answer_from_user(
         let child = app.chat.sessions.read().await.get(&target.chat_id).cloned();
         if let Some(child) = child {
             child.lock().await.add_message(notice.clone());
-            crate::chat::trajectories::try_save_trajectory_with_intent(
-                app.clone(),
-                child,
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await
-            .map_err(|error| format!("failed to persist non-consent context: {error}"))?;
         }
         session.lock().await.add_message(notice);
-        crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session.clone(),
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        .map_err(|error| format!("failed to persist non-consent notice: {error}"))?;
         app.questions()
             .withdraw(&contract.id, &contract.asker, chrono::Utc::now())
             .map_err(|error| format!("user approval withdrawal: {error}"))?;
@@ -378,15 +338,6 @@ pub(crate) async fn answer_from_user(
                 serde_json::json!({"request_id": id, "state": "withdrawn", "reason": reason}),
                 refusal,
             ));
-        }
-        if let Err(error) = crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session.clone(),
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            tracing::warn!(%error, request_id = id, "failed to persist stale approval withdrawal");
         }
         let mut session = session.lock().await;
         let snapshot = session.snapshot();

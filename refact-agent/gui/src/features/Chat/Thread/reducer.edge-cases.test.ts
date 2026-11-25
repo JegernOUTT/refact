@@ -4,7 +4,7 @@ import {
   clearAllSseConnections,
 } from "../../Connection";
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-non-null-assertion */
-import { expect, test, describe, beforeEach, vi } from "vitest";
+import { expect, test, describe, beforeEach } from "vitest";
 import type { RootState } from "../../../app/store";
 import {
   selectReviewReadinessById,
@@ -21,7 +21,7 @@ import {
   closeThread,
   updateChatRuntimeFromSessionState,
 } from "./actions";
-import { subscribeToChatEvents } from "../../../services/refact/chatSubscription";
+import { decodeChatThreadEvent } from "../../../services/refact/chatSubscription";
 import type { ChatEventEnvelope } from "../../../services/refact/chatSubscription";
 import type { ChatMessage } from "../../../services/refact/types";
 import { getChatActivity } from "../../../utils/chatActivity";
@@ -51,7 +51,6 @@ describe("Chat Thread Reducer - Edge Cases", () => {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -438,7 +437,7 @@ describe("Chat Thread Reducer - Edge Cases", () => {
     expect(waiting()).toBe(false);
   });
 
-  test("SSE parsing preserves waiting_interruptible on snapshots and updates", async () => {
+  test("chat.thread decoding preserves waiting_interruptible on snapshots and updates", () => {
     const snapshot = createSnapshot();
     snapshot.runtime.waiting_interruptible = true;
     snapshot.thread.review_readiness = {
@@ -453,46 +452,23 @@ describe("Chat Thread Reducer - Edge Cases", () => {
       state: "executing_tools",
       waiting_interruptible: false,
     };
-    const bytes = new TextEncoder().encode(
-      [snapshot, update]
-        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
-        .join(""),
-    );
-    const fetchMock = vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(
-        new ReadableStream({
-          start(controller) {
-            controller.enqueue(bytes);
-            controller.close();
-          },
-        }),
-      ),
-    );
-    const onEvent = vi.fn<(event: ChatEventEnvelope) => void>();
-    const stop = subscribeToChatEvents(
-      chatId,
-      { lspPort: 8001 },
-      { onEvent, onError: vi.fn() },
-    );
-    try {
-      await vi.waitFor(() => expect(onEvent).toHaveBeenCalledTimes(2));
-      expect(onEvent.mock.calls[0][0]).toMatchObject({
-        runtime: { waiting_interruptible: true },
-        thread: {
-          review_readiness: {
-            status: "pending",
-            turn_nonce: "A",
-            receipt: { model: "", tool_name: "review_readiness" },
-          },
+    expect(
+      decodeChatThreadEvent(snapshot, chatId, "snapshot")?.envelope,
+    ).toMatchObject({
+      runtime: { waiting_interruptible: true },
+      thread: {
+        review_readiness: {
+          status: "pending",
+          turn_nonce: "A",
+          receipt: { model: "", tool_name: "review_readiness" },
         },
-      });
-      expect(onEvent.mock.calls[1][0]).toMatchObject({
-        waiting_interruptible: false,
-      });
-    } finally {
-      stop();
-      fetchMock.mockRestore();
-    }
+      },
+    });
+    expect(
+      decodeChatThreadEvent(update, chatId, "delta")?.envelope,
+    ).toMatchObject({
+      waiting_interruptible: false,
+    });
   });
 
   const selectCompression = (state: Chat): boolean =>
@@ -696,7 +672,6 @@ describe("Chat Thread Reducer - Edge Cases", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: true,
-          checkpoints_enabled: true,
           is_title_generated: false,
         },
         runtime: {
@@ -737,7 +712,6 @@ describe("Chat Thread Reducer - Edge Cases", () => {
           boost_reasoning: true,
           context_tokens_cap: 4096,
           include_project_info: false,
-          checkpoints_enabled: false,
           is_title_generated: true,
         },
         runtime: {

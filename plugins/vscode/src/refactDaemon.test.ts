@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/naming-convention */
 import * as assert from "assert";
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -6,9 +7,12 @@ import type { AddressInfo, Socket } from "net";
 import * as os from "os";
 import * as path from "path";
 import { runRustBinaryBlobLifecycleTests } from "./launchRustLifecycle.test";
+import { FakeBusTransport, FakeClock, flush as flushEvents } from "./eventBus/testSupport";
 import {
+    DAEMON_HANDSHAKE_TIMEOUT_MS,
+    DAEMON_LAUNCH_NONCE_ENV,
     DAEMON_OPEN_PROJECT_TIMEOUT_MS,
-    DAEMON_POLL_TIMEOUT_MS,
+    DAEMON_READY_TIMEOUT_MS,
     DAEMON_SHUTDOWN_TIMEOUT_MS,
     browserProjectUrl,
     browserProjectUrlForConfiguredHost,
@@ -17,9 +21,9 @@ import {
     daemonRequestHeaders,
     daemonEndpoints,
     daemonJsonPath as resolveDaemonJsonPath,
+    daemonHandshake,
     daemonOpenProjectUrl,
     daemonSpawnCommand,
-    daemonStatusUrl,
     daemonExecutableMatchesExpected,
     ensureBundledRefactPath,
     ensureDaemon,
@@ -28,6 +32,7 @@ import {
     missingBundledRefactError,
     normalizeDaemonSpawnPort,
     openProject,
+    readDaemonInfo,
     WorkspaceBusyError,
     workspaceBusyIssue,
     projectProxyFetchWithRetry,
@@ -36,6 +41,7 @@ import {
     selectPrimaryWorkspaceRoot,
     sha256OfFile,
     shouldRetryProjectProxyStatus,
+    type DaemonSignals,
     type DaemonStatus,
 } from "./refactDaemon";
 import {
@@ -76,10 +82,6 @@ import {
 } from "./launchRustLifecycle";
 
 export async function runRefactDaemonTests() {
-    assert.strictEqual(
-        daemonStatusUrl(8488),
-        "http://127.0.0.1:8488/daemon/v1/status",
-    );
     assert.strictEqual(
         daemonOpenProjectUrl(8488),
         "http://127.0.0.1:8488/daemon/v1/projects/open",
@@ -160,7 +162,10 @@ export async function runRefactDaemonTests() {
     assert.strictEqual(daemonExecutableMatchesExpected(daemonStatus("8.1.0", 8488, undefined, "actual"), "8.1.0", "expected"), false);
     assert.strictEqual(daemonExecutableMatchesExpected(daemonStatus("8.1.0"), "8.1.0", "expected"), true);
     assert.strictEqual(daemonExecutableMatchesExpected(daemonStatus("8.1.0", 8488, undefined, "actual"), "8.1.0", undefined), true);
-    assert.strictEqual(DAEMON_POLL_TIMEOUT_MS, 30000);
+    assert.strictEqual(DAEMON_READY_TIMEOUT_MS, 30000);
+    assert.strictEqual(DAEMON_HANDSHAKE_TIMEOUT_MS, 2000);
+    assert.strictEqual(DAEMON_LAUNCH_NONCE_ENV, "REFACT_DAEMON_LAUNCH_NONCE");
+    assert.ok(!("daemonStatusUrl" in require("./refactDaemon")), "the status route is retired");
     assert.strictEqual(DAEMON_SHUTDOWN_TIMEOUT_MS, 15000);
     assert.strictEqual(DAEMON_OPEN_PROJECT_TIMEOUT_MS, 130000);
     assert.strictEqual(INSTALL_LOCK_STALE_MS, 900000);
@@ -176,16 +181,18 @@ export async function runRefactDaemonTests() {
     await runArchiveTraversalRejectedTest();
     await runDaemonUpgradeWaitsForExitTest();
     await runDaemonExecutableHashMismatchUpgradeTest();
-    await runDaemonPollRejectsWrongHashReplacementTest();
+    await runDaemonReadinessRejectsWrongHashReplacementTest();
     await runDaemonExecutableHashMatchReuseTest();
     await runDaemonUpgradeShutdownFailureTest();
     await runDaemonUpgradeTimeoutTest();
+    await runDaemonReadinessEventDrivenTest();
+    await runDaemonSpawnExitAndNonceTest();
+    await runDaemonHandshakeTest();
     await runSha256OfFileCacheTest();
     await runCompatibleDaemonSkipsMissingBinaryTest();
     await runPrereleaseRuntimeDaemonRequirementTest();
     await runDaemonJsonDiscoveryTest();
-    await runDaemonReportedPortFallbackTest(0);
-    await runDaemonReportedPortFallbackTest(-1);
+    await runDaemonLifecycleOverHttpTest();
     await runDaemonAuthHeaderTest();
     runDaemonSpawnPortTests();
     runDaemonJsonPathOverrideTest();
@@ -375,7 +382,6 @@ async function runWorkspaceBusyTests() {
         }
         await new Promise<void>(resolve => server.close(() => resolve()));
     }
-    /* eslint-enable @typescript-eslint/naming-convention */
 }
 
 async function runBundledRefactSpawnTests() {
@@ -397,7 +403,6 @@ async function runBundledRefactSpawnTests() {
                 spawnedDaemon = true;
             },
             readDaemonInfo: async () => spawnedDaemon ? status : undefined,
-            sleep: async () => undefined,
         });
 
         assert.deepStrictEqual(spawned, [refactPath]);
@@ -413,7 +418,6 @@ async function runBundledRefactSpawnTests() {
                     readAttempts++;
                     return undefined;
                 },
-                sleep: async () => undefined,
             });
         } catch (error) {
             ensureError = error instanceof Error ? error : new Error(String(error));
@@ -959,65 +963,67 @@ async function spawnAndReturnStatus(
             onSpawn();
         },
         readDaemonInfo: async () => spawned.length > 0 ? daemonStatus() : undefined,
-        sleep: async () => undefined,
     });
 }
 
 async function runDaemonUpgradeWaitsForExitTest() {
-    const assetPath = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-upgrade-wait-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-upgrade-wait-"));
     try {
-        const refactPath = resolveBundledRefactPath(assetPath);
+        const refactPath = resolveBundledRefactPath(root);
         writeExecutable(refactPath, "");
-
-        let shutdownRequested = false;
-        let oldStatusReadsAfterShutdown = 0;
-        let processRunningChecks = 0;
+        const daemonJsonPath = path.join(root, "daemon.json");
+        writeDaemonInfo(daemonJsonPath, { port: 8488, pid: 4242, version: "8.1.0", started_at_ms: 7, auth_token: "t" });
+        const signals = new FakeDaemonSignals();
+        const order: string[] = [];
+        const shutdowns = new Counter();
         let spawned = false;
-        let time = 0;
-        const sleeps: number[] = [];
-
-        const status = await ensureDaemon(refactPath, {
+        let reads = 0;
+        const done = ensureDaemon(refactPath, {
             pluginVersion: "8.2.0",
+            daemonJsonPath,
+            signals,
+            timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 200,
-            spawnDaemon: binPath => {
-                assert.strictEqual(binPath, refactPath);
-                assert.strictEqual(shutdownRequested, true);
-                assert.strictEqual(oldStatusReadsAfterShutdown >= 3, true);
-                spawned = true;
+            readDaemonInfo: async () => {
+                reads++;
+                return spawned ? daemonStatus("8.2.0", 8488, "t", undefined, 5151) : daemonStatus("8.1.0", 8488, "t", undefined, 4242);
             },
             shutdownDaemon: async (port, reason) => {
                 assert.strictEqual(port, 8488);
                 assert.strictEqual(reason, "upgrade");
-                shutdownRequested = true;
+                order.push("shutdown");
+                shutdowns.increment();
             },
-            readDaemonInfo: async () => {
-                if (!shutdownRequested) {
-                    return daemonStatus("8.1.0");
-                }
-                if (!spawned) {
-                    oldStatusReadsAfterShutdown++;
-                    return oldStatusReadsAfterShutdown < 3 ? daemonStatus("8.1.0") : undefined;
-                }
-                return daemonStatus("8.2.0");
+            isProcessRunning: pid => {
+                assert.strictEqual(pid, 4242);
+                return fs.existsSync(daemonJsonPath);
             },
-            isProcessRunning: () => {
-                processRunningChecks++;
-                return processRunningChecks < 4;
+            spawnDaemon: binPath => {
+                assert.strictEqual(binPath, refactPath);
+                order.push("spawn");
+                spawned = true;
             },
-            sleep: async ms => {
-                sleeps.push(ms);
-                time += ms;
-            },
-            now: () => time,
         });
+        await shutdowns.reached(1);
+        await flushEvents();
+        await flushEvents();
+        assert.deepStrictEqual(order, ["shutdown"], "the replacement waits for the old daemon to go away");
+        assert.strictEqual(signals.watchers, 1);
+        assert.deepStrictEqual(signals.deadlines(), [1000], "one deadline, no polling interval");
+        assert.strictEqual(reads, 1, "only discovery read the daemon; the exit wait never reads status");
+        await flushEvents();
+        assert.deepStrictEqual(order, ["shutdown"], "without an event nothing re-evaluates");
 
+        fs.rmSync(daemonJsonPath);
+        signals.signal();
+        const status = await done;
         assert.strictEqual(status.version, "8.2.0");
-        assert.strictEqual(spawned, true);
-        assert.strictEqual(oldStatusReadsAfterShutdown >= 3, true);
-        assert.deepStrictEqual(sleeps, [200, 200, 200]);
+        assert.deepStrictEqual(order, ["shutdown", "spawn"]);
+        assert.strictEqual(signals.closed, signals.watchers, "every watcher is closed");
+        assert.strictEqual(signals.timers.size, 0, "every deadline is cleared");
+        assert.ok(signals.dirs.every(dir => dir === root));
     } finally {
-        fs.rmSync(assetPath, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
     }
 }
 
@@ -1033,7 +1039,6 @@ async function runDaemonExecutableHashMismatchUpgradeTest() {
             pluginVersion: "8.1.0",
             timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 1,
             readDaemonInfo: async () => spawned
                 ? daemonStatus("8.1.0", 8488, undefined, await sha256OfFile(refactPath))
                 : daemonStatus("8.1.0", 8488, undefined, "different-sha256"),
@@ -1045,7 +1050,6 @@ async function runDaemonExecutableHashMismatchUpgradeTest() {
                 spawned = true;
             },
             isProcessRunning: () => false,
-            sleep: async () => undefined,
         });
 
         assert.strictEqual(status.executable_sha256, await sha256OfFile(refactPath));
@@ -1056,39 +1060,45 @@ async function runDaemonExecutableHashMismatchUpgradeTest() {
     }
 }
 
-async function runDaemonPollRejectsWrongHashReplacementTest() {
-    const assetPath = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-poll-wrong-hash-"));
+async function runDaemonReadinessRejectsWrongHashReplacementTest() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-ready-wrong-hash-"));
     try {
-        const refactPath = resolveBundledRefactPath(assetPath);
-        writeExecutable(refactPath, "poll gate executable bytes");
+        const refactPath = resolveBundledRefactPath(root);
+        writeExecutable(refactPath, "readiness gate executable bytes");
         const expected = await sha256OfFile(refactPath);
+        const signals = new FakeDaemonSignals();
+        const evaluated = new Counter();
         let spawned = false;
-        let postSpawnPolls = 0;
-
-        const status = await ensureDaemon(refactPath, {
+        let evaluations = 0;
+        const done = ensureDaemon(refactPath, {
             pluginVersion: "8.1.0",
+            daemonJsonPath: path.join(root, "daemon.json"),
+            signals,
             timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 1,
             readDaemonInfo: async () => {
-                if (!spawned) {
-                    return daemonStatus("8.1.0", 8488, undefined, "stale-sha256");
-                }
-                postSpawnPolls += 1;
-                return postSpawnPolls <= 2
+                if (!spawned) { return daemonStatus("8.1.0", 8488, undefined, "stale-sha256"); }
+                evaluations += 1;
+                queueMicrotask(() => evaluated.increment());
+                return evaluations <= 2
                     ? daemonStatus("8.1.0", 8488, undefined, "foreign-sha256")
                     : daemonStatus("8.1.0", 8488, undefined, expected);
             },
             shutdownDaemon: async () => undefined,
             spawnDaemon: () => { spawned = true; },
             isProcessRunning: () => false,
-            sleep: async () => undefined,
         });
-
+        await evaluated.reached(1);
+        assert.strictEqual(evaluations, 1, "readiness is evaluated once at the start");
+        signals.signal();
+        await evaluated.reached(2);
+        assert.strictEqual(evaluations, 2, "and again for each daemon event, never on a timer");
+        signals.signal();
+        const status = await done;
         assert.strictEqual(status.executable_sha256, expected);
-        assert.ok(postSpawnPolls > 2, `wrong-hash replacement must be rejected during polling (polls=${postSpawnPolls})`);
+        assert.strictEqual(evaluations, 3, "wrong-hash replacements are rejected until the right executable answers");
     } finally {
-        fs.rmSync(assetPath, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
     }
 }
 
@@ -1117,45 +1127,42 @@ async function runDaemonExecutableHashMatchReuseTest() {
 }
 
 async function runDaemonUpgradeTimeoutTest() {
-    const assetPath = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-upgrade-timeout-"));
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-upgrade-timeout-"));
     try {
-        const refactPath = resolveBundledRefactPath(assetPath);
+        const refactPath = resolveBundledRefactPath(root);
         writeExecutable(refactPath, "");
-
-        let time = 0;
+        const daemonJsonPath = path.join(root, "daemon.json");
+        writeDaemonInfo(daemonJsonPath, { port: 8488, pid: 1, version: "8.1.0", auth_token: "t" });
+        const signals = new FakeDaemonSignals();
+        const shutdowns = new Counter();
         let spawnCount = 0;
         let shutdownCount = 0;
-        let ensureError: Error | undefined;
-
-        try {
-            await ensureDaemon(refactPath, {
-                pluginVersion: "8.2.0",
-                shutdownTimeoutMs: 600,
-                shutdownPollMs: 200,
-                spawnDaemon: () => { spawnCount++; },
-                shutdownDaemon: async () => {
-                    shutdownCount++;
-                },
-                readDaemonInfo: async () => daemonStatus("8.1.0"),
-                isProcessRunning: () => true,
-                sleep: async ms => {
-                    time += ms;
-                },
-                now: () => time,
-            });
-        } catch (error) {
-            ensureError = error instanceof Error ? error : new Error(String(error));
-        }
-
+        const outcome = rejection(ensureDaemon(refactPath, {
+            pluginVersion: "8.2.0",
+            daemonJsonPath,
+            signals,
+            shutdownTimeoutMs: 600,
+            spawnDaemon: () => { spawnCount++; },
+            shutdownDaemon: async () => { shutdownCount++; shutdowns.increment(); },
+            readDaemonInfo: async () => daemonStatus("8.1.0"),
+            isProcessRunning: () => true,
+        }));
+        await shutdowns.reached(1);
+        await flushEvents();
+        await flushEvents();
+        assert.deepStrictEqual(signals.deadlines(), [600]);
+        signals.expire();
+        const error = await outcome;
         assert.strictEqual(spawnCount, 0);
         assert.strictEqual(shutdownCount, 1);
         assert.strictEqual(
-            ensureError?.message,
+            error.message,
             "Refact daemon on port 8488 did not exit within 1s after shutdown. Retry shortly, or stop process 1 before retrying.",
         );
-
+        assert.strictEqual(signals.closed, signals.watchers);
+        assert.strictEqual(signals.timers.size, 0);
     } finally {
-        fs.rmSync(assetPath, { recursive: true, force: true });
+        fs.rmSync(root, { recursive: true, force: true });
     }
 }
 
@@ -1189,6 +1196,232 @@ async function runDaemonUpgradeShutdownFailureTest() {
     } finally {
         fs.rmSync(assetPath, { recursive: true, force: true });
     }
+}
+
+async function runDaemonReadinessEventDrivenTest() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-ready-events-"));
+    try {
+        const refactPath = resolveBundledRefactPath(root);
+        writeExecutable(refactPath, "");
+        const daemonJsonPath = path.join(root, "daemon.json");
+        const logPath = path.join(root, "logs", "daemon.log");
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        fs.writeFileSync(logPath, "daemon boot log line\n");
+        type RunState = { up: boolean; reads: number; counter: Counter };
+        const run = (signals: FakeDaemonSignals, state: RunState, watchFails = false) => {
+            if (watchFails) { signals.watch = () => { throw new Error("ENOSPC"); }; }
+            return ensureDaemon(refactPath, {
+                pluginVersion: "8.1.0", daemonJsonPath, signals, timeoutMs: 30000,
+                readDaemonInfo: async () => { state.reads++; queueMicrotask(() => state.counter.increment()); return state.up ? daemonStatus("8.1.0") : undefined; },
+                spawnDaemon: () => undefined,
+            });
+        };
+
+        const signals = new FakeDaemonSignals();
+        const state: RunState = { up: false, reads: 0, counter: new Counter() };
+        const done = run(signals, state);
+        await state.counter.reached(2);
+        assert.strictEqual(state.reads, 2, "one discovery read and one initial readiness check");
+        for (let turn = 0; turn < 25; turn++) { await flushEvents(); }
+        assert.strictEqual(state.reads, 2, "an idle wait performs no status request at all");
+        assert.deepStrictEqual(signals.deadlines(), [30000]);
+        state.up = true;
+        signals.signal();
+        assert.strictEqual((await done).version, "8.1.0");
+        assert.strictEqual(state.reads, 3);
+        assert.strictEqual(signals.closed, signals.watchers);
+        assert.strictEqual(signals.timers.size, 0);
+
+        const expiring = new FakeDaemonSignals();
+        const lateState: RunState = { up: false, reads: 0, counter: new Counter() };
+        const late = rejection(run(expiring, lateState));
+        await lateState.counter.reached(2);
+        expiring.expire();
+        const error = await late;
+        assert.ok(error.message.startsWith("Refact daemon did not become ready on port 8488"), error.message);
+        assert.ok(error.message.includes("daemon boot log line"), "the startup failure carries the daemon log tail");
+        assert.strictEqual(lateState.reads, 3, "the deadline performs one final check");
+        assert.strictEqual(expiring.closed, expiring.watchers);
+
+        const unwatched = new FakeDaemonSignals();
+        const unwatchedState: RunState = { up: false, reads: 0, counter: new Counter() };
+        const resolved = run(unwatched, unwatchedState, true);
+        await unwatchedState.counter.reached(2);
+        unwatchedState.up = true;
+        unwatched.expire();
+        assert.strictEqual((await resolved).version, "8.1.0", "without a directory watch the deadline check still finds a running daemon");
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
+async function runDaemonSpawnExitAndNonceTest() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-spawn-exit-"));
+    try {
+        const refactPath = resolveBundledRefactPath(root);
+        writeExecutable(refactPath, "");
+        const daemonJsonPath = path.join(root, "daemon.json");
+        const nonces: string[] = [];
+        const attempt = (exit: Promise<{ code: number | null; signal: string | null }>, winnerNonce?: string) => {
+            const signals = new FakeDaemonSignals();
+            const state = { status: undefined as DaemonStatus | undefined, reads: new Counter(), expectedNonce: undefined as string | undefined };
+            const outcome = ensureDaemon(refactPath, {
+                pluginVersion: "8.1.0", daemonJsonPath, signals, timeoutMs: 30000,
+                readDaemonInfo: async () => { queueMicrotask(() => state.reads.increment()); return state.status; },
+                spawnDaemon: (_bin, _options, _port, nonce) => {
+                    nonces.push(String(nonce));
+                    state.expectedNonce = nonce;
+                    return { pid: 123, exit: exit.then(value => {
+                        if (winnerNonce) { state.status = { ...daemonStatus("8.1.0"), launchNonce: winnerNonce }; }
+                        return value;
+                    }) };
+                },
+            }).then(status => status.version, (error: unknown) => (error as Error).message);
+            return { signals, outcome, state };
+        };
+
+        const crashed = attempt(Promise.resolve({ code: 3, signal: null }));
+        const failure = await crashed.outcome;
+        assert.ok(failure.startsWith("Refact daemon process exited with exit code 3 before it became ready"), failure);
+        assert.strictEqual(crashed.signals.closed, crashed.signals.watchers, "an early exit ends the wait immediately");
+        const killed = await attempt(Promise.resolve({ code: null, signal: "SIGKILL" }), "other-launch").outcome;
+        assert.ok(killed.includes("signal SIGKILL"), killed);
+        const adopted = await attempt(Promise.resolve({ code: 1, signal: null }), "other-launch").outcome;
+        assert.strictEqual(adopted, "8.1.0", "a launcher that lost the lock race still finds the winner's daemon");
+        let exitDaemonizing!: (value: { code: number | null; signal: string | null }) => void;
+        const daemonizing = attempt(new Promise(resolve => { exitDaemonizing = resolve; }), "other-launch");
+        await daemonizing.state.reads.reached(2);
+        exitDaemonizing({ code: 0, signal: null });
+        for (let turn = 0; turn < 10; turn++) { await flushEvents(); }
+        daemonizing.signals.signal();
+        await daemonizing.state.reads.reached(3);
+        assert.strictEqual(daemonizing.signals.closed, 0, "an unrelated daemon after clean exit does not prove our launch is ready");
+        daemonizing.state.status = daemonStatus("8.1.0");
+        daemonizing.signals.signal();
+        await daemonizing.state.reads.reached(4);
+        assert.strictEqual(daemonizing.signals.closed, 0, "a daemon with no nonce does not prove our launch is ready");
+        daemonizing.state.status.launchNonce = daemonizing.state.expectedNonce;
+        daemonizing.signals.signal();
+        assert.strictEqual(await daemonizing.outcome, "8.1.0", "a clean launcher exit is not a failure: the daemon it started is awaited");
+        assert.strictEqual(new Set(nonces).size, nonces.length, "every launch has a fresh nonce");
+        assert.ok(nonces.every(nonce => /^[0-9a-f]{32}$/.test(nonce)));
+
+        if (process.platform !== "win32") {
+            const nonceFile = path.join(root, "nonce.txt");
+            writeExecutable(refactPath, `#!/bin/sh\nprintf '%s' "$${DAEMON_LAUNCH_NONCE_ENV}" > "${nonceFile}"\nexit 0\n`);
+            const status = await ensureDaemon(refactPath, {
+                pluginVersion: "8.1.0", daemonJsonPath, timeoutMs: 20000,
+                readDaemonInfo: async () => {
+                    if (!fs.existsSync(nonceFile)) { return undefined; }
+                    const written = fs.readFileSync(nonceFile, "utf8");
+                    if (!written) { return undefined; }
+                    const found = daemonStatus("8.1.0");
+                    found.launchNonce = written;
+                    return found;
+                },
+            });
+            assert.ok(/^[0-9a-f]{32}$/.test(status.launchNonce ?? ""), "the spawned process received REFACT_DAEMON_LAUNCH_NONCE");
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
+async function runDaemonHandshakeTest() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-handshake-"));
+    const sockets = new Set<Socket>();
+    const requests: Array<{ method: string; url: string; authorization?: string; accept?: string }> = [];
+    const bus: FakeDaemonBus = { token: "secret", version: () => "8.1.0", connections: 0 };
+    let busStatus = 0;
+    const server = http.createServer((request, response) => {
+        requests.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization, accept: request.headers.accept });
+        if (busStatus && request.url?.startsWith("/daemon/v1/event-bus")) { response.statusCode = busStatus; response.end("{}"); return; }
+        if (!handleDaemonBus(request, response, bus)) { response.statusCode = 404; response.end("{}"); }
+    });
+    server.on("connection", socket => { sockets.add(socket); socket.once("close", () => sockets.delete(socket)); });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+        const port = (server.address() as AddressInfo).port;
+        const daemonJsonPath = path.join(root, "daemon.json");
+        const status = await readDaemonInfo(port, "secret", undefined, { daemonJsonPath });
+        assert.deepStrictEqual(requests.map(request => `${request.method} ${request.url}`), ["GET /daemon/v1/event-bus", "POST /daemon/v1/event-bus/control"],
+            "a handshake is one stream and one subscription, never a status route");
+        assert.ok(requests.every(request => request.authorization === "Bearer secret"));
+        assert.strictEqual(requests[0].accept, "text/event-stream");
+        assert.strictEqual(status?.version, "8.1.0");
+        assert.strictEqual(status?.port, port);
+        assert.strictEqual(status?.authToken, "secret");
+        assert.strictEqual(status?.pid, 0, "without daemon.json the process id is unknown");
+
+        requests.length = 0;
+        assert.strictEqual(await readDaemonInfo(port, "wrong", undefined, { daemonJsonPath }), undefined, "no credentials, no daemon");
+        assert.strictEqual(requests.length, 1);
+
+        const disk = { port, pid: 4321, version: "8.1.0", executable_sha256: "abc", started_at_ms: 99, auth_token: "secret" };
+        writeDaemonInfo(daemonJsonPath, disk);
+        const confirmed = await readDaemonInfo(port, "secret", undefined, { daemonJsonPath });
+        assert.deepStrictEqual([confirmed?.pid, confirmed?.executable_sha256, confirmed?.started_at_ms], [4321, "abc", 99]);
+
+        writeDaemonInfo(daemonJsonPath, { ...disk, instance_id: "different-daemon" });
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "matching versions do not bind the disk record to this bus instance");
+        writeDaemonInfo(daemonJsonPath, { ...disk, instance_id: "daemon-test" });
+        assert.strictEqual((await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }))?.pid, 4321);
+        writeDaemonInfo(daemonJsonPath, { ...disk, port: port === 1 ? 2 : 1, instance_id: "different-daemon" });
+        assert.strictEqual((await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }))?.pid, 0, "another port's record does not disqualify a confirmed bus identity");
+
+        writeDaemonInfo(daemonJsonPath, { ...disk, version: "9.9.9" });
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "daemon.json and the bus must describe the same daemon");
+
+        writeDaemonInfo(daemonJsonPath, { ...disk, launch_nonce: "file-nonce" });
+        bus.nonce = () => "other-nonce";
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "a launch nonce mismatch is not the same process");
+        bus.nonce = () => "file-nonce";
+        assert.strictEqual((await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }))?.launchNonce, "file-nonce");
+        bus.snapshotNonce = () => undefined;
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "the snapshot must echo the hello nonce");
+        bus.snapshotNonce = () => "different-from-hello";
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "a different snapshot nonce does not prove identity");
+        bus.snapshotNonce = undefined;
+        bus.snapshotInstance = "other-daemon";
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "hello and snapshot must describe the same daemon instance");
+        bus.snapshotInstance = undefined;
+        bus.nonce = undefined;
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "a disk nonce is never substituted for a missing bus nonce");
+
+        bus.kind = "worker";
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "only a daemon identity answers a daemon handshake");
+        bus.kind = undefined;
+
+        busStatus = 404;
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "an unsupported bus cannot authenticate a claimed nonce");
+        writeDaemonInfo(daemonJsonPath, disk);
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "without a supported bus, daemon.json cannot establish liveness or identity");
+        assert.strictEqual(await findExistingDaemon({ port, pluginVersion: disk.version, daemonJsonPath }), undefined, "discovery never reuses disk metadata alone");
+        fs.rmSync(daemonJsonPath);
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined);
+        busStatus = 401;
+        writeDaemonInfo(daemonJsonPath, disk);
+        assert.strictEqual(await readDaemonInfo(port, "secret", undefined, { daemonJsonPath }), undefined, "an authorization failure is never replaced by daemon.json");
+        busStatus = 0;
+    } finally {
+        for (const socket of sockets) { socket.destroy(); }
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+
+    const unreachable = await readDaemonInfo(1, "t", undefined, { daemonJsonPath: path.join(root, "none.json") });
+    assert.strictEqual(unreachable, undefined, "a closed port is not a daemon");
+
+    const clock = new FakeClock();
+    const transport = new FakeBusTransport();
+    transport.ackMode = "off";
+    const pending = daemonHandshake({ port: 8488, authToken: "t" }, DAEMON_HANDSHAKE_TIMEOUT_MS, { busTransport: transport, busClock: clock });
+    await flushEvents();
+    assert.strictEqual(transport.streams.length, 1);
+    await clock.advance(DAEMON_HANDSHAKE_TIMEOUT_MS);
+    assert.deepStrictEqual(await pending, { kind: "unreachable" });
+    assert.ok(transport.streams[0].closed, "an unanswered handshake closes its stream at its single deadline");
+    assert.strictEqual(clock.pending(), 0);
 }
 
 async function runCompatibleDaemonSkipsMissingBinaryTest() {
@@ -1290,32 +1523,25 @@ async function runDaemonJsonDiscoveryTest() {
     }
 }
 
-async function runDaemonReportedPortFallbackTest(reportedPort: number) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-reported-port-"));
+async function runDaemonLifecycleOverHttpTest() {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "refact-daemon-lifecycle-http-"));
     const sockets = new Set<Socket>();
     const requests: Array<{ method: string; url: string; authorization?: string }> = [];
-    const authToken = `reported-port-token-${reportedPort}`;
+    const authToken = "lifecycle-token";
     let spawned = false;
+    const bus: FakeDaemonBus = { token: authToken, version: () => (spawned ? "8.2.0" : "8.1.0"), connections: 0 };
     const server = http.createServer((request, response) => {
-        requests.push({
-            method: request.method ?? "",
-            url: request.url ?? "",
-            authorization: request.headers.authorization,
-        });
+        requests.push({ method: request.method ?? "", url: request.url ?? "", authorization: request.headers.authorization });
+        if (handleDaemonBus(request, response, bus)) { return; }
         response.setHeader("Connection", "close");
         response.setHeader("Content-Type", "application/json");
-        if (request.url === "/daemon/v1/status") {
-            const version = spawned ? "8.2.0" : "8.1.0";
-            response.end(JSON.stringify(daemonStatus(version, reportedPort)));
-            return;
-        }
         if (request.headers.authorization !== `Bearer ${authToken}`) {
             response.statusCode = 401;
             response.end(JSON.stringify({ error: "missing auth" }));
             return;
         }
         if (request.url === "/daemon/v1/projects/open") {
-            response.end(openProjectResponse(`project-reported-port-${reportedPort}`, root));
+            response.end(openProjectResponse("project-lifecycle", root));
             return;
         }
         if (request.url === "/daemon/v1/shutdown") {
@@ -1342,7 +1568,7 @@ async function runDaemonReportedPortFallbackTest(reportedPort: number) {
         assert.strictEqual(status?.authToken, authToken);
 
         const opened = await openProject(root, { port: status?.port, authToken: status?.authToken, daemonJsonPath });
-        assert.strictEqual(opened["project_id"], `project-reported-port-${reportedPort}`);
+        assert.strictEqual(opened["project_id"], "project-lifecycle");
         const refactPath = path.join(root, "refact");
         writeExecutable(refactPath, "");
         const ensured = await ensureDaemon(refactPath, {
@@ -1360,30 +1586,20 @@ async function runDaemonReportedPortFallbackTest(reportedPort: number) {
             daemonJsonPath,
             timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 1,
             spawnDaemon: () => { spawned = true; },
             isProcessRunning: () => false,
         });
         assert.strictEqual(upgraded.port, port);
         assert.strictEqual(upgraded.version, "8.2.0");
-        assert.deepStrictEqual(requests.map(request => request.authorization), [
-            undefined,
-            `Bearer ${authToken}`,
-            undefined,
-            undefined,
-            `Bearer ${authToken}`,
-            undefined,
-            undefined,
-        ]);
-        assert.deepStrictEqual(requests.map(request => [request.method, request.url]), [
-            ["GET", "/daemon/v1/status"],
-            ["POST", "/daemon/v1/projects/open"],
-            ["GET", "/daemon/v1/status"],
-            ["GET", "/daemon/v1/status"],
-            ["POST", "/daemon/v1/shutdown"],
-            ["GET", "/daemon/v1/status"],
-            ["GET", "/daemon/v1/status"],
-        ]);
+        assert.ok(requests.every(request => request.authorization === `Bearer ${authToken}`));
+        assert.deepStrictEqual(requests.map(request => `${request.method} ${request.url}`), [
+            "GET /daemon/v1/event-bus", "POST /daemon/v1/event-bus/control",
+            "POST /daemon/v1/projects/open",
+            "GET /daemon/v1/event-bus", "POST /daemon/v1/event-bus/control",
+            "GET /daemon/v1/event-bus", "POST /daemon/v1/event-bus/control",
+            "POST /daemon/v1/shutdown",
+            "GET /daemon/v1/event-bus", "POST /daemon/v1/event-bus/control",
+        ], "discovery and upgrade use only bus handshakes plus the open and shutdown commands; the old daemon exit and the new daemon readiness need no request");
     } finally {
         for (const socket of sockets) {
             socket.destroy();
@@ -1398,19 +1614,16 @@ async function runDaemonAuthHeaderTest() {
     const sockets = new Set<Socket>();
     const requests: Array<{ method: string; url: string; authorization?: string }> = [];
     let spawned = false;
+    const bus: FakeDaemonBus = { token: "secret-token", version: () => (spawned ? "8.1.0" : "8.0.0"), connections: 0 };
     const server = http.createServer((request, response) => {
         requests.push({
             method: request.method ?? "",
             url: request.url ?? "",
             authorization: request.headers.authorization,
         });
+        if (handleDaemonBus(request, response, bus)) { return; }
         response.setHeader("Connection", "close");
         response.setHeader("Content-Type", "application/json");
-        if (request.url === "/daemon/v1/status") {
-            const version = spawned ? "8.1.0" : "8.0.0";
-            response.end(JSON.stringify(daemonStatus(version, (server.address() as AddressInfo).port)));
-            return;
-        }
         if (request.headers.authorization !== "Bearer secret-token") {
             response.statusCode = 401;
             response.end(JSON.stringify({ error: "missing auth" }));
@@ -1450,23 +1663,19 @@ async function runDaemonAuthHeaderTest() {
             daemonJsonPath,
             timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 1,
             spawnDaemon: () => { spawned = true; },
             isProcessRunning: () => false,
         });
 
         assert.strictEqual(upgraded.version, "8.1.0");
         assert.strictEqual(spawned, true);
-        assert.deepStrictEqual(requests.slice(0, 4).map(request => request.authorization), [
-            undefined,
-            "Bearer secret-token",
-            undefined,
-            "Bearer secret-token",
-        ]);
-        assert.deepStrictEqual(requests.slice(0, 4).map(request => [request.method, request.url]), [
-            ["GET", "/daemon/v1/status"],
+        assert.deepStrictEqual(requests.slice(0, 6).map(request => request.authorization), Array(6).fill("Bearer secret-token"));
+        assert.deepStrictEqual(requests.slice(0, 6).map(request => [request.method, request.url]), [
+            ["GET", "/daemon/v1/event-bus"],
+            ["POST", "/daemon/v1/event-bus/control"],
             ["POST", "/daemon/v1/projects/open"],
-            ["GET", "/daemon/v1/status"],
+            ["GET", "/daemon/v1/event-bus"],
+            ["POST", "/daemon/v1/event-bus/control"],
             ["POST", "/daemon/v1/shutdown"],
         ]);
     } finally {
@@ -1485,18 +1694,16 @@ async function runOpenProjectStaleTokenRetryTest() {
     const requests: Array<{ method: string; url: string; authorization?: string }> = [];
     let openAttempts = 0;
     fs.writeFileSync(daemonJsonPath, daemonJson(1, "stale-token"));
+    const bus: FakeDaemonBus = { version: () => "8.1.0", connections: 0 };
     const server = http.createServer((request, response) => {
         requests.push({
             method: request.method ?? "",
             url: request.url ?? "",
             authorization: request.headers.authorization,
         });
+        if (handleDaemonBus(request, response, bus)) { return; }
         response.setHeader("Connection", "close");
         response.setHeader("Content-Type", "application/json");
-        if (request.url === "/daemon/v1/status") {
-            response.end(JSON.stringify(daemonStatus("8.1.0", (server.address() as AddressInfo).port)));
-            return;
-        }
         if (request.url === "/daemon/v1/projects/open") {
             openAttempts++;
             if (request.headers.authorization === "Bearer stale-token") {
@@ -1528,10 +1735,11 @@ async function runOpenProjectStaleTokenRetryTest() {
 
         assert.strictEqual(opened["project_id"], "project-fresh");
         assert.strictEqual(openAttempts, 2);
-        assert.deepStrictEqual(requests.map(request => request.authorization), [
-            undefined,
-            "Bearer stale-token",
-            "Bearer fresh-token",
+        assert.deepStrictEqual(requests.map(request => [request.method, request.url, request.authorization]), [
+            ["GET", "/daemon/v1/event-bus", "Bearer stale-token"],
+            ["POST", "/daemon/v1/event-bus/control", "Bearer stale-token"],
+            ["POST", "/daemon/v1/projects/open", "Bearer stale-token"],
+            ["POST", "/daemon/v1/projects/open", "Bearer fresh-token"],
         ]);
     } finally {
         for (const socket of sockets) {
@@ -1551,18 +1759,16 @@ async function runShutdownTokenRotationTest() {
     let spawned = false;
     fs.writeFileSync(daemonJsonPath, daemonJson(1, "stale-token"));
     writeExecutable(refactPath, "");
+    const bus: FakeDaemonBus = { version: () => (spawned ? "8.1.0" : "8.0.0"), connections: 0 };
     const server = http.createServer((request, response) => {
         requests.push({
             method: request.method ?? "",
             url: request.url ?? "",
             authorization: request.headers.authorization,
         });
+        if (handleDaemonBus(request, response, bus)) { return; }
         response.setHeader("Connection", "close");
         response.setHeader("Content-Type", "application/json");
-        if (request.url === "/daemon/v1/status") {
-            response.end(JSON.stringify(daemonStatus(spawned ? "8.1.0" : "8.0.0", (server.address() as AddressInfo).port)));
-            return;
-        }
         if (request.url === "/daemon/v1/shutdown") {
             if (request.headers.authorization === "Bearer stale-token") {
                 fs.writeFileSync(daemonJsonPath, daemonJson((server.address() as AddressInfo).port, "fresh-token"));
@@ -1592,7 +1798,6 @@ async function runShutdownTokenRotationTest() {
             pluginVersion: "8.1.0",
             timeoutMs: 1000,
             shutdownTimeoutMs: 1000,
-            shutdownPollMs: 1,
             spawnDaemon: () => { spawned = true; },
             isProcessRunning: () => false,
         });
@@ -1618,18 +1823,16 @@ async function runDiskPortTokenMismatchRecoveryTest() {
     const daemonJsonPath = path.join(root, "daemon.json");
     const sockets = new Set<Socket>();
     const requests: Array<{ method: string; url: string; authorization?: string }> = [];
+    const bus: FakeDaemonBus = { token: "daemon-credential", version: () => "8.1.0", connections: 0 };
     const server = http.createServer((request, response) => {
         requests.push({
             method: request.method ?? "",
             url: request.url ?? "",
             authorization: request.headers.authorization,
         });
+        if (handleDaemonBus(request, response, bus)) { return; }
         response.setHeader("Connection", "close");
         response.setHeader("Content-Type", "application/json");
-        if (request.url === "/daemon/v1/status") {
-            response.end(JSON.stringify(daemonStatus("8.1.0", (server.address() as AddressInfo).port)));
-            return;
-        }
         if (request.url === "/daemon/v1/projects/open") {
             if (request.headers.authorization === undefined) {
                 fs.writeFileSync(daemonJsonPath, daemonJson((server.address() as AddressInfo).port, "active-token"));
@@ -1654,13 +1857,16 @@ async function runDiskPortTokenMismatchRecoveryTest() {
         const port = (server.address() as AddressInfo).port;
         fs.writeFileSync(daemonJsonPath, daemonJson(port + 1, "wrong-port-token"));
         const status = await findExistingDaemon({ port, daemonJsonPath, pluginVersion: "8.1.0" });
-        assert.strictEqual(status?.port, port);
-        assert.strictEqual(status?.authToken, null);
+        assert.strictEqual(status, undefined, "the preferred port has no credentials of its own and the disk port has no daemon");
 
-        const opened = await openProject(root, { port, authToken: status?.authToken, daemonJsonPath, timeoutMs: 1000 });
+        const opened = await openProject(root, { port, authToken: undefined, daemonJsonPath, timeoutMs: 1000 });
 
         assert.strictEqual(opened["project_id"], "project-active");
-        assert.deepStrictEqual(requests.map(request => request.authorization), [undefined, undefined, "Bearer active-token"]);
+        assert.deepStrictEqual(requests.map(request => [request.method, request.url, request.authorization]), [
+            ["GET", "/daemon/v1/event-bus", undefined],
+            ["POST", "/daemon/v1/projects/open", undefined],
+            ["POST", "/daemon/v1/projects/open", "Bearer active-token"],
+        ], "a credential-less probe is refused; the stale disk token is never sent to the wrong port");
     } finally {
         for (const socket of sockets) {
             socket.destroy();
@@ -1901,19 +2107,129 @@ function daemonJson(port: number, authToken: string): string {
     return JSON.stringify({ port, ["auth_token"]: authToken });
 }
 
+class Counter {
+    count = 0;
+    private readonly waiters: Array<{ target: number; resolve: () => void }> = [];
+
+    increment(): void {
+        this.count++;
+        for (const waiter of [...this.waiters]) {
+            if (this.count >= waiter.target) {
+                waiter.resolve();
+                this.waiters.splice(this.waiters.indexOf(waiter), 1);
+            }
+        }
+    }
+    reached(target: number): Promise<void> {
+        return this.count >= target ? Promise.resolve() : new Promise<void>(resolve => { this.waiters.push({ target, resolve }); });
+    }
+}
+
+async function rejection(promise: Promise<unknown>): Promise<Error> {
+    try {
+        await promise;
+    } catch (error) {
+        return error as Error;
+    }
+    throw new Error("expected the operation to fail");
+}
+
+function writeDaemonInfo(file: string, info: Record<string, unknown>): void {
+    fs.writeFileSync(file, JSON.stringify(info));
+}
+
+class FakeDaemonSignals implements DaemonSignals {
+    watchers = 0;
+    closed = 0;
+    readonly dirs: string[] = [];
+    readonly timers = new Map<number, { callback: () => void; delayMs: number }>();
+    private readonly listeners = new Set<() => void>();
+    private nextId = 1;
+
+    watch(dir: string, onSignal: () => void): { close(): void } {
+        this.watchers++;
+        this.dirs.push(dir);
+        this.listeners.add(onSignal);
+        return { close: () => { this.closed++; this.listeners.delete(onSignal); } };
+    }
+    setTimeout(callback: () => void, delayMs: number): unknown {
+        const id = this.nextId++;
+        this.timers.set(id, { callback, delayMs });
+        return id;
+    }
+    clearTimeout(handle: unknown): void { this.timers.delete(handle as number); }
+    signal(): void { for (const listener of [...this.listeners]) { listener(); } }
+    deadlines(): number[] { return [...this.timers.values()].map(timer => timer.delayMs); }
+    expire(): void {
+        const first = [...this.timers.entries()][0];
+        assert.ok(first, "a deadline is armed");
+        this.timers.delete(first[0]);
+        first[1].callback();
+    }
+}
+
+type FakeDaemonBus = {
+    token?: string;
+    version: () => string;
+    nonce?: () => string | undefined;
+    snapshotNonce?: () => string | undefined;
+    snapshotInstance?: string;
+    kind?: "daemon" | "worker";
+    connections: number;
+    stream?: http.ServerResponse;
+};
+
+const sseLine = (record: unknown): string => `data: ${JSON.stringify(record)}\n\n`;
+
+/** The daemon-wide bus as the engine serves it: hello, then the daemon.identity snapshot after the subscription. */
+function handleDaemonBus(request: http.IncomingMessage, response: http.ServerResponse, bus: FakeDaemonBus): boolean {
+    const refused = () => bus.token !== undefined && request.headers.authorization !== `Bearer ${bus.token}`;
+    if (request.method === "GET" && request.url === "/daemon/v1/event-bus") {
+        if (refused()) { response.statusCode = 401; response.end("{}"); return true; }
+        bus.connections++;
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        const identity: Record<string, unknown> = { kind: bus.kind ?? "daemon", instance_id: "daemon-test" };
+        if (bus.kind === "worker") { identity.project_id = "p"; }
+        else if (bus.nonce) { identity.launch_nonce = bus.nonce(); }
+        response.write(sseLine({
+            v: 1, topic: "_bus", type: "hello",
+            payload: { connection_id: `daemon-bus-${bus.connections}`, identity, heartbeat_interval_ms: 15000, heartbeat_deadline_ms: 45000 },
+        }));
+        bus.stream = response;
+        return true;
+    }
+    if (request.method === "POST" && request.url === "/daemon/v1/event-bus/control") {
+        if (refused()) { response.statusCode = 401; response.end("{}"); return true; }
+        let body = "";
+        request.on("data", chunk => { body += String(chunk); });
+        request.on("end", () => {
+            const ack = { request_id: (JSON.parse(body) as { request_id: number }).request_id, subscription_revision: 1 };
+            const payload: Record<string, unknown> = { kind: "daemon", instance_id: bus.snapshotInstance ?? "daemon-test", version: bus.version() };
+            const nonce = (bus.snapshotNonce ?? bus.nonce)?.();
+            if (nonce) { payload.launch_nonce = nonce; }
+            bus.stream?.write(sseLine({ v: 1, topic: "_bus", type: "subscription_ack", payload: ack }));
+            bus.stream?.write(sseLine({
+                v: 1, topic: "daemon.identity", scope: { kind: "daemon" }, epoch: "a", seq: "0", subscription_revision: 1, type: "snapshot", payload,
+            }));
+            response.setHeader("content-type", "application/json");
+            response.end(JSON.stringify(ack));
+        });
+        return true;
+    }
+    return false;
+}
+
 function openProjectResponse(projectId: string, root: string): string {
     return JSON.stringify({ ["project_id"]: projectId, slug: projectId, root, pinned: false });
 }
 
-function daemonStatus(version = "8.1.0", port = 8488, authToken?: string, executableSha256?: string): DaemonStatus {
+function daemonStatus(version = "8.1.0", port = 8488, authToken?: string, executableSha256?: string, pid = 1): DaemonStatus {
     const status = {} as DaemonStatus;
-    status.pid = 1;
+    status.pid = pid;
     status.version = version;
     status.executable_sha256 = executableSha256;
     status.port = port;
     status.started_at_ms = 0;
-    status.uptime_secs = 0;
-    status.workers = 0;
     status.authToken = authToken;
     return status;
 }

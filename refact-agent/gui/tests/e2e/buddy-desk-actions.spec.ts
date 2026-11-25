@@ -1,4 +1,8 @@
 import { expect, test } from "@playwright/test";
+import {
+  configureBuddyFixtureBus,
+  nativeBuddyBodies,
+} from "./buddy-event-bus-fixture";
 
 const project = { project_id: "scratch", canonical_root: "/scratch/operator" };
 const record = (value: unknown) => ({ value, revision: 1, change_seq: 1 });
@@ -74,20 +78,29 @@ for (const width of [240, 360, 768, 1280]) {
     let receipt: unknown = null;
     let readState: unknown = null;
     let snoozeState: unknown = null;
-    let answerState = "pending";
     let answers = 0;
-    const question = () => ({
+    const question = {
       project_root: project.canonical_root,
       chat_id: "chat-a",
       question: {
         tool_call_id: "ask-a",
         asked_at_ms: 1,
-        status: answerState,
+        status: "pending",
         questions: [
           { id: "continue", type: "yes_no", text: "Continue this check?" },
         ],
       },
-    });
+    };
+    const native = nativeBuddyBodies(project.canonical_root, "scratch-engine");
+    const decisions = native["buddy.decisions"];
+    await configureBuddyFixtureBus(
+      page,
+      {
+        ...native,
+        "buddy.decisions": { ...decisions, questions: [question] },
+      },
+      project.project_id,
+    );
     let executions = 0;
     const requests: string[] = [];
     await page.route("**/*", async (route) => {
@@ -161,26 +174,16 @@ for (const width of [240, 360, 768, 1280]) {
         }
         return route.fulfill({ json: envelope(readState) });
       }
-      if (url.pathname === "/v1/buddy/decisions/current")
-        return route.fulfill({
-          json: {
-            schema_version: 1,
-            project_root: project.canonical_root,
-            coverage: "loaded_native_sessions",
-            truncated: false,
-            questions: answerState === "pending" ? [question()] : [],
-          },
-        });
-      if (url.pathname === "/v1/buddy/decisions/questions/chat-a/ask-a") {
-        if (request.method() === "POST") {
-          const body = request.postDataJSON() as Record<string, unknown>;
-          expect(body.project_root).toBe(project.canonical_root);
-          expect(body.asked_at_ms).toBe(1);
-          expect(body.answers).toEqual([{ id: "continue", answer: false }]);
-          answers += 1;
-          return route.fulfill({ status: 202, json: { status: "accepted" } });
-        }
-        return route.fulfill({ json: question() });
+      if (
+        url.pathname === "/v1/buddy/decisions/questions/chat-a/ask-a" &&
+        request.method() === "POST"
+      ) {
+        const body = request.postDataJSON() as Record<string, unknown>;
+        expect(body.project_root).toBe(project.canonical_root);
+        expect(body.asked_at_ms).toBe(1);
+        expect(body.answers).toEqual([{ id: "continue", answer: false }]);
+        answers += 1;
+        return route.fulfill({ status: 202, json: { status: "accepted" } });
       }
       if (url.pathname === "/v1/buddy/work/work/actions")
         return route.fulfill({
@@ -260,7 +263,24 @@ for (const width of [240, 360, 768, 1280]) {
     await page.getByRole("button", { name: "Submit answer" }).click();
     await expect(page.getByText(/Answer queued/)).toBeVisible();
     await expect(page.getByText(/Answered — confirmed/)).toHaveCount(0);
-    answerState = "answered";
+    await page.evaluate(
+      (body) => {
+        window.buddyFixtureBus!.bodies["buddy.decisions"] = body;
+      },
+      {
+        ...decisions,
+        recent: [
+          {
+            project_root: question.project_root,
+            chat_id: question.chat_id,
+            tool_call_id: question.question.tool_call_id,
+            asked_at_ms: question.question.asked_at_ms,
+            durable: true,
+            status: "answered",
+          },
+        ],
+      },
+    );
     await page.getByRole("button", { name: "Refresh decision status" }).click();
     await expect(page.getByText(/Answered — confirmed/)).toBeVisible();
     expect(answers).toBe(1);

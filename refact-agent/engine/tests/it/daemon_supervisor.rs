@@ -109,12 +109,46 @@ fn project_entry(root: PathBuf, id: &str) -> ProjectEntry {
     }
 }
 
-fn supervisor(dir: &tempfile::TempDir) -> std::sync::Arc<Supervisor> {
-    Supervisor::new(
-        EventBus::new(dir.path().join("events.jsonl")),
-        dir.path().join("daemon"),
-        8488,
-    )
+struct SupervisorServer {
+    state: std::sync::Arc<DaemonState>,
+    events: EventBus,
+    port: u16,
+    listener: tokio::task::JoinHandle<Result<(), hyper::Error>>,
+}
+
+impl SupervisorServer {
+    async fn start(dir: &tempfile::TempDir, config: DaemonConfig, token: Option<String>) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events = EventBus::new(dir.path().join("events.jsonl"));
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            events.clone(),
+            token,
+            dir.path().join("daemon"),
+            port,
+        );
+        let router = refact_lsp::daemon::server::make_router(state.clone(), port);
+        // A valid worker hello proves the HTTP process; an independent readiness
+        // notification through the real daemon router proves that its LSP port bound.
+        let listener = tokio::spawn(
+            axum::Server::from_tcp(listener.into_std().unwrap())
+                .unwrap()
+                .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>()),
+        );
+        Self {
+            state,
+            events,
+            port,
+            listener,
+        }
+    }
+}
+
+impl Drop for SupervisorServer {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
 }
 
 async fn wait_for_ready_with_new_pid(
@@ -206,12 +240,12 @@ async fn ensure_worker_reaches_ready() {
     let Some(_env) = EnvGuard::set(false) else {
         return;
     };
-    std::env::set_var("FAKE_WORKER_PUSH_STATUS", "1");
     let dir = tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "ready-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
 
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     assert_eq!(info.state, WorkerState::Ready);
@@ -233,7 +267,8 @@ async fn readiness_requires_lsp_port_open() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "no-lsp-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
     let start = tokio::spawn({
         let supervisor = supervisor.clone();
         let entry = entry.clone();
@@ -241,7 +276,7 @@ async fn readiness_requires_lsp_port_open() {
     });
 
     let starting = wait_for_state_with_timeout(
-        &supervisor,
+        supervisor,
         &entry.id,
         WorkerState::Starting,
         Duration::from_secs(5),
@@ -270,8 +305,9 @@ async fn concurrent_ensure_spawns_one_process() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "concurrent-project");
-    let events = EventBus::new(dir.path().join("events.jsonl"));
-    let supervisor = Supervisor::new(events.clone(), dir.path().join("daemon"), 8488);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
+    let events = &server.events;
 
     let (first, second) = tokio::join!(
         supervisor.ensure_worker(&entry),
@@ -320,12 +356,13 @@ async fn killed_worker_auto_restarts() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "restart-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
 
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     let pid = info.pid.unwrap();
     kill_pid(pid);
-    let restarted = wait_for_ready_with_new_pid(&supervisor, &entry.id, pid).await;
+    let restarted = wait_for_ready_with_new_pid(supervisor, &entry.id, pid).await;
     assert_eq!(restarted.state, WorkerState::Ready);
 
     supervisor.stop_all().await;
@@ -341,11 +378,12 @@ async fn crash_loop_reaches_crashed() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "crash-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
 
     let _ = supervisor.ensure_worker(&entry).await.unwrap();
     let crashed = wait_for_state_with_timeout(
-        &supervisor,
+        supervisor,
         &entry.id,
         WorkerState::Crashed,
         Duration::from_secs(20),
@@ -364,8 +402,9 @@ async fn crashed_worker_requires_explicit_restart_after_crash_cap() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "recover-crash-project");
-    let events = EventBus::new(dir.path().join("events.jsonl"));
-    let supervisor = Supervisor::new(events.clone(), dir.path().join("daemon"), 8488);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
+    let events = &server.events;
 
     let mut event_rx = events.subscribe();
     let _ = supervisor.ensure_worker(&entry).await.unwrap();
@@ -388,7 +427,7 @@ async fn crashed_worker_requires_explicit_restart_after_crash_cap() {
         .expect("terminal crash accounting event was not published")
         .expect("crash-loop events lost");
     let crashed = wait_for_state_with_timeout(
-        &supervisor,
+        supervisor,
         &entry.id,
         WorkerState::Crashed,
         Duration::from_secs(20),
@@ -511,13 +550,10 @@ async fn open_project_returns_bad_gateway_when_crash_loop_exhausts() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
-    let state = DaemonState::new(
-        DaemonConfig::default(),
-        EventBus::new(dir.path().join("events.jsonl")),
-        None,
-    );
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let state = &server.state;
     state.load_projects(dir.path().join("projects.json")).await;
-    let router = refact_lsp::daemon::server::make_router(state.clone(), 8488);
+    let router = refact_lsp::daemon::server::make_router(state.clone(), server.port);
     let body = serde_json::to_vec(&serde_json::json!({
         "root": root.to_string_lossy(),
     }))
@@ -564,8 +600,9 @@ async fn port_busy_exit_retries_ports_until_limit() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "port-busy-project");
-    let events = EventBus::new(dir.path().join("events.jsonl"));
-    let supervisor = Supervisor::new(events.clone(), dir.path().join("daemon"), 8488);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
+    let events = &server.events;
 
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     assert!(matches!(
@@ -593,7 +630,8 @@ async fn stop_worker_gracefully_exits() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "stop-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
 
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     assert_eq!(info.state, WorkerState::Ready);
@@ -615,7 +653,8 @@ async fn forced_stop_reaps_starting_worker() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "forced-stop-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
     let start = tokio::spawn({
         let supervisor = supervisor.clone();
         let entry = entry.clone();
@@ -623,7 +662,7 @@ async fn forced_stop_reaps_starting_worker() {
     });
 
     let starting = wait_for_state_with_timeout(
-        &supervisor,
+        supervisor,
         &entry.id,
         WorkerState::Starting,
         Duration::from_secs(5),
@@ -655,14 +694,15 @@ async fn concurrent_proxy_failures_queue_one_restart_for_generation() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "proxy-restart-project");
-    let events = EventBus::new(dir.path().join("events.jsonl"));
-    let supervisor = Supervisor::new(events.clone(), dir.path().join("daemon"), 8488);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
+    let events = &server.events;
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     let pid = info.pid.unwrap();
     std::env::set_var("FAKE_WORKER_DELAY_READY", "1");
 
-    // notify_proxy_unreachable now pings the worker and skips the restart when it is
-    // Ready and answers /v1/ping, so a benign stream error never kills a healthy worker.
+    // The authenticated worker feed proves that a healthy Ready worker is still live,
+    // so a benign proxy error never kills it.
     // Make the worker genuinely unreachable before signalling the proxy failures so a
     // restart is actually warranted, then assert the 10 concurrent failures still queue
     // exactly one restart for the generation.
@@ -675,7 +715,7 @@ async fn concurrent_proxy_failures_queue_one_restart_for_generation() {
             .await;
     }
 
-    let restarted = wait_for_ready_with_new_pid(&supervisor, &entry.id, pid).await;
+    let restarted = wait_for_ready_with_new_pid(supervisor, &entry.id, pid).await;
     assert_eq!(restarted.state, WorkerState::Ready);
     let starts = events
         .snapshot()
@@ -701,13 +741,8 @@ async fn active_proxy_stream_keeps_killed_idle_worker_wanted_for_restart() {
         idle_timeout_secs: 1,
         ..DaemonConfig::default()
     };
-    let state = DaemonState::new_with_daemon_dir(
-        config,
-        EventBus::new(dir.path().join("events.jsonl")),
-        None,
-        dir.path().join("daemon"),
-        0,
-    );
+    let server = SupervisorServer::start(&dir, config, None).await;
+    let state = &server.state;
 
     let info = state.supervisor.ensure_worker(&entry).await.unwrap();
     let pid = info.pid.unwrap();
@@ -732,7 +767,8 @@ async fn stop_all_stops_children_for_daemon_shutdown() {
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = project_entry(root, "shutdown-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
 
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     assert_eq!(info.state, WorkerState::Ready);
@@ -754,7 +790,8 @@ async fn stop_all_stops_workers_in_parallel() {
     };
     std::env::set_var("FAKE_WORKER_GRACEFUL_DELAY", "2");
     let dir = tempdir().unwrap();
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
     let entries = ["parallel-a", "parallel-b", "parallel-c"]
         .into_iter()
         .map(|id| {
@@ -786,20 +823,13 @@ async fn auth_enabled_daemon_accepts_fake_worker_status() {
     let Some(_env) = EnvGuard::set(false) else {
         return;
     };
+    std::env::set_var("FAKE_WORKER_PUSH_STATUS", "1");
     let dir = tempdir().unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let state = DaemonState::new_with_daemon_dir(
-        DaemonConfig::default(),
-        EventBus::new(dir.path().join("events.jsonl")),
-        Some("secret-token".to_string()),
-        dir.path().join("daemon"),
-        port,
-    );
-    let server = axum::Server::from_tcp(listener.into_std().unwrap())
-        .unwrap()
-        .serve(refact_lsp::daemon::server::make_router(state.clone(), port).into_make_service());
-    let server_task = tokio::spawn(server);
+    let mut config = DaemonConfig::default();
+    config.auth.enabled = true;
+    let server = SupervisorServer::start(&dir, config, Some("secret-token".into())).await;
+    let state = &server.state;
+    let mut events = server.events.subscribe();
     let root = dir.path().join("project");
     std::fs::create_dir_all(&root).unwrap();
     let entry = {
@@ -809,24 +839,26 @@ async fn auth_enabled_daemon_accepts_fake_worker_status() {
 
     let info = state.supervisor.ensure_worker(&entry).await.unwrap();
     assert_eq!(info.state, WorkerState::Ready);
-    let accepted = {
-        let deadline = Instant::now() + Duration::from_secs(8);
+    tokio::time::timeout(Duration::from_secs(8), async {
         loop {
-            if let Some(report) = state.latest_worker_status(&entry.id).await {
-                assert_eq!(report.project_id, entry.id);
-                assert_eq!(report.pid, info.pid.unwrap_or_default());
-                break report;
+            let event = events.recv().await.expect("worker status event source");
+            if event.kind == "worker_status"
+                && event.project_id.as_deref() == Some(entry.id.as_str())
+            {
+                assert_eq!(event.payload["pid"].as_u64(), info.pid.map(u64::from));
+                break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "worker status was not accepted in time"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-    };
+    })
+    .await
+    .expect("one-shot worker status was not accepted in time");
+    let accepted = state.latest_worker_status(&entry.id).await.unwrap();
+    assert_eq!(accepted.project_id, entry.id);
+    assert_eq!(accepted.pid, info.pid.unwrap());
 
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let url = format!("http://127.0.0.1:{port}/daemon/v1/worker-status");
+    let url = format!("http://127.0.0.1:{}/daemon/v1/worker-status", server.port);
+
     let mut wrong_token = accepted.clone();
     wrong_token.instance_token = "wrong-token".to_string();
     let response = client
@@ -863,7 +895,6 @@ async fn auth_enabled_daemon_accepts_fake_worker_status() {
     assert_eq!(report.instance_token, accepted.instance_token);
 
     state.supervisor.stop_all().await;
-    server_task.abort();
 }
 
 struct EngineLocksDirGuard {
@@ -920,7 +951,8 @@ async fn spawn_worker_skips_busy_workspace_without_restarting() {
     .unwrap();
 
     let entry = project_entry(root.clone(), "busy-project");
-    let supervisor = supervisor(&dir);
+    let server = SupervisorServer::start(&dir, DaemonConfig::default(), None).await;
+    let supervisor = &server.state.supervisor;
     let info = supervisor.ensure_worker(&entry).await.unwrap();
     let WorkerState::Failed {
         ref reason,

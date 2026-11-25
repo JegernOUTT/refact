@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc;
 
 use anyhow::Result;
@@ -13,9 +13,32 @@ trait IdentifiableResponse {
     fn call_id(&self) -> CallId;
 }
 
-#[derive(Debug)]
+pub(super) type ReplyWaker = Arc<dyn Fn() + Send + Sync>;
+
+struct WaitingCall {
+    sender: mpsc::Sender<Result<Response>>,
+    wake: Option<ReplyWaker>,
+}
+
 pub struct WaitingCallRegistry {
-    calls: Mutex<HashMap<CallId, mpsc::Sender<Result<Response>>>>,
+    calls: Mutex<HashMap<CallId, WaitingCall>>,
+}
+
+impl std::fmt::Debug for WaitingCallRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaitingCallRegistry")
+            .finish_non_exhaustive()
+    }
+}
+
+impl WaitingCall {
+    fn deliver(self, reply: Result<Response>) {
+        if self.sender.send(reply).is_ok() {
+            if let Some(wake) = self.wake {
+                wake();
+            }
+        }
+    }
 }
 
 impl IdentifiableResponse for Response {
@@ -48,16 +71,30 @@ impl WaitingCallRegistry {
         trace!("Resolving call");
         let waiting_call_tx = self.calls.lock().unwrap().remove(&response.call_id());
         // Timed-out/cancelled calls and their late replies are deliberately ignored.
-        if let Some(tx) = waiting_call_tx {
-            let _ = tx.send(Ok(response));
+        if let Some(waiter) = waiting_call_tx {
+            waiter.deliver(Ok(response));
         }
         Ok(())
     }
 
     pub fn register_call(&self, call_id: CallId) -> mpsc::Receiver<Result<Response>> {
+        self.register_call_with_waker(call_id, None)
+    }
+
+    pub(super) fn register_call_with_waker(
+        &self,
+        call_id: CallId,
+        wake: Option<ReplyWaker>,
+    ) -> mpsc::Receiver<Result<Response>> {
         let (tx, rx) = mpsc::channel::<Result<Response>>();
         let mut calls = self.calls.lock().unwrap();
-        calls.insert(call_id, tx);
+        calls.insert(
+            call_id,
+            WaitingCall {
+                sender: tx,
+                wake,
+            },
+        );
         trace!("registered {call_id:?}");
         rx
     }
@@ -73,13 +110,8 @@ impl WaitingCallRegistry {
     pub fn cancel_outstanding_method_calls(&self) {
         trace!("Cancelling outstanding method calls");
         let calls = std::mem::take(&mut *self.calls.lock().unwrap());
-        for (call_id, sender) in calls {
-            trace!("Telling waiting method call {call_id:?} that the connection closed");
-            if let Err(e) = sender.send(Err(ConnectionClosed {}.into())) {
-                trace!(
-                    "Couldn't send ConnectionClosed to waiting method call: {call_id:?} because {e:?}",
-                );
-            }
+        for (_, waiter) in calls {
+            waiter.deliver(Err(ConnectionClosed {}.into()));
         }
     }
 }
@@ -87,8 +119,50 @@ impl WaitingCallRegistry {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+
+    #[test]
+    fn wakes_only_opted_in_waiters_after_delivery_or_cancellation() {
+        let registry = Arc::new(WaitingCallRegistry::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let wake: ReplyWaker = Arc::new({
+            let calls = calls.clone();
+            let registry = Arc::downgrade(&registry);
+            move || {
+                assert!(registry.upgrade().unwrap().calls.try_lock().is_ok());
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let ordinary = registry.register_call(1);
+        let completed = registry.register_call_with_waker(2, Some(wake.clone()));
+        let cancelled = registry.register_call_with_waker(3, Some(wake.clone()));
+        let retired = registry.register_call_with_waker(4, Some(wake));
+        registry.unregister_call(4);
+        for call_id in [1, 4, 2, 2] {
+            registry
+                .resolve_call(Response {
+                    call_id,
+                    result: Some(json!({})),
+                    error: None,
+                })
+                .unwrap();
+        }
+        assert!(ordinary.try_recv().unwrap().is_ok());
+        assert!(completed.try_recv().unwrap().is_ok());
+        assert!(retired.try_recv().is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        registry.cancel_outstanding_method_calls();
+        assert!(
+            cancelled
+                .try_recv()
+                .unwrap()
+                .unwrap_err()
+                .is::<ConnectionClosed>()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn register_and_receive_calls() {

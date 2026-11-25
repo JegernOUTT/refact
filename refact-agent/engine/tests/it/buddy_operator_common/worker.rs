@@ -8,13 +8,23 @@ use refact_lsp::{
     buddy::{actor::BuddyService, outcome_runtime::OutcomeRuntime},
     global_context::{create_global_context, CommandLine},
 };
+use refact_runtime_api::event_bus::{Identity, Scope, Topic};
 use serde_json::{json, Value};
-use tokio::{io::AsyncReadExt, process::Command};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::Command,
+};
+
+use crate::e2e_helpers::TestBus;
 
 const ROOT: &str = "/scratch/project";
 const BASE: &str = "http://127.0.0.1:39191/v1";
 const TOKEN: &str = "scratch-only-not-a-secret";
 const QUESTION: &str = "/buddy/decisions/questions/b02-native/b02-question";
+const SCRATCH_LISTENING: &str = "B02 scratch worker listening on 127.0.0.1:39191";
+const LSP_PROJECT_ID: &str = "b02-lsp-scratch";
+const LSP_LAUNCH_NONCE: &str = "b02-isolated";
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -136,21 +146,21 @@ async fn serve() -> TestResult {
             response_protocol_version: refact_chat_api::QUESTION_RESPONSE_PROTOCOL_VERSION,
             response: None,
         })?;
+        let mut snapshot = refact_chat_history::trajectory_snapshot::TrajectorySnapshot::from_thread_parts(
+            session.chat_id.clone(), &session.thread, session.messages.clone(), session.created_at.clone(), session.trajectory_version,
+        );
+        snapshot.pending_questions = session.pending_questions.clone();
+        refact_lsp::chat::trajectories::save_trajectory_snapshot(app.gcx.clone(), snapshot).await?;
         let session = Arc::new(tokio::sync::Mutex::new(session));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("b02-native".into(), session.clone());
-        if !refact_lsp::chat::trajectories::try_save_trajectory(app.clone(), session).await? {
-            return Err("native fixture question was not durably saved".into());
-        }
+        app.chat.sessions.write().await.insert("b02-native".into(), session);
     }
+    refact_lsp::buddy::start_event_bus_for_operator_worker(&app.gcx).await;
     let router = refact_lsp::http::routers::make_refact_http_server(app);
     let listener = std::net::TcpListener::bind("127.0.0.1:39191")?;
     listener.set_nonblocking(true)?;
-    axum::Server::from_tcp(listener)?
-        .serve(router.into_make_service())
+    let server = axum::Server::from_tcp(listener)?.serve(router.into_make_service());
+    eprintln!("{SCRATCH_LISTENING}");
+    server
         .with_graceful_shutdown(async {
             let mut byte = [0];
             let _ = tokio::io::stdin().read(&mut byte).await;
@@ -207,54 +217,56 @@ async fn get(client: &reqwest::Client, path: &str) -> TestResult<Value> {
     request(client, reqwest::Method::GET, path, None).await
 }
 
-// Native answer handling persists the decision before resuming generation, which
-// may dirty the trajectory again. Read the durable view, not that transient 503.
-async fn durable_question(client: &reqwest::Client, path: &str) -> TestResult<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let response = client
-            .get(format!("{BASE}{path}"))
-            .bearer_auth(TOKEN)
-            .send()
-            .await?;
-        let status = response.status();
-        let value: Value = response.json().await?;
-        if status.is_success() && value["question"]["status"] == "answered" {
-            return Ok(value);
-        }
-        let pending = status.is_success() && value["question"]["status"] == "pending";
-        let saving = status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-            && value["detail"] == "native decision is awaiting durable acknowledgment";
-        if !pending && !saving {
-            return Err(format!("{path}: {status}: {value}").into());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("native command did not durably resolve question".into());
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+async fn decisions_bus(client: &reqwest::Client) -> TestResult<TestBus> {
+    use refact_runtime_api::event_bus::{Scope, Topic};
+    let mut bus = TestBus::connect(client, format!("{BASE}/event-bus"), TOKEN).await?;
+    let refact_runtime_api::event_bus::Identity::Worker { project_id: project, .. } = &bus.hello.identity else {
+        return Err("expected worker event-bus identity".into());
+    };
+    let project = project.clone();
+    bus.replace(&[(Topic::BuddyDecisions, Scope::project(project))]).await?;
+    Ok(bus)
 }
 
-async fn ready(
-    child: &mut tokio::process::Child,
-    client: &reqwest::Client,
-    url: &str,
-) -> TestResult {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Err(format!("worker exited before HTTP readiness: {status}").into());
-        }
-        if let Ok(response) = client.get(url).bearer_auth(TOKEN).send().await {
-            if response.status().is_success() {
-                return Ok(());
+async fn decisions(client: &reqwest::Client) -> TestResult<Value> {
+    let mut bus = decisions_bus(client).await?;
+    let (_, mut snapshot) = tokio::time::timeout(Duration::from_secs(10), bus.next_snapshot()).await??;
+    snapshot.as_object_mut().ok_or("expected decision snapshot")?.remove("revision");
+    Ok(snapshot)
+}
+
+async fn durable_question(client: &reqwest::Client) -> TestResult<Value> {
+    let mut bus = decisions_bus(client).await?;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, snapshot) = bus.next_snapshot().await?;
+            if let Some(row) = snapshot["recent"].as_array().and_then(|rows| rows.iter().find(|row| row["chat_id"] == "b02-native" && row["tool_call_id"] == "b02-question" && row["durable"] == true)) {
+                return Ok(row.clone());
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("worker HTTP startup deadline exceeded".into());
+    }).await?
+}
+
+async fn wait_for_listener(child: &mut tokio::process::Child, marker: &str) -> TestResult {
+    let mut reader = BufReader::new(child.stderr.take().ok_or("worker stderr is not piped")?);
+    let mut stderr = tokio::io::stderr();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let mut line = Vec::new();
+            if reader.read_until(b'\n', &mut line).await? == 0 {
+                return Err("worker exited before binding its HTTP listener".into());
+            }
+            stderr.write_all(&line).await?;
+            if String::from_utf8_lossy(&line).contains(marker) {
+                return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+            }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    })
+    .await??;
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut reader, &mut stderr).await;
+    });
+    Ok(())
 }
 
 async fn start(client: &reqwest::Client) -> TestResult<tokio::process::Child> {
@@ -267,14 +279,11 @@ async fn start(client: &reqwest::Client) -> TestResult<tokio::process::Child> {
         ])
         .env("B02_MODE", "worker")
         .stdin(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    ready(
-        &mut child,
-        client,
-        &format!("{BASE}/buddy/decisions/current"),
-    )
-    .await?;
+    wait_for_listener(&mut child, SCRATCH_LISTENING).await?;
+    decisions(client).await?;
     Ok(child)
 }
 
@@ -432,23 +441,38 @@ async fn controller() -> TestResult {
             "--workspace-folder",
             "/scratch/lsp-project",
             "--logs-stderr",
+            "--project-id",
+            LSP_PROJECT_ID,
             "--ping-message",
-            "b02-isolated",
+            LSP_LAUNCH_NONCE,
         ])
         .env("HOME", "/scratch/lsp-home")
         .env("REFACT_DAEMON_NO_UPGRADE", "1")
-        .env("REFACT_DAEMON_AUTH_TOKEN", TOKEN)
+        .env("NO_COLOR", "1")
+        .env("RUST_LOG", "info")
+        .env("REFACT_DAEMON_TOKEN", TOKEN)
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()?;
-    ready(&mut lsp, &client, "http://127.0.0.1:39192/v1/ping").await?;
-    let ping = client
-        .get("http://127.0.0.1:39192/v1/ping")
-        .bearer_auth(TOKEN)
-        .send()
-        .await?
-        .text()
+    wait_for_listener(&mut lsp, "HTTP server listening on 127.0.0.1:39192").await?;
+    let mut bus =
+        TestBus::connect(&client, "http://127.0.0.1:39192/v1/event-bus".into(), TOKEN).await?;
+    let expected_instance_id = format!("{:x}", Sha256::digest(LSP_LAUNCH_NONCE.as_bytes()));
+    assert_eq!(
+        bus.hello.identity,
+        Identity::Worker {
+            project_id: LSP_PROJECT_ID.to_owned(),
+            instance_id: expected_instance_id.clone(),
+        }
+    );
+    bus.replace(&[(Topic::WorkerHealth, Scope::project(LSP_PROJECT_ID))])
         .await?;
-    assert!(ping.contains("b02-isolated"));
+    let (topic, health) =
+        tokio::time::timeout(Duration::from_secs(5), bus.next_snapshot()).await??;
+    assert_eq!(topic, Topic::WorkerHealth);
+    assert_eq!(health["state"], "ready");
+    assert_eq!(health["instance_id"], expected_instance_id);
+    drop(bus);
     lsp.kill().await?;
     lsp.wait().await?;
 
@@ -492,7 +516,7 @@ async fn controller() -> TestResult {
     assert_eq!(std::fs::read(&effect)?, bytes);
 
     let second_client = self::client();
-    let before = get(&client, "/buddy/decisions/current").await?;
+    let before = decisions(&client).await?;
     assert_eq!(
         before["questions"]
             .as_array()
@@ -501,13 +525,13 @@ async fn controller() -> TestResult {
         1
     );
     assert_eq!(
-        get(&second_client, "/buddy/decisions/current").await?,
+        decisions(&second_client).await?,
         before
     );
     stop(worker).await?;
     let worker = start(&client).await?;
     assert_eq!(
-        get(&client, "/buddy/decisions/current").await?,
+        decisions(&client).await?,
         before,
         "unanswered question survives process restart"
     );
@@ -524,9 +548,9 @@ async fn controller() -> TestResult {
     assert!(duplicate["data"].get("Duplicate").is_some(), "{duplicate}");
     let answer = |id: &str| json!({"project_root":ROOT,"asked_at_ms":7,"client_request_id":id,"answers":[{"id":"continue","answer":true}]});
     post(&client, QUESTION, answer("client-one")).await?;
-    let question_path = format!("{QUESTION}?project_root={ROOT}");
-    let resolved = durable_question(&client, &question_path).await?;
-    assert_eq!(resolved["question"]["resolution_id"], "client-one");
+    let resolved = durable_question(&client).await?;
+    assert_eq!(resolved["resolution_id"], "client-one");
+    assert_eq!(resolved["status"], "answered");
     let stale = second_client
         .post(format!("{BASE}{QUESTION}"))
         .bearer_auth(TOKEN)
@@ -535,13 +559,13 @@ async fn controller() -> TestResult {
         .await?;
     assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
     assert_eq!(
-        durable_question(&second_client, &question_path).await?,
+        durable_question(&second_client).await?,
         resolved
     );
     stop(worker).await?;
     let worker = start(&client).await?;
     assert_eq!(
-        durable_question(&second_client, &question_path).await?,
+        durable_question(&second_client).await?,
         resolved
     );
     let stale = second_client
@@ -553,6 +577,6 @@ async fn controller() -> TestResult {
     assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
     stop(worker).await?;
     fixtures.shutdown().await;
-    println!("B02 PASS: OS-confined production binary scratch startup/ping; test-only production AppState/router HTTP preview/grant/effect/receipt/duplicate/restart; fixture provider/MCP/process effects; native two-client resolution and stale conflicts before/after restart. Live browser/IDE parity is not covered.");
+    println!("B02 PASS: OS-confined production binary authenticated event-bus startup; test-only production AppState/router HTTP preview/grant/effect/receipt/duplicate/restart; fixture provider/MCP/process effects; native two-client resolution and stale conflicts before/after restart. Live browser/IDE parity is not covered.");
     Ok(())
 }

@@ -1,3 +1,9 @@
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import { afterEach } from "vitest";
 import { describe, expect, test, beforeEach } from "vitest";
 import { http, HttpResponse } from "msw";
 
@@ -71,6 +77,9 @@ type Counters = {
 function setUpHandlers(): Counters {
   const counters: Counters = { get: 0, save: 0, preview: 0 };
 
+  catalogEventBus({
+    "settings.project-information": defaultProjectInformationConfig,
+  });
   server.use(
     http.get("*/v1/project-information", () => {
       counters.get += 1;
@@ -89,8 +98,11 @@ function setUpHandlers(): Counters {
   return counters;
 }
 
+let stopBus: (() => void) | undefined;
+afterEach(() => stopBus?.());
+
 function renderDialog() {
-  return render(
+  const view = render(
     <ProjectInformationDialog
       chatId="test-chat"
       open={true}
@@ -98,6 +110,9 @@ function renderDialog() {
     />,
     { preloadedState: { config } },
   );
+  view.store.dispatch(startEventBus());
+  stopBus = () => view.store.dispatch(stopEventBus());
+  return view;
 }
 
 const settle = (ms = 700) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -153,7 +168,7 @@ describe("ProjectInformationDialog", () => {
   test("saving posts the config and does not refetch it afterwards", async () => {
     const { user } = renderDialog();
     await waitForFirstPreview();
-    expect(counters.get).toBe(1);
+    expect(counters.get).toBe(0);
 
     await user.click(screen.getByRole("button", { name: "Save" }));
 
@@ -161,7 +176,7 @@ describe("ProjectInformationDialog", () => {
     expect(await screen.findByText("Configuration saved")).toBeInTheDocument();
 
     await settle();
-    expect(counters.get).toBe(1);
+    expect(counters.get).toBe(0);
     expect(counters.save).toBe(1);
   });
 
@@ -180,7 +195,7 @@ describe("ProjectInformationDialog", () => {
 
     await settle();
     expect(counters.preview).toBe(previewsAfterMount);
-    expect(counters.get).toBe(1);
+    expect(counters.get).toBe(0);
     expect(counters.save).toBe(0);
   });
 });

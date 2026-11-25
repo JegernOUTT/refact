@@ -1,6 +1,7 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
 
 export type AppManifest = {
   schema_version: 1;
@@ -145,7 +146,6 @@ export type AppStateScope =
 export type AppCommand =
   | { action: "get" | "details"; app_id: string }
   | { action: "remove"; app_id: string; expected_revision: string }
-  | { action: "source_list"; app_id: string }
   | {
       action: "context_stage";
       view_id: string;
@@ -155,17 +155,13 @@ export type AppCommand =
     }
   | {
       action: "view_register";
+      view_id: string;
       app_id: string;
       chat_id?: string;
       binding_id?: string;
     }
   | {
-      action: "view_unregister";
-      view_id: string;
-      view_token: string;
-    }
-  | {
-      action: "view_heartbeat";
+      action: "view_presence";
       view_id: string;
       view_token: string;
       visible?: boolean;
@@ -280,7 +276,6 @@ const optionalId = (value: string | null | undefined): string | undefined =>
 
 export const appsApi = createApi({
   reducerPath: "appsApi",
-  tagTypes: ["Apps", "AppDocument"],
   baseQuery: fetchBaseQuery({
     prepareHeaders(headers, api) {
       const token = (api.getState() as RootState).config.apiKey;
@@ -293,13 +288,6 @@ export const appsApi = createApi({
       unknown,
       AppCommand & { hostChatId?: string | null }
     >({
-      invalidatesTags: (result, error, input) =>
-        !error &&
-        input.action === "remove" &&
-        isAppRecord(result) &&
-        result.removed === true
-          ? ["Apps"]
-          : [],
       async queryFn(input, api, _options, baseQuery) {
         const { hostChatId, ...command } = input;
         const response = await baseQuery({
@@ -324,27 +312,17 @@ export const appsApi = createApi({
           : { data: response.data };
       },
     }),
-    getApps: builder.query<AppCatalog, string | undefined>({
-      providesTags: ["Apps"],
-      async queryFn(chatId, api, _options, baseQuery) {
-        const response = await baseQuery({
-          url: buildApiUrlFromState(api.getState() as RootState, "/v1/apps", {
-            chat_id: optionalId(chatId),
-          }),
-        });
-        if (response.error) return { error: response.error };
-        return isAppCatalog(response.data)
-          ? { data: response.data }
-          : { error: invalidResponse };
-      },
-    }),
     getAppDocument: builder.query<
       AppDocument,
-      { appId: string; chatId?: string; bindingId?: string }
+      {
+        appId: string;
+        revision: string;
+        viewId: string;
+        chatId?: string;
+        bindingId?: string;
+      }
     >({
-      providesTags: (_result, _error, query) => [
-        { type: "AppDocument", id: query.appId },
-      ],
+      keepUnusedDataFor: 0,
       async queryFn(query, api, _options, baseQuery) {
         const response = await baseQuery({
           url: buildApiUrlFromState(
@@ -353,20 +331,32 @@ export const appsApi = createApi({
             {
               chat_id: optionalId(query.chatId),
               binding_id: optionalId(query.bindingId),
+              revision: query.revision,
             },
           ),
         });
         if (response.error) return { error: response.error };
         return isAppDocument(response.data) &&
-          response.data.app_id === query.appId
+          response.data.app_id === query.appId &&
+          response.data.revision === query.revision
           ? { data: response.data }
           : { error: invalidResponse };
       },
     }),
   }),
 });
-export const {
-  useGetAppsQuery,
-  useGetAppDocumentQuery,
-  useAppCommandMutation,
-} = appsApi;
+export const { useGetAppDocumentQuery, useAppCommandMutation } = appsApi;
+
+export function useAppsCatalog(ready: boolean) {
+  const projection = useBusProjection<unknown>(
+    ready ? { topic: "apps.catalog" } : undefined,
+  );
+  const data = isAppCatalog(projection.data) ? projection.data : undefined;
+  return {
+    ...projection,
+    data,
+    isError:
+      projection.isError ||
+      (projection.data !== undefined && data === undefined),
+  };
+}

@@ -9,8 +9,6 @@ import {
   markMemoryEnrichmentUserTouched,
   useThreadId,
 } from "../../features/Chat/Thread";
-import { updateChatParams } from "../../services/refact/chatCommands";
-import { selectConfig, selectApiKey } from "../../features/Config/configSlice";
 import { ComposerTrigger, KitTooltip } from "../ComposerKit";
 
 type AutoEnrichmentToggleButtonProps = {
@@ -28,8 +26,6 @@ export const AutoEnrichmentToggleButton = ({
   const userTouched = useAppSelector((state) =>
     selectMemoryEnrichmentUserTouchedById(state, chatId),
   );
-  const config = useAppSelector(selectConfig);
-  const apiKey = useAppSelector(selectApiKey);
 
   const handleClick = useCallback(() => {
     if (!chatId || disabled) return;
@@ -38,13 +34,7 @@ export const AutoEnrichmentToggleButton = ({
       dispatch(markMemoryEnrichmentUserTouched({ chatId }));
     }
     dispatch(setAutoEnrichmentEnabled({ chatId, value: next }));
-    void updateChatParams(
-      chatId,
-      { auto_enrichment_enabled: next },
-      config,
-      apiKey ?? undefined,
-    ).catch(() => undefined);
-  }, [chatId, isEnabled, userTouched, disabled, config, apiKey, dispatch]);
+  }, [chatId, isEnabled, userTouched, disabled, dispatch]);
 
   const label = isEnabled
     ? "Auto-enrichment ON — click to disable"

@@ -1,3 +1,4 @@
+import { sendChatSubmission } from "../Chat/Thread/actions";
 import {
   setContentTaskView,
   setContentCard,
@@ -36,13 +37,12 @@ import { usePaneSurfaceActive } from "../Workspace/PaneHeaderContext";
 import { KanbanBoard } from "./KanbanBoard";
 import { BoardOwnerPanel } from "./BoardOwnerPanel";
 import {
-  useGetTaskQuery,
-  useGetBoardQuery,
-  useListTaskTrajectoriesQuery,
+  useTaskDetail,
+  useTaskBoard,
+  waitForTaskBoard,
   useCreatePlannerChatMutation,
   useDeletePlannerChatMutation,
   BoardCard,
-  tasksApi,
   taskErrorMessage,
   type TaskBoard,
   type TrajectoryInfo,
@@ -64,6 +64,7 @@ import {
 import {
   openTask,
   addPlannerChat,
+  reconcilePlannerIds,
   removePlannerChat,
   restorePlannerChat,
   selectOpenTasksFromRoot,
@@ -85,15 +86,13 @@ import { parseRefactLink } from "../../contexts/internalLinkUtils";
 import { useInternalNavigation } from "../../hooks/useInternalNavigation";
 import {
   useDeleteWorktreeMutation,
-  useListWorktreesQuery,
   useOpenWorktreeMutation,
   type MergeWorktreeResponse,
   type WorktreeRecordView,
+  type WorktreeListResponse,
 } from "../../services/refact";
-import {
-  sendUserMessage,
-  updateChatParams,
-} from "../../services/refact/chatCommands";
+import { useBusProjection } from "../../services/refact/eventBus/store";
+import {} from "../../services/refact/chatCommands";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useEventsBusForIDE } from "../../hooks/useEventBusForIDE";
 import {
@@ -1247,50 +1246,41 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   const store = useAppStore();
   const config = useAppSelector(selectConfig);
   const {
-    currentData: task,
+    data: taskDetail,
     isLoading: taskLoading,
     isError: taskError,
     error: taskQueryError,
     refetch: refetchTask,
-  } = useGetTaskQuery(taskId, {
-    pollingInterval: 0,
-  });
+  } = useTaskDetail(taskId);
+  const task = taskDetail?.meta;
   const {
-    currentData: board,
+    data: board,
     isLoading: boardLoading,
     isFetching: boardFetching,
     isError: boardError,
     error: boardQueryError,
     refetch: refetchBoard,
-  } = useGetBoardQuery(taskId, {
-    pollingInterval: 0,
-  });
+  } = useTaskBoard(taskId);
   const { data: worktreesData, isLoading: worktreesLoading } =
-    useListWorktreesQuery(undefined);
+    useBusProjection<{ list: WorktreeListResponse }>({
+      topic: "workspace.worktrees",
+    });
   const [openWorktree] = useOpenWorktreeMutation();
   const boardOwnerId = board?.owner_chat_id;
   const [deleteWorktree, deleteWorktreeState] = useDeleteWorktreeMutation();
   const copyToClipboard = useCopyToClipboard();
   const { openFolderInNewWindow } = useEventsBusForIDE();
-  const {
-    currentData: savedPlanners,
-    isLoading: savedPlannersLoading,
-    isFetching: plannersFetching,
-    error: plannersError,
-    refetch: refetchPlanners,
-  } = useListTaskTrajectoriesQuery({
-    taskId,
-    role: "planner",
-  });
-  const {
-    currentData: savedAgents,
-    isFetching: agentsFetching,
-    error: agentsError,
-    refetch: refetchAgents,
-  } = useListTaskTrajectoriesQuery({
-    taskId,
-    role: "agents",
-  });
+  const savedPlanners = taskDetail?.planner_trajectories;
+  const savedAgents = taskDetail?.agent_trajectories;
+  useEffect(() => {
+    if (savedPlanners)
+      dispatch(
+        reconcilePlannerIds({
+          taskId,
+          plannerIds: savedPlanners.map(({ id }) => id),
+        }),
+      );
+  }, [dispatch, taskId, savedPlanners]);
   const [createPlannerChat, { isLoading: isCreatingPlanner }] =
     useCreatePlannerChatMutation();
   const [deletePlannerChat, { isLoading: isDeletingPlanner }] =
@@ -1340,15 +1330,17 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
     }
     return result;
   }, [savedAgents, board?.cards]);
-  const eligibleOwnerId = plannersError
+  const eligibleOwnerId = taskQueryError
     ? undefined
     : savedPlanners?.find(
         (row) => row.id === boardOwnerId && row.task_role === "planner",
       )?.id;
   const availableWorkers = useMemo(
     () =>
-      new Set((agentsError ? [] : savedAgents ?? []).map((agent) => agent.id)),
-    [savedAgents, agentsError],
+      new Set(
+        (taskQueryError ? [] : savedAgents ?? []).map((agent) => agent.id),
+      ),
+    [savedAgents, taskQueryError],
   );
   const savedWorkerCards = useMemo(
     () =>
@@ -1358,23 +1350,6 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       ),
     [board?.cards, availableWorkers],
   );
-  const workerBindings = JSON.stringify(
-    (board?.cards ?? [])
-      .filter((card) => card.agent_chat_id)
-      .map((card) => [
-        card.id,
-        card.agent_chat_id,
-        card.started_at,
-        card.column,
-      ]),
-  );
-  const lastWorkerBindings = React.useRef(workerBindings);
-  useEffect(() => {
-    if (lastWorkerBindings.current !== workerBindings) {
-      lastWorkerBindings.current = workerBindings;
-      void refetchAgents();
-    }
-  }, [workerBindings, refetchAgents]);
   const requestedChat = useAppSelector((state) =>
     selectTaskActiveChat(state, taskId),
   );
@@ -1475,8 +1450,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
   }, [dispatch, taskId, routedTab, explicitTab, savedPlanners, workspaceTab]);
   const prevTaskStatusRef = React.useRef<string | undefined>(undefined);
   const worktreeRecords = useMemo(
-    () => worktreesData?.worktrees ?? [],
-    [worktreesData?.worktrees],
+    () => worktreesData?.list.worktrees ?? [],
+    [worktreesData?.list.worktrees],
   );
   const selectedCardThread = useAppSelector((state) =>
     selectedCard?.agent_chat_id
@@ -1608,10 +1583,9 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       !currentTaskUI ||
       !board ||
       !savedPlanners ||
-      (requestedChat?.type === "agent" &&
-        (!savedAgents || Boolean(agentsError))) ||
+      (requestedChat?.type === "agent" && (!savedAgents || taskError)) ||
       boardError ||
-      plannersError
+      taskError
     )
       return;
     const planners = savedPlanners.filter(
@@ -1640,12 +1614,11 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
     activeChat,
     requestedChat,
     savedAgents,
-    agentsError,
     currentTaskUI,
     board,
     savedPlanners,
     boardError,
-    plannersError,
+    taskError,
     dispatch,
     taskId,
   ]);
@@ -1779,7 +1752,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       currentTaskUI &&
       !taskError &&
       !boardError &&
-      !plannersError
+      !taskQueryError
         ? {
             task,
             board,
@@ -1856,12 +1829,6 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
         })
         .catch((err: unknown) => {
           if (!mounted.current) return;
-          dispatch(
-            tasksApi.util.invalidateTags([
-              { type: "TaskGoal", id: taskId },
-              { type: "TaskTrajectories", id: `${taskId}/planner` },
-            ]),
-          );
           setPlannerCreateError(`Create failed: ${taskErrorMessage(err)}`);
         })
         .finally(() => {
@@ -1980,31 +1947,6 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
     }
   }, [board, selectedCardId, showNotification, setSelectedCardId]);
 
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === "visible") {
-        dispatch(
-          tasksApi.util.invalidateTags([
-            { type: "Board", id: taskId },
-            { type: "TaskTrajectories", id: `${taskId}/agents` },
-          ]),
-        );
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => document.removeEventListener("visibilitychange", onVisible);
-  }, [dispatch, taskId]);
-
-  const invalidateTaskQueries = useCallback(() => {
-    dispatch(
-      tasksApi.util.invalidateTags([
-        { type: "Tasks", id: taskId },
-        { type: "Board", id: taskId },
-        "Tasks",
-      ]),
-    );
-  }, [dispatch, taskId]);
-
   const handleViewCardDiff = useCallback(
     (worktree: CardWorktreeTarget) => {
       if (!isActionableWorktree(worktree)) return;
@@ -2088,19 +2030,11 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       }
       setDeleteTargetId(null);
       setDeleteTargetWorktree(null);
-      invalidateTaskQueries();
       showNotification("Worktree deleted.");
     } catch (error) {
       showNotification(`Delete failed: ${worktreeErrorText(error)}`);
     }
-  }, [
-    deleteBranch,
-    deleteTarget,
-    deleteWorktree,
-    dispatch,
-    invalidateTaskQueries,
-    showNotification,
-  ]);
+  }, [deleteBranch, deleteTarget, deleteWorktree, dispatch, showNotification]);
 
   const handleCardMergeCompleted = useCallback(
     (response: MergeWorktreeResponse) => {
@@ -2115,10 +2049,9 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
           }),
         );
       }
-      invalidateTaskQueries();
       showNotification("Worktree merge completed.");
     },
-    [dispatch, invalidateTaskQueries, mergeTarget, showNotification],
+    [dispatch, mergeTarget, showNotification],
   );
 
   const handleAskRefactForMerge = useCallback(
@@ -2138,7 +2071,6 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
         );
       const chatId = savedWorker ? worker : eligibleOwnerId;
       if (!chatId) throw new Error("No agent or planner chat is available.");
-      const apiKey = config.apiKey ?? undefined;
       const prompt = buildWorktreeConflictPrompt({
         worktree: mergeTarget.worktree.meta,
         record: mergeTarget.worktree.record,
@@ -2194,13 +2126,14 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
           setThreadWorktree({ chatId, worktree: mergeTarget.worktree.meta }),
         );
       }
-      await updateChatParams(
-        chatId,
-        { worktree_id: mergeTarget.worktree.id },
-        config,
-        apiKey,
+      await dispatch(
+        sendChatSubmission({
+          chatId,
+          content: prompt,
+          priority: true,
+          validatedScope: { worktree_id: mergeTarget.worktree.id },
+        }),
       );
-      await sendUserMessage(chatId, prompt, config, apiKey, true);
       showNotification("Conflict resolution request sent to Refact.");
     },
     [
@@ -2209,7 +2142,6 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       eligibleOwnerId,
       focused,
       activePane,
-      config,
       dispatch,
       mergeTarget,
       openChatTab,
@@ -2227,10 +2159,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       >
         <Flex direction="column" gap="2">
           <Text role="alert">
-            {taskQueryError &&
-            typeof taskQueryError === "object" &&
-            "status" in taskQueryError &&
-            taskQueryError.status === 404
+            {taskQueryError && taskQueryError.code === "not_found"
               ? "Task is no longer available."
               : `Failed to load task workspace: ${taskErrorMessage(
                   taskQueryError ?? boardQueryError,
@@ -2239,8 +2168,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
           <Button
             variant="soft"
             onClick={() => {
-              void refetchTask();
-              void refetchBoard();
+              refetchTask();
+              refetchBoard();
             }}
           >
             Retry workspace
@@ -2250,7 +2179,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
     );
   }
 
-  if (taskLoading || boardLoading || savedPlannersLoading || !task || !board) {
+  if (taskLoading || boardLoading || !task || !board) {
     return <ChatLoading />;
   }
 
@@ -2282,8 +2211,8 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
             variant="soft"
             disabled={boardFetching}
             onClick={() => {
-              void refetchTask();
-              void refetchBoard();
+              refetchTask();
+              refetchBoard();
             }}
           >
             Retry workspace
@@ -2296,34 +2225,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
       {!selectedCard && navigation.error && (
         <Text role="alert">{navigation.error}</Text>
       )}
-      {plannersError && (
-        <Flex role="alert" gap="2" align="center">
-          Failed to load planner chats: {taskErrorMessage(plannersError)}
-          <Button
-            variant="soft"
-            disabled={plannersFetching}
-            onClick={() => void refetchPlanners()}
-          >
-            Retry planner chats
-          </Button>
-        </Flex>
-      )}
-      {agentsError && (
-        <Flex role="alert" gap="2" align="center">
-          Failed to load agent chat references: {taskErrorMessage(agentsError)}
-          <Button
-            variant="soft"
-            disabled={agentsFetching}
-            onClick={() => void refetchAgents()}
-          >
-            Retry agent references
-          </Button>
-        </Flex>
-      )}
       {plannerCreateError && <Text role="alert">{plannerCreateError}</Text>}
-      {plannersFetching && (
-        <Text role="status">Refreshing planner chats...</Text>
-      )}
       {isCreatingPlanner && <Text role="status">Creating planner chat...</Text>}
       <Tabs
         value={workspaceTab}
@@ -2410,7 +2312,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
               <BoardOwnerPanel
                 taskId={taskId}
                 board={board}
-                planners={plannersError ? undefined : savedPlanners}
+                planners={taskQueryError ? undefined : savedPlanners}
                 onOpenOwner={(id) => {
                   void navigation.navigateLocalTaskChat(
                     id,
@@ -2513,7 +2415,7 @@ const TaskWorkspaceContent: React.FC<TaskWorkspaceProps> = ({
           target={cardEditTarget}
           boardFetching={boardFetching}
           boardUnavailable={boardError || taskError}
-          onReload={() => refetchBoard().unwrap()}
+          onReload={() => waitForTaskBoard(store, taskId, { refresh: true })}
           onClose={() => setCardEditTarget(null)}
         />
       )}

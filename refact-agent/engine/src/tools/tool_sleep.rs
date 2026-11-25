@@ -1,17 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-#[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use refact_core::chat_types::{PendingDelivery, PushMode};
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AMutex;
-#[cfg(test)]
-use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant as TokioInstant};
-#[cfg(test)]
-use tokio::time::sleep;
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
@@ -168,16 +162,15 @@ fn optional_u64(args: &HashMap<String, Value>, name: &str) -> Result<Option<u64>
 async fn sleep_with_ticks(
     duration_ms: u64,
     tick_interval_ms: Option<u64>,
-    abort_flag: Arc<AtomicBool>,
-    abort_notify: Option<Arc<Notify>>,
+    abort: tokio_util::sync::CancellationToken,
 ) -> SleepOutcome {
     sleep_with_ticks_interruptible(
         duration_ms,
         tick_interval_ms,
         WaitInterrupt {
-            abort_flag,
-            wait_flag: Arc::new(AtomicBool::new(false)),
-            notify: abort_notify,
+            abort,
+            wait_only: Default::default(),
+            shutdown: Default::default(),
         },
     )
     .await
@@ -300,7 +293,7 @@ mod tests {
     use crate::chat::types::ChatSession;
     use crate::llm::adapter::{AdapterSettings, LlmWireAdapter};
     use crate::llm::adapters::openai_chat::OpenAiChatAdapter;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     fn sleep_args(tick_interval_ms: Option<u64>, description: &str) -> HashMap<String, Value> {
         let mut args = HashMap::new();
@@ -328,13 +321,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn delivery_interrupt_preserves_ticks_without_aborting_turn() {
-        let abort = Arc::new(AtomicBool::new(false));
-        let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(Notify::new());
+        let abort = tokio_util::sync::CancellationToken::new();
+        let delivery = tokio_util::sync::CancellationToken::new();
         let interrupt = WaitInterrupt {
-            abort_flag: abort.clone(),
-            wait_flag: flag.clone(),
-            notify: Some(notify.clone()),
+            abort: abort.clone(),
+            wait_only: delivery.clone(),
+            shutdown: Default::default(),
         };
         let run = tokio::spawn(sleep_with_ticks_interruptible(
             30_000,
@@ -344,12 +336,11 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::advance(Duration::from_millis(5_001)).await;
         tokio::task::yield_now().await;
-        flag.store(true, Ordering::SeqCst);
-        notify.notify_waiters();
+        delivery.cancel();
         let outcome = run.await.unwrap();
         assert!(outcome.interrupted);
         assert_eq!(outcome.ticks.len(), 1);
-        assert!(!abort.load(Ordering::SeqCst));
+        assert!(!abort.is_cancelled());
     }
 
     #[tokio::test]
@@ -480,60 +471,31 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abort_midway_returns_interrupted() {
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        let run = tokio::spawn({
-            let abort_flag = abort_flag.clone();
-            async move { sleep_with_ticks(2_000, None, abort_flag, None).await }
-        });
-
-        sleep(Duration::from_millis(120)).await;
-        abort_flag.store(true, Ordering::Relaxed);
-        let outcome = run.await.unwrap();
-
+        let abort = tokio_util::sync::CancellationToken::new();
+        let run = sleep_with_ticks(2_000, None, abort.clone());
+        tokio::pin!(run);
+        assert!(futures::poll!(&mut run).is_pending());
+        abort.cancel();
+        let outcome = run.await;
         assert!(outcome.interrupted);
-        assert!(outcome.slept_ms < 500, "slept_ms was {}", outcome.slept_ms);
+        assert_eq!(outcome.slept_ms, 0);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn abort_set_before_sleep_returns_interrupted_quickly() {
-        let outcome = sleep_with_ticks(
-            2_000,
-            None,
-            Arc::new(AtomicBool::new(true)),
-            Some(Arc::new(Notify::new())),
-        )
-        .await;
-
+        let abort = tokio_util::sync::CancellationToken::new();
+        abort.cancel();
+        let outcome = sleep_with_ticks(2_000, None, abort).await;
         assert!(outcome.interrupted);
-        assert!(outcome.slept_ms < 100, "slept_ms was {}", outcome.slept_ms);
-    }
-
-    #[tokio::test]
-    async fn abort_polling_interrupts_without_notify_wakeup() {
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        let abort_notify = Arc::new(Notify::new());
-        let run = tokio::spawn({
-            let abort_flag = abort_flag.clone();
-            async move { sleep_with_ticks(2_000, None, abort_flag, Some(abort_notify)).await }
-        });
-
-        sleep(Duration::from_millis(20)).await;
-        abort_flag.store(true, Ordering::Relaxed);
-        let outcome = tokio::time::timeout(Duration::from_millis(500), run)
-            .await
-            .expect("sleep did not observe abort without notify wakeup")
-            .unwrap();
-
-        assert!(outcome.interrupted);
-        assert!(outcome.slept_ms < 500, "slept_ms was {}", outcome.slept_ms);
+        assert_eq!(outcome.slept_ms, 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn ticks_follow_exact_deadlines_and_exclude_end() {
         let outcome =
-            sleep_with_ticks(15_000, Some(5_000), Arc::new(AtomicBool::new(false)), None).await;
+            sleep_with_ticks(15_000, Some(5_000), Default::default()).await;
         assert_eq!(outcome.slept_ms, 15_000);
         assert_eq!(outcome.ticks.len(), 2);
         assert_eq!(

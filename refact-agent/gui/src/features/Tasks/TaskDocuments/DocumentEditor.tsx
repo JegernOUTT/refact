@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { skipToken } from "@reduxjs/toolkit/query";
 import {
   Button,
   Dialog,
@@ -18,8 +19,9 @@ import {
   type CreateTaskDocumentRequest,
   type TaskDocumentDetail,
   type TaskDocumentKind,
+  type TaskDocumentSummary,
+  taskDocumentsApi,
   useCreateTaskDocumentMutation,
-  useGetTaskDocumentQuery,
   useUpdateTaskDocumentMutation,
 } from "../../../services/refact/taskDocumentsApi";
 import styles from "./TaskDocuments.module.css";
@@ -88,6 +90,7 @@ function isDraftDirty(draft: DocumentDraft): boolean {
 function sameBaseline(a: TaskDocumentDetail, b: TaskDocumentDetail): boolean {
   return (
     a.version === b.version &&
+    a.created_at === b.created_at &&
     a.updated_at === b.updated_at &&
     a.content === b.content &&
     a.pinned === b.pinned &&
@@ -123,6 +126,8 @@ type DocumentEditorProps = {
   taskId: string;
   mode: "create" | "edit";
   slug?: string;
+  summary?: TaskDocumentSummary;
+  documentMissing?: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
 };
@@ -131,6 +136,8 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   taskId,
   mode,
   slug,
+  summary,
+  documentMissing,
   open,
   onOpenChange,
 }) => {
@@ -153,19 +160,20 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
     };
   }, [identity, open]);
 
+  const [getContent] =
+    taskDocumentsApi.endpoints.getTaskDocument.useLazyQuerySubscription();
   const {
-    currentData: requestedDoc,
-    isError: isFetchError,
+    currentData: existingDoc,
+    isError,
     isFetching,
-    refetch,
-  } = useGetTaskDocumentQuery(
-    { taskId, slug: slug ?? "" },
-    {
-      skip: !isEditMode || !slug || !open,
-      refetchOnMountOrArgChange: true,
-    },
+    isUninitialized,
+  } = taskDocumentsApi.endpoints.getTaskDocument.useQueryState(
+    open && isEditMode && slug ? { taskId, slug } : skipToken,
   );
-  const existingDoc = requestedDoc?.slug === slug ? requestedDoc : undefined;
+  const isFetchError = isError || isUninitialized;
+  const refresh = () => {
+    if (slug) void getContent({ taskId, slug });
+  };
   const [drafts, setDrafts] = useState<Partial<Record<string, DocumentDraft>>>(
     {},
   );
@@ -183,15 +191,25 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
     contentError,
   } = draft;
   const isDirty = isDraftDirty(draft);
+  const isServerCopyStale = Boolean(
+    summary &&
+      existingDoc &&
+      (summary.version > existingDoc.version ||
+        summary.created_at !== existingDoc.created_at),
+  );
   const hasConflict = Boolean(
-    conflictVersion !== undefined ||
+    isServerCopyStale ||
+      conflictVersion !== undefined ||
       (baseline &&
         existingDoc &&
-        existingDoc.version >= baseline.version &&
+        (existingDoc.created_at !== baseline.created_at ||
+          existingDoc.version >= baseline.version) &&
         !sameBaseline(baseline, existingDoc)),
   );
   const canResolveConflict = Boolean(
     existingDoc &&
+      !documentMissing &&
+      !isServerCopyStale &&
       (conflictVersion === undefined ||
         existingDoc.version >= conflictVersion) &&
       !isFetching &&
@@ -221,7 +239,8 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
         (isDraftDirty(current) ||
           current.conflictVersion !== undefined ||
           (current.baseline &&
-            (current.baseline.version > existingDoc.version ||
+            ((current.baseline.created_at === existingDoc.created_at &&
+              current.baseline.version > existingDoc.version) ||
               sameBaseline(current.baseline, existingDoc))))
       ) {
         return previous;
@@ -281,6 +300,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
   const canSave =
     !isSaving &&
     !hasConflict &&
+    !documentMissing &&
     isEditDocumentReady &&
     (!isEditMode || (Boolean(existingDoc) && !isFetching && !isFetchError)) &&
     isContentValid &&
@@ -358,23 +378,26 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
           {isEditMode ? ` / ${slug ?? ""}` : ""}. This does not change the task
           goal or its attached plan.
         </Dialog.Description>
-        {isEditMode && isFetchError && (
+        {isEditMode && documentMissing && (
+          <ErrorState
+            title="This document is no longer in the task."
+            description="Any local draft has been kept. You can copy your text before closing."
+          />
+        )}
+        {isEditMode && !documentMissing && isFetchError && (
           <ErrorState
             title={`Failed to load document ${slug ?? ""} in task ${taskId}.`}
             description="Any local draft has been kept. Retry before saving."
             retry={
-              <Button
-                variant="soft"
-                disabled={isFetching}
-                onClick={() => void refetch()}
-              >
+              <Button variant="soft" disabled={isFetching} onClick={refresh}>
                 Retry document
               </Button>
             }
           />
         )}
         {isEditMode && !isEditDocumentReady ? (
-          !isFetchError && (
+          !isFetchError &&
+          !documentMissing && (
             <div className={styles.loadingState}>
               <Spinner label="Loading document" />
             </div>
@@ -387,7 +410,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                 {isDirty ? " · Unsaved changes" : ""}
               </Text>
             )}
-            {hasConflict && (
+            {hasConflict && !documentMissing && (
               <Flex
                 direction="column"
                 gap="2"
@@ -399,8 +422,10 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                 </Text>
                 <Text size="2">
                   Server v
-                  {Math.max(existingDoc?.version ?? 0, conflictVersion ?? 0)};
-                  draft based on v{baseline?.version}. Keep your draft for the
+                  {isServerCopyStale
+                    ? summary?.version
+                    : Math.max(existingDoc?.version ?? 0, conflictVersion ?? 0)}
+                  ; draft based on v{baseline?.version}. Keep your draft for the
                   next save, or reload the server copy. You can copy your text
                   below first. Keeping your draft uses the loaded server version
                   for your next save. Saving replaces server content only if
@@ -411,7 +436,7 @@ export const DocumentEditor: React.FC<DocumentEditorProps> = ({
                     <Button
                       variant="soft"
                       disabled={isSaving || isFetching}
-                      onClick={() => void refetch()}
+                      onClick={refresh}
                     >
                       Refresh server copy
                     </Button>

@@ -2,15 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   dropInvalidOptionals,
   isPythonWorkspace,
-  pythonWorkspaceApi,
+  parsePythonWorkspace,
 } from "./pythonWorkspace";
-import { setUpStore } from "../../app/store";
-import { server } from "../../utils/mockServer";
-import { http, HttpResponse } from "msw";
 
 import { workspaceExample } from "./pythonWorkspace.fixture";
 describe("Python workspace guard", () => {
-  it("accepts and caps oversized lists with truncation flags", async () => {
+  it("accepts and caps oversized lists with truncation flags", () => {
     const oversized = {
       ...workspaceExample,
       session: {
@@ -27,16 +24,8 @@ describe("Python workspace guard", () => {
       runs: Array.from({ length: 501 }, () => workspaceExample.runs[0]),
     };
     expect(isPythonWorkspace(oversized)).toBe(true);
-    server.use(
-      http.get("*/v1/python/workspace", () => HttpResponse.json(oversized)),
-    );
-    const result = await setUpStore()
-      .dispatch(
-        pythonWorkspaceApi.endpoints.getPythonWorkspace.initiate({
-          chatId: "chat-a",
-        }),
-      )
-      .unwrap();
+    const result = parsePythonWorkspace(oversized, "chat-a");
+    if (!result) throw new Error("Missing workspace projection");
     expect(result.session.variables).toHaveLength(500);
     expect(result.artifacts).toHaveLength(500);
     expect(result.runs).toHaveLength(500);
@@ -91,49 +80,38 @@ describe("Python workspace guard", () => {
       ),
     ).toBe(true);
   });
-  it("drops a null or invalid description and code preview, and every new optional field", () => {
-    const display = {
-      index: 1,
-      kind: "table",
-      truncated: false,
-      path: "/d.json",
-      run_id: "run-one",
-      started_at_ms: 5,
-    };
-    const value = dropInvalidOptionals({
-      ...workspaceExample,
-      runs: [
-        {
-          ...workspaceExample.runs[0],
-          description: null,
-          code_preview: null,
-          llm_calls: -1,
-          displays_total: "3",
-          engine_changes: null,
-        },
-      ],
-      displays: [display, { ...display, run_id: 3 }, { kind: "bar" }],
-      displays_truncated: null,
-    }) as Record<string, unknown> & {
-      runs: Record<string, unknown>[];
-      displays: unknown[];
-    };
-    expect(isPythonWorkspace(value)).toBe(true);
-    for (const key of [
-      "description",
-      "code_preview",
-      "llm_calls",
-      "displays_total",
-      "engine_changes",
-    ])
-      expect(key in value.runs[0]).toBe(false);
-    expect(value.displays).toHaveLength(1);
-    expect("displays_truncated" in value).toBe(false);
-    expect(
-      isPythonWorkspace(
-        dropInvalidOptionals({ ...workspaceExample, displays: "x" }),
-      ),
-    ).toBe(true);
+  it("strips display content and previews without discarding usable workspace metadata", () => {
+    const value = parsePythonWorkspace(
+      {
+        ...workspaceExample,
+        runs: [
+          {
+            ...workspaceExample.runs[0],
+            code_preview: "private code",
+            description: "A run description",
+            displays_total: 3,
+            llm_calls: -1,
+            engine_changes: null,
+          },
+        ],
+        displays: [{ kind: "markdown", text: "private output" }],
+        displays_truncated: true,
+      },
+      "chat-a",
+    );
+    expect(value?.runs).toEqual([
+      {
+        ...workspaceExample.runs[0],
+        description: "A run description",
+        displays_total: 3,
+      },
+    ]);
+    expect(value?.session.variables).toEqual([
+      { name: "answer", type_name: "int" },
+    ]);
+    expect(value?.artifacts).toEqual(workspaceExample.artifacts);
+    expect(value).not.toHaveProperty("displays");
+    expect(value).not.toHaveProperty("displays_truncated");
   });
   it("keeps read_only and variables_unknown only as booleans", () => {
     const valid = {
@@ -142,7 +120,10 @@ describe("Python workspace guard", () => {
       runs: [{ ...workspaceExample.runs[0], read_only: true }],
     };
     expect(isPythonWorkspace(dropInvalidOptionals(valid))).toBe(true);
-    expect(dropInvalidOptionals(valid)).toEqual(valid);
+    expect(
+      parsePythonWorkspace(valid, "chat-a")?.session.variables_unknown,
+    ).toBe(true);
+    expect(parsePythonWorkspace(valid, "chat-a")?.runs[0].read_only).toBe(true);
     const invalid = dropInvalidOptionals({
       ...workspaceExample,
       session: { ...workspaceExample.session, variables_unknown: "yes" },
@@ -161,37 +142,7 @@ describe("Python workspace guard", () => {
       }),
     ).toBe(false);
   });
-  it("keeps the newest eight displays", async () => {
-    const displays = Array.from({ length: 10 }, (_, index) => ({
-      index: 1,
-      kind: "table",
-      truncated: false,
-      path: `/d${index}.json`,
-      run_id: `r${index}`,
-      started_at_ms: index,
-    }));
-    server.use(
-      http.get("*/v1/python/workspace", () =>
-        HttpResponse.json({ ...workspaceExample, displays }),
-      ),
-    );
-    const result = await setUpStore()
-      .dispatch(
-        pythonWorkspaceApi.endpoints.getPythonWorkspace.initiate({
-          chatId: "chat-a",
-        }),
-      )
-      .unwrap();
-    expect(result.displays?.map((item) => item.run_id)).toEqual([
-      "r9",
-      "r8",
-      "r7",
-      "r6",
-      "r5",
-      "r4",
-      "r3",
-      "r2",
-    ]);
-    expect(result.displays_truncated).toBe(true);
+  it("does not expose a workspace for a different chat", () => {
+    expect(parsePythonWorkspace(workspaceExample, "chat-b")).toBeUndefined();
   });
 });

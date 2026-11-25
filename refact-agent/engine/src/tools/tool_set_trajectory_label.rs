@@ -132,10 +132,12 @@ mod tests {
         .await
         .unwrap();
 
-        let session = session.lock().await;
-        assert_eq!(session.thread.title, "Focused label");
-        assert!(!session.thread.is_title_generated);
-        drop(session);
+        let live = session.lock().await;
+        assert_eq!(live.thread.title, "Focused label");
+        assert!(!live.thread.is_title_generated);
+        drop(live);
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let loaded = load_trajectory_for_chat(gcx, chat_id).await.unwrap();
         assert_eq!(loaded.thread.title, "Focused label");
         assert!(!loaded.thread.is_title_generated);

@@ -3,9 +3,10 @@ use crate::buddy::chat_reactions::{maybe_enqueue_chat_reaction, AcceptedUserMess
 use crate::call_validation::ContextFile;
 use crate::chat::browser_context;
 use crate::chat::generation::prepare_session_preamble_and_knowledge;
+use crate::chat::handlers::instant_settings::{verify_session_locked, SETTINGS_BUSY};
 use crate::chat::{browser_decisions, delivery, session, trajectories, types};
 use crate::ext::hooks::HookEvent;
-use crate::ext::hooks_runner::{get_project_dir_string, run_control_hooks, ControlVerdict, HookPayload};
+use crate::ext::hooks_runner::{ControlVerdict, HookPayload, PromptHookCheck, PromptHookView, run_pinned_prompt_hooks};
 use crate::ext::skills_context::{expand_skill_includes, SKILLS_CONTEXT_MARKER};
 use crate::ext::slash_expand::expand_slash_command;
 use refact_buddy_core::user_action::UserAction;
@@ -16,7 +17,7 @@ pub(super) enum QueueCommandOutcome {
     Finished,
 }
 
-struct QueueCommandContext {
+pub(super) struct QueueCommandContext {
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     request_id: String,
@@ -30,6 +31,85 @@ impl QueueCommandContext {
     async fn release_board_operation(&self) {
         self.board_operation.lock().await.take();
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(
+        app: AppState,
+        session_arc: Arc<AMutex<ChatSession>>,
+        request_id: &str,
+        priority: bool,
+    ) -> Self {
+        Self {
+            app,
+            session_arc,
+            request_id: request_id.into(),
+            priority,
+            native_guard: None,
+            supervision_guard: None,
+            board_operation: AMutex::new(None),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn prepare_user_message_for_test(
+    context: &QueueCommandContext,
+    content: serde_json::Value,
+) -> PreparedUserMessage {
+    prepare_user_message(context, content, vec![], vec![], false, None, vec![])
+        .await
+        .expect("preparation refused")
+        .0
+}
+
+#[cfg(test)]
+pub(super) async fn admit_test_pin(context: &QueueCommandContext) {
+    crate::chat::enqueue_live_test_send(
+        &context.app,
+        &context.session_arc,
+        crate::chat::queued_user_message(
+            &context.request_id,
+            serde_json::json!({"content": "test send"}),
+        ),
+    )
+    .await;
+    let mut session = context.session_arc.lock().await;
+    session
+        .command_queue
+        .retain(|request| request.client_request_id != context.request_id);
+    session.command_enqueued_at.remove(&context.request_id);
+    session
+        .settings
+        .get_mut()
+        .unwrap()
+        .claim_queued(&context.request_id);
+}
+
+#[cfg(test)]
+pub(super) async fn park_test_browser_pin(context: &QueueCommandContext, pending_message_id: &str) {
+    let original = format!("{}-original", context.request_id);
+    crate::chat::enqueue_live_test_send(
+        &context.app,
+        &context.session_arc,
+        crate::chat::queued_user_message(&original, serde_json::json!({"content": "parked"})),
+    )
+    .await;
+    let mut session = context.session_arc.lock().await;
+    session.command_queue.retain(|request| request.client_request_id != original);
+    session.command_enqueued_at.remove(&original);
+    let pending = session.pending_browser_message.as_ref().unwrap();
+    assert_eq!(pending.pending_message_id, pending_message_id);
+    let settings = session.settings.get_mut().unwrap();
+    let pin = settings.queued.remove(&original).unwrap();
+    settings.park_browser(pending_message_id.into(), pin);
+}
+
+#[cfg(test)]
+pub(super) async fn add_user_messages_for_test(
+    context: &QueueCommandContext,
+    prepared: PreparedUserMessage,
+) -> bool {
+    add_user_messages(context, prepared).await
 }
 
 fn companion_command_allowed(command: &ChatCommand) -> bool {
@@ -252,46 +332,22 @@ pub(super) async fn handle_queue_command(
                 Some(crate::chat::recovery::now_ms().saturating_add(options.total_timeout_ms));
             record.next_retry_at_ms = None;
             if let Some(model) = model {
-                let old_provider =
-                    crate::stats::event::split_model_provider(&session.thread.model).0;
-                let new_provider = crate::stats::event::split_model_provider(&model).0;
                 crate::chat::recovery::apply_model_patch(&mut session, &model);
-                if old_provider != new_provider {
-                    record.retry_not_before_ms = None;
-                }
             }
             session.recovery_budget = Some(std::sync::Arc::new(
                 refact_core::recovery::RecoveryBudget::new_manual(options),
             ));
             session.abort_flag.store(false, Ordering::SeqCst);
             session.user_interrupt_flag.store(false, Ordering::SeqCst);
-            let next_at = record.retry_not_before_ms.unwrap_or(0);
-            let should_wait = next_at > crate::chat::recovery::now_ms();
-            if should_wait {
-                record.state = refact_core::recovery::RecoveryState::Waiting;
-                record.next_retry_at_ms = Some(next_at);
-            }
-            let run = record.run_id.clone();
+            let owned_run = record.run_id.clone();
             let budget = session.recovery_budget.clone().unwrap();
-            let notify = session.abort_notify.clone();
-            let retry_notify = session.recovery_notify.clone();
             session.update_recovery(Some(record));
-            session.set_runtime_state(
-                if should_wait {
-                    SessionState::Generating
-                } else {
-                    SessionState::Idle
-                },
-                None,
-            );
-            let owned_run = run.clone();
+            session.set_runtime_state(SessionState::Idle, None);
             drop(session);
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 context.app.clone(),
                 context.session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
             let stopped_before_wait = {
                 let session = context.session_arc.lock().await;
                 session.abort_flag.load(Ordering::SeqCst)
@@ -305,18 +361,7 @@ pub(super) async fn handle_queue_command(
                     })
             };
             context.release_board_operation().await;
-            let ready = !stopped_before_wait
-                && (!should_wait
-                    || crate::chat::recovery::wait_for_retry(
-                        &context.session_arc,
-                        budget.clone(),
-                        notify,
-                        retry_notify,
-                        next_at,
-                        run,
-                    )
-                    .await);
-            if !ready {
+            if stopped_before_wait {
                 {
                     let mut session = context.session_arc.lock().await;
                     if session
@@ -335,12 +380,10 @@ pub(super) async fn handle_queue_command(
                         session.queue_notify.notify_one();
                     }
                 }
-                maybe_save_trajectory_with_intent(
+                maybe_save_trajectory_background(
                     context.app.clone(),
                     context.session_arc.clone(),
-                    TrajectoryCommitIntent::Required,
-                )
-                .await;
+                );
                 return QueueCommandOutcome::Finished;
             }
             start_generation(context.app.clone(), context.session_arc.clone()).await;
@@ -639,12 +682,10 @@ async fn handle_set_goal(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
             )
-            .await
         }
         Err(error) => {
             warn!("SetGoal command rejected: {}", error);
@@ -673,12 +714,10 @@ async fn handle_set_goal_budget(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
             )
-            .await
         }
         Err(error) => {
             warn!("SetGoalBudget command rejected: {}", error);
@@ -714,12 +753,10 @@ async fn handle_update_goal(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
             )
-            .await
         }
         Err(error) => {
             warn!("UpdateGoal command rejected: {}", error);
@@ -758,12 +795,10 @@ async fn handle_goal_control(context: &QueueCommandContext, action: String) -> Q
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
             )
-            .await
         }
         Err(error) => {
             warn!("GoalControl command rejected: {}", error);
@@ -812,10 +847,9 @@ async fn handle_retry_from_index(
     note_user_turn_resets_goal_pursuit(&mut session);
     drop(session);
 
-    maybe_save_trajectory_background_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
     );
     context.release_board_operation().await;
     prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
@@ -966,7 +1000,7 @@ async fn handle_set_params(
     let old_mode = session.thread.mode.clone();
     let old_code_mode = session.thread.code_mode_enabled;
     let old_worktree = session.thread.worktree.clone();
-    let (mut changed, sanitized_patch) = apply_setparams_patch(&mut session.thread, &patch);
+    let (mut changed, sanitized_patch) = apply_live_setparams_patch(&mut session, &patch);
     let mode_changed = session.thread.mode != old_mode;
     let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
     let worktree_message = worktree_update
@@ -1039,12 +1073,10 @@ async fn handle_set_params(
         crate::chat::generation::refresh_code_mode_status(&app, &session_arc).await;
     }
     if changed {
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     }
     QueueCommandOutcome::Finished
 }
@@ -1090,10 +1122,20 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     }
     let attention_questions = pending_attention_questions(&app, &session);
     let questions_cancelled = session.cancel_pending_questions();
-    let browser_cancelled =
-        browser_decisions::cancel_pending_browser_message(&mut session.pending_browser_message)
-            .is_some();
-    if browser_cancelled {
+    let cancelled_browser =
+        browser_decisions::cancel_pending_browser_message(&mut session.pending_browser_message);
+    if let Some(pending) = &cancelled_browser {
+        if let Some(pin) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_browser(&pending.pending_message_id)
+        {
+            session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                request_id: pin.request_id.clone(),
+                reason: "send_interrupted".into(),
+            });
+        }
         session.mark_persisted_runtime_changed();
     }
     let goal_stopped = session.stop_goal_on_manual_abort();
@@ -1101,15 +1143,13 @@ async fn handle_abort(context: &QueueCommandContext) -> QueueCommandOutcome {
     leave_attention_questions(&app, attention_questions);
     if goal_stopped
         || questions_cancelled
-        || browser_cancelled
+        || cancelled_browser.is_some()
         || session_arc.lock().await.trajectory_dirty
     {
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     }
     QueueCommandOutcome::Finished
 }
@@ -1139,7 +1179,6 @@ async fn handle_answer_questions(
         .strip_prefix("attention-timeout:")
         .and_then(|question_id| app.questions().get(question_id))
         .and_then(|question| question.default_answer);
-    let mut staged_message_id: Option<String> = None;
     let mut staged_at = None;
     let mut attention_questions = Vec::new();
     let resolved = {
@@ -1183,10 +1222,8 @@ async fn handle_answer_questions(
                     }
                     let message = user_message_with_client_message_id(
                         ChatContent::SimpleText(content),
-                        Vec::new(),
                         Some(request_id.clone()),
                     );
-                    staged_message_id = Some(message.message_id.clone());
                     staged_at = Some(std::time::Instant::now());
                     session.add_message(message);
                     crate::buddy::decision_receipts::transition(
@@ -1216,39 +1253,6 @@ async fn handle_answer_questions(
         }
     };
     if resolved {
-        if let Err(error) = trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            let mut session = session_arc.lock().await;
-            let rolled_back = session.rollback_answered_questions(
-                &tool_call_id,
-                &resolution_id,
-                staged_message_id.as_deref(),
-            );
-            if let Ok(Some(mut receipt)) =
-                crate::buddy::decision_receipts::find(&session, &resolution_id)
-            {
-                receipt.status = "unknown".into();
-                receipt.reason =
-                    Some("Answer persistence failed; application is not acknowledged".into());
-                session.increment_version();
-                receipt.version = session.trajectory_version;
-                crate::buddy::decision_receipts::replace(&mut session, receipt);
-            }
-            let error = if rolled_back {
-                format!(
-                "failed to persist question answers: {error}; the answer was not applied, please answer again"
-            )
-            } else {
-                format!("failed to persist question answers: {error}")
-            };
-            release_answer_questions_failure(&mut session, &resolution_id, error, rolled_back);
-            return QueueCommandOutcome::Continue;
-        }
         leave_attention_questions(&app, attention_questions);
         match crate::agents::approval::answer_from_user(
             &app,
@@ -1331,12 +1335,10 @@ async fn handle_clean_background_processes(
             let mut session = session_arc.lock().await;
             session.add_background_process_cleanup_notice(killed.len());
             drop(session);
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         Err(error) => {
             warn!("CleanBackgroundProcesses failed: {}", error);
@@ -1469,10 +1471,9 @@ async fn handle_update_message(
             session.set_runtime_state(SessionState::Idle, None);
             session.reactivate_goal_stopped_by_manual_abort();
             drop(session);
-            maybe_save_trajectory_background_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Checkpoint,
             );
             context.release_board_operation().await;
             prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
@@ -1502,10 +1503,9 @@ async fn handle_remove_message(
             session.set_runtime_state(SessionState::Idle, None);
             session.reactivate_goal_stopped_by_manual_abort();
             drop(session);
-            maybe_save_trajectory_background_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Checkpoint,
             );
             context.release_board_operation().await;
             prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
@@ -1535,12 +1535,10 @@ async fn handle_patch_messages(
             return QueueCommandOutcome::Continue;
         }
     }
-    maybe_save_trajectory_with_intent(
+    maybe_save_trajectory_background(
         context.app.clone(),
         context.session_arc.clone(),
-        TrajectoryCommitIntent::Required,
-    )
-    .await;
+    );
     QueueCommandOutcome::Finished
 }
 
@@ -1561,10 +1559,9 @@ async fn handle_regenerate(context: &QueueCommandContext) -> QueueCommandOutcome
         }
         session.reactivate_goal_stopped_by_manual_abort();
     }
-    maybe_save_trajectory_background_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
     );
     {
         let mut session = session_arc.lock().await;
@@ -1601,12 +1598,10 @@ async fn handle_restore_messages(
         }
     }
     drop(session);
-    maybe_save_trajectory_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Required,
-    )
-    .await;
+    );
     QueueCommandOutcome::Finished
 }
 
@@ -1911,12 +1906,10 @@ async fn handle_branch_from_chat(
             session.add_message(msg);
         }
     }
-    maybe_save_trajectory_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Required,
-    )
-    .await;
+    );
     match crate::python_tool::workspace::PythonWorkspace::fork(&app, &source_chat_id, &before.id)
         .await
     {
@@ -2052,6 +2045,12 @@ async fn handle_browser_context_decision(
             &mut session.pending_browser_message,
             &pending_message_id,
         )
+        .inspect(|pending| {
+            let settings = session.settings.get_mut().unwrap();
+            if let Some(pin) = settings.take_browser(&pending.pending_message_id) {
+                settings.begin_preparation(request_id, pin);
+            }
+        })
     };
     let pending = match pending {
         Ok(pending) => pending,
@@ -2076,8 +2075,7 @@ async fn handle_browser_context_decision(
         session.chat_id.clone()
     };
 
-    let snapshot =
-        browser_context::get_browser_context_for_chat(app.gcx.clone(), &browser_chat_id).await;
+    let snapshot = browser_snapshot(&app, &browser_chat_id).await;
     let screenshot = if include_screenshot
         && snapshot
             .as_ref()
@@ -2088,22 +2086,53 @@ async fn handle_browser_context_decision(
         None
     };
 
-    {
+    let (input, deferred) = {
         let mut session = session_arc.lock().await;
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(request_id)
+            .cloned();
+        let Some(pin) = pin else {
+            reject_guard(
+                &mut session,
+                request_id,
+                "This message lost its admitted Send settings (for example after a restart); resend it".into(),
+            );
+            session.mark_persisted_runtime_changed();
+            session.set_runtime_state(SessionState::Idle, None);
+            drop(session);
+            maybe_save_trajectory_background(
+                app,
+                session_arc,
+            );
+            return QueueCommandOutcome::Continue;
+        };
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            session.settings.get_mut().unwrap().take_preparing(request_id);
+            pin.reject(&mut session, reason, "before_append");
+            reject_guard(&mut session, request_id, "Browser decision was not applied because chat settings changed".into());
+            session.mark_persisted_runtime_changed();
+            session.set_runtime_state(SessionState::Idle, None);
+            return QueueCommandOutcome::Continue;
+        }
+        let prompt = user_message_with_client_message_id(
+            parse_content_with_attachments(&pending.content, &pending.attachments),
+            pending.client_message_id.clone(),
+        );
         if session.runtime.recovery.is_some() {
             session.archive_recovery();
             session.update_recovery(None);
         }
         session.recovery_budget = None;
 
-        if let Some(target) = session
-            .queued_user_merge_targets
-            .remove(&pending.pending_message_id)
-        {
-            session
-                .queued_user_merge_targets
-                .insert(request_id.clone(), target);
-        }
+        let defers_events = session.draft_message.is_some()
+            || session.has_pending_tool_result_window()
+            || crate::chat::context_rebuild::compression_attempt_active(&session);
+        let mut input = Vec::new();
+        let mut deferred = Vec::new();
         if let Some(mut snap) = snapshot {
             browser_context::apply_decision_to_snapshot(
                 &mut snap,
@@ -2116,30 +2145,68 @@ async fn handle_browser_context_decision(
                 last_n_network,
             );
             let ctx_messages = browser_context::make_context_messages(&snap, screenshot);
-            session.add_queued_user_context(request_id, ctx_messages.event);
+            if defers_events {
+                deferred.push(ctx_messages.event);
+            } else {
+                input.push(ctx_messages.event);
+            }
             if let Some(screenshot) = ctx_messages.screenshot {
-                session.add_queued_user_context(request_id, screenshot);
+                input.push(screenshot);
             }
         }
-
-        if let Some(skill_msg) = pending.skill_context_msg {
-            session.add_queued_user_context(request_id, skill_msg);
+        if let Some(skill_msg) = pending.skill_context_msg.clone() {
+            input.push(skill_msg);
         }
-        if !pending.context_files.is_empty() {
-            apply_manual_context_files(&mut session, &pending.context_files, request_id);
+        if let Some(files) = manual_context_files_message(&pending.context_files) {
+            input.push(files);
         }
+        input.push(prompt);
+        (normalized_input(input), deferred)
+    };
 
+    let timing = {
+        let mut session = session_arc.lock().await;
+        let Some(pin) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_preparing(request_id)
+        else {
+            reject_guard(
+                &mut session,
+                request_id,
+                "Send was not admitted by the engine".into(),
+            );
+            return QueueCommandOutcome::Continue;
+        };
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            pin.reject(&mut session, reason, "before_append");
+            reject_guard(
+                &mut session,
+                request_id,
+                "Browser decision was not applied because chat settings changed".into(),
+            );
+            session.set_runtime_state(SessionState::Idle, None);
+            return QueueCommandOutcome::Continue;
+        }
+        if session.runtime.recovery.is_some() {
+            session.archive_recovery();
+            session.update_recovery(None);
+        }
+        session.recovery_budget = None;
+        for message in deferred {
+            session.add_message(message);
+        }
+        for message in input {
+            session.append_admitted_input(message);
+        }
         if pending.suppress_auto_enrichment && pending.context_files.is_empty() {
             session.suppress_auto_enrichment_for_next_turn = true;
         }
-
-        let parsed_content = parse_content_with_attachments(&pending.content, &pending.attachments);
-        let user_message = user_message_with_client_message_id(
-            parsed_content,
-            pending.checkpoints,
-            pending.client_message_id,
-        );
-        session.add_or_merge_queued_user_message(request_id, user_message);
+        let timing = pin.timing.clone();
+        if let Some(timing) = &timing { timing.mark(crate::chat::request_timing::Stage::UserAppend); }
+        session.attach_send_dispatch(pin);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
 
@@ -2148,27 +2215,25 @@ async fn handle_browser_context_decision(
         }
         session.set_runtime_state(SessionState::Idle, None);
         crate::buddy::decision_receipts::transition(&mut session, &request_id, "applied", None);
-    }
-
-    if trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-        .await
-        .is_err()
-    {
-        return QueueCommandOutcome::Continue;
-    }
+        trajectories::start_live_title(&app, &session_arc, &session);
+        timing
+    };
     browser_context::commit_browser_cursors(app.gcx.clone(), &browser_chat_id).await;
-    maybe_save_trajectory_background_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
     );
     context.release_board_operation().await;
-    prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
-    if aborted_before_start_generation(&session_arc).await {
-        return QueueCommandOutcome::Continue;
-    }
-    start_generation(app.clone(), session_arc.clone()).await;
-    QueueCommandOutcome::Finished
+    let outcome = crate::chat::request_timing::ACTIVE.scope(timing.clone(), async {
+        prepare_session_preamble_and_knowledge(app.clone(), session_arc.clone()).await;
+        if aborted_before_start_generation(&session_arc).await {
+            return QueueCommandOutcome::Continue;
+        }
+        start_generation(app.clone(), session_arc.clone()).await;
+        QueueCommandOutcome::Finished
+    }).await;
+    if let Some(timing) = timing { timing.finish(); }
+    outcome
 }
 
 async fn handle_deliver_messages(
@@ -2188,12 +2253,10 @@ async fn handle_deliver_messages(
     match outcome {
         Ok(DeliveryOutcome::Delivered) => {
             note_delivered_messages_reset_goal_pursuit(&session_arc).await;
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
             if wake && !aborted_before_start_generation(&session_arc).await {
                 start_generation(app.clone(), session_arc.clone()).await;
             }
@@ -2205,12 +2268,10 @@ async fn handle_deliver_messages(
                 emit_goal_command_error(&mut *session_arc.lock().await, error);
                 return QueueCommandOutcome::Finished;
             }
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         Err(error) => {
             warn!("DeliverMessages rejected: {}", error);
@@ -2242,19 +2303,25 @@ async fn handle_update_pending_delivery(
     QueueCommandOutcome::Finished
 }
 
-struct PreparedUserMessage {
+pub(super) struct PreparedUserMessage {
     content: serde_json::Value,
     attachments: Vec<serde_json::Value>,
     context_files: Vec<serde_json::Value>,
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-    checkpoints: Vec<crate::git::checkpoints::Checkpoint>,
     skill_activation_name: Option<String>,
     skill_context_msg: Option<ChatMessage>,
     browser_chat_id: String,
     browser_ctx_result: Option<(browser_context::BrowserContextMessages, bool)>,
-    additional_messages: Vec<CommandRequest>,
+}
+
+struct BrowserPreparation {
+    pin: crate::chat::handlers::instant_settings::SendPin,
+    execution: Arc<AtomicBool>,
+    turn_id: Option<u32>,
+    incarnation: refact_chat_api::versioned_settings::SettingsIncarnation,
+    source: (Option<refact_chat_api::TaskMeta>, bool, Option<String>, Option<String>),
 }
 
 async fn handle_user_message(
@@ -2267,7 +2334,33 @@ async fn handle_user_message(
     app_context_ids: Vec<String>,
 ) -> QueueCommandOutcome {
     let is_companion = {
-        let session = context.session_arc.lock().await;
+        let mut session = context.session_arc.lock().await;
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_preparing(&context.request_id);
+        let Some(pin) = pin else {
+            crate::chat::app_context::release(&session.chat_id, &context.request_id);
+            reject_guard(
+                &mut session,
+                &context.request_id,
+                "Send was not admitted by the engine".into(),
+            );
+            return QueueCommandOutcome::Continue;
+        };
+        let (mut session, verified) =
+            verify_session_locked(&context.app, &context.session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            crate::chat::app_context::release(&session.chat_id, &context.request_id);
+            pin.reject(&mut session, reason, "before_append");
+            return QueueCommandOutcome::Continue;
+        }
+        session
+            .settings
+            .get_mut()
+            .unwrap()
+            .begin_preparation(&context.request_id, pin);
         crate::buddy::companion::is_companion(&session.thread)
     };
     let chat_id = context.session_arc.lock().await.chat_id.clone();
@@ -2300,7 +2393,6 @@ async fn handle_user_message(
         };
         let mut message = user_message_with_client_message_id(
             parse_content_with_attachments(&serde_json::json!(text), &[]),
-            Vec::new(),
             client_message_id,
         );
         if let Err(error) = crate::buddy::companion::stamp_question_provenance(
@@ -2319,45 +2411,31 @@ async fn handle_user_message(
             );
             return QueueCommandOutcome::Continue;
         }
-        let message_id = message.message_id.clone();
+        let companion_unchanged = |session: &ChatSession| {
+            !session.closed
+                && session.trajectory_version == version
+                && crate::buddy::companion::is_companion(&session.thread)
+                && serde_json::to_value(&session.thread).ok() == serde_json::to_value(&thread).ok()
+        };
         {
             let mut session = context.session_arc.lock().await;
-            if session.closed
-                || session.trajectory_version != version
-                || !crate::buddy::companion::is_companion(&session.thread)
-                || serde_json::to_value(&session.thread).ok() != serde_json::to_value(&thread).ok()
-            {
-                reject_guard(
-                    &mut session,
-                    &context.request_id,
-                    "Companion changed while preparing the question; retry".into(),
-                );
+            let Some(pin) = session.settings.get_mut().unwrap().take_preparing(&context.request_id) else {
+                reject_guard(&mut session, &context.request_id, "Send was not admitted by the engine".into());
+                return QueueCommandOutcome::Continue;
+            };
+            let (mut session, verified) = verify_session_locked(&context.app, &context.session_arc, session, &pin).await;
+            if !companion_unchanged(&session) {
+                reject_guard(&mut session, &context.request_id, "Companion changed while preparing the question; retry".into());
                 return QueueCommandOutcome::Continue;
             }
-            session.add_message(message);
+            if let Err(reason) = verified {
+                pin.reject(&mut session, reason, "before_append");
+                return QueueCommandOutcome::Continue;
+            }
+            session.append_admitted_input(message);
+            session.attach_send_dispatch(pin);
+            session.live_diagnostics.accept(std::time::Instant::now());
         }
-        if let Err(error) = trajectories::try_save_trajectory_with_intent(
-            context.app.clone(),
-            context.session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            let mut session = context.session_arc.lock().await;
-            session.remove_message(&message_id);
-            reject_guard(
-                &mut session,
-                &context.request_id,
-                format!("Could not persist companion question: {error}"),
-            );
-            return QueueCommandOutcome::Continue;
-        }
-        context
-            .session_arc
-            .lock()
-            .await
-            .live_diagnostics
-            .accept(std::time::Instant::now());
         context.release_board_operation().await;
         start_generation(context.app.clone(), context.session_arc.clone()).await;
         return QueueCommandOutcome::Finished;
@@ -2378,7 +2456,7 @@ async fn handle_user_message(
         app_context_ids,
     ))
     .await;
-    let Some(prepared) = prepared else {
+    let Some((prepared, browser_preparation)) = prepared else {
         crate::chat::app_context::release(&chat_id, &context.request_id);
         return QueueCommandOutcome::Continue;
     };
@@ -2396,7 +2474,13 @@ async fn handle_user_message(
         );
         return QueueCommandOutcome::Continue;
     }
-    if !Box::pin(handle_oversized_browser_context(context, &prepared)).await {
+    if !Box::pin(handle_oversized_browser_context(
+        context,
+        &prepared,
+        browser_preparation.as_ref(),
+    ))
+    .await
+    {
         return QueueCommandOutcome::Continue;
     }
     let app = context.app.clone();
@@ -2409,26 +2493,13 @@ async fn handle_user_message(
     if aborted_before_start_generation(&session_arc).await {
         return QueueCommandOutcome::Continue;
     }
-    start_generation(app.clone(), session_arc.clone()).await;
+    start_generation(app, session_arc).await;
     QueueCommandOutcome::Finished
 }
 
-fn drain_user_batch_after_browser_context(
-    session: &mut ChatSession,
-    priority: bool,
-    browser_oversized: bool,
-) -> Vec<CommandRequest> {
-    if priority || browser_oversized {
-        return Vec::new();
-    }
-    let messages = drain_non_priority_user_messages(&mut session.command_queue);
-    if !messages.is_empty() {
-        for message in &messages {
-            session.record_command_queue_wait(&message.client_request_id);
-        }
-        session.emit_queue_update();
-    }
-    messages
+#[cfg(test)]
+tokio::task_local! {
+    static PROMPT_HOOK_PREFLIGHT_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 }
 
 async fn prepare_user_message(
@@ -2439,10 +2510,192 @@ async fn prepare_user_message(
     suppress_auto_enrichment: bool,
     client_message_id: Option<String>,
     app_context_ids: Vec<String>,
-) -> Option<PreparedUserMessage> {
+) -> Option<(PreparedUserMessage, Option<BrowserPreparation>)> {
     let app = context.app.clone();
     let session_arc = context.session_arc.clone();
-    let priority = context.priority;
+    let (pin, project, worktree, execution, trajectory_version) = {
+        let mut session = session_arc.lock().await;
+        let Some(pin) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(&context.request_id)
+            .cloned()
+        else {
+            return None;
+        };
+        (
+            pin,
+            session.work_project_root.clone(),
+            session.thread.worktree.clone(),
+            session.execution_abort.clone(),
+            session.trajectory_version,
+        )
+    };
+    let view = match PromptHookView::capture(
+        &app,
+        project.clone(),
+        worktree
+            .as_ref()
+            .map(|w| (w.root.clone(), w.source_workspace_root.clone())),
+        pin.hook_cancellation.clone(),
+    )
+    .await
+    {
+        Ok(view) => view,
+        Err(reason) => {
+            let mut session = session_arc.lock().await;
+            if pin.hook_cancellation.is_cancelled() {
+                session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                    request_id: context.request_id.clone(),
+                    reason: "send_interrupted".into(),
+                });
+            } else {
+                pin.reject(&mut session, reason, "preparation");
+            }
+            return None;
+        }
+    };
+    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookSnapshot);
+    let (browser_chat_id, turn_id) = {
+        let session = session_arc.lock().await;
+        (
+            session.chat_id.clone(),
+            session.turn_progress().map(|p| p.turn_id.get()),
+        )
+    };
+    let prompt_text = match &content {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    };
+    let prompt_payload = HookPayload::new(
+        &HookEvent::UserPromptSubmit,
+        browser_chat_id.clone(),
+        view.project_dir().to_owned(),
+    )
+    .with_user_prompt(prompt_text);
+    let on_hook_start = async {
+        if let Some(id) = turn_id {
+            session_arc
+                .lock()
+                .await
+                .advance_turn_progress(id, refact_chat_api::TurnProgressStage::Hooks);
+        }
+    };
+    #[cfg(test)]
+    if let Ok((entered, release, _)) = PROMPT_HOOK_PREFLIGHT_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    // History can advance while an empty hook view is being prepared. Only a hook
+    // that may run is bound to the prompt's captured history version.
+    let has_hooks = view.has_hooks();
+    let args = (
+        &app,
+        &session_arc,
+        &project,
+        &worktree,
+        &execution,
+        &pin,
+        context.request_id.as_str(),
+    );
+    let prompt_verdict = run_pinned_prompt_hooks(
+        app.clone(),
+        view,
+        prompt_payload,
+        on_hook_start,
+        move || async move {
+            let (app, session_arc, project, worktree, execution, pin, request_id) = args;
+            #[cfg(test)]
+            let _ = PROMPT_HOOK_PREFLIGHT_GATE.try_with(|(_, _, attempted)| attempted.notify_one());
+            let current = session_arc.try_lock().map_err(|_| PromptHookCheck::Busy)?;
+            let sessions = app.chat.sessions.try_read().map_err(|_| PromptHookCheck::Busy)?;
+            if current.work_project_root != *project
+                || current.thread.worktree.as_ref().map(|w| (&w.id, &w.root, &w.source_workspace_root))
+                    != worktree.as_ref().map(|w| (&w.id, &w.root, &w.source_workspace_root))
+                || (has_hooks && current.trajectory_version != trajectory_version)
+                || !Arc::ptr_eq(&current.execution_abort, execution)
+                || current.closed
+                || !current.settings.lock().unwrap().preparing_pin(request_id).is_some_and(|candidate| {
+                    Arc::ptr_eq(&candidate.compression_cap, &pin.compression_cap)
+                })
+                || !sessions.get(&current.chat_id).is_some_and(|active| Arc::ptr_eq(active, session_arc))
+            {
+                return Err(PromptHookCheck::Stale);
+            }
+            pin.verify_settings(app, &current).map_err(|reason| match reason {
+                SETTINGS_BUSY => PromptHookCheck::Busy,
+                reason => PromptHookCheck::Settings(reason),
+            })?;
+            Ok((current, sessions))
+        },
+    )
+    .await;
+    crate::chat::request_timing::mark(crate::chat::request_timing::Stage::HookVerdict);
+    let denial = match prompt_verdict {
+        Ok(ControlVerdict::Allow) => None,
+        Ok(ControlVerdict::Deny(reason)) => Some(reason),
+        Ok(ControlVerdict::Rewrite(_)) => Some("Prompt hooks cannot rewrite the submitted message".into()),
+        Err(PromptHookCheck::Stale) => Some(PromptHookCheck::Stale.message().into()),
+        Err(refusal) => {
+            let mut session = session_arc.lock().await;
+            match refusal {
+                PromptHookCheck::Cancelled => session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                    request_id: context.request_id.clone(), reason: "send_interrupted".into(),
+                }),
+                PromptHookCheck::Busy => pin.reject(&mut session, SETTINGS_BUSY, "preparation"),
+                PromptHookCheck::Settings(reason) => pin.reject(&mut session, reason, "preparation"),
+                PromptHookCheck::Stale => unreachable!(),
+            };
+            return None;
+        }
+    };
+    if let Some(reason) = denial {
+        let mut session = session_arc.lock().await;
+        if pin.hook_cancellation.is_cancelled() {
+            session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                request_id: context.request_id.clone(),
+                reason: "send_interrupted".into(),
+            });
+            return None;
+        }
+        if let Some(id) = turn_id {
+            session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::Blocked);
+        }
+        session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
+            request_id: context.request_id.clone(),
+            reason: "hook_denied".into(),
+            phase: "preparation".into(),
+            retryable: false,
+        });
+        let compression_phase = session.compression_phase;
+        let compression_reason = session.compression_reason;
+        session.append_error_message_deduped(&format!("Message blocked by hook: {}", reason));
+        let event = session.runtime_update_event(
+            types::SessionState::Error,
+            Some(format!("Message blocked by hook: {}", reason)),
+            false,
+            compression_phase,
+            compression_reason,
+        );
+        session.emit(event);
+        session.set_runtime_state(types::SessionState::Idle, None);
+        return None;
+    }
+
+    {
+        let session = session_arc.lock().await;
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            pin.reject(&mut session, reason, "before_context");
+            return None;
+        }
+        if !Arc::ptr_eq(&session.execution_abort, &execution)
+            || pin.hook_cancellation.is_cancelled()
+        {
+            return None;
+        }
+    }
     let mut skill_activation_info = None;
     if let Some(text) = content.as_str() {
         match expand_slash_command(app.clone(), text).await {
@@ -2499,167 +2752,109 @@ async fn prepare_user_message(
         None
     };
 
-    let (checkpoints_enabled, chat_id, latest_checkpoint, worktree) = {
-        let session = session_arc.lock().await;
-        (
-            session.thread.checkpoints_enabled,
-            session.chat_id.clone(),
-            find_latest_checkpoint(&session),
-            session.thread.worktree.clone(),
-        )
-    };
-
-    let checkpoints = if checkpoints_enabled {
-        create_checkpoint_async(
-            app.clone(),
-            latest_checkpoint.as_ref(),
-            &chat_id,
-            worktree.as_ref(),
-        )
-        .await
-    } else {
-        Vec::new()
-    };
-
-    let (has_browser_meta, attach_screenshot_on_send, browser_chat_id) = {
-        let session = session_arc.lock().await;
+    let (has_browser_meta, attach_screenshot_on_send, browser_preparation) = {
+        let mut session = session_arc.lock().await;
         let bm = session.thread.browser_meta.as_ref();
-        (
-            bm.is_some(),
-            bm.map_or(false, |m| m.attach_screenshot_on_send),
-            session.chat_id.clone(),
-        )
+        let has_browser_meta = bm.is_some();
+        let attach = bm.is_some_and(|m| m.attach_screenshot_on_send);
+        if let Some(id) = turn_id.filter(|_| has_browser_meta) {
+            session.advance_turn_progress(id, refact_chat_api::TurnProgressStage::ExplicitContext);
+        }
+        let browser_preparation = has_browser_meta.then(|| BrowserPreparation {
+            pin,
+            execution,
+            turn_id,
+            incarnation: session.settings_revision().incarnation(),
+            source: crate::chat::handlers::send_owner_scope(&session),
+        });
+        (has_browser_meta, attach, browser_preparation)
     };
 
-    let browser_ctx_result = browser_context::maybe_insert_browser_context(
-        app.gcx.clone(),
+    let browser_ctx_result = prepare_browser_context(
+        &app,
         &browser_chat_id,
         has_browser_meta,
         attach_screenshot_on_send,
     )
     .await;
 
-    let additional_messages = drain_user_batch_after_browser_context(
-        &mut *session_arc.lock().await,
-        priority,
-        browser_ctx_result
-            .as_ref()
-            .is_some_and(|(_, oversized)| *oversized),
-    );
-
-    let (session_id_for_hook, project_dir_for_hook) = {
-        let session = session_arc.lock().await;
-        let sid = session.chat_id.clone();
-        drop(session);
-        let pd = get_project_dir_string(app.clone()).await;
-        (sid, pd)
-    };
-    let prompt_text = match &content {
-        serde_json::Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
-    };
-    let prompt_payload = HookPayload::new(
-        &HookEvent::UserPromptSubmit,
-        session_id_for_hook.clone(),
-        project_dir_for_hook.clone(),
-    )
-    .with_user_prompt(prompt_text);
-    let prompt_verdict =
-        run_control_hooks(app.clone(), HookEvent::UserPromptSubmit, prompt_payload).await;
-    if let ControlVerdict::Deny(reason) = prompt_verdict {
-        let mut session = session_arc.lock().await;
-        session
-            .queued_user_merge_targets
-            .remove(&context.request_id);
-        for additional in &additional_messages {
-            session
-                .queued_user_merge_targets
-                .remove(&additional.client_request_id);
-            crate::chat::app_context::release(&session.chat_id, &additional.client_request_id);
-        }
-        let compression_phase = session.compression_phase;
-        let compression_reason = session.compression_reason;
-        session.append_error_message_deduped(&format!("Message blocked by hook: {}", reason));
-        let event = session.runtime_update_event(
-            types::SessionState::Error,
-            Some(format!("Message blocked by hook: {}", reason)),
-            false,
-            compression_phase,
-            compression_reason,
-        );
-        session.emit(event);
-        session.set_runtime_state(types::SessionState::Idle, None);
-        return None;
-    }
-
-    let additional_messages = {
-        let mut approved = Vec::new();
-        for additional in additional_messages {
-            let text = if let ChatCommand::UserMessage {
-                ref content, ..
-            } = additional.command
-            {
-                match content {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => serde_json::to_string(other).unwrap_or_default(),
-                }
-            } else {
-                approved.push(additional);
-                continue;
-            };
-            let add_verdict = run_control_hooks(
-                app.clone(),
-                HookEvent::UserPromptSubmit,
-                HookPayload::new(
-                    &HookEvent::UserPromptSubmit,
-                    session_id_for_hook.clone(),
-                    project_dir_for_hook.clone(),
-                )
-                .with_user_prompt(text),
-            )
-            .await;
-            if !matches!(add_verdict, ControlVerdict::Deny(_)) {
-                approved.push(additional);
-            } else {
-                session_arc
-                    .lock()
-                    .await
-                    .queued_user_merge_targets
-                    .remove(&additional.client_request_id);
-                let chat_id = session_arc.lock().await.chat_id.clone();
-                crate::chat::app_context::release(&chat_id, &additional.client_request_id);
-            }
-        }
-        approved
-    };
-    Some(PreparedUserMessage {
+    let prepared = PreparedUserMessage {
         content,
         attachments,
         context_files,
         suppress_auto_enrichment,
         client_message_id,
         app_context_ids,
-        checkpoints,
         skill_activation_name,
         skill_context_msg,
         browser_chat_id,
         browser_ctx_result,
-        additional_messages,
-    })
+    };
+    Some((prepared, browser_preparation))
+}
+
+#[cfg(test)]
+pub(crate) struct BrowserSnapshotFixture {
+    pub(crate) snapshot: fn() -> browser_context::BrowserContextSnapshot,
+    pub(crate) before_next_read:
+        std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BROWSER_SNAPSHOT_FIXTURE: Arc<BrowserSnapshotFixture>;
+}
+
+async fn browser_snapshot(
+    app: &AppState,
+    chat_id: &str,
+) -> Option<browser_context::BrowserContextSnapshot> {
+    #[cfg(test)]
+    if let Ok(fixture) = BROWSER_SNAPSHOT_FIXTURE.try_with(Arc::clone) {
+        let gate = fixture.before_next_read.lock().unwrap().take();
+        if let Some((entered, resume)) = gate {
+            entered.notify_one();
+            resume.notified().await;
+        }
+        return Some((fixture.snapshot)());
+    }
+    browser_context::get_browser_context_for_chat(app.gcx.clone(), chat_id).await
+}
+
+async fn prepare_browser_context(
+    app: &AppState,
+    chat_id: &str,
+    has_browser_meta: bool,
+    attach_screenshot: bool,
+) -> Option<(browser_context::BrowserContextMessages, bool)> {
+    #[cfg(test)]
+    if has_browser_meta && BROWSER_SNAPSHOT_FIXTURE.try_with(|_| ()).is_ok() {
+        let snapshot = browser_snapshot(app, chat_id).await?;
+        assert!(snapshot.total_bytes > 100 * 1024);
+        return Some((
+            browser_context::make_context_messages(&snapshot, None),
+            true,
+        ));
+    }
+    browser_context::maybe_insert_browser_context(
+        app.gcx.clone(),
+        chat_id,
+        has_browser_meta,
+        attach_screenshot,
+    )
+    .await
 }
 
 async fn handle_oversized_browser_context(
     context: &QueueCommandContext,
     prepared: &PreparedUserMessage,
+    preparation: Option<&BrowserPreparation>,
 ) -> bool {
-    let app = context.app.clone();
-    let session_arc = context.session_arc.clone();
     let content = &prepared.content;
     let attachments = &prepared.attachments;
     let context_files = &prepared.context_files;
     let suppress_auto_enrichment = prepared.suppress_auto_enrichment;
     let client_message_id = &prepared.client_message_id;
-    let checkpoints = &prepared.checkpoints;
     let skill_activation_name = &prepared.skill_activation_name;
     let skill_context_msg = &prepared.skill_context_msg;
     let browser_chat_id = &prepared.browser_chat_id;
@@ -2669,10 +2864,8 @@ async fn handle_oversized_browser_context(
         .map_or(false, |(_, oversize)| *oversize);
 
     if is_oversize {
-        if let Some((_, true)) = browser_ctx_result {
-            let snapshot =
-                browser_context::get_browser_context_for_chat(app.gcx.clone(), &browser_chat_id)
-                    .await;
+        if let Some(preparation) = preparation {
+            let snapshot = browser_snapshot(&context.app, browser_chat_id).await;
             if let Some(ref snap) = snapshot {
                 let action_bytes = serde_json::to_string(&snap.actions)
                     .unwrap_or_default()
@@ -2687,45 +2880,17 @@ async fn handle_oversized_browser_context(
                     .unwrap_or_default()
                     .len();
                 let pending_message_id = Uuid::new_v4().to_string();
-                let mut session = session_arc.lock().await;
-                if let Some(target) = session
-                    .queued_user_merge_targets
-                    .remove(&context.request_id)
-                {
-                    session
-                        .queued_user_merge_targets
-                        .insert(pending_message_id.clone(), target);
-                }
-                session.pending_browser_message = Some(PendingBrowserMessage {
+                let pending = PendingBrowserMessage {
                     pending_message_id: pending_message_id.clone(),
                     content: content.clone(),
                     attachments: attachments.clone(),
                     client_message_id: client_message_id.clone(),
-                    checkpoints: checkpoints.clone(),
                     context_files: context_files.clone(),
                     suppress_auto_enrichment,
                     skill_activation_name: skill_activation_name.clone(),
                     skill_context_msg: skill_context_msg.clone(),
-                });
-                session.mark_persisted_runtime_changed();
-                drop(session);
-                if let Err(error) = trajectories::try_save_trajectory_with_intent(
-                    app.clone(),
-                    session_arc.clone(),
-                    TrajectoryCommitIntent::Required,
-                )
-                .await
-                {
-                    let mut session = session_arc.lock().await;
-                    session.pending_browser_message = None;
-                    session.mark_persisted_runtime_changed();
-                    let detail = format!("Could not save the browser-context decision: {error}. Resend your message to try again.");
-                    session.append_error_message_deduped(&detail);
-                    session.set_runtime_state(SessionState::Error, Some(detail));
-                    return false;
-                }
-                let mut session = session_arc.lock().await;
-                session.emit(ChatEvent::BrowserContextOversize {
+                };
+                let event = ChatEvent::BrowserContextOversize {
                     total_bytes: action_bytes + console_bytes + network_bytes + mutation_bytes,
                     action_count: snap.actions.len(),
                     action_bytes,
@@ -2735,13 +2900,102 @@ async fn handle_oversized_browser_context(
                     network_bytes,
                     mutation_bytes,
                     pending_message_id: pending_message_id.clone(),
-                });
-                session.set_runtime_state(SessionState::WaitingUserInput, None);
+                };
+                park_browser_decision(context, preparation, pending, event).await;
             }
         }
         return false;
     }
     true
+}
+
+async fn park_browser_decision(
+    context: &QueueCommandContext,
+    preparation: &BrowserPreparation,
+    pending: PendingBrowserMessage,
+    event: ChatEvent,
+) {
+    let app = &context.app;
+    let session_arc = &context.session_arc;
+    let request_id = &context.request_id;
+    let pin = &preparation.pin;
+    let session = session_arc.lock().await;
+    let owns_preparation = |session: &ChatSession| {
+        let progress = session.turn_progress();
+        !session.closed
+            && Arc::ptr_eq(&session.execution_abort, &preparation.execution)
+            && !preparation.execution.load(Ordering::Acquire)
+            && !session.abort_flag.load(Ordering::Acquire)
+            && !session.user_interrupt_flag.load(Ordering::Acquire)
+            && !pin.hook_cancellation.is_cancelled()
+            && progress.map(|progress| progress.turn_id.get()) == preparation.turn_id
+            && progress.is_none_or(|progress| !progress.stage.is_terminal())
+            && session.settings_revision().incarnation() == preparation.incarnation
+            && preparation.source == crate::chat::handlers::send_owner_scope(session)
+            && !super::super::session_runtime::reserved_for_delete(
+                &app.chat.sessions,
+                &session.chat_id,
+            )
+            && session
+                .settings
+                .lock()
+                .unwrap()
+                .preparing_pin(request_id)
+                .is_some_and(|current| Arc::ptr_eq(&current.compression_cap, &pin.compression_cap))
+    };
+    let (mut session, verified) = verify_session_locked(app, session_arc, session, pin).await;
+    let verify = owns_preparation(&session).then_some(verified);
+    let live = app.chat.sessions.try_read().ok();
+    let still_owns = live.as_ref().is_some_and(|live| {
+        live.get(&session.chat_id)
+            .is_some_and(|owner| Arc::ptr_eq(owner, session_arc))
+    }) && owns_preparation(&session);
+    match verify.filter(|_| still_owns) {
+        None => return,
+        Some(Err(reason)) => {
+            pin.reject(&mut session, reason, "before_append");
+            return;
+        }
+        Some(Ok(())) => {}
+    }
+    let Some(pin) = session.settings.get_mut().unwrap().take_preparing(request_id) else {
+        return;
+    };
+    if let Some(old) = session.pending_browser_message.take() {
+        if let Some(old_pin) = session.settings.get_mut().unwrap().take_browser(&old.pending_message_id) {
+            session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
+                request_id: old_pin.request_id.clone(),
+                reason: "browser_decision_replaced".into(),
+                phase: "preparation".into(),
+                retryable: true,
+            });
+            session.emit(ChatEvent::Ack {
+                client_request_id: old_pin.request_id.clone(),
+                accepted: false,
+                result: Some(serde_json::json!({
+                    "code": "browser_decision_replaced",
+                    "pending_message_id": old.pending_message_id,
+                    "error": "A newer message replaced this pending browser decision. Your message was not sent.",
+                })),
+            });
+        }
+    }
+    session.settings.get_mut().unwrap().sends.park(&pin.request_id);
+    session.settings.get_mut().unwrap().park_browser(pending.pending_message_id.clone(), pin);
+    session.pending_browser_message = Some(pending);
+    session.mark_persisted_runtime_changed();
+    session.emit(event);
+    session.set_runtime_state(SessionState::WaitingUserInput, None);
+}
+
+fn normalized_input(mut messages: Vec<ChatMessage>) -> Vec<ChatMessage> {
+    for message in &mut messages {
+        crate::chat::tools::redact_tool_message_urls(message);
+        if message.message_id.is_empty() {
+            message.message_id = Uuid::new_v4().to_string();
+        }
+    }
+    messages
 }
 
 async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUserMessage) -> bool {
@@ -2754,12 +3008,10 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
         suppress_auto_enrichment,
         client_message_id,
         app_context_ids,
-        checkpoints,
         skill_activation_name,
         skill_context_msg,
         browser_chat_id: _,
         browser_ctx_result,
-        additional_messages,
     } = prepared;
     let request_id = &context.request_id;
     let chat_id_for_context = session_arc.lock().await.chat_id.clone();
@@ -2775,45 +3027,58 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             return false;
         }
     };
-    let mut accepted_user_messages = Vec::new();
-    let questions_cancelled;
-    let attention_questions;
-    {
+    let parsed_content = parse_content_with_attachments(&content, &attachments);
+    let (input, deferred) = {
         let mut session = session_arc.lock().await;
-        attention_questions = pending_attention_questions(&app, &session);
-        questions_cancelled = session.cancel_pending_questions();
-        if session.runtime.recovery.is_some() {
-            session.archive_recovery();
-            session.update_recovery(None);
+        let pin = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .preparing_pin(request_id)
+            .cloned();
+        let Some(pin) = pin else {
+            crate::chat::app_context::release(&session.chat_id, request_id);
+            reject_guard(
+                &mut session,
+                request_id,
+                "Send was not admitted by the engine".into(),
+            );
+            return false;
+        };
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            session
+                .settings
+                .get_mut()
+                .unwrap()
+                .take_preparing(request_id);
+            crate::chat::app_context::release(&session.chat_id, request_id);
+            pin.reject(&mut session, reason, "before_append");
+            return false;
         }
-        session.recovery_budget = None;
-
+        let defers_events = session.draft_message.is_some()
+            || session.has_pending_tool_result_window()
+            || crate::chat::context_rebuild::compression_attempt_active(&session);
+        let mut input = Vec::new();
+        let mut deferred = Vec::new();
         if let Some((ctx_messages, _)) = browser_ctx_result {
-            session.add_queued_user_context(request_id, ctx_messages.event);
+            if defers_events {
+                deferred.push(ctx_messages.event);
+            } else {
+                input.push(ctx_messages.event);
+            }
             if let Some(screenshot) = ctx_messages.screenshot {
-                session.add_queued_user_context(request_id, screenshot);
+                input.push(screenshot);
             }
         }
-
         if let Some(skill_msg) = skill_context_msg {
-            session.add_queued_user_context(request_id, skill_msg);
+            input.push(skill_msg);
         }
-
-        if !context_files.is_empty() {
-            apply_manual_context_files(&mut session, &context_files, request_id);
+        if let Some(files) = manual_context_files_message(&context_files) {
+            input.push(files);
         }
-
-        let parsed_content = parse_content_with_attachments(&content, &attachments);
-        accepted_user_messages.push(AcceptedUserMessage {
-            chat_id: session.chat_id.clone(),
-            thread: session.thread.clone(),
-            content: parsed_content.clone(),
-        });
-        let mut user_message = user_message_with_client_message_id(
-            parsed_content.clone(),
-            checkpoints,
-            client_message_id,
-        );
+        let mut user_message =
+            user_message_with_client_message_id(parsed_content.clone(), client_message_id);
         for message in app_context_msgs {
             if let Ok(records) =
                 refact_privacy::records_from_messages(std::slice::from_ref(&message))
@@ -2823,30 +3088,71 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
                     records.into_iter().map(|(_, record)| record),
                 );
             }
-            session.add_queued_user_context(request_id, message);
+            input.push(message);
         }
-        session.add_or_merge_queued_user_message(request_id, user_message);
+        input.push(user_message);
+        (normalized_input(input), deferred)
+    };
+    let mut accepted_user_messages = Vec::new();
+    let attention_questions;
+    {
+        let mut session = session_arc.lock().await;
+        let Some(pin) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .take_preparing(request_id)
+        else {
+            crate::chat::app_context::release(&session.chat_id, request_id);
+            reject_guard(
+                &mut session,
+                request_id,
+                "Send was not admitted by the engine".into(),
+            );
+            return false;
+        };
+        let (mut session, verified) = verify_session_locked(&app, &session_arc, session, &pin).await;
+        if let Err(reason) = verified {
+            crate::chat::app_context::release(&session.chat_id, request_id);
+            pin.reject(&mut session, reason, "before_append");
+            return false;
+        }
+        attention_questions = pending_attention_questions(&app, &session);
+        session.cancel_pending_questions();
+        if session.runtime.recovery.is_some() {
+            session.archive_recovery();
+            session.update_recovery(None);
+        }
+        session.recovery_budget = None;
+
+        for message in deferred {
+            session.add_message(message);
+        }
+        for message in input {
+            session.append_admitted_input(message);
+        }
+        crate::chat::request_timing::mark(crate::chat::request_timing::Stage::UserAppend);
+        accepted_user_messages.push(AcceptedUserMessage {
+            chat_id: session.chat_id.clone(),
+            thread: session.thread.clone(),
+            content: parsed_content.clone(),
+        });
+        session.attach_send_dispatch(pin);
         crate::chat::app_context::commit(&session.chat_id, request_id);
         session.live_diagnostics.accept(std::time::Instant::now());
         note_user_turn_resets_goal_pursuit(&mut session);
         if session.messages.iter().filter(|m| m.role == "user").count() == 1 {
+            trajectories::start_live_title(&app, &session_arc, &session);
             let chat_id = session.chat_id.clone();
             let first_user_text_preview = parsed_content
                 .content_text_only()
                 .chars()
                 .take(80)
                 .collect();
-            drop(session);
-            push_user_activity(
-                app.clone(),
-                UserAction::ChatStarted {
-                    chat_id,
-                    first_user_text_preview,
-                    ts: Utc::now(),
-                },
-            )
-            .await;
-            session = session_arc.lock().await;
+            let sink = app.activity_sink.clone();
+            crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Activity, async move {
+                sink.record_user_action(UserAction::ChatStarted { chat_id, first_user_text_preview, ts: Utc::now() }).await;
+            });
         }
 
         if suppress_auto_enrichment && context_files.is_empty() {
@@ -2856,99 +3162,19 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
         if let Some(ref skill_name) = skill_activation_name {
             session.set_active_skill(skill_name.clone());
         }
-
-        for additional in additional_messages {
-            if let ChatCommand::UserMessage {
-                content: add_content,
-                attachments: add_attachments,
-                context_files: add_ctx_files,
-                suppress_auto_enrichment: add_suppress_auto_enrichment,
-                client_message_id: add_client_message_id,
-                app_context_ids: add_app_context_ids,
-            } = additional.command
-            {
-                let add_context_msgs = match crate::chat::app_context::messages_for(
-                    &session.chat_id,
-                    &additional.client_request_id,
-                    &add_app_context_ids,
-                ) {
-                    Ok(messages) => messages,
-                    Err(error) => {
-                        crate::chat::app_context::release(
-                            &session.chat_id,
-                            &additional.client_request_id,
-                        );
-                        reject_guard(&mut session, &additional.client_request_id, error);
-                        continue;
-                    }
-                };
-                if !add_ctx_files.is_empty() {
-                    apply_manual_context_files(
-                        &mut session,
-                        &add_ctx_files,
-                        &additional.client_request_id,
-                    );
-                }
-                if add_suppress_auto_enrichment && add_ctx_files.is_empty() {
-                    session.suppress_auto_enrichment_for_next_turn = true;
-                }
-                let add_parsed = parse_content_with_attachments(&add_content, &add_attachments);
-                accepted_user_messages.push(AcceptedUserMessage {
-                    chat_id: session.chat_id.clone(),
-                    thread: session.thread.clone(),
-                    content: add_parsed.clone(),
-                });
-                let mut add_message = user_message_with_client_message_id(
-                    add_parsed,
-                    Vec::new(),
-                    add_client_message_id,
-                );
-                for message in add_context_msgs {
-                    if let Ok(records) =
-                        refact_privacy::records_from_messages(std::slice::from_ref(&message))
-                    {
-                        crate::privacy::records::merge_records(
-                            &mut add_message,
-                            records.into_iter().map(|(_, record)| record),
-                        );
-                    }
-                    session.add_queued_user_context(&additional.client_request_id, message);
-                }
-                session
-                    .add_or_merge_queued_user_message(&additional.client_request_id, add_message);
-                crate::chat::app_context::commit(&session.chat_id, &additional.client_request_id);
-                session.live_diagnostics.accept(std::time::Instant::now());
-                note_user_turn_resets_goal_pursuit(&mut session);
-            }
-        }
     }
 
     leave_attention_questions(&app, attention_questions);
-    for accepted_user_message in accepted_user_messages {
-        let _ = maybe_enqueue_chat_reaction(app.clone(), accepted_user_message).await;
+    if !accepted_user_messages.is_empty() {
+        let mut session = session_arc.lock().await;
+        let observation_app = app.clone();
+        crate::chat::observations::publish(&app, &session_arc, &mut session, crate::chat::observations::Kind::Reaction, async move {
+            for message in accepted_user_messages {
+                maybe_enqueue_chat_reaction(observation_app.clone(), message).await;
+            }
+        });
     }
 
-    if questions_cancelled {
-        if let Err(error) = trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        {
-            let mut session = session_arc.lock().await;
-            let error = format!("failed to persist cancelled question answers: {error}");
-            session.emit(ChatEvent::Ack {
-                client_request_id: request_id.clone(),
-                accepted: false,
-                result: Some(serde_json::json!({ "error": error.clone() })),
-            });
-            session.append_error_message_deduped(&error);
-            session.set_runtime_state(SessionState::Error, Some(error));
-            session.queue_notify.notify_one();
-            return false;
-        }
-    }
     if context.native_guard.is_none() && context.supervision_guard.is_none() {
         if let Err(error) = Box::pin(crate::tasks::custody::repair_owner_on_planner_use(
             &app,
@@ -2959,13 +3185,10 @@ async fn add_user_messages(context: &QueueCommandContext, prepared: PreparedUser
             tracing::warn!(%error, "Legacy planner custody repair deferred");
         }
     }
-    if !questions_cancelled {
-        maybe_save_trajectory_background_with_intent(
-            app.clone(),
-            session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
-        );
-    }
+    maybe_save_trajectory_background(
+        app.clone(),
+        session_arc.clone(),
+    );
     true
 }
 
@@ -2975,7 +3198,6 @@ mod legacy_planner_use_tests {
     use crate::tasks::storage;
     use serde_json::{json, Value};
 
-    const OPENER: &str = "planner-legacy-1";
     const WINNER: &str = "0334176e-f87d-47fa-bb9c-56993803cddb";
 
     async fn fixture() -> (tempfile::TempDir, AppState, String, std::path::PathBuf) {
@@ -3033,21 +3255,21 @@ mod legacy_planner_use_tests {
             suppress_auto_enrichment: true,
             client_message_id: None,
             app_context_ids: vec![],
-            checkpoints: vec![],
             skill_activation_name: None,
             skill_context_msg: None,
-            browser_chat_id: OPENER.into(),
+            browser_chat_id: context.session_arc.lock().await.chat_id.clone(),
             browser_ctx_result: None,
-            additional_messages: vec![],
         };
+        admit_test_pin(context).await;
         assert!(Box::pin(add_user_messages(context, prepared)).await);
     }
 
     #[tokio::test]
     async fn actual_planner_send_repairs_latest_valid_saved_planner_not_the_caller() {
         let (_temp, app, task, dir) = fixture().await;
-        store(&dir, &task, OPENER, "2020-01-01T00:00:00Z", json!({})).await;
-        store(&dir, &task, WINNER, "2026-01-29T13:43:29.349859043+00:00", json!({"link_type":"handoff", "parent_id":"prior", "root_chat_id":OPENER,"updated_at":"2026-01-29T13:43:30Z"})).await;
+        let opener = uuid::Uuid::new_v4().to_string();
+        store(&dir, &task, &opener, "2020-01-01T00:00:00Z", json!({})).await;
+        store(&dir, &task, WINNER, "2026-01-29T13:43:29.349859043+00:00", json!({"link_type":"handoff", "parent_id":"prior", "root_chat_id":opener,"updated_at":"2026-01-29T13:43:30Z"})).await;
         for (id, extra) in [
             (
                 "linked",
@@ -3070,7 +3292,7 @@ mod legacy_planner_use_tests {
         ] {
             store(&dir, &task, id, "2027-01-01T00:00:00Z", extra).await;
         }
-        let context = open(&app, OPENER).await;
+        let context = open(&app, &opener).await;
         let before = storage::load_board(app.gcx.clone(), &task).await.unwrap();
         assert_eq!(
             before.owner_chat_id, None,
@@ -3091,8 +3313,9 @@ mod legacy_planner_use_tests {
     async fn actual_planner_send_never_overwrites_existing_or_concurrent_owner() {
         for race in [false, true] {
             let (_temp, app, task, dir) = fixture().await;
-            store(&dir, &task, OPENER, "2020-01-01T00:00:00Z", json!({})).await;
-            let context = open(&app, OPENER).await;
+            let opener = uuid::Uuid::new_v4().to_string();
+            store(&dir, &task, &opener, "2020-01-01T00:00:00Z", json!({})).await;
+            let context = open(&app, &opener).await;
             let selected = Arc::new(tokio::sync::Notify::new());
             let resume = Arc::new(tokio::sync::Notify::new());
             let mut use_planner = Box::pin(
@@ -3125,13 +3348,14 @@ mod legacy_planner_use_tests {
     #[tokio::test]
     async fn actual_planner_send_without_eligible_saved_record_keeps_refusal() {
         let (_temp, app, task, dir) = fixture().await;
-        store(&dir, &task, OPENER, "not-a-persisted-date", json!({})).await;
-        let context = open(&app, OPENER).await;
+        let opener = uuid::Uuid::new_v4().to_string();
+        store(&dir, &task, &opener, "not-a-persisted-date", json!({})).await;
+        let context = open(&app, &opener).await;
         send(&context).await;
         let board = storage::load_board(app.gcx.clone(), &task).await.unwrap();
         assert_eq!(board.owner_chat_id, None);
         assert!(board
-            .require_owner(OPENER)
+            .require_owner(&opener)
             .unwrap_err()
             .contains("has no owner"));
         assert!(!dir.join("goal.json").exists());
@@ -3158,7 +3382,6 @@ mod answer_replay_tests {
         let app = AppState::from_gcx(gcx).await;
         let mut session = ChatSession::new("answer-replay-diagnostics".into());
         session.thread.mode = "chat".into();
-        session.thread.checkpoints_enabled = false;
         session.thread.include_project_info = false;
         session.thread.auto_enrichment_enabled = Some(false);
         session.add_message(ChatMessage {
@@ -3174,7 +3397,6 @@ mod answer_replay_tests {
         let answer_content = answer_questions_content("ask-replay", &answers);
         session.add_message(user_message_with_client_message_id(
             ChatContent::SimpleText(answer_content.clone()),
-            Vec::new(),
             Some("answer-request".into()),
         ));
         session
@@ -3196,11 +3418,10 @@ mod answer_replay_tests {
             });
         let original_accepted_at = std::time::Instant::now() - std::time::Duration::from_secs(30);
         session.live_diagnostics.accept(original_accepted_at);
-        let queued: CommandRequest = serde_json::from_value(serde_json::json!({
-            "client_request_id": "next-user", "type": "user_message",
-            "content": "next turn", "priority": false
-        }))
-        .unwrap();
+        let queued = crate::chat::queued_user_message(
+            "next-user",
+            serde_json::json!({"content": "next turn"}),
+        );
         session.command_queue.push_back(queued);
         let session_arc = Arc::new(AMutex::new(session));
         app.chat
@@ -3251,8 +3472,7 @@ mod answer_replay_tests {
 mod queued_browser_tests {
     use super::*;
 
-    #[tokio::test]
-    async fn queued_browser_decision_rebinds_pending_merge_without_new_user() {
+    async fn fixture(chat_id: &str) -> (tempfile::TempDir, AppState, Arc<AMutex<ChatSession>>) {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -3265,72 +3485,128 @@ mod queued_browser_tests {
             .unwrap()
             .push(dir.path().to_path_buf());
         let app = AppState::from_gcx(gcx).await;
-        let mut session = ChatSession::new("queued-browser-decision".into());
-        session.thread.checkpoints_enabled = false;
+        let mut session = ChatSession::new(chat_id.into());
         session.add_message(ChatMessage {
             message_id: "original".into(),
             role: "user".into(),
             content: ChatContent::SimpleText("first".into()),
             ..Default::default()
         });
-        session
-            .queued_user_merge_targets
-            .insert("pending-browser".into(), "original".into());
-        session.queued_user_restart_target = Some("original".into());
-        session.pending_browser_message = Some(PendingBrowserMessage {
-            pending_message_id: "pending-browser".into(),
-            content: serde_json::json!("second"),
-            attachments: vec![],
-            client_message_id: None,
-            checkpoints: vec![],
-            context_files: vec![],
-            suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
-        });
-        let image_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2Nk+M/wHwAF/gL+3MxZ5wAAAABJRU5ErkJggg==";
-        assert!(crate::call_validation::MultimodalElement::new(
-            "image/png".into(),
-            image_data.into()
-        )
-        .is_ok());
-        let third: CommandRequest = serde_json::from_value(serde_json::json!({
-            "client_request_id":"third", "type":"user_message", "priority":false,
-            "content":"third", "client_message_id":"third-client",
-            "attachments":[{"image_url":{"url":format!("data:image/png;base64,{image_data}")}}],
-            "context_files":[{"file_name":"third.rs", "file_content":"third context", "line1":1, "line2":1}]
-        })).unwrap();
-        session.command_queue.push_back(third.clone());
-        session
-            .queued_user_merge_targets
-            .insert("third".into(), "original".into());
-        assert!(drain_user_batch_after_browser_context(&mut session, false, true).is_empty());
-        assert_eq!(
-            session.command_queue.front().unwrap().client_request_id,
-            "third"
-        );
-        assert_eq!(
-            serde_json::to_value(&session.command_queue[0]).unwrap(),
-            serde_json::to_value(&third).unwrap()
-        );
-        session.set_planner_pause("test hold".into(), None);
         let session_arc = Arc::new(AMutex::new(session));
         app.chat
             .sessions
             .write()
             .await
-            .insert("queued-browser-decision".into(), session_arc.clone());
-        let context = QueueCommandContext {
-            app,
+            .insert(chat_id.into(), session_arc.clone());
+        (dir, app, session_arc)
+    }
+
+    fn context(
+        app: &AppState,
+        session_arc: &Arc<AMutex<ChatSession>>,
+        request_id: &str,
+    ) -> QueueCommandContext {
+        QueueCommandContext {
+            app: app.clone(),
             session_arc: session_arc.clone(),
-            request_id: "decision-request".into(),
-            priority: true,
+            request_id: request_id.into(),
+            priority: false,
             native_guard: None,
             supervision_guard: None,
             board_operation: AMutex::new(None),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_hook_preflight_rechecks_busy_authority_without_rejecting_history_advance() {
+        use tokio::sync::Notify;
+        for (project_changed, history_advanced) in [(false, false), (false, true), (true, false)] {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (_dir, app, session) = fixture(&id).await;
+            let context = context(&app, &session, "prompt-preflight");
+            crate::chat::enqueue_live_test_send(&app, &session, crate::chat::queued_user_message(
+                "prompt-preflight", serde_json::json!({"content":"new prompt"}),
+            )).await;
+            session.lock().await.settings.get_mut().unwrap().claim_queued("prompt-preflight");
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let attempted = Arc::new(Notify::new());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut prepare = Box::pin(PROMPT_HOOK_PREFLIGHT_GATE.scope(
+                    (entered.clone(), release.clone(), attempted.clone()),
+                    prepare_user_message(&context, serde_json::json!("new prompt"), vec![], vec![], false, None, vec![]),
+                ));
+                tokio::select! {
+                    _ = entered.notified() => {},
+                    _ = &mut prepare => panic!("preparation completed before the authority check"),
+                }
+                let mut live = session.lock().await;
+                if project_changed {
+                    live.work_project_root = Some(_dir.path().join("new-project"));
+                } else if history_advanced {
+                    live.increment_version();
+                }
+                let caps = app.gcx.caps_state.write().await;
+                release.notify_one();
+                tokio::select! {
+                    _ = attempted.notified() => {},
+                    _ = &mut prepare => panic!("transient contention was not retried"),
+                }
+                drop(live);
+                drop(caps);
+                let prepared = prepare.await;
+                if project_changed {
+                    assert!(prepared.is_none());
+                    assert!(session.lock().await.messages.iter().any(|m| {
+                        m.role == "error" && m.content.content_text_only().contains("blocked by hook")
+                    }));
+                } else {
+                    let (prepared, _) = prepared.expect("empty hook view should not pin trajectory history");
+                    assert!(add_user_messages(&context, prepared).await);
+                    let live = session.lock().await;
+                    assert_eq!(live.messages.iter().filter(|m| m.role == "user" && m.content.content_text_only() == "new prompt").count(), 1);
+                }
+            }).await.unwrap();
+        }
+    }
+
+    fn pending(id: &str, content: &str) -> PendingBrowserMessage {
+        PendingBrowserMessage {
+            pending_message_id: id.into(),
+            content: serde_json::json!(content),
+            attachments: vec![],
+            client_message_id: Some(format!("{content}-client")),
+            context_files: vec![],
+            suppress_auto_enrichment: false,
+            skill_activation_name: None,
+            skill_context_msg: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn browser_decision_resumes_the_original_pinned_send_as_a_new_user_message() {
+        let (_dir, app, session_arc) = fixture("browser-decision-resume").await;
+        crate::chat::enqueue_live_test_send(
+            &app,
+            &session_arc,
+            crate::chat::queued_user_message(
+                "original-send",
+                serde_json::json!({"content": "second"}),
+            ),
+        )
+        .await;
+        let descriptor = pending("pending-browser", "second");
+        {
+            let mut session = session_arc.lock().await;
+            assert!(session.command_queue.pop_front().is_some());
+            let settings = session.settings.get_mut().unwrap();
+            let pin = settings.queued.remove("original-send").unwrap();
+            settings.park_browser("pending-browser".into(), pin);
+            session.pending_browser_message = Some(descriptor);
+            session.set_planner_pause("test hold".into(), None);
+        }
         handle_browser_context_decision(
-            &context,
+            &context(&app, &session_arc, "decision-request"),
             "pending-browser".into(),
             false,
             false,
@@ -3344,98 +3620,76 @@ mod queued_browser_tests {
         .await;
         let session = session_arc.lock().await;
         assert!(session.pending_browser_message.is_none());
+        let users: Vec<_> = session
+            .messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .collect();
+        assert_eq!(users.len(), 2, "a resumed Send is appended, never merged");
+        assert_eq!(users[0].content.content_text_only(), "first");
+        assert_eq!(users[1].content.content_text_only(), "second");
+        let settings = session.settings.lock().unwrap();
+        assert!(settings.browser.is_none());
         assert_eq!(
-            session.messages[0].content.content_text_only(),
-            "first\nsecond"
+            settings.awaiting_dispatch.as_ref().unwrap().request_id,
+            "original-send",
+            "the decision resumes the original Send pin; it is not a new Send"
         );
-        assert_eq!(
-            session
-                .queued_user_merge_targets
-                .get("third")
-                .map(String::as_str),
-            Some("original")
-        );
+        drop(settings);
         assert!(
             session.draft_message.is_none(),
             "decision bypassed planner hold"
         );
-        drop(session);
-        let third_context = QueueCommandContext {
-            request_id: "third".into(),
-            priority: false,
-            ..context
-        };
-        let third = session_arc.lock().await.command_queue.pop_front().unwrap();
-        let ChatCommand::UserMessage {
-            content,
-            attachments,
-            context_files,
-            suppress_auto_enrichment,
-            client_message_id,
-            ..
-        } = third.command
-        else {
-            panic!("third request changed")
-        };
-        let prepared = prepare_user_message(
-            &third_context,
-            content,
-            attachments,
-            context_files,
-            suppress_auto_enrichment,
-            client_message_id,
-            Vec::new(),
-        )
-        .await
-        .unwrap();
-        assert!(add_user_messages(&third_context, prepared).await);
-        let session = session_arc.lock().await;
-        let users: Vec<_> = session
-            .messages
-            .iter()
-            .filter(|message| message.role == "user")
-            .collect();
-        assert_eq!(users.len(), 1);
-        assert_eq!(users[0].message_id, "original");
-        assert_eq!(users[0].content.content_text_only(), "first\nsecond\nthird");
-        let ChatContent::Multimodal(parts) = &users[0].content else {
-            panic!("third attachment lost")
-        };
-        assert!(parts
-            .iter()
-            .any(|part| part.m_type == "image/png" && part.m_content == image_data));
-        assert!(session.messages.iter().any(|message| matches!(&message.content, ChatContent::ContextFiles(files) if files.iter().any(|file| file.file_content == "third context"))));
-        assert!(session.queued_user_merge_targets.is_empty());
     }
 
     #[tokio::test]
-    async fn queued_browser_context_and_screenshot_precede_merged_user() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let mut session = ChatSession::new("queued-browser-merge".into());
-        session.thread.checkpoints_enabled = false;
-        session.add_message(ChatMessage {
-            message_id: "original".into(),
-            role: "user".into(),
-            content: ChatContent::SimpleText("first".into()),
-            ..Default::default()
-        });
-        session.start_stream().unwrap();
-        let request: CommandRequest = serde_json::from_value(serde_json::json!({"client_request_id":"queued", "type":"user_message", "content":"second", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            types::EnqueueCommandOutcome::Accepted
-        );
-        let session_arc = Arc::new(AMutex::new(session));
-        let context = QueueCommandContext {
-            app,
-            session_arc: session_arc.clone(),
-            request_id: "queued".into(),
-            priority: false,
-            native_guard: None,
-            supervision_guard: None,
-            board_operation: AMutex::new(None),
-        };
+    async fn restored_browser_decision_without_its_send_pin_is_refused_not_dispatched() {
+        let (_dir, app, session_arc) = fixture("browser-decision-pinless").await;
+        let mut events = session_arc.lock().await.subscribe();
+        session_arc.lock().await.pending_browser_message =
+            Some(pending("restored-browser", "lost"));
+        handle_browser_context_decision(
+            &context(&app, &session_arc, "decision-request"),
+            "restored-browser".into(),
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let session = session_arc.lock().await;
+        assert!(session.pending_browser_message.is_none());
+        assert_eq!(session.messages.len(), 1);
+        assert!(session.settings.lock().unwrap().awaiting_dispatch.is_none());
+        assert!(session.draft_message.is_none());
+        let mut refused = false;
+        while let Ok(raw) = events.try_recv() {
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            refused |= event["type"] == "ack"
+                && event["client_request_id"] == "decision-request"
+                && event["accepted"] == false;
+        }
+        assert!(refused);
+    }
+
+    #[tokio::test]
+    async fn browser_context_and_screenshot_precede_the_appended_user_message() {
+        let (_dir, app, session_arc) = fixture("browser-context-order").await;
+        crate::chat::enqueue_live_test_send(
+            &app,
+            &session_arc,
+            crate::chat::queued_user_message("queued", serde_json::json!({"content": "second"})),
+        )
+        .await;
+        {
+            let mut session = session_arc.lock().await;
+            session.command_queue.pop_front();
+            session.settings.get_mut().unwrap().claim_queued("queued");
+        }
         let prepared = PreparedUserMessage {
             content: serde_json::json!("second"),
             attachments: vec![],
@@ -3443,11 +3697,9 @@ mod queued_browser_tests {
             suppress_auto_enrichment: false,
             client_message_id: None,
             app_context_ids: Vec::new(),
-            checkpoints: vec![],
             skill_activation_name: None,
             skill_context_msg: None,
-            browser_chat_id: "queued-browser-merge".into(),
-            additional_messages: vec![],
+            browser_chat_id: "browser-context-order".into(),
             browser_ctx_result: Some((
                 browser_context::BrowserContextMessages {
                     event: ChatMessage {
@@ -3471,25 +3723,16 @@ mod queued_browser_tests {
                 false,
             )),
         };
-        assert!(add_user_messages(&context, prepared).await);
+        assert!(add_user_messages(&context(&app, &session_arc, "queued"), prepared).await);
         let session = session_arc.lock().await;
-        assert_eq!(
-            session
-                .messages
-                .iter()
-                .map(|message| message.message_id.as_str())
-                .collect::<Vec<_>>(),
-            ["browser-event", "browser-image", "original"]
-        );
-        assert_eq!(
-            session.messages[2].content.content_text_only(),
-            "first\nsecond"
-        );
-        let ChatContent::Multimodal(parts) = &session.messages[1].content else {
-            panic!("browser attachment lost")
-        };
-        assert_eq!(parts[0].m_content, "image-bytes");
-        assert!(session.queued_user_merge_targets.is_empty());
+        let ids: Vec<_> = session
+            .messages
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect();
+        assert_eq!(&ids[..3], ["original", "browser-event", "browser-image"]);
+        assert_eq!(session.messages[3].content.content_text_only(), "second");
+        assert_eq!(session.messages[0].content.content_text_only(), "first");
     }
 }
 
@@ -3518,7 +3761,6 @@ mod recovery_acceptance_regressions {
             },
             next_retry_at_ms: None,
             deadline_at_ms: None,
-            retry_not_before_ms: None,
             terminal_reason: None,
             attempts: vec![],
         }
@@ -3528,7 +3770,6 @@ mod recovery_acceptance_regressions {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let mut session = ChatSession::new(name.into());
         session.thread.mode = "chat".into();
-        session.thread.checkpoints_enabled = false;
         session.thread.include_project_info = false;
         session.thread.auto_enrichment_enabled = Some(false);
         session.add_message(ChatMessage::new("system".into(), "test system".into()));
@@ -3606,6 +3847,7 @@ mod recovery_acceptance_regressions {
             .lock()
             .unwrap() = vec![workspace.path().to_path_buf()];
         let question_id = pending_question_with_waiter(&context).await;
+        admit_test_pin(&context).await;
         assert!(add_user_messages(&context, prepared()).await);
         assert_eq!(context.app.attention().blocked_runs(&question_id), 0);
         assert_eq!(
@@ -3622,12 +3864,10 @@ mod recovery_acceptance_regressions {
             suppress_auto_enrichment: true,
             client_message_id: None,
             app_context_ids: vec![],
-            checkpoints: vec![],
             skill_activation_name: None,
             skill_context_msg: None,
             browser_chat_id: "test".into(),
             browser_ctx_result: None,
-            additional_messages: vec![],
         }
     }
 
@@ -3672,7 +3912,6 @@ mod recovery_acceptance_regressions {
             content: serde_json::json!("new user"),
             attachments: vec![],
             client_message_id: None,
-            checkpoints: vec![],
             context_files: vec![],
             suppress_auto_enrichment: true,
             skill_activation_name: None,
@@ -3686,6 +3925,7 @@ mod recovery_acceptance_regressions {
             .workspace_folders
             .lock()
             .unwrap() = vec![workspace.path().to_path_buf()];
+        park_test_browser_pin(&context, "pending").await;
         let mut events = context.session_arc.lock().await.subscribe();
         handle_browser_context_decision(
             &context,
@@ -3736,6 +3976,7 @@ mod recovery_acceptance_regressions {
     #[tokio::test]
     async fn accepted_user_archives_before_first_append() {
         let context = context("accept-recovery").await;
+        admit_test_pin(&context).await;
         assert!(add_user_messages(&context, prepared()).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());
@@ -3789,20 +4030,18 @@ mod recovery_acceptance_regressions {
         assert_eq!(serde_json::to_value(&session.messages).unwrap(), before);
     }
 
+    #[serial_test::serial(trajectory_perf)]
     #[tokio::test]
-    async fn cancellation_save_failure_keeps_accepted_user_and_archived_recovery() {
+    async fn cancelled_questions_do_not_gate_the_accepted_user_and_archived_recovery() {
         let context = context("reject-cancel-save-recovery").await;
         let question_id = pending_question_with_waiter(&context).await;
-        handle_user_message(
+        admit_test_pin(&context).await;
+        let (prepared, _) = prepare_user_message(
             &context,
             serde_json::json!("new user"),
-            vec![],
-            vec![],
-            true,
-            None,
-            vec![],
-        )
-        .await;
+            vec![], vec![], true, None, vec![],
+        ).await.unwrap();
+        assert!(add_user_messages(&context, prepared).await);
         let session = context.session_arc.lock().await;
         assert!(session.runtime.recovery.is_none());
         assert!(session.recovery_budget.is_none());
@@ -3817,10 +4056,6 @@ mod recovery_acceptance_regressions {
             .messages
             .iter()
             .any(|m| m.content.content_text_only() == "new user"));
-        assert_eq!(session.runtime.state, SessionState::Error);
-        assert!(session.messages.iter().any(|m| m
-            .content
-            .content_text_only()
-            .starts_with("failed to persist cancelled question answers:")));
+        assert_ne!(session.runtime.state, SessionState::Error);
     }
 }

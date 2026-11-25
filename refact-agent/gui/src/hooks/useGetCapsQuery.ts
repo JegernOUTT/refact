@@ -1,62 +1,62 @@
-import { useEffect } from "react";
-import { QueryStatus } from "@reduxjs/toolkit/query";
-import { useAppSelector } from "./useAppSelector";
-import { useAppDispatch } from "./useAppDispatch";
-import { selectConfig } from "../features/Config/configSlice";
-import { getIsAuthError } from "../features/Errors/errorsSlice";
-import { selectBackendStatus } from "../features/Connection";
-import { capsApi } from "../services/refact/caps";
+import { useEffect, useMemo } from "react";
+import { useStore } from "react-redux";
+import { isRecord } from "../utils/isRecord";
+import {
+  capsInterest,
+  capsModelSnapshotReceived,
+  readCapsSnapshot,
+} from "../services/refact/caps";
+import { readMetadataSection } from "../services/refact/clientState";
+import { useBusProjection } from "../services/refact/eventBus/store";
+import { projectionErrorMessage } from "../services/refact/ragStatus";
 import { useGetPing } from "./useGetPing";
-import { hasUsableEngineEndpoint } from "../services/refact/apiUrl";
+import { useAppDispatch } from "./useAppDispatch";
 
-const EMPTY_CAPS_POLLING_INTERVAL_MS = 2000;
-const STARTUP_CAPS_POLLING_INTERVAL_MS = 5000;
+const published = new WeakMap<object, unknown>();
 
 export const useGetCapsQuery = (_args?: undefined) => {
   const dispatch = useAppDispatch();
-  const isAuthError = useAppSelector(getIsAuthError);
-  const config = useAppSelector(selectConfig);
-  const backendStatus = useAppSelector(selectBackendStatus);
-  const cachedCaps = useAppSelector(
-    (state) => capsApi.endpoints.getCaps.select(undefined)(state).data,
-  );
-  const cachedCapsStatus = useAppSelector(
-    (state) => capsApi.endpoints.getCaps.select(undefined)(state).status,
-  );
-  useGetPing();
-  const canFetchCaps = hasUsableEngineEndpoint(config);
-  const skip = !!isAuthError || !canFetchCaps || backendStatus === "offline";
-  const isCapsUninitialized = cachedCapsStatus === QueryStatus.uninitialized;
-  const hasLoadedEmptyModelList =
-    !!cachedCaps && Object.keys(cachedCaps.chat_models).length === 0;
-  const pollingInterval = hasLoadedEmptyModelList
-    ? EMPTY_CAPS_POLLING_INTERVAL_MS
-    : isCapsUninitialized
-      ? STARTUP_CAPS_POLLING_INTERVAL_MS
-      : 0;
-  const caps = capsApi.useGetCapsQuery(undefined, {
-    pollingInterval,
-    skip,
-    skipPollingIfUnfocused: true,
-  });
+  const store = useStore();
+  const { connection } = useGetPing();
+  const query = useBusProjection<unknown>(capsInterest);
+  const raw = readMetadataSection(query.data, "caps");
+  const parsed = useMemo(() => readCapsSnapshot(raw), [raw]);
+  const data = query.isError ? undefined : parsed;
 
   useEffect(() => {
-    if (skip) return;
-    const refetch = () => {
-      void dispatch(
-        capsApi.endpoints.getCaps.initiate(undefined, {
-          subscribe: false,
-          forceRefetch: true,
-        }),
-      );
-    };
-    window.addEventListener("focus", refetch);
-    window.addEventListener("online", refetch);
-    return () => {
-      window.removeEventListener("focus", refetch);
-      window.removeEventListener("online", refetch);
-    };
-  }, [dispatch, skip]);
+    if (data === undefined) {
+      published.delete(store);
+    } else if (published.get(store) !== raw) {
+      published.set(store, raw);
+      dispatch(capsModelSnapshotReceived(data));
+    }
+  }, [data, dispatch, raw, store]);
 
-  return caps;
+  const invalid =
+    query.data !== undefined && raw !== null && parsed === undefined;
+  const error = query.isError
+    ? projectionErrorMessage(query.error) ??
+      "Model capabilities are unavailable."
+    : invalid
+      ? isRecord(raw) && raw.status === "unavailable"
+        ? "Model capabilities could not be loaded."
+        : "Invalid or missing model capabilities metadata."
+      : undefined;
+  const waiting =
+    !query.isError &&
+    (query.isLoading || (query.data !== undefined && raw === null));
+  return {
+    connection,
+    data,
+    isUninitialized: !waiting && !query.isFetching && !data && !error,
+    isSuccess: data !== undefined && !query.isError,
+    isLoading: waiting,
+    isFetching: query.isFetching || waiting,
+    isError: error !== undefined,
+    error,
+    isAuthError:
+      isRecord(query.error) &&
+      (query.error.status === 401 || query.error.status === 403),
+    refetch: query.refetch,
+  };
 };

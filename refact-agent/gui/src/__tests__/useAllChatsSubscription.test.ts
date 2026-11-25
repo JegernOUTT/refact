@@ -1,8 +1,3 @@
-import * as chatSubscription from "../services/refact/chatSubscription";
-import {
-  selectRuntimeById,
-  selectSubscriptionFailureById,
-} from "../features/Chat/Thread/selectors";
 import { createElement, type ReactElement, type ReactNode } from "react";
 import { Provider } from "react-redux";
 import { renderHook, act as rtlAct } from "@testing-library/react";
@@ -18,27 +13,49 @@ import {
   selectVisibleChatMountIds,
 } from "../features/Connection";
 import { setUpStore, type AppStore, type RootState } from "../app/store";
-import type { ChatEventEnvelope } from "../services/refact/chatSubscription";
+import { selectAgentRosterSource } from "../features/AgentsPanel/agentsPanelSlice";
 import {
-  newChatAction,
   createChatWithId,
-  updateChatRuntimeFromSessionState,
-  applyChatEvent,
+  newChatAction,
+  openChatForSubscription,
   requestSseRefresh,
+  restoreChat,
+  submitChatMessage,
 } from "../features/Chat/Thread/actions";
+import { pendingSubmissionScope } from "../features/Chat/PendingSubmission/state";
+import type { Topic } from "../services/refact/eventBus/protocol";
+import { useSubmissionReceiptSubscriptions } from "../features/Chat/PendingSubmission/usePendingSubmissions";
 import {
-  agentDisclosureDenied,
-  agentRecoveryRequested,
-  selectAgentRosterSource,
-} from "../features/AgentsPanel/agentsPanelSlice";
+  selectRuntimeById,
+  selectSubscriptionFailureById,
+  selectThreadConfirmationById,
+} from "../features/Chat/Thread/selectors";
 import {
-  selectProcessCompletions,
-  selectUnreadNotificationCountByThread,
-} from "../features/Notifications";
+  requestBusTopicReset,
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../services/refact/eventBus/store";
 import {
-  selectTerminalSessions,
-  sessionAdded,
-} from "../features/Workspace/TerminalPanel/terminalSlice";
+  receiveAgentRosterEvent,
+  receiveAgentRosterProjection,
+} from "../services/refact/backgroundAgents";
+import { normalizeBackgroundAgentSummary } from "../services/refact/chatSubscription";
+import {
+  busKey,
+  chatSnapshot,
+  chunkSnapshot,
+  mockChatBus,
+  PROJECT,
+} from "./chatBusFixture";
+import { pythonApproval } from "./pythonFixtures";
+import {
+  getChatById,
+  hydrateHistoryFromMeta,
+} from "../features/History/historySlice";
+
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
 
 const ReduxProvider = Provider as unknown as (props: {
   store: AppStore;
@@ -49,6 +66,14 @@ const syncAct = rtlAct as unknown as (callback: () => void) => void;
 const asyncAct = rtlAct as unknown as (
   callback: () => Promise<void>,
 ) => Promise<void>;
+
+function deferred() {
+  let resolve: () => void = () => undefined;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 
 function renderAllChatsSubscription(store: AppStore) {
   const wrapper = ({ children }: { children: ReactNode }) =>
@@ -61,8 +86,9 @@ function createSubscriptionStore() {
   return setUpStore({
     config: {
       apiKey: "test",
-      host: "vscode",
-      lspPort: 8001,
+      host: "web",
+      lspPort: 0,
+      lspUrl: "http://fixture.test",
       themeProps: {},
     },
   });
@@ -128,860 +154,1159 @@ describe("pickDesiredChatSubscriptions", () => {
 
     expect(result).toEqual(["chat-b"]);
   });
+});
 
-  it("retries a failed group in one fetch despite varied per-chat jitter and cancels hidden retries", async () => {
-    vi.useFakeTimers();
-    const fetcher = vi.fn().mockRejectedValue(new Error("group failed"));
-    vi.stubGlobal("fetch", fetcher);
-    const store = createSubscriptionStore();
-    const ids = ["chat-a", "chat-b", "chat-c"];
-    ids.forEach((chatId) =>
-      store.dispatch(registerVisibleChatMount({ chatId })),
+function setup(...ids: string[]) {
+  const bus = mockChatBus();
+  const store = createSubscriptionStore();
+  for (const chatId of ids) {
+    store.dispatch(
+      createChatWithId({
+        id: chatId,
+        openTab: false,
+        activate: false,
+      }),
     );
-    const { unmount } = renderAllChatsSubscription(store);
-    const visibility = Object.getOwnPropertyDescriptor(
-      document,
-      "visibilityState",
+    store.dispatch(
+      hydrateHistoryFromMeta([
+        {
+          id: chatId,
+          title: "Existing chat",
+          model: "fixture-model",
+          mode: "agent",
+          session_state: "idle",
+          created_at: "2026-01-01",
+          updated_at: "2026-01-01",
+          message_count: 0,
+          total_lines_added: 0,
+          total_lines_removed: 0,
+          tasks_total: 0,
+          tasks_done: 0,
+          tasks_failed: 0,
+        },
+      ]),
+    );
+    store.dispatch(registerVisibleChatMount({ chatId }));
+  }
+  store.dispatch(startEventBus());
+  const view = renderAllChatsSubscription(store);
+  const settle = () =>
+    asyncAct(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+  const send = async <T extends { chat_id: string; type: string }>(
+    event: T,
+    seq: string,
+    epoch?: string,
+  ) => {
+    bus.chat(event, seq, epoch);
+    await settle();
+  };
+  const close = () => {
+    view.unmount();
+    store.dispatch(stopEventBus());
+  };
+  const runtime = (id: string) => selectRuntimeById(store.getState(), id);
+  return { bus, store, settle, send, close, runtime };
+}
+
+const queue = (chat_id: string, seq: string, queue_size = 1) => ({
+  type: "queue_updated",
+  chat_id,
+  seq,
+  queue_size,
+  queued_items: [],
+});
+
+describe("chat.thread adapter", () => {
+  it("admits all six desired chat-scoped topics only after Open on the same stream", async () => {
+    vi.useFakeTimers();
+    const f = setup("existing");
+    const incarnation = "12345678123442348223123456789abc";
+    const revision = `${incarnation}.0000000000000000`;
+    const openReply = deferred();
+    const original = f.bus.fetchMock.getMockImplementation();
+    f.bus.fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).endsWith("/v1/chats/fresh/commands")) {
+        const { type, client_request_id } = JSON.parse(String(init?.body)) as {
+          type: string;
+          client_request_id: string;
+        };
+        expect(type).toBe("open_chat");
+        await openReply.promise;
+        return Response.json({
+          status: "created",
+          client_request_id,
+          settings_revision: revision,
+          incarnation,
+          admission_window: WINDOW,
+        });
+      }
+      if (!original) throw new Error("Missing mock fetch");
+      return original(input, init);
+    });
+    const topics = [
+      "chat.thread",
+      "chat.settings",
+      "chat.submission",
+      "chat.persistence",
+      "chat.skills",
+      "exec.list",
+    ] as const satisfies readonly Topic[];
+    const projections = vi.fn();
+    const global = {
+      topic: "exec.list",
+      scope: { kind: "project", project_id: PROJECT },
+    };
+    try {
+      syncAct(() => {
+        f.store.dispatch(
+          createChatWithId({ id: "fresh", locallyCreated: true }),
+        );
+        for (const topic of topics)
+          f.store.dispatch(
+            subscribeToBus({ topic, chat_id: "fresh" }, projections),
+          );
+        f.store.dispatch(
+          subscribeToBus({ topic: "exec.list" }, () => undefined),
+        );
+      });
+      await f.settle();
+      const opening = openChatForSubscription(f.store, "fresh");
+      await f.settle();
+      expect(f.bus.controls).toHaveLength(1);
+      expect(f.bus.controls[0].replace).toEqual(
+        expect.arrayContaining([global, busKey("existing")]),
+      );
+      expect(f.bus.controls[0].replace).toHaveLength(2);
+      expect(projections).not.toHaveBeenCalled();
+      openReply.resolve();
+      await opening;
+      await f.settle();
+      const keys = topics.map((topic) => ({ ...busKey("fresh"), topic }));
+      expect(f.bus.controls).toHaveLength(2);
+      expect(f.bus.controls[1].replace).toEqual(
+        expect.arrayContaining([...keys, global, busKey("existing")]),
+      );
+      for (const key of keys)
+        f.bus.emit({
+          ...f.bus.meta("fresh", "0"),
+          ...key,
+          v: 1,
+          type: "snapshot",
+          payload:
+            key.topic === "chat.persistence"
+              ? {
+                  incarnation,
+                  live_version: 1,
+                  saved_version: 1,
+                  pending_since: null,
+                  status: "saved",
+                }
+              : {},
+        });
+      await f.settle();
+      expect(
+        projections.mock.calls.map(
+          ([frame]) => (frame as { topic: Topic }).topic,
+        ),
+      ).toEqual(topics);
+      expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+  it("admits fresh chat agent events when the roster closes during reconnect", async () => {
+    vi.useFakeTimers();
+    const f = setup("a");
+    const rootsKey = {
+      topic: "workspace.roots" as const,
+      scope: { kind: "project" as const, project_id: PROJECT },
+    };
+    const rosterKey = { ...busKey("a"), topic: "agents.status" as const };
+    const agent = normalizeBackgroundAgentSummary({
+      agent_id: "fresh-chat-agent",
+      parent_chat_id: "a",
+      child_chat_id: null,
+      kind: "subagent",
+      status: "running",
+      title: "Fresh chat agent",
+      progress: null,
+      last_activity: null,
+      diff_summary: null,
+      conflict_summary: null,
+      result_summary: null,
+      error: null,
+      started_at: null,
+      finished_at: null,
+      change_seq: 1,
+    });
+    const previous = { ...agent, agent_id: "previous-roster-agent" };
+    const oldSource = selectAgentRosterSource(f.store.getState());
+    const closeRoster = f.store.dispatch(
+      subscribeToBus({ topic: "agents.status", chat_id: "a" }, (frame) => {
+        f.store.dispatch(receiveAgentRosterProjection(oldSource, "a", frame));
+      }),
     );
     try {
-      let jitter = 0;
-      vi.spyOn(Math, "random").mockImplementation(
-        () => [0, 0.5, 0.999][jitter++ % 3],
+      await f.settle();
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "0"),
+        ...rootsKey,
+        type: "snapshot",
+        payload: { workspace_roots: [], project_root: null },
+      });
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toContainEqual(rosterKey);
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("a", "0"),
+        ...rosterKey,
+        type: "snapshot",
+        payload: [previous],
+      });
+      await f.send(chatSnapshot("a"), "0");
+      expect(Object.values(f.store.getState().agentsPanel.rosters)).toEqual([
+        [previous],
+      ]);
+
+      const from = f.bus.controls.length;
+      f.bus.end();
+      await asyncAct(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(f.bus.streams).toHaveLength(2);
+      expect(f.bus.controls[from]?.replace).toEqual([rootsKey, busKey("a")]);
+      expect(f.store.getState().agentsPanel.rosters).toEqual({});
+      expect(
+        selectAgentRosterSource(f.store.getState()).generation,
+      ).toBeGreaterThan(oldSource.generation);
+      closeRoster();
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toEqual([busKey("a")]);
+
+      await f.send(chatSnapshot("a", "10"), "0");
+      await f.send(
+        { type: "background_agent_updated", chat_id: "a", seq: "11", agent },
+        "1",
       );
-      await asyncAct(async () => {
-        await vi.advanceTimersByTimeAsync(0);
+      await f.send(queue("a", "12"), "2");
+      expect(f.runtime("a")?.background_agents[agent.agent_id]).toMatchObject(
+        agent,
+      );
+      expect(f.store.getState().agentsPanel.liveAgents).toEqual({
+        [agent.agent_id]: agent,
       });
-      expect(fetcher).toHaveBeenCalledTimes(1);
-      await asyncAct(async () => {
-        await vi.advanceTimersByTimeAsync(2500);
+      expect(f.store.getState().agentsPanel.rosters).toEqual({});
+      expect(
+        f.store.dispatch(
+          receiveAgentRosterProjection(oldSource, "a", {
+            v: 1,
+            ...f.bus.meta("a", "0"),
+            ...rosterKey,
+            type: "snapshot",
+            payload: [previous],
+          }),
+        ),
+      ).toBeUndefined();
+      expect(
+        f.store.dispatch(
+          receiveAgentRosterEvent(oldSource, {
+            type: "background_agent_updated",
+            chat_id: "a",
+            seq: "13",
+            agent: { ...agent, title: "Old receipt", change_seq: 200 },
+          }),
+        ),
+      ).toBe(false);
+      expect(f.store.getState().agentsPanel.liveAgents).toEqual({
+        [agent.agent_id]: agent,
       });
-      expect(fetcher).toHaveBeenCalledTimes(2);
-      for (const [url] of fetcher.mock.calls as [string][]) {
-        const parsed = new URL(url, "http://localhost");
-        expect(parsed.pathname).toBe("/v1/chats/subscribe-many");
-        expect(
-          JSON.parse(parsed.searchParams.get("chat_ids") ?? "null"),
-        ).toEqual(ids);
+      expect(f.store.getState().agentsPanel.rosters).toEqual({});
+      expect(
+        f.bus.controls.slice(from).map(({ replace, reset }) => ({
+          replace,
+          reset,
+        })),
+      ).toEqual([
+        { replace: [rootsKey, busKey("a")] },
+        { replace: [busKey("a")] },
+      ]);
+      expect(f.bus.streams).toHaveLength(2);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("shares one physical stream, deduplicates mounts and requests a fresh cut on remount", async () => {
+    vi.useFakeTimers();
+    const f = setup("a", "b");
+    try {
+      await f.settle();
+      expect(f.bus.controls[0].replace).toEqual([busKey("a"), busKey("b")]);
+      await f.send(chatSnapshot("a", "9"), "0");
+      syncAct(() => {
+        f.store.dispatch(registerVisibleChatMount({ chatId: "a" }));
+      });
+      await f.settle();
+      expect(f.store.getState().connection.sseConnections.a?.status).toBe(
+        "connected",
+      );
+      expect(f.runtime("a")?.last_applied_seq).toBe("9");
+      expect(f.bus.controls).toHaveLength(1);
+      syncAct(() => {
+        f.store.dispatch(unregisterVisibleChatMount({ chatId: "a" }));
+      });
+      syncAct(() => {
+        f.store.dispatch(unregisterVisibleChatMount({ chatId: "a" }));
+      });
+      await f.settle();
+      expect(f.bus.controls).toHaveLength(2);
+      expect(f.bus.controls[1]).toMatchObject({ replace: [busKey("b")] });
+      expect(f.bus.controls[1].reset).toBeUndefined();
+      syncAct(() => {
+        f.store.dispatch(registerVisibleChatMount({ chatId: "a" }));
+      });
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toEqual([
+        busKey("b"),
+        busKey("a"),
+      ]);
+      expect(f.bus.streams).toHaveLength(1);
+      await f.send(chatSnapshot("a", "17"), "2");
+      expect(f.runtime("a")?.last_applied_seq).toBe("17");
+    } finally {
+      f.close();
+    }
+  });
+
+  it("isolates an inner sequence gap, suppresses duplicate deltas, and resumes both topics", async () => {
+    vi.useFakeTimers();
+    const f = setup("a", "b");
+    try {
+      await f.settle();
+      await f.send(chatSnapshot("a", "100"), "0");
+      await f.send(chatSnapshot("b", "10"), "0");
+      await f.send(queue("a", "101"), "1");
+      await f.send(queue("a", "101", 3), "2");
+      expect(f.runtime("a")?.last_applied_seq).toBe("101");
+      await f.send(queue("a", "103"), "3");
+      expect(f.bus.controls.at(-1)).toMatchObject({ reset: [busKey("a")] });
+      expect(f.runtime("a")?.last_applied_seq).toBe("101");
+      const ignored = {
+        type: "send_event",
+        chat_id: "b",
+        seq: "11",
+        event: {},
+      };
+      await f.send(ignored, "1");
+      await f.send(queue("b", "12"), "2");
+      expect(f.runtime("b")?.last_applied_seq).toBe("12");
+      await f.send(chatSnapshot("a", "103"), "3");
+      await f.send(queue("a", "104"), "4");
+      expect(f.runtime("a")?.last_applied_seq).toBe("104");
+      expect(f.bus.streams).toHaveLength(1);
+      expect(f.bus.controls).toHaveLength(2);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("consumes invalid roster events without triggering resets, and isolates auth failure", async () => {
+    vi.useFakeTimers();
+    const f = setup("a", "b");
+    try {
+      await f.settle();
+      await f.send(chatSnapshot("a"), "0");
+      await f.send(
+        {
+          type: "background_agent_updated",
+          chat_id: "a",
+          seq: "1",
+          agent: null,
+        } as { type: string; chat_id: string },
+        "1",
+      );
+      await f.send(queue("a", "2"), "2");
+      expect(f.runtime("a")?.last_applied_seq).toBe("2");
+      f.bus.emit({
+        v: 1,
+        ...f.bus.meta("b", "0"),
+        type: "unavailable",
+        payload: { code: "unauthorized" },
+      });
+      await f.settle();
+      expect(selectSubscriptionFailureById(f.store.getState(), "b")).toMatch(
+        /unauthorized/,
+      );
+      expect(f.store.getState().connection.sseConnections.a?.status).toBe(
+        "connected",
+      );
+      expect(f.bus.controls).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps an unopened draft available and opens a missing restored chat again on Retry", async () => {
+    vi.useFakeTimers();
+    const f = setup();
+    const incarnation = "12345678123442348223123456789abc";
+    const revision = `${incarnation}.0000000000000000`;
+    const opens: string[] = [];
+    const original = f.bus.fetchMock.getMockImplementation();
+    f.bus.fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/commands")) {
+        const body = JSON.parse(String(init?.body)) as {
+          type: string;
+          client_request_id: string;
+        };
+        expect(body.type).toBe("open_chat");
+        opens.push(String(input));
+        return Promise.resolve(
+          opens.length === 1
+            ? new Response(null, { status: 404 })
+            : Response.json({
+                status: "existing",
+                client_request_id: body.client_request_id,
+                settings_revision: revision,
+                incarnation,
+                admission_window: WINDOW,
+              }),
+        );
       }
-      expect(vi.getTimerCount()).toBe(1);
+      if (!original) throw new Error("Missing mock fetch");
+      return original(input, init);
+    });
+    try {
+      await f.settle();
+      f.bus.rejectAdmission("missing");
+      syncAct(() => {
+        f.store.dispatch(
+          createChatWithId({ id: "missing", openTab: false, activate: false }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId: "missing" }));
+      });
+      await f.settle();
+      expect(opens).toHaveLength(1);
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), "missing"),
+      ).toMatch(/404/);
+      syncAct(() => f.store.dispatch(requestSseRefresh({ chatId: "missing" })));
+      await f.settle();
+      expect(opens).toHaveLength(2);
+      await f.send(chatSnapshot("missing"), "0");
+      expect(f.runtime("missing")?.snapshot_received).toBe(true);
+
+      syncAct(() => {
+        f.store.dispatch(newChatAction());
+      });
+      const draft = f.store.getState().chat.current_thread_id;
+      syncAct(() => {
+        f.store.dispatch(registerVisibleChatMount({ chatId: draft }));
+      });
+      await f.settle();
+      expect(
+        selectSubscriptionFailureById(f.store.getState(), draft),
+      ).toBeFalsy();
+      expect(opens).toHaveLength(2);
+      syncAct(() => {
+        f.store.dispatch(
+          requestBusTopicReset({ topic: "chat.thread", chat_id: draft }),
+        );
+      });
+      await f.settle();
+      expect(
+        f.bus.controls.flatMap(({ replace }) => replace ?? []),
+      ).not.toContainEqual(busKey(draft));
+      expect(f.runtime(draft)?.snapshot_received).toBe(false);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("recovers a known history chat from an admission 404 without reconnecting other chats", async () => {
+    vi.useFakeTimers();
+    const f = setup("other");
+    const incarnation = "12345678123442348223123456789abc";
+    const original = f.bus.fetchMock.getMockImplementation();
+    const open = vi.fn((init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        type: string;
+        client_request_id: string;
+      };
+      expect(body.type).toBe("open_chat");
+      return Response.json({
+        status: "existing",
+        client_request_id: body.client_request_id,
+        settings_revision: `${incarnation}.0000000000000000`,
+        incarnation,
+        admission_window: WINDOW,
+      });
+    });
+    f.bus.fetchMock.mockImplementation((input, init) => {
+      if (String(input).endsWith("/commands"))
+        return Promise.resolve(open(init));
+      if (!original) throw new Error("Missing mock fetch");
+      return original(input, init);
+    });
+    try {
+      await f.settle();
+      await f.send(chatSnapshot("other"), "0");
+      f.bus.rejectAdmission("historic");
+      syncAct(() => {
+        f.store.dispatch(
+          hydrateHistoryFromMeta([
+            {
+              id: "historic",
+              title: "History",
+              created_at: "2026-01-01",
+              updated_at: "2026-01-01",
+              model: "m",
+              mode: "agent",
+              message_count: 1,
+              session_state: "idle",
+              total_lines_added: 0,
+              total_lines_removed: 0,
+              tasks_total: 0,
+              tasks_done: 0,
+              tasks_failed: 0,
+            },
+          ]),
+        );
+        f.store.dispatch(
+          createChatWithId({ id: "historic", openTab: false, activate: false }),
+        );
+        f.store.dispatch(registerVisibleChatMount({ chatId: "historic" }));
+      });
+      await f.settle();
+      expect(open).toHaveBeenCalledTimes(1);
+      await f.send(chatSnapshot("historic"), "0");
+      expect(f.runtime("historic")?.snapshot_received).toBe(true);
+      f.bus.emit({
+        v: 1,
+        topic: "_bus",
+        type: "topic_error",
+        payload: { ...busKey("historic"), code: "revoked" },
+      });
+      await f.settle();
+      await f.send(queue("other", "1"), "1");
+      expect(f.runtime("other")?.last_applied_seq).toBe("1");
+      expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    "not_found",
+    "unauthorized",
+    "revoked",
+    "reconnect",
+    "late failure",
+    "replacement not_found",
+    "replacement revoked",
+  ] as const)("fences restored history recovery after %s", async (outcome) => {
+    vi.useFakeTimers();
+    const f = setup();
+    const chatId = "history-deep-link";
+    const incarnation = "12345678123442348223123456789abc";
+    const revision = `${incarnation}.0000000000000000`;
+    const initialReply = deferred();
+    const openReply = deferred();
+    const original = f.bus.fetchMock.getMockImplementation();
+    const open = vi.fn(async (init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as {
+        type: string;
+        client_request_id: string;
+      };
+      expect(body.type).toBe("open_chat");
+      await openReply.promise;
+      if (outcome === "late failure") throw new Error("Old open reply lost");
+      return Response.json({
+        status: "existing",
+        client_request_id: body.client_request_id,
+        settings_revision: revision,
+        incarnation,
+        admission_window: WINDOW,
+      });
+    });
+    f.bus.fetchMock.mockImplementation(async (input, init) => {
+      if (String(input).endsWith(`/v1/chats/${chatId}/commands`))
+        return open(init);
+      if (!original) throw new Error("Missing mock fetch");
+      return original(input, init);
+    });
+
+    try {
+      await f.settle();
+      f.bus.rejectAdmission(
+        chatId,
+        outcome === "unauthorized" ? "unauthorized" : "not_found",
+        initialReply.promise,
+      );
+      syncAct(() => {
+        f.store.dispatch(
+          hydrateHistoryFromMeta([
+            {
+              id: chatId,
+              title: "Saved history",
+              model: "m",
+              mode: "agent",
+              created_at: "2026-01-01",
+              updated_at: "2026-01-02",
+              message_count: 1,
+              total_lines_added: 0,
+              total_lines_removed: 0,
+              tasks_total: 0,
+              tasks_done: 0,
+              tasks_failed: 0,
+            },
+          ]),
+        );
+        const history = getChatById(f.store.getState(), chatId);
+        if (!history) throw new Error("No saved history");
+        f.store.dispatch(restoreChat(history));
+        f.store.dispatch(registerVisibleChatMount({ chatId }));
+      });
+      await f.settle();
+      const attempts = () =>
+        f.bus.controls.filter(
+          ({ replace }) =>
+            replace?.some(
+              (key) =>
+                key.scope.kind === "project" && key.scope.chat_id === chatId,
+            ),
+        );
+      expect(attempts()).toHaveLength(1);
+      expect(open).toHaveBeenCalledOnce();
+
+      if (outcome === "not_found") {
+        openReply.resolve();
+        await f.settle();
+        expect(f.bus.controls.at(-1)).toBe(attempts()[0]);
+        initialReply.resolve();
+        await f.settle();
+      } else {
+        if (outcome === "revoked") {
+          f.bus.emit({
+            v: 1,
+            topic: "_bus",
+            type: "topic_error",
+            payload: { ...busKey(chatId), code: "revoked" },
+          });
+        }
+        initialReply.resolve();
+        await f.settle();
+        if (
+          outcome === "reconnect" ||
+          outcome === "late failure" ||
+          outcome === "replacement not_found" ||
+          outcome === "replacement revoked"
+        ) {
+          const replacementBlocked =
+            outcome === "replacement not_found" ||
+            outcome === "replacement revoked";
+          if (replacementBlocked) f.bus.rejectAdmission(chatId);
+          f.bus.end();
+          await asyncAct(async () => {
+            await vi.advanceTimersByTimeAsync(500);
+          });
+          expect(f.bus.streams).toHaveLength(2);
+          expect(open).toHaveBeenCalledOnce();
+          if (outcome === "late failure") {
+            await f.send(
+              {
+                ...chatSnapshot(chatId),
+                settings_revision: revision,
+                admission_window: WINDOW,
+              },
+              "0",
+            );
+            expect(f.runtime(chatId)?.settings_revision).toBe(revision);
+          }
+          if (outcome === "replacement revoked") {
+            f.bus.emit({
+              v: 1,
+              topic: "_bus",
+              type: "topic_error",
+              payload: { ...busKey(chatId), code: "revoked" },
+            });
+            await f.settle();
+            expect(
+              selectSubscriptionFailureById(f.store.getState(), chatId),
+            ).toMatch(/revoked/);
+          }
+        } else {
+          expect(
+            selectSubscriptionFailureById(f.store.getState(), chatId),
+          ).toMatch(outcome);
+          syncAct(() => f.store.dispatch(requestSseRefresh({ chatId })));
+          await f.settle();
+          expect(attempts()).toHaveLength(1);
+        }
+        const controls = f.bus.controls.length;
+        openReply.resolve();
+        await f.settle();
+        if (outcome === "replacement not_found") {
+          expect(open).toHaveBeenCalledTimes(2);
+          expect(f.bus.controls).toHaveLength(controls + 1);
+          expect(f.bus.controls.at(-1)?.replace).toEqual([busKey(chatId)]);
+          await f.send(
+            {
+              ...chatSnapshot(chatId),
+              settings_revision: revision,
+              admission_window: WINDOW,
+            },
+            "0",
+          );
+          expect(f.runtime(chatId)?.settings_revision).toBe(revision);
+          return;
+        }
+        expect(f.bus.controls).toHaveLength(controls);
+        expect(open).toHaveBeenCalledOnce();
+        if (outcome === "late failure") {
+          expect(
+            selectSubscriptionFailureById(f.store.getState(), chatId),
+          ).toBeFalsy();
+          expect(f.runtime(chatId)?.settings_revision).toBe(revision);
+        }
+        return;
+      }
+      expect(attempts()).toHaveLength(2);
+      expect(f.bus.controls.at(-1)?.replace).toEqual([busKey(chatId)]);
+      expect(f.bus.controls.at(-1)?.reset).toBeUndefined();
+
+      const snapshot = {
+        ...chatSnapshot(chatId),
+        settings_revision: revision,
+        messages: [{ role: "user", content: "Saved prompt" }],
+      };
+      await f.send(snapshot, "0");
+      expect(f.runtime(chatId)?.thread.messages).toMatchObject(
+        snapshot.messages,
+      );
+      expect(f.runtime(chatId)?.settings_revision).toBe(revision);
+      expect(open).toHaveBeenCalledOnce();
+      expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("removes both approval controls on key revocation and restores them only after fresh snapshots", async () => {
+    vi.useFakeTimers();
+    const f = setup("a", "b");
+    const pauseReason = {
+      type: "confirmation",
+      tool_name: "shell",
+      command: "ls",
+      rule: "confirm",
+      tool_call_id: "paused-tool",
+      integr_config_path: null,
+    };
+    const snapshot = (id: string) => {
+      const base = chatSnapshot(id);
+      return {
+        ...base,
+        runtime: {
+          ...base.runtime,
+          paused: true,
+          pause_reasons: [pauseReason],
+          python_approvals: [pythonApproval],
+        },
+      };
+    };
+    const approvals = (id: string) => ({
+      ordinary: selectThreadConfirmationById(f.store.getState(), id),
+      python: f.runtime(id)?.pythonApprovals,
+    });
+    const live = {
+      ordinary: { pause: true, pause_reasons: [pauseReason] },
+      python: { [pythonApproval.request_id]: pythonApproval },
+    };
+    const cleared = {
+      ordinary: { pause: false, pause_reasons: [] },
+      python: {},
+    };
+    try {
+      await f.settle();
+      await f.send(snapshot("a"), "0");
+      await f.send(snapshot("b"), "0");
+      expect(approvals("a")).toMatchObject(live);
+      expect(approvals("b")).toMatchObject(live);
+      f.bus.emit({
+        v: 1,
+        topic: "_bus",
+        type: "topic_error",
+        payload: { ...busKey("a"), code: "revoked" },
+      });
+      await f.settle();
+      expect(approvals("a")).toMatchObject(cleared);
+      expect(approvals("b")).toMatchObject(live);
+      f.bus.end();
+      await asyncAct(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(f.bus.streams).toHaveLength(2);
+      expect(approvals("a")).toMatchObject(cleared);
+      expect(approvals("b")).toMatchObject(cleared);
+      await f.send(snapshot("a"), "0", "restored-epoch");
+      expect(approvals("a")).toMatchObject(live);
+      expect(approvals("b")).toMatchObject(cleared);
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each(["revoked", "unauthorized"] as const)(
+    "keeps pending text when a receipt topic is %s without interrupting a sibling Send",
+    async (code) => {
+      vi.useFakeTimers();
+      const f = setup("a", "b");
+      const receipts = renderHook(() => useSubmissionReceiptSubscriptions(), {
+        wrapper: ({ children }: { children: ReactNode }) =>
+          createElement(ReduxProvider, { store: f.store }, children),
+      });
+      const original = f.bus.fetchMock.getMockImplementation();
+      const release = deferred();
+      const revision = "12345678123442348223123456789abc.0000000000000000";
+      const commands = vi.fn(async (input: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          type: string;
+          client_request_id: string;
+        };
+        expect(body.type).toBe("user_message_versioned");
+        if (input.endsWith("/a/commands")) await release.promise;
+        return Response.json(
+          {
+            status: "queued",
+            client_request_id: body.client_request_id,
+            settings_revision: revision,
+          },
+          { status: 202 },
+        );
+      });
+      f.bus.fetchMock.mockImplementation(async (input, init) => {
+        if (String(input).endsWith("/commands"))
+          return commands(String(input), init);
+        if (!original) throw new Error("Missing mock fetch");
+        return original(input, init);
+      });
+      try {
+        await f.settle();
+        const a = {
+          ...chatSnapshot("a"),
+          settings_revision: revision,
+          admission_window: WINDOW,
+        };
+        const b = {
+          ...chatSnapshot("b"),
+          settings_revision: revision,
+          admission_window: WINDOW,
+        };
+        await f.send(a, "0");
+        await f.send(b, "0");
+        let sending: Promise<boolean> | undefined;
+        syncAct(() => {
+          sending = submitChatMessage(f.store, {
+            chatId: "a",
+            content: "keep the pending text",
+          });
+        });
+        await asyncAct(async () => {
+          await expect(
+            submitChatMessage(f.store, {
+              chatId: "b",
+              content: "sibling text",
+            }),
+          ).resolves.toBe(true);
+        });
+        await f.settle();
+        const key = {
+          ...busKey("a"),
+          topic: code === "revoked" ? "chat.submission" : "chat.settings",
+        } as const;
+        expect(f.bus.controls.at(-1)?.replace).toContainEqual(key);
+        f.bus.emit({
+          v: 1,
+          topic: "_bus",
+          type: "topic_error",
+          payload: { ...key, code },
+        });
+        await f.settle();
+        const pending = () =>
+          pendingSubmissionScope(f.store, "a").getSnapshot();
+        const unknown = [
+          {
+            phase: "unknown",
+            text: "keep the pending text",
+            detail: expect.stringMatching(/chat access was lost/i) as unknown,
+          },
+        ];
+        expect(pending()).toMatchObject(unknown);
+        expect(
+          pendingSubmissionScope(f.store, "b").getSnapshot(),
+        ).toMatchObject([{ phase: "queued", text: "sibling text" }]);
+        release.resolve();
+        await asyncAct(async () => {
+          if (!sending) throw new Error("Send was not started");
+          await expect(sending).resolves.toBe(false);
+        });
+        expect(pending()).toMatchObject(unknown);
+        expect(commands).toHaveBeenCalledTimes(2);
+        expect(f.bus.streams).toHaveLength(1);
+      } finally {
+        receipts.unmount();
+        f.close();
+      }
+    },
+  );
+
+  it.each(["error", "disconnect", "manual disconnect", "reconnect", "gap"])(
+    "clears live approvals on %s and only restores them from a fresh snapshot",
+    async (loss) => {
+      vi.useFakeTimers();
+      const f = setup("a");
+      try {
+        await f.settle();
+        const snapshot = chatSnapshot("a");
+        const approval = {
+          type: "python_approval_requested",
+          chat_id: "a",
+          seq: "1",
+          request: pythonApproval,
+        };
+        await f.send(snapshot, "0");
+        await f.send(approval, "1");
+        expect(f.runtime("a")?.pythonApprovals).toEqual({
+          [pythonApproval.request_id]: pythonApproval,
+        });
+        if (loss === "error") {
+          f.bus.emit({
+            v: 1,
+            topic: "_bus",
+            type: "topic_error",
+            payload: { ...busKey("a"), code: "unavailable" },
+          });
+        } else if (loss === "disconnect") {
+          f.bus.end();
+        } else if (loss === "manual disconnect") {
+          syncAct(() => {
+            f.store.dispatch(stopEventBus());
+          });
+        } else if (loss === "reconnect") {
+          syncAct(() => {
+            f.store.dispatch(requestSseRefresh({ chatId: "a" }));
+          });
+        } else {
+          await f.send(queue("a", "4"), "2");
+        }
+        await f.settle();
+        expect(f.runtime("a")?.pythonApprovals).toEqual({});
+        if (loss === "disconnect" || loss === "manual disconnect") {
+          if (loss === "manual disconnect")
+            syncAct(() => {
+              f.store.dispatch(startEventBus());
+            });
+          await asyncAct(async () => {
+            await vi.advanceTimersByTimeAsync(401);
+          });
+        } else if (loss === "error") {
+          syncAct(() => {
+            f.store.dispatch(requestSseRefresh({ chatId: "a" }));
+          });
+          await f.settle();
+        }
+        await f.send({ ...approval, seq: "6" } as typeof approval, "3");
+        expect(f.runtime("a")?.pythonApprovals).toEqual({});
+        await f.send(
+          {
+            ...snapshot,
+            seq: "7",
+            runtime: {
+              ...snapshot.runtime,
+              python_approvals: [pythonApproval],
+            },
+          } as typeof snapshot,
+          "4",
+        );
+        expect(f.runtime("a")?.pythonApprovals).toEqual({
+          [pythonApproval.request_id]: pythonApproval,
+        });
+      } finally {
+        f.close();
+      }
+    },
+  );
+
+  it("hydrates settings, engine identity and history only at the completed snapshot", async () => {
+    vi.useFakeTimers();
+    const f = setup("a");
+    try {
+      await f.settle();
+      const snapshot = {
+        ...chatSnapshot("a", "7"),
+        settings_revision: "a-revision-7",
+        versioned_send_supported: true,
+        engine_instance_id: "00000000-0000-4000-8000-0000000000aa",
+        messages: [
+          { role: "user", content: "Previous message", message_id: "m" },
+        ],
+      };
+      const frames = chunkSnapshot(snapshot, f.bus.meta("a", "0"), 128);
+      for (const frame of frames.slice(0, -1)) f.bus.emit(frame);
+      await f.settle();
+      expect(f.runtime("a")?.snapshot_received).toBe(false);
+      expect(f.runtime("a")?.settings_revision).toBeUndefined();
+      f.bus.emit(frames[frames.length - 1]);
+      await f.settle();
+      expect(f.runtime("a")).toMatchObject({
+        settings_revision: "a-revision-7",
+        settings_profile: "versioned",
+        engine_instance_id: snapshot.engine_instance_id,
+        snapshot_received: true,
+        last_applied_seq: "7",
+        thread: { messages: snapshot.messages },
+      });
+      const changed = {
+        type: "thread_updated",
+        chat_id: "a",
+        seq: "8",
+        settings_revision: "a-revision-8",
+      };
+      await f.send(changed, "1");
+      expect(f.runtime("a")?.settings_revision).toBe("a-revision-8");
+      syncAct(() => {
+        f.store.dispatch(requestSseRefresh({ chatId: "a" }));
+      });
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.reset).toEqual([busKey("a")]);
+      expect(f.runtime("a")?.settings_revision).toBeUndefined();
+      expect(f.bus.streams).toHaveLength(1);
+    } finally {
+      f.close();
+    }
+  });
+
+  it("publishes the first visible delta immediately, then batches until stream_finished", async () => {
+    vi.useFakeTimers();
+    const f = setup("a");
+    try {
+      await f.settle();
+      await f.send(
+        {
+          ...chatSnapshot("a", "4"),
+          messages: [{ role: "assistant", content: "", message_id: "m" }],
+        } as ReturnType<typeof chatSnapshot>,
+        "0",
+      );
+      await f.send(
+        {
+          type: "stream_delta",
+          chat_id: "a",
+          seq: "5",
+          message_id: "m",
+          ops: [{ op: "append_content", text: " " }],
+        },
+        "1",
+      );
+      expect(f.runtime("a")?.thread.messages[0].content).toBe("");
+      for (let n = 1; n <= 10; n++) {
+        const delta = {
+          type: "stream_delta",
+          chat_id: "a",
+          seq: String(5 + n),
+          message_id: "m",
+          ops: [{ op: "append_content", text: String(n % 10) }],
+        };
+        f.bus.chat(delta, String(n + 1));
+      }
+      await f.settle();
+      expect(f.runtime("a")?.thread.messages[0].content).toBe(" 1");
+      const finish = {
+        type: "stream_finished",
+        chat_id: "a",
+        seq: "16",
+        message_id: "m",
+        finish_reason: "stop",
+      };
+      await f.send(finish, "12");
+      expect(f.runtime("a")?.thread.messages[0].content).toBe(" 1234567890");
+      expect(f.runtime("a")?.last_applied_seq).toBe("16");
+    } finally {
+      f.close();
+    }
+  });
+
+  it.each([
+    { op: "append_reasoning", text: "thinking" },
+    {
+      op: "set_thinking_blocks",
+      blocks: [{ type: "thinking", signature: "sig" }],
+    },
+    {
+      op: "set_tool_calls",
+      tool_calls: [
+        {
+          id: "skill",
+          type: "function",
+          function: { name: "activate_skill", arguments: "{}" },
+        },
+      ],
+    },
+  ])("does not batch first answer text after $op", async (first) => {
+    vi.useFakeTimers();
+    const f = setup("a");
+    try {
+      await f.settle();
+      await f.send(
+        {
+          ...chatSnapshot("a", "4"),
+          messages: [{ role: "assistant", content: "", message_id: "m" }],
+        } as ReturnType<typeof chatSnapshot>,
+        "0",
+      );
+      const delta = { type: "stream_delta", chat_id: "a", message_id: "m" };
+      await f.send({ ...delta, seq: "5", ops: [first] }, "1");
+      await f.send(
+        { ...delta, seq: "6", ops: [{ op: "append_content", text: "answer" }] },
+        "2",
+      );
+      expect(f.runtime("a")?.thread.messages[0].content).toBe("answer");
+    } finally {
+      f.close();
+    }
+  });
+
+  it("requests a fresh baseline across an idle reconnect and releases hidden-page interests", async () => {
+    vi.useFakeTimers();
+    const f = setup("a");
+    try {
+      await f.settle();
+      await f.send(chatSnapshot("a", "50"), "0");
+      f.bus.end();
+      await asyncAct(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(f.bus.streams).toHaveLength(2);
+      expect(f.bus.controls.at(-1)?.replace).toEqual([busKey("a")]);
+      await f.send(chatSnapshot("a", "50"), "0");
+      await f.send(queue("a", "51"), "1");
+      expect(f.runtime("a")?.last_applied_seq).toBe("51");
       Object.defineProperty(document, "visibilityState", {
         configurable: true,
         value: "hidden",
       });
-      syncAct(() => document.dispatchEvent(new Event("visibilitychange")));
-      expect(vi.getTimerCount()).toBe(0);
-      await asyncAct(async () => {
-        await vi.advanceTimersByTimeAsync(60_000);
-      });
-      expect(fetcher).toHaveBeenCalledTimes(2);
-    } finally {
-      unmount();
-      if (visibility)
-        Object.defineProperty(document, "visibilityState", visibility);
-      else Reflect.deleteProperty(document, "visibilityState");
-    }
-    expect(vi.getTimerCount()).toBe(0);
-  });
-
-  it("clears a pending retry timer when a chat leaves the visible desired set", async () => {
-    vi.useFakeTimers();
-    const mockFetch = vi.fn().mockRejectedValue(new Error("network drop"));
-    vi.stubGlobal("fetch", mockFetch);
-    const store = createSubscriptionStore();
-
-    syncAct(() => {
-      store.dispatch(registerVisibleChatMount({ chatId: "chat-a" }));
-    });
-    const { unmount } = renderAllChatsSubscription(store);
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-
-    await asyncAct(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(vi.getTimerCount()).toBe(1);
-
-    syncAct(() => {
-      store.dispatch(unregisterVisibleChatMount({ chatId: "chat-a" }));
-    });
-
-    expect(vi.getTimerCount()).toBe(0);
-
-    syncAct(() => {
-      vi.advanceTimersByTime(60_000);
-    });
-
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    unmount();
-  });
-
-  it("continues reconnecting and recovering sequence gaps after invalid roster data without redisclosure", async () => {
-    vi.useFakeTimers();
-    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
-    const mockFetch = vi.fn().mockImplementation(() =>
-      Promise.resolve(
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              streams.push(controller);
-            },
-          }),
-        ),
-      ),
-    );
-    vi.stubGlobal("fetch", mockFetch);
-    const store = createSubscriptionStore();
-    const snapshot = {
-      type: "snapshot" as const,
-      chat_id: "chat-a",
-      seq: "0",
-      thread: {
-        id: "chat-a",
-        title: "Recovered chat",
-        model: "",
-        mode: "agent",
-        tool_use: "agent",
-        boost_reasoning: false,
-        context_tokens_cap: null,
-        include_project_info: true,
-        checkpoints_enabled: true,
-        is_title_generated: false,
-      },
-      runtime: {
-        state: "idle" as const,
-        paused: false,
-        error: null,
-        queue_size: 0,
-        pause_reasons: [],
-        queued_items: [],
-      },
-      messages: [],
-      background_agents: [],
-    };
-    store.dispatch(applyChatEvent(snapshot));
-    store.dispatch(registerVisibleChatMount({ chatId: "chat-a" }));
-    const { unmount } = renderAllChatsSubscription(store);
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    const send = async (index: number, event: object) => {
-      await asyncAct(async () => {
-        streams[index].enqueue(
-          new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`),
-        );
-        await Promise.resolve();
-      });
-    };
-    const queue = (seq: string) => ({
-      type: "queue_updated",
-      chat_id: "chat-a",
-      seq,
-      queue_size: 0,
-      queued_items: [],
-    });
-    await send(0, {
-      type: "background_agent_updated",
-      chat_id: "chat-a",
-      seq: "1",
-      agent: { agent_id: "invalid" },
-    });
-    expect(store.getState().agentsPanel.denied).toBe(true);
-    await send(0, queue("2"));
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.last_applied_seq,
-    ).toBe("2");
-    await asyncAct(async () => {
-      streams[0].close();
-      await Promise.resolve();
-    });
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(2500);
-    });
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-    const privateEvent = {
-      type: "background_agent_updated",
-      chat_id: "chat-a",
-      seq: "1",
-      agent: {
-        agent_id: "withheld",
-        parent_chat_id: "chat-a",
-        kind: "subagent",
-        status: "running",
-      },
-    };
-    await send(1, privateEvent);
-    await send(1, queue("2"));
-    syncAct(() => {
-      store.dispatch(agentRecoveryRequested());
-    });
-    await send(1, { ...privateEvent, seq: "3" });
-    expect(store.getState().agentsPanel.liveAgents).toEqual({});
-    expect(store.getState().agentsPanel.authorized).toBe(false);
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.background_agents,
-    ).toEqual({});
-    await send(1, queue("5"));
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(101);
-    });
-    expect(mockFetch).toHaveBeenCalledTimes(3);
-    await send(2, { ...snapshot, background_agents: [privateEvent.agent] });
-    await send(2, queue("1"));
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.last_applied_seq,
-    ).toBe("1");
-    expect(store.getState().agentsPanel.liveAgents).toEqual({});
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.background_agents,
-    ).toEqual({});
-    unmount();
-  });
-
-  it("connects with a denied roster but stops retrying an actual chat authorization denial", async () => {
-    vi.useFakeTimers();
-    let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const mockFetch = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              stream = controller;
-            },
-          }),
-        ),
-      )
-      .mockResolvedValue(new Response(null, { status: 401 }));
-    vi.stubGlobal("fetch", mockFetch);
-    const store = createSubscriptionStore();
-    store.dispatch(
-      agentDisclosureDenied({
-        source: selectAgentRosterSource(store.getState()),
-        error: { status: 403, data: null },
-      }),
-    );
-    store.dispatch(registerVisibleChatMount({ chatId: "chat-a" }));
-    const { unmount } = renderAllChatsSubscription(store);
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(mockFetch).toHaveBeenCalledTimes(1);
-    expect(store.getState().agentsPanel.denied).toBe(true);
-    expect(store.getState().connection.sseConnections["chat-a"]?.status).toBe(
-      "connecting",
-    );
-    await asyncAct(async () => {
-      if (!stream) throw new Error("Chat stream did not connect");
-      stream.enqueue(
-        new TextEncoder().encode(
-          `data: ${JSON.stringify({
-            type: "snapshot",
-            chat_id: "chat-a",
-            seq: "0",
-            thread: {
-              id: "chat-a",
-              title: "Live",
-              model: "",
-              mode: "agent",
-              tool_use: "agent",
-              boost_reasoning: false,
-              context_tokens_cap: null,
-              include_project_info: true,
-              checkpoints_enabled: true,
-              is_title_generated: false,
-            },
-            runtime: {
-              state: "idle",
-              paused: false,
-              error: null,
-              queue_size: 0,
-              pause_reasons: [],
-              queued_items: [],
-            },
-            messages: [],
-            background_agents: [],
-          })}\n\n`,
-        ),
-      );
-      await Promise.resolve();
-    });
-    expect(store.getState().connection.sseConnections["chat-a"]?.status).toBe(
-      "connected",
-    );
-    await asyncAct(async () => {
-      if (!stream) throw new Error("Chat stream did not connect");
-      stream.close();
-      await Promise.resolve();
-    });
-    await asyncAct(async () => {
-      await vi.advanceTimersByTimeAsync(5000);
-    });
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-    expect(store.getState().agentsPanel.denied).toBe(true);
-    unmount();
-  });
-});
-
-describe("per-chat isolation on the shared stream", () => {
-  const thread = (id: string) => ({
-    id,
-    title: id,
-    model: "",
-    mode: "agent",
-    tool_use: "agent",
-    boost_reasoning: false,
-    context_tokens_cap: null,
-    include_project_info: true,
-    checkpoints_enabled: true,
-    is_title_generated: false,
-  });
-  const snapshot = (chatId: string, seq = "0") => ({
-    type: "snapshot",
-    chat_id: chatId,
-    seq,
-    thread: thread(chatId),
-    runtime: {
-      state: "idle",
-      paused: false,
-      error: null,
-      queue_size: 0,
-      pause_reasons: [],
-      queued_items: [],
-    },
-    messages: [],
-    background_agents: [],
-  });
-  const setup = (ids: string[]) => {
-    vi.useFakeTimers();
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
-    const signals: AbortSignal[] = [];
-    const fetcher = vi.fn((_url: string, init: RequestInit) => {
-      if (init.signal) signals.push(init.signal);
-      return Promise.resolve(
-        new Response(
-          new ReadableStream<Uint8Array>({
-            start(controller) {
-              streams.push(controller);
-            },
-          }),
-        ),
-      );
-    });
-    vi.stubGlobal("fetch", fetcher);
-    const store = createSubscriptionStore();
-    ids.forEach((chatId) =>
-      store.dispatch(registerVisibleChatMount({ chatId })),
-    );
-    const view = renderAllChatsSubscription(store);
-    const send = async (index: number, event: object) => {
-      await asyncAct(async () => {
-        streams[index].enqueue(
-          new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`),
-        );
-        await vi.advanceTimersByTimeAsync(0);
-      });
-    };
-    const advance = async (ms: number) => {
-      await asyncAct(async () => {
-        await vi.advanceTimersByTimeAsync(ms);
-      });
-    };
-    const status = (chatId: string) =>
-      store.getState().connection.sseConnections[chatId]?.status;
-    return { fetcher, signals, streams, store, send, advance, status, view };
-  };
-
-  it.each([
-    ["foreground", "spawn first"],
-    ["foreground", "completion first"],
-    ["background", "spawn first"],
-    ["service", "spawn first"],
-  ])(
-    "applies %s completion (%s) without disturbing an explicitly opened terminal",
-    async (mode, order) => {
-      const { store, send, advance, view } = setup(["chat-a"]);
-      await advance(0);
-      await send(0, snapshot("chat-a"));
       syncAct(() => {
-        store.dispatch(
-          sessionAdded({
-            chatId: "chat-a",
-            session: {
-              process_id: "manual-terminal",
-              label: "shell",
-              title: "shell",
-              status: "running",
-              tty: true,
-            },
-          }),
-        );
+        document.dispatchEvent(new Event("visibilitychange"));
       });
-      const openIds = () =>
-        selectTerminalSessions(store.getState(), "chat-a").map(
-          ({ process_id }) => process_id,
-        );
-      const spawn = (seq: string) =>
-        send(0, {
-          type: "exec_process_spawned",
-          chat_id: "chat-a",
-          seq,
-          process: {
-            processId: "exec-test",
-            commandPreview: "Local fixture",
-            status: "running",
-            mode,
-            tty: false,
-            startedAt: 1,
-          },
-        });
-      const complete = (seq: string) =>
-        send(0, {
-          type: "process_completed",
-          chat_id: "chat-a",
-          seq,
-          process_id: "exec-test",
-          status: "exited",
-          exit_code: 0,
-          short_description: "Local fixture",
-          mode,
-        });
-      if (order === "spawn first") {
-        await spawn("1");
-        expect(openIds()).toEqual(["manual-terminal", "exec-test"]);
-        await complete("2");
-      } else {
-        await complete("1");
-        await spawn("2");
-      }
-      expect(openIds()).toEqual(["manual-terminal"]);
-      const state = store.getState();
-      const count = mode === "foreground" ? 0 : 1;
-      expect(selectUnreadNotificationCountByThread(state, "chat-a")).toBe(
-        count,
-      );
-      expect(selectProcessCompletions(state)).toHaveLength(count);
-      view.unmount();
-    },
-  );
-
-  it("backs off a repeatedly failing chat on its own count while a sibling stays healthy", async () => {
-    const { fetcher, signals, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    await send(0, snapshot("chat-a"));
-    let seq = 1;
-    const keepAlive = () =>
-      send(0, {
-        type: "queue_updated",
-        chat_id: "chat-a",
-        seq: String(seq++),
-        queue_size: 0,
-        queued_items: [],
-      });
-    for (const delay of [2000, 4000, 8000, 16000, 30_000, 30_000]) {
-      await advance(15_000);
-      expect(status("chat-b")).toBe("disconnected");
-      await keepAlive();
-      await advance(delay - 1);
-      expect(status("chat-b")).toBe("disconnected");
-      await advance(1);
-      expect(status("chat-b")).toBe("connecting");
-      expect(status("chat-a")).toBe("connected");
-      await keepAlive();
+      await f.settle();
+      expect(f.bus.controls.at(-1)?.replace).toEqual([]);
+      expect(f.store.getState().connection.sseConnections.a).toBeUndefined();
+    } finally {
+      f.close();
     }
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(signals[0].aborted).toBe(false);
-    await send(0, snapshot("chat-b", "3"));
-    expect(status("chat-b")).toBe("connected");
-    view.unmount();
   });
-
-  it("does not retry a chat closed with retryable false, including after EOF", async () => {
-    const { fetcher, streams, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, snapshot("chat-b"));
-    await send(0, {
-      chat_id: "chat-b",
-      type: "subscription_closed",
-      reason: "unavailable",
-      retryable: false,
-      message: "Chat no longer exists",
-    });
-    expect(status("chat-b")).toBe("disconnected");
-    expect(status("chat-a")).toBe("connected");
-    await advance(30_000);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    await send(0, {
-      chat_id: "chat-a",
-      type: "subscription_closed",
-      reason: "ended",
-      retryable: false,
-    });
-    await asyncAct(async () => {
-      streams[0].close();
-      await vi.advanceTimersByTimeAsync(60_000);
-    });
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(status("chat-a")).toBe("disconnected");
-    expect(status("chat-b")).toBe("disconnected");
-    view.unmount();
-  });
-
-  it("resubscribes a retryable closed chat with a new server stream", async () => {
-    const { fetcher, signals, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, snapshot("chat-b"));
-    await send(0, {
-      chat_id: "chat-b",
-      type: "subscription_closed",
-      reason: "ended",
-      retryable: true,
-      message: "stream ended",
-    });
-    expect(status("chat-b")).toBe("disconnected");
-    expect(signals[0].aborted).toBe(false);
-    await advance(1999);
-    expect(status("chat-b")).toBe("disconnected");
-    await advance(1);
-    expect(status("chat-b")).toBe("connecting");
-    await advance(79);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(signals[0].aborted).toBe(false);
-    await advance(1);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(signals[0].aborted).toBe(true);
-    await send(1, snapshot("chat-a", "1"));
-    await send(1, snapshot("chat-b", "1"));
-    expect(status("chat-b")).toBe("connected");
-    view.unmount();
-  });
-
-  const queued = (chatId: string, seq: string) => ({
-    type: "queue_updated",
-    chat_id: chatId,
-    seq,
-    queue_size: 0,
-    queued_items: [],
-  });
-
-  it("keeps a snapshot that arrives during the retry backoff after a bootstrap timeout", async () => {
-    const { fetcher, signals, store, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await advance(15_000);
-    expect(status("chat-b")).toBe("disconnected");
-    await send(0, snapshot("chat-b", "4"));
-    await send(0, queued("chat-b", "5"));
-    await send(0, queued("chat-a", "1"));
-    await advance(2000);
-    await send(0, queued("chat-b", "6"));
-    await advance(1000);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(signals[0].aborted).toBe(false);
-    expect(status("chat-b")).toBe("connected");
-    expect(status("chat-a")).toBe("connected");
-    expect(
-      selectRuntimeById(store.getState(), "chat-b")?.last_applied_seq,
-    ).toBe("6");
-    await send(0, queued("chat-a", "2"));
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.last_applied_seq,
-    ).toBe("2");
-    view.unmount();
-  });
-
-  it("keeps a first snapshot that arrives inside the refresh gap", async () => {
-    const { fetcher, signals, store, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    syncAct(() => {
-      store.dispatch(requestSseRefresh({ chatId: "chat-b" }));
-    });
-    await send(0, snapshot("chat-b", "2"));
-    await send(0, queued("chat-b", "3"));
-    await advance(1000);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(signals[0].aborted).toBe(false);
-    expect(status("chat-b")).toBe("connected");
-    expect(
-      selectRuntimeById(store.getState(), "chat-b")?.last_applied_seq,
-    ).toBe("3");
-    await send(0, queued("chat-a", "1"));
-    expect(
-      selectRuntimeById(store.getState(), "chat-a")?.last_applied_seq,
-    ).toBe("1");
-    view.unmount();
-  });
-
-  it("keeps a later group retry on time when an earlier one is cleared", async () => {
-    const { fetcher, store, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-      "chat-c",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, snapshot("chat-b"));
-    await send(0, snapshot("chat-c"));
-    const close = (chatId: string) =>
-      send(0, {
-        chat_id: chatId,
-        type: "subscription_closed",
-        reason: "ended",
-        retryable: true,
-      });
-    await close("chat-b");
-    await advance(500);
-    await close("chat-a");
-    syncAct(() => {
-      store.dispatch(requestSseRefresh({ chatId: "chat-b" }));
-    });
-    await advance(50);
-    expect(status("chat-b")).toBe("connecting");
-    await advance(80);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    await send(1, snapshot("chat-b", "1"));
-    await send(1, snapshot("chat-c", "1"));
-    await advance(1999 - 130);
-    expect(status("chat-a")).toBe("disconnected");
-    await advance(1);
-    expect(status("chat-a")).toBe("connecting");
-    await advance(80);
-    expect(fetcher).toHaveBeenCalledTimes(3);
-    const url = new URL(fetcher.mock.calls[2][0], "http://localhost");
-    expect(
-      [
-        ...(JSON.parse(url.searchParams.get("chat_ids") ?? "[]") as string[]),
-      ].sort(),
-    ).toEqual(["chat-a", "chat-b", "chat-c"]);
-    view.unmount();
-  });
-
-  it("records a final close before any snapshot and resumes on retry", async () => {
-    const { fetcher, store, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    syncAct(() => {
-      store.dispatch(
-        createChatWithId({ id: "chat-b", openTab: false, activate: false }),
-      );
-    });
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, {
-      chat_id: "chat-b",
-      type: "subscription_closed",
-      reason: "unavailable",
-      retryable: false,
-      message: "Chat no longer exists",
-    });
-    expect(status("chat-b")).toBe("disconnected");
-    expect(selectSubscriptionFailureById(store.getState(), "chat-b")).toBe(
-      "Chat no longer exists",
-    );
-    await advance(30_000);
-    expect(fetcher).toHaveBeenCalledTimes(1);
-    syncAct(() => {
-      store.dispatch(requestSseRefresh({ chatId: "chat-b" }));
-    });
-    expect(selectSubscriptionFailureById(store.getState(), "chat-b")).toBe(
-      null,
-    );
-    await advance(130);
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(status("chat-b")).toBe("connecting");
-    await send(1, snapshot("chat-a", "1"));
-    await send(1, snapshot("chat-b", "1"));
-    expect(status("chat-b")).toBe("connected");
-    expect(selectSubscriptionFailureById(store.getState(), "chat-b")).toBe(
-      null,
-    );
-    view.unmount();
-  });
-
-  it("does not record a failure for a retryable close or a chat that already has a snapshot", async () => {
-    const { store, send, advance, view } = setup(["chat-a", "chat-b"]);
-    syncAct(() => {
-      store.dispatch(
-        createChatWithId({ id: "chat-a", openTab: false, activate: false }),
-      );
-      store.dispatch(
-        createChatWithId({ id: "chat-b", openTab: false, activate: false }),
-      );
-    });
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, {
-      chat_id: "chat-b",
-      type: "subscription_closed",
-      reason: "ended",
-      retryable: true,
-      message: "temporary",
-    });
-    await send(0, {
-      chat_id: "chat-a",
-      type: "subscription_closed",
-      reason: "unavailable",
-      retryable: false,
-      message: "gone",
-    });
-    expect(selectSubscriptionFailureById(store.getState(), "chat-b")).toBe(
-      null,
-    );
-    expect(selectSubscriptionFailureById(store.getState(), "chat-a")).toBe(
-      null,
-    );
-    view.unmount();
-  });
-
-  it("keeps the shared agent roster healthy when one chat fails on its own", async () => {
-    const { store, streams, send, advance, status, view } = setup([
-      "chat-a",
-      "chat-b",
-    ]);
-    await advance(0);
-    await send(0, snapshot("chat-a"));
-    await send(0, {
-      chat_id: "chat-b",
-      type: "subscription_closed",
-      reason: "unavailable",
-      retryable: true,
-      message: "chat subscription unavailable: 403 Forbidden",
-    });
-    expect(status("chat-b")).toBe("disconnected");
-    expect(status("chat-a")).toBe("connected");
-    expect(store.getState().agentsPanel.transportStale).toBe(false);
-    expect(store.getState().agentsPanel.denied).toBe(false);
-    await asyncAct(async () => {
-      streams[0].error(new Error("network reset"));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    expect(status("chat-a")).toBe("disconnected");
-    expect(store.getState().agentsPanel.transportStale).toBe(true);
-    view.unmount();
-  });
-});
-
-it("hands hidden status to sidebar and ignores callbacks from retired attempts", () => {
-  const callbacks: Parameters<
-    typeof chatSubscription.subscribeToChatEvents
-  >[2][] = [];
-  vi.spyOn(chatSubscription, "createChatEventMultiplexer").mockReturnValue({
-    subscribe: (_id, handlers) => {
-      callbacks.push(handlers);
-      return () => undefined;
-    },
-  });
-  const store = createSubscriptionStore();
-  store.dispatch(newChatAction(undefined));
-  const chatId = store.getState().chat.current_thread_id;
-  const sidebar = () =>
-    store.dispatch(
-      updateChatRuntimeFromSessionState({
-        id: chatId,
-        session_state: "generating",
-        source: "sidebar",
-      }),
-    );
-  store.dispatch(registerVisibleChatMount({ chatId }));
-  const { unmount } = renderAllChatsSubscription(store);
-  const snapshot: ChatEventEnvelope = {
-    type: "snapshot",
-    chat_id: chatId,
-    seq: "0",
-    thread: {
-      id: chatId,
-      title: "Live",
-      model: "",
-      mode: "agent",
-      tool_use: "agent",
-      boost_reasoning: false,
-      context_tokens_cap: null,
-      include_project_info: true,
-      checkpoints_enabled: true,
-      is_title_generated: false,
-    },
-    runtime: {
-      state: "executing_tools",
-      paused: false,
-      error: null,
-      queue_size: 0,
-      pause_reasons: [],
-      queued_items: [],
-    },
-    messages: [],
-    background_agents: [],
-  };
-  syncAct(() => {
-    callbacks[0].onEvent(snapshot);
-    sidebar();
-  });
-  expect(selectRuntimeById(store.getState(), chatId)?.session_state).toBe(
-    "executing_tools",
-  );
-  vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
-  syncAct(() => {
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-  syncAct(sidebar);
-  expect(selectRuntimeById(store.getState(), chatId)?.session_state).toBe(
-    "generating",
-  );
-  expect(selectRuntimeById(store.getState(), chatId)?.snapshot_received).toBe(
-    true,
-  );
-  vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-  syncAct(() => {
-    document.dispatchEvent(new Event("visibilitychange"));
-  });
-  expect(callbacks).toHaveLength(2);
-  syncAct(() => {
-    callbacks[1].onEvent({
-      ...snapshot,
-      runtime: { ...snapshot.runtime, state: "idle" },
-    });
-    callbacks[0].onEvent(snapshot);
-    callbacks[0].onDisconnected?.();
-    callbacks[0].onError(new Error("retired"));
-    sidebar();
-  });
-  expect(selectRuntimeById(store.getState(), chatId)?.session_state).toBe(
-    "idle",
-  );
-  expect(selectRuntimeById(store.getState(), chatId)?.last_applied_seq).toBe(
-    "0",
-  );
-  expect(store.getState().connection.sseConnections[chatId]?.status).toBe(
-    "connected",
-  );
-  syncAct(() => store.dispatch(unregisterVisibleChatMount({ chatId })));
-  syncAct(sidebar);
-  expect(selectRuntimeById(store.getState(), chatId)?.session_state).toBe(
-    "generating",
-  );
-  unmount();
 });

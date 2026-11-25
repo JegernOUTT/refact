@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
+use std::future::{ready, Future, Ready};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -30,9 +32,37 @@ const SAFE_ENV: &[&str] = &[
     "USERNAME",
 ];
 
+#[derive(Debug)]
+pub enum CheckedCredentialError<E> {
+    Admission(E),
+    Credential(String),
+}
+
+impl CheckedCredentialError<Infallible> {
+    fn into_legacy(self) -> String {
+        match self {
+            Self::Admission(never) => match never {},
+            Self::Credential(message) => message,
+        }
+    }
+}
+
+fn allow_legacy() -> Ready<Result<(), Infallible>> {
+    ready(Ok(()))
+}
+
 #[derive(Default)]
 struct CacheEntry {
     value: Option<(String, Instant)>,
+    refresh_task: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for CacheEntry {
+    fn drop(&mut self) {
+        if let Some(task) = self.refresh_task.take() {
+            task.abort();
+        }
+    }
 }
 
 type CacheKey = (String, CredentialSpec);
@@ -60,24 +90,36 @@ pub async fn resolve(
     spec: &CredentialSpec,
     force_refresh: bool,
 ) -> Result<String, String> {
-    spec.validate()?;
+    resolve_checked(provider_id, spec, force_refresh, allow_legacy)
+        .await
+        .map_err(CheckedCredentialError::into_legacy)
+}
+
+pub async fn resolve_checked<E, F>(
+    provider_id: &str,
+    spec: &CredentialSpec,
+    force_refresh: bool,
+    check: impl FnMut() -> F,
+) -> Result<String, CheckedCredentialError<E>>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    spec.validate()
+        .map_err(CheckedCredentialError::Credential)?;
     let requested_at = Instant::now();
-    let entry = cache_entry(provider_id, spec)?;
-    let mut entry = entry.lock().await;
-    if let Some((value, created)) = &entry.value {
-        if force_refresh {
-            if *created >= requested_at {
-                return Ok(value.clone());
+    resolve_with_checks(
+        provider_id,
+        spec,
+        |_, created| {
+            if force_refresh {
+                created >= requested_at
+            } else {
+                created.elapsed() < Duration::from_millis(spec.refresh_interval_ms())
             }
-        } else {
-            if created.elapsed() < Duration::from_millis(spec.refresh_interval_ms()) {
-                return Ok(value.clone());
-            }
-        }
-    }
-    let value = execute(spec).await?;
-    entry.value = Some((value.clone(), Instant::now()));
-    Ok(value)
+        },
+        check,
+    )
+    .await
 }
 
 pub async fn refresh_after_rejection(
@@ -85,16 +127,76 @@ pub async fn refresh_after_rejection(
     spec: &CredentialSpec,
     rejected_value: &str,
 ) -> Result<String, String> {
-    spec.validate()?;
-    let entry = cache_entry(provider_id, spec)?;
-    let mut entry = entry.lock().await;
-    if let Some((value, _)) = &entry.value {
-        if value != rejected_value {
+    refresh_after_rejection_checked(provider_id, spec, rejected_value, allow_legacy)
+        .await
+        .map_err(CheckedCredentialError::into_legacy)
+}
+
+pub async fn refresh_after_rejection_checked<E, F>(
+    provider_id: &str,
+    spec: &CredentialSpec,
+    rejected_value: &str,
+    check: impl FnMut() -> F,
+) -> Result<String, CheckedCredentialError<E>>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    spec.validate()
+        .map_err(CheckedCredentialError::Credential)?;
+    resolve_with_checks(provider_id, spec, |value, _| value != rejected_value, check).await
+}
+
+async fn resolve_with_checks<E, F>(
+    provider_id: &str,
+    spec: &CredentialSpec,
+    can_reuse: impl FnOnce(&str, Instant) -> bool,
+    mut check: impl FnMut() -> F,
+) -> Result<String, CheckedCredentialError<E>>
+where
+    F: Future<Output = Result<(), E>>,
+{
+    let shared = cache_entry(provider_id, spec).map_err(CheckedCredentialError::Credential)?;
+    let mut entry = shared.lock().await;
+    check().await.map_err(CheckedCredentialError::Admission)?;
+    if let Some((value, created)) = &entry.value {
+        if can_reuse(value, *created) {
             return Ok(value.clone());
         }
     }
-    let value = execute(spec).await?;
-    entry.value = Some((value.clone(), Instant::now()));
+    let process = prepare_command(spec);
+    check().await.map_err(CheckedCredentialError::Admission)?;
+    let value = execute(process, spec.timeout_ms())
+        .await
+        .map_err(CheckedCredentialError::Credential)?;
+    let created = Instant::now();
+    entry.value = Some((value.clone(), created));
+    if let Some(task) = entry.refresh_task.take() {
+        task.abort();
+    }
+    let spec = spec.clone();
+    let refresh_interval = Duration::from_millis(spec.refresh_interval_ms());
+    let margin = (refresh_interval / 10).min(Duration::from_secs(30));
+    if !margin.is_zero() {
+        let deadline = tokio::time::Instant::now() + refresh_interval - margin;
+        let weak = Arc::downgrade(&shared);
+        entry.refresh_task = Some(
+            tokio::spawn(async move {
+                tokio::time::sleep_until(deadline).await;
+                let Some(shared) = weak.upgrade() else {
+                    return;
+                };
+                let mut entry = shared.lock().await;
+                if entry.value.as_ref().is_none_or(|(_, at)| *at != created) {
+                    return;
+                }
+                let Ok(value) = execute(prepare_command(&spec), spec.timeout_ms()).await else {
+                    return;
+                };
+                entry.value = Some((value, Instant::now()));
+            })
+            .abort_handle(),
+        );
+    }
     Ok(value)
 }
 
@@ -110,7 +212,7 @@ pub fn invalidate_all() {
     }
 }
 
-async fn execute(spec: &CredentialSpec) -> Result<String, String> {
+fn prepare_command(spec: &CredentialSpec) -> TokioCommandWrap {
     let CredentialSpec::Command {
         command,
         args,
@@ -153,6 +255,10 @@ async fn execute(spec: &CredentialSpec) -> Result<String, String> {
     process.wrap(ProcessGroup::leader());
     #[cfg(windows)]
     process.wrap(JobObject);
+    process
+}
+
+async fn execute(mut process: TokioCommandWrap, timeout_ms: u64) -> Result<String, String> {
     let mut child = process
         .spawn()
         .map_err(|_| "credential command could not be started".to_string())?;
@@ -173,7 +279,7 @@ async fn execute(spec: &CredentialSpec) -> Result<String, String> {
         tokio::try_join!(wait, read_capped(stdout), read_capped(stderr))
     };
     let (status, stdout, stderr) =
-        match tokio::time::timeout(Duration::from_millis(spec.timeout_ms()), execution).await {
+        match tokio::time::timeout(Duration::from_millis(timeout_ms), execution).await {
             Ok(Ok(output)) => output,
             Ok(Err(error)) => {
                 let _ = Box::into_pin(child.kill()).await;
@@ -248,6 +354,10 @@ fn wildcard_match(pattern: &str, value: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
     use refact_core::provider_types::{
         DEFAULT_CREDENTIAL_REFRESH_INTERVAL_MS, DEFAULT_CREDENTIAL_TIMEOUT_MS,
     };
@@ -261,6 +371,21 @@ mod tests {
             cwd: None,
             env_passthrough: Vec::new(),
         }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AdmissionDenial {
+        Conflict,
+        Cancelled,
+    }
+
+    fn marker_spec(dir: &tempfile::TempDir) -> CredentialSpec {
+        let mut spec = shell_spec("printf started > marker && printf token");
+        let CredentialSpec::Command {
+            cwd, ..
+        } = &mut spec;
+        *cwd = Some(dir.path().to_str().unwrap().to_owned());
+        spec
     }
 
     #[tokio::test]
@@ -299,6 +424,115 @@ mod tests {
         });
         assert_eq!(first.await.unwrap().unwrap(), "2");
         assert_eq!(second.await.unwrap().unwrap(), "2");
+    }
+
+    #[tokio::test]
+    async fn checked_commands_recheck_authority_after_singleflight_wait() {
+        for refresh in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let marker = dir.path().join("marker");
+            let spec = marker_spec(&dir);
+            let provider_id = if refresh {
+                "checked-refresh"
+            } else {
+                "checked-resolve"
+            };
+            if refresh {
+                assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token");
+                std::fs::remove_file(&marker).unwrap();
+            }
+
+            let entry = cache_entry(provider_id, &spec).unwrap();
+            let holder = entry.lock().await;
+            let authority = Cell::new(Ok(()));
+            let checks = Cell::new(0);
+            let run_checked = || async {
+                let check = || {
+                    checks.set(checks.get() + 1);
+                    ready(authority.get())
+                };
+                if refresh {
+                    refresh_after_rejection_checked(provider_id, &spec, "token", check).await
+                } else {
+                    resolve_checked(provider_id, &spec, false, check).await
+                }
+            };
+
+            let waiting = run_checked();
+            tokio::pin!(waiting);
+            poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            assert_eq!(checks.get(), 0);
+            let denial = if refresh {
+                AdmissionDenial::Cancelled
+            } else {
+                AdmissionDenial::Conflict
+            };
+            authority.set(Err(denial));
+            drop(holder);
+            match waiting.await {
+                Err(CheckedCredentialError::Admission(actual)) => assert_eq!(actual, denial),
+                other => panic!("expected typed admission denial, got {other:?}"),
+            }
+            assert_eq!(checks.get(), 1);
+            assert!(!marker.exists());
+
+            authority.set(Ok(()));
+            assert_eq!(run_checked().await.unwrap(), "token");
+            assert_eq!(checks.get(), 3);
+            std::fs::remove_file(&marker).unwrap();
+
+            let value = if refresh {
+                refresh_after_rejection(provider_id, &spec, "token").await
+            } else {
+                resolve(provider_id, &spec, true).await
+            };
+            assert_eq!(value.unwrap(), "token");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "started");
+        }
+    }
+
+    #[tokio::test]
+    async fn checked_command_can_be_refused_at_the_spawn_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = marker_spec(&dir);
+        let checks = Cell::new(0);
+        let result = resolve_checked("checked-spawn", &spec, false, || {
+            let count = checks.get() + 1;
+            checks.set(count);
+            ready(if count == 1 {
+                Ok(())
+            } else {
+                Err(AdmissionDenial::Conflict)
+            })
+        })
+        .await;
+        assert!(matches!(
+            result,
+            Err(CheckedCredentialError::Admission(AdmissionDenial::Conflict))
+        ));
+        assert_eq!(checks.get(), 2);
+        assert!(!dir.path().join("marker").exists());
+    }
+
+    #[tokio::test]
+    async fn checked_resolution_does_not_return_a_cached_value_after_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = marker_spec(&dir);
+        let provider_id = "checked-cache-hit";
+        assert_eq!(resolve(provider_id, &spec, false).await.unwrap(), "token");
+        let deny = || ready(Err(AdmissionDenial::Conflict));
+        assert!(matches!(
+            resolve_checked(provider_id, &spec, false, deny).await,
+            Err(CheckedCredentialError::Admission(AdmissionDenial::Conflict))
+        ));
+        assert!(matches!(
+            refresh_after_rejection_checked(provider_id, &spec, "different-token", deny).await,
+            Err(CheckedCredentialError::Admission(AdmissionDenial::Conflict))
+        ));
     }
 
     #[tokio::test]

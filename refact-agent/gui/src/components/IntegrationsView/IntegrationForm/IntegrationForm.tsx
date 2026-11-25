@@ -45,17 +45,21 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
   handleUpdateFormField,
   formValues,
 }) => {
-  const { integration } = useGetIntegrationDataByPathQuery(integrationPath);
+  const { integration, scope, isStale } = useGetIntegrationDataByPathQuery(
+    integrationPath,
+    true,
+  );
+  const selectedIntegration = integration.currentData;
 
   const {
     importantFields,
     extraFields,
     areExtraFieldsRevealed,
     toggleExtraFields,
-  } = useFormFields(integration.data?.integr_schema.fields, integrationPath);
+  } = useFormFields(selectedIntegration?.integr_schema.fields, integrationPath);
 
-  const schema = integration.data?.integr_schema;
-  const values = integration.data?.integr_values;
+  const schema = selectedIntegration?.integr_schema;
+  const values = selectedIntegration?.integr_values;
 
   useEffect(() => {
     if (schema) {
@@ -69,18 +73,32 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
     }
   }, [values, onValues]);
 
-  if (integration.isLoading) {
+  if (integration.isFetching && !selectedIntegration) {
     return <Spinner />;
   }
 
-  if (!integration.data) {
+  if (!selectedIntegration || scope === null) {
     return <Text>No integration found</Text>;
   }
 
-  if (integration.data.error_log.length > 0) {
+  if (isStale) {
+    return (
+      <Flex direction="column" gap="2">
+        <Text>Integration configuration changed.</Text>
+        <Button
+          disabled={integration.isFetching}
+          onClick={() => void integration.refetch()}
+        >
+          Reload configuration
+        </Button>
+      </Flex>
+    );
+  }
+
+  if (selectedIntegration.error_log.length > 0) {
     return (
       <ErrorState
-        integration={integration.data}
+        integration={selectedIntegration}
         onDelete={handleDeleteIntegration}
         isApplying={isApplying}
         isDeletingIntegration={isDeletingIntegration}
@@ -89,7 +107,7 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
   }
 
   const hasExtraFields = Object.keys(extraFields).length > 0;
-  const isMcpIntegration = integration.data.integr_name.includes("mcp");
+  const isMcpIntegration = selectedIntegration.integr_name.includes("mcp");
 
   return (
     <Flex
@@ -97,9 +115,9 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
       direction="column"
       gap="3"
     >
-      {integration.data.integr_schema.description && (
+      {selectedIntegration.integr_schema.description && (
         <Text as="p" className={styles.description} size="2" color="gray">
-          {integration.data.integr_schema.description}
+          {selectedIntegration.integr_schema.description}
         </Text>
       )}
 
@@ -107,7 +125,7 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
         as="form"
         animated
         className={styles.formSurface}
-        id={`form-${integration.data.integr_name}`}
+        id={`form-${selectedIntegration.integr_name}`}
         onSubmit={handleSubmit}
         radius="card"
         variant="glass"
@@ -115,7 +133,7 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
         <Flex className="rf-stagger" direction="column" gap="3">
           <div className={styles.formGrid}>
             <FormAvailabilityAndDelete
-              integration={integration.data}
+              integration={selectedIntegration}
               isApplying={isApplying}
               isDeletingIntegration={isDeletingIntegration}
               formValues={formValues}
@@ -123,11 +141,11 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
               onChange={handleUpdateFormField}
             />
             <FormSmartlinks
-              integration={integration.data}
-              smartlinks={integration.data.integr_schema.smartlinks}
+              integration={selectedIntegration}
+              smartlinks={selectedIntegration.integr_schema.smartlinks}
             />
             <FormFields
-              integration={integration.data}
+              integration={selectedIntegration}
               importantFields={importantFields}
               extraFields={extraFields}
               areExtraFieldsRevealed={areExtraFieldsRevealed}
@@ -149,7 +167,7 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
             </Button>
           )}
 
-          {!integration.data.integr_schema.confirmation.not_applicable && (
+          {!selectedIntegration.integr_schema.confirmation.not_applicable && (
             <div className={styles.confirmationWrap}>
               <Confirmation
                 confirmationByUser={
@@ -159,13 +177,13 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
                 }
                 confirmationFromValues={
                   areToolConfirmation(
-                    integration.data.integr_values?.confirmation,
+                    selectedIntegration.integr_values?.confirmation,
                   )
-                    ? integration.data.integr_values.confirmation
+                    ? selectedIntegration.integr_values.confirmation
                     : null
                 }
                 defaultConfirmationObject={
-                  integration.data.integr_schema.confirmation
+                  selectedIntegration.integr_schema.confirmation
                 }
                 onChange={handleUpdateFormField}
               />
@@ -194,12 +212,18 @@ export const IntegrationForm: FC<IntegrationFormProps> = ({
         </Flex>
       </Surface>
 
-      {isMcpIntegration && integration.data.integr_values !== null && (
+      {isMcpIntegration && selectedIntegration.integr_values !== null && (
         <>
           <div className={styles.divider} role="separator" />
           <MCPServerView
-            configPath={integration.data.integr_config_path}
-            integrName={integration.data.integr_name}
+            key={JSON.stringify([
+              scope,
+              selectedIntegration.integr_config_path,
+            ])}
+            configPath={selectedIntegration.integr_config_path}
+            integrationValues={selectedIntegration.integr_values}
+            integrName={selectedIntegration.integr_name}
+            selectionScope={scope}
           />
         </>
       )}

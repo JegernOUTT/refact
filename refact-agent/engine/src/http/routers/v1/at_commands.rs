@@ -504,7 +504,7 @@ pub async fn handle_v1_at_command_execute(
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let global_context = app.gcx.clone();
-    wait_for_indexing_if_needed(global_context.clone()).await;
+    wait_for_indexing_if_needed(&global_context).await?;
 
     let post = serde_json::from_slice::<CommandExecutePost>(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -751,8 +751,17 @@ pub struct QueryLineArg {
 pub async fn handle_v1_slash_commands(
     State(app): State<AppState>,
 ) -> Result<Response<Body>, ScratchError> {
+    let response = commands_projection(app).await;
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(Body::from(serde_json::to_string(&response).unwrap()))
+        .unwrap())
+}
+
+pub(crate) async fn commands_projection(app: AppState) -> SlashCommandsListResponse {
     let (commands, skills) = load_slash_commands_and_skills(app.clone()).await;
-    let response = SlashCommandsListResponse {
+    SlashCommandsListResponse {
         commands: commands
             .iter()
             .map(|cmd| SlashCommandInfo {
@@ -775,12 +784,7 @@ pub async fn handle_v1_slash_commands(
                 source: source_label(&skill.source),
             })
             .collect(),
-    };
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(serde_json::to_string(&response).unwrap()))
-        .unwrap())
+    }
 }
 
 #[cfg(test)]

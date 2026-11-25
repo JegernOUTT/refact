@@ -1,19 +1,17 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TrySendError};
-use std::thread;
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use headless_chrome::browser::transport::{
-    CommandDeadlineGuard, CommandTimeout, TargetCallPoll, profile_counters, profiling_enabled,
-};
+use headless_chrome::browser::transport::CommandDeadlineGuard;
 use headless_chrome::protocol::cdp::{Page, Runtime, types::Event};
 use headless_chrome::Tab;
 use serde::Serialize;
 
 use crate::screencast::{self, ScreencastBusy, ScreencastLease, ScreencastListener, ScreencastUse};
 use crate::tab_gate::{EffectiveEmulation, GateUse, TabGate};
+use crate::visibility::VisibilityLease;
 use crate::world::{ProjectPage, bounded_url};
 use crate::{RuntimeOwnership, WorldManager};
 
@@ -21,12 +19,10 @@ pub const MAX_JPEG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_BASE64_BYTES: usize = MAX_JPEG_BYTES.div_ceil(3) * 4;
 const CDP_BUDGET: Duration = Duration::from_secs(1);
 const ZOOM_BUDGET: Duration = Duration::from_millis(500);
-const POLL: Duration = Duration::from_millis(100);
-const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(500);
-const ZOOM_REFRESH: Duration = Duration::from_secs(1);
 const ZOOM_VALIDITY: Duration = Duration::from_secs(3);
-const TITLE_REFRESH: Duration = Duration::from_secs(1);
+const ZOOM_REFRESH: Duration = Duration::from_secs(1);
 const TITLE_BUDGET: Duration = Duration::from_millis(150);
+const MAX_QUEUED_FRAMES: usize = 4;
 const SHARP_SETTLE: Duration = Duration::from_millis(250);
 const SHARP_COOLDOWN: Duration = Duration::from_secs(1);
 const SHARP_DEADLINE: Duration = Duration::from_millis(150);
@@ -47,15 +43,172 @@ fn unavailable(reason: &'static str) -> StreamFailure {
     StreamFailure::Unavailable
 }
 
+#[derive(Default)]
+struct Mailbox {
+    generation: u64,
+    frames: VecDeque<RawFrame>,
+    overflow: bool,
+    pane: bool,
+    signaled: bool,
+    mapping_requested: bool,
+    observation: Option<Observation>,
+    title: Option<TitleSample>,
+    stopped: bool,
+}
+
+pub struct StreamControl {
+    mailbox: Mutex<Mailbox>,
+    wake: Condvar,
+    max_side: AtomicU32,
+}
+
+enum Wake {
+    Frame(RawFrame),
+    Signal,
+    Deadline,
+    Overflow,
+    Stopped,
+}
+
+impl StreamControl {
+    pub fn new(max_side: u32) -> Arc<Self> {
+        Arc::new(Self {
+            mailbox: Mutex::default(),
+            wake: Condvar::new(),
+            max_side: AtomicU32::new(max_side),
+        })
+    }
+
+    fn mailbox(&self) -> std::sync::MutexGuard<'_, Mailbox> {
+        self.mailbox
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    fn signal(&self, update: impl FnOnce(&mut Mailbox)) {
+        update(&mut self.mailbox());
+        self.wake.notify_all();
+    }
+
+    pub fn stop(&self) {
+        self.signal(|mailbox| mailbox.stopped = true);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.mailbox().stopped
+    }
+
+    pub fn nudge(&self) {
+        self.signal(|mailbox| mailbox.signaled = true);
+    }
+
+    pub fn pane_changed(&self) {
+        self.signal(|mailbox| mailbox.pane = true);
+    }
+
+    pub fn max_side(&self) -> u32 {
+        self.max_side.load(Ordering::Acquire)
+    }
+
+    pub fn set_max_side(&self, max_side: u32) {
+        if self.max_side.swap(max_side, Ordering::AcqRel) != max_side {
+            self.nudge();
+        }
+    }
+
+    fn request_mapping(&self) {
+        self.signal(|mailbox| {
+            mailbox.mapping_requested = true;
+            mailbox.signaled = true;
+        });
+    }
+
+    fn take_observations(&self) -> (bool, Option<Observation>, Option<TitleSample>) {
+        let mut mailbox = self.mailbox();
+        (
+            std::mem::take(&mut mailbox.mapping_requested),
+            mailbox.observation.take(),
+            mailbox.title.take(),
+        )
+    }
+
+    fn take_pane(&self) -> bool {
+        std::mem::take(&mut self.mailbox().pane)
+    }
+
+    fn begin_generation(&self) -> u64 {
+        let mut mailbox = self.mailbox();
+        mailbox.generation += 1;
+        mailbox.frames.clear();
+        mailbox.observation = None;
+        mailbox.title = None;
+        mailbox.overflow = false;
+        mailbox.generation
+    }
+
+    fn generation_is_live(&self, generation: u64) -> bool {
+        let mailbox = self.mailbox();
+        !mailbox.stopped && mailbox.generation == generation
+    }
+
+    fn push_frame(&self, generation: u64, frame: RawFrame) {
+        let mut mailbox = self.mailbox();
+        if mailbox.stopped || mailbox.generation != generation {
+            return;
+        }
+        if mailbox.frames.len() >= MAX_QUEUED_FRAMES {
+            mailbox.overflow = true;
+        } else {
+            mailbox.frames.push_back(frame);
+        }
+        drop(mailbox);
+        self.wake.notify_all();
+    }
+
+    fn wait(&self, deadline: Option<Instant>) -> Wake {
+        let mut mailbox = self.mailbox();
+        loop {
+            if mailbox.stopped {
+                return Wake::Stopped;
+            }
+            if mailbox.overflow {
+                return Wake::Overflow;
+            }
+            if let Some(frame) = mailbox.frames.pop_front() {
+                return Wake::Frame(frame);
+            }
+            if mailbox.pane || std::mem::take(&mut mailbox.signaled) {
+                return Wake::Signal;
+            }
+            mailbox = match deadline {
+                None => self
+                    .wake
+                    .wait(mailbox)
+                    .unwrap_or_else(|error| error.into_inner()),
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Wake::Deadline;
+                    }
+                    self.wake
+                        .wait_timeout(mailbox, deadline - now)
+                        .unwrap_or_else(|error| error.into_inner())
+                        .0
+                }
+            };
+        }
+    }
+}
+
 pub struct ProjectFrameStream {
     tab: Arc<Tab>,
     epoch: u64,
     owner: Arc<RuntimeOwnership>,
     world: WorldManager,
     lease: ScreencastLease,
+    _visibility: Option<VisibilityLease>,
     gate: Arc<TabGate>,
-    raster_sequence: Arc<AtomicU64>,
-    delivery: Arc<Mutex<Option<(u64, Instant)>>>,
+    raster_sequence: Arc<Mutex<u64>>,
 }
 
 #[derive(Clone)]
@@ -65,48 +218,85 @@ pub struct StreamIdentity {
     owner: Arc<RuntimeOwnership>,
     retired: Arc<AtomicBool>,
     gate: Arc<TabGate>,
-    raster_sequence: Arc<AtomicU64>,
-    delivery: Arc<Mutex<Option<(u64, Instant)>>>,
+    raster_sequence: Arc<Mutex<u64>>,
 }
 
 impl StreamIdentity {
     pub fn check(&self) -> Result<(), StreamFailure> {
-        let live = self.owner.has_stream_tab(&self.tab);
         if !self.owner.is_connection_epoch(self.epoch) {
             return Err(StreamFailure::Replaced);
         }
-        if self.retired.load(Ordering::Acquire) || !live {
+        if self.retired.load(Ordering::Acquire)
+            || !self.owner.has_stream_tab(&self.tab)
+            || !self.owner.has_tab(self.tab.get_target_id())
+        {
+            if !self.owner.is_connection_epoch(self.epoch) {
+                return Err(StreamFailure::Replaced);
+            }
             return Err(StreamFailure::Closed);
         }
-        if !self.owner.is_connected() {
+        if !self.owner.is_connection_epoch(self.epoch) {
+            return Err(StreamFailure::Replaced);
+        }
+        if !self.owner.is_connected() || !self.tab.is_transport_open() {
             return Err(unavailable("browser disconnected"));
         }
         Ok(())
     }
 
-    pub fn is_current_frame(&self, frame: &Frame) -> bool {
-        self.is_current_revision(frame.revision)
-            && frame
-                .sharp_raster
-                .is_none_or(|raster| self.raster_sequence.load(Ordering::Acquire) == raster)
+    fn raster(&self) -> u64 {
+        *self
+            .raster_sequence
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
-    fn is_current_revision(&self, revision: u64) -> bool {
-        self.gate.display_revision() == revision
+    pub fn is_current_revision(&self, revision: u64) -> bool {
+        self.gate.spatial_revision() == Some(revision)
     }
 
-    pub fn admit_publication(&self, frame: &Frame) -> bool {
-        if !self.is_current_frame(frame)
-            || (frame.spatial_input && !self.gate.publish_recent_spatial(frame.revision))
-        {
-            return false;
-        }
-        self.tab.seal_command_dispatch_recording();
-        if frame.spatial_input || frame.sharp_raster.is_none() {
-            *self.delivery.lock().unwrap() = Some((frame.revision, Instant::now()));
-        }
-        true
+    pub fn with_publication(
+        &self,
+        stamp: FrameStamp,
+        spatial: bool,
+        live: bool,
+        publish: impl FnOnce(bool) -> Result<(), StreamFailure>,
+    ) -> Result<bool, StreamFailure> {
+        self.check()?;
+        with_raster_publication(
+            &self.gate,
+            &self.raster_sequence,
+            stamp,
+            spatial,
+            live,
+            |spatial| {
+                self.check()?;
+                publish(spatial)?;
+                if live {
+                    self.tab.seal_command_dispatch_recording();
+                }
+                Ok(())
+            },
+        )
     }
+}
+
+fn with_raster_publication<E>(
+    gate: &TabGate,
+    raster: &Mutex<u64>,
+    stamp: FrameStamp,
+    spatial: bool,
+    live: bool,
+    publish: impl FnOnce(bool) -> Result<(), E>,
+) -> Result<bool, E> {
+    gate.with_publication(stamp.revision, spatial, live, Instant::now, |spatial| {
+        let raster = raster.lock().unwrap_or_else(|e| e.into_inner());
+        if *raster != stamp.raster {
+            return Ok(false);
+        }
+        publish(spatial)?;
+        Ok(true)
+    })
 }
 
 #[derive(Serialize, Clone, Copy)]
@@ -116,11 +306,16 @@ pub struct Viewport {
     pub device_scale_factor: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameStamp {
+    pub revision: u64,
+    pub raster: u64,
+}
+
 #[derive(Clone)]
 pub struct Frame {
+    pub stamp: FrameStamp,
     pub spatial_input: bool,
-    pub revision: u64,
-    pub sharp_raster: Option<u64>,
     pub width: u32,
     pub height: u32,
     pub url: String,
@@ -131,6 +326,8 @@ pub struct Frame {
 
 impl Drop for ProjectFrameStream {
     fn drop(&mut self) {
+        self.gate.set_mapping_waker(None);
+        self.gate.set_spatial_waker(None);
         self.gate.invalidate_spatial();
     }
 }
@@ -143,7 +340,6 @@ impl ProjectFrameStream {
         gate: Arc<TabGate>,
     ) -> Result<Self, ScreencastBusy> {
         let lease = ScreencastLease::acquire(tab.get_target_id(), ScreencastUse::ProjectView)?;
-        world.observe_project_page(tab.get_target_id(), &gate);
         gate.invalidate_spatial();
         Ok(Self {
             tab,
@@ -151,10 +347,14 @@ impl ProjectFrameStream {
             owner,
             world,
             lease,
+            _visibility: None,
             gate,
             raster_sequence: Arc::default(),
-            delivery: Arc::default(),
         })
+    }
+
+    pub fn keep_visibility(&mut self, lease: Option<VisibilityLease>) {
+        self._visibility = lease;
     }
 
     pub fn identity(&self) -> StreamIdentity {
@@ -165,406 +365,136 @@ impl ProjectFrameStream {
             retired: self.lease.retired.clone(),
             gate: self.gate.clone(),
             raster_sequence: self.raster_sequence.clone(),
-            delivery: self.delivery.clone(),
         }
     }
 
     pub fn run(
         self,
         quality: u32,
-        max_side: u32,
+        control: &Arc<StreamControl>,
         check: impl Fn() -> Result<(), StreamFailure>,
-        maintain: impl Fn() + Send + Sync + 'static,
-        mut publish: impl FnMut(Frame) -> Result<(), StreamFailure>,
+        mut sync_pane: impl FnMut(),
+        spatial_changed: Arc<dyn Fn() + Send + Sync>,
+        mut publish: impl FnMut(Frame) -> Result<bool, StreamFailure>,
     ) -> Result<(), StreamFailure> {
         check()?;
+        self.gate.set_spatial_waker(Some(Arc::new({
+            let control = control.clone();
+            let spatial_changed = spatial_changed.clone();
+            move || {
+                spatial_changed();
+                control.nudge();
+            }
+        })));
+        self.gate.set_mapping_waker(Some(Arc::new({
+            let control = control.clone();
+            move || control.request_mapping()
+        })));
         let identity = self.identity();
         let surface = Arc::new(Mutex::new(SurfaceBaseline::default()));
-        let start_cast = || {
+        let start_cast = |max_side| {
             start(
                 &self.tab,
                 self.world.clone(),
                 self.gate.clone(),
                 self.raster_sequence.clone(),
                 surface.clone(),
+                control,
                 quality,
                 max_side,
             )
         };
-        let profile_start = profiling_enabled().then(profile_counters);
-        let mut first_frame = true;
-        let mut watch = FrameWatch::new(Instant::now());
-        let mut started = start_cast()?;
-        let mut delivery = None;
-        let mut latest: Option<(RawFrame, Frame)> = None;
-        let mut latest_sharp: Option<Frame> = None;
-        let mut zoom = None;
-        let mut sampled_title = None;
-        let mut scheduler = AuxiliarySchedule::new(Instant::now());
-        let (aux_tx, aux_rx) = mpsc::sync_channel(1);
-        let (title_tx, title_rx) = mpsc::sync_channel(1);
-        let mut aux = AuxiliaryLane {
-            reply: aux_tx,
-            title_reply: title_tx,
-            maintain: Arc::new(maintain),
-            identity: identity.clone(),
-            world: self.world.clone(),
-            quality,
-            max_side,
-        };
+        let mut max_side = control.max_side();
+        let mut watch = FrameWatch::new(self.gate.spatial_revision(), Instant::now());
+        let mut started = start_cast(max_side)?;
+        let mut observations = Observations::default();
         loop {
             check()?;
-            let newer_delivery = *self.delivery.lock().unwrap();
-            if newer_delivery != delivery {
-                delivery = newer_delivery;
-                if let Some((revision, at)) = delivery {
-                    watch.delivered(revision, at);
-                }
+            if control.take_pane() {
+                sync_pane();
             }
-            while let Ok(title) = title_rx.try_recv() {
-                let title: TitleSample = title;
-                if identity.is_current_revision(title.revision) {
-                    sampled_title = Some(title);
-                }
+            let size_changed = control.max_side() != max_side;
+            let restart = size_changed
+                || matches!(
+                    watch.poll(self.gate.spatial_revision(), Instant::now())?,
+                    FrameWatchAction::Prime
+                );
+            if restart {
+                control.begin_generation();
+                drop(started);
+                check()?;
+                max_side = control.max_side();
+                self.gate.invalidate_mapping_if_present();
+                observations = Observations::default();
+                started = start_cast(max_side)?;
             }
-            let mut revoke = zoom
-                .filter(|sample: &ZoomSample| sample.until <= Instant::now())
-                .map(|sample| sample.revision);
-            while let Ok(result) = aux_rx.try_recv() {
-                match result {
-                    Auxiliary::Zoom(sample)
-                        if identity.is_current_revision(sample.revision)
-                            && sample.until > Instant::now()
-                            && revoke.is_none() =>
-                    {
-                        let authorized = latest.as_ref().filter(|(_, frame)| {
-                            frame.revision == sample.revision && frame.spatial_input
-                        });
-                        if authorized.is_some_and(|(raw, _)| sample.contradicts(raw.geometry, zoom))
-                        {
-                            revoke = Some(sample.revision);
-                        } else if self.gate.refresh_mapping(sample.revision, sample.until) {
-                            zoom = Some(sample);
-                        }
-                    }
-                    Auxiliary::Sharp(mut frame)
-                        if revoke.is_none()
-                            && identity.is_current_frame(&frame)
-                            && self.gate.mapping_is_recent(frame.revision, Instant::now()) =>
-                    {
-                        frame.title = title_for(frame.revision, sampled_title.as_ref());
-                        latest_sharp = Some(frame.clone());
-                        publish(frame)?;
-                    }
-                    _ => {}
+            let now = Instant::now();
+            let (requested, result, title) = control.take_observations();
+            let painted = observations.update(
+                &self.gate,
+                &self.raster_sequence,
+                &surface,
+                now,
+                requested,
+                result,
+                title,
+            );
+            if let Some(frame) = painted {
+                if publish(frame.clone())? {
+                    watch.delivered(frame.stamp.revision);
                 }
+            } else if observations.latest.is_none() {
+                spatial_changed();
             }
-            if let Some(old) = revoke {
-                zoom = None;
-                latest_sharp = None;
-                scheduler.sharp.candidate = None;
-                let new = self.gate.invalidate_mapping(old);
-                if let Some(new) = new {
-                    if let Some((raw, frame)) = latest.as_mut().filter(|(raw, frame)| {
-                        frame.revision == old
-                            && raw.raster_sequence == self.raster_sequence.load(Ordering::Acquire)
-                    }) {
-                        raw.revision = None;
-                        frame.revision = new;
-                        frame.spatial_input = false;
-                        frame.viewport = raw
-                            .geometry
-                            .css_viewport(1.0, 1.0)
-                            .expect("admitted geometry");
-                        frame.sharp_raster = Some(raw.raster_sequence);
-                        if let Some(title) =
-                            sampled_title.as_mut().filter(|title| title.revision == old)
-                        {
-                            title.revision = new;
-                        }
-                        publish(frame.clone())?;
-                    }
-                }
-            }
-            if let Some((raw, frame)) = latest.as_mut().filter(|(raw, frame)| {
-                identity.is_current_revision(frame.revision)
-                    && raw.raster_sequence == self.raster_sequence.load(Ordering::Acquire)
-            }) {
-                let title = title_for(frame.revision, sampled_title.as_ref());
-                let mapping = (!frame.spatial_input)
-                    .then(|| raw.mapping(&self.gate, zoom))
-                    .flatten();
-                if mapping.is_some() || title != frame.title {
-                    frame.title = title;
-                    if let Some((viewport, zoom)) = mapping {
-                        frame.viewport = viewport;
-                        frame.spatial_input = true;
-                        scheduler.sharp.candidate = Some(SharpCandidate::new(raw, frame, zoom));
-                    }
-                    if identity.is_current_frame(frame) {
-                        if let Some(sharp) = latest_sharp
-                            .as_mut()
-                            .filter(|sharp| identity.is_current_frame(sharp))
-                        {
-                            sharp.title.clone_from(&frame.title);
-                            publish(sharp.clone())?;
-                        } else {
-                            publish(frame.clone())?;
-                        }
-                    }
-                }
-            }
-            match watch.poll(self.gate.display_revision(), Instant::now())? {
-                FrameWatchAction::Wait => {}
-                FrameWatchAction::Prime => {
-                    started.stop()?;
-                    check()?;
-                    latest = None;
-                    latest_sharp = None;
-                    zoom = None;
-                    sampled_title = None;
-                    scheduler.sharp.candidate = None;
-                    started = start_cast()?;
-                }
-            }
-            started.check()?;
-            let raw = match started.frames.recv_timeout(POLL) {
-                Ok(raw) => raw,
-                Err(RecvTimeoutError::Timeout) => {
-                    aux.schedule(&mut scheduler, latest.as_ref(), delivery.is_some());
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(unavailable("screencast frame channel closed"));
-                }
+            observations.schedule(&identity, &self.world, control, now, quality, max_side);
+            let deadline = earliest(watch.next_deadline(), observations.deadline());
+            let raw = match control.wait(deadline) {
+                Wake::Frame(raw) => raw,
+                Wake::Signal | Wake::Deadline => continue,
+                Wake::Overflow => return Err(unavailable("screencast frame queue overflow")),
+                Wake::Stopped => return Err(StreamFailure::Stopped),
             };
-            check()?;
-            watch.candidate(Instant::now());
+            if within(CDP_BUDGET, || self.tab.ack_screencast(raw.session_id)).is_err() {
+                check()?;
+                return Err(unavailable("screencast frame acknowledgement failed"));
+            }
             let Some(revision) = raw
                 .revision
-                .filter(|revision| identity.is_current_revision(*revision))
+                .filter(|rev| identity.is_current_revision(*rev))
             else {
                 continue;
             };
-            let (jpeg, width, height) = match raw.decode(max_side) {
-                Ok(image) => image,
+            watch.candidate(Instant::now());
+            let mut raw = raw;
+            let frame = match raw.paint(
+                &identity,
+                max_side,
+                observations.zoom,
+                observations.title.as_ref(),
+            ) {
+                Ok(frame) => frame,
                 Err(reason) => {
                     watch.last_rejection = reason;
+                    let revoked = {
+                        let _surface = surface.lock().unwrap_or_else(|e| e.into_inner());
+                        identity.raster() == raw.raster_sequence
+                            && self
+                                .gate
+                                .revoke_ambiguous_surface(raw.geometry.capture_time())
+                    };
+                    if revoked {
+                        self.gate.wake_spatial();
+                    }
                     continue;
                 }
             };
-            let mapping = raw.mapping(&self.gate, zoom);
-            let Some(viewport) = mapping
-                .map(|(viewport, _)| viewport)
-                .or_else(|| raw.geometry.css_viewport(1.0, 1.0))
-            else {
-                watch.last_rejection = "invalid screencast viewport";
-                continue;
-            };
-            let url = if raw.page.has_root() {
-                raw.page.url.to_string()
-            } else {
-                bounded_url(&self.tab.cached_target_info().url, None).to_string()
-            };
-            let frame = Frame {
-                revision,
-                spatial_input: mapping.is_some(),
-                sharp_raster: None,
-                width,
-                height,
-                title: title_for(revision, sampled_title.as_ref()),
-                url,
-                viewport,
-                jpeg,
-            };
+            raw.data = String::new();
             check()?;
-            if identity.is_current_frame(&frame) {
-                latest_sharp = None;
-                scheduler.sharp.candidate =
-                    mapping.map(|(_, zoom)| SharpCandidate::new(&raw, &frame, zoom));
-                publish(frame.clone())?;
-                if first_frame {
-                    first_frame = false;
-                    if let Some(before) = profile_start {
-                        let after = profile_counters();
-                        tracing::debug!(
-                            evaluate = after.evaluate - before.evaluate,
-                            call_function = after.call_function - before.call_function,
-                            frame_tree = after.frame_tree - before.frame_tree,
-                            layout_metrics = after.layout_metrics - before.layout_metrics,
-                            "Project Browser first compositor frame command counts"
-                        );
-                    }
-                }
-                latest = Some((raw, frame));
-                aux.schedule(&mut scheduler, latest.as_ref(), delivery.is_some());
+            if publish(frame.clone())? {
+                watch.delivered(revision);
+                observations.delivered(raw, frame, Instant::now());
             }
         }
-    }
-}
-
-struct AuxiliarySchedule {
-    zoom: Option<(u64, Instant)>,
-    title: Option<(u64, Instant)>,
-    sharp: SettledCapture,
-    maintenance: Instant,
-}
-
-impl AuxiliarySchedule {
-    fn new(now: Instant) -> Self {
-        Self {
-            zoom: None,
-            title: None,
-            sharp: SettledCapture::default(),
-            maintenance: now + MAINTENANCE_INTERVAL,
-        }
-    }
-
-    fn next(
-        &mut self,
-        now: Instant,
-        frame: Option<&Frame>,
-        probe_zoom: bool,
-    ) -> Option<AuxiliaryJob> {
-        if now >= self.maintenance {
-            self.maintenance = now + MAINTENANCE_INTERVAL;
-            return Some(AuxiliaryJob::Maintain);
-        }
-        if let Some(frame) = frame {
-            if probe_zoom && Self::due(self.zoom, frame.revision, now, ZOOM_REFRESH) {
-                self.zoom = Some((frame.revision, now));
-                return Some(AuxiliaryJob::Zoom(frame.revision));
-            }
-            if let Some(candidate) = self.sharp.take_due(now) {
-                return Some(AuxiliaryJob::Sharp(candidate));
-            }
-            if Self::due(self.title, frame.revision, now, TITLE_REFRESH) {
-                self.title = Some((frame.revision, now));
-                return Some(AuxiliaryJob::Title(frame.revision));
-            }
-        }
-        None
-    }
-
-    fn due(last: Option<(u64, Instant)>, revision: u64, now: Instant, interval: Duration) -> bool {
-        last.is_none_or(|(last_revision, at)| last_revision != revision || now - at >= interval)
-    }
-}
-
-struct AuxiliaryLane<F> {
-    reply: mpsc::SyncSender<Auxiliary>,
-    title_reply: mpsc::SyncSender<TitleSample>,
-    maintain: Arc<F>,
-    identity: StreamIdentity,
-    world: WorldManager,
-    quality: u32,
-    max_side: u32,
-}
-
-impl<F: Fn() + Send + Sync + 'static> AuxiliaryLane<F> {
-    fn schedule(
-        &mut self,
-        schedule: &mut AuxiliarySchedule,
-        latest: Option<&(RawFrame, Frame)>,
-        first_delivered: bool,
-    ) {
-        let Some(permit) = self.identity.gate.try_auxiliary() else {
-            return;
-        };
-        let identity = self.identity.clone();
-        let latest = latest
-            .filter(|(_, frame)| first_delivered && identity.is_current_revision(frame.revision));
-        let probe_zoom = latest.is_some_and(|(raw, frame)| {
-            raw.page.has_root()
-                && identity
-                    .gate
-                    .effective_emulation(frame.revision)
-                    .dpr()
-                    .is_some()
-        });
-        let Some(job) = schedule.next(Instant::now(), latest.map(|(_, frame)| frame), probe_zoom)
-        else {
-            return;
-        };
-        let title_context = if let AuxiliaryJob::Title(revision) = &job {
-            let Some((raw, _)) = latest else { return };
-            let Some(context) = self
-                .world
-                .cached_project_title_context(identity.tab.get_target_id(), &raw.page)
-            else {
-                return;
-            };
-            if !identity.is_current_revision(*revision) {
-                return;
-            }
-            let Some(title_permit) = identity
-                .gate
-                .try_schedule_title(Instant::now(), TITLE_REFRESH)
-            else {
-                return;
-            };
-            Some((context, title_permit))
-        } else {
-            None
-        };
-        let permit = if title_context.is_some() {
-            drop(permit);
-            None
-        } else {
-            Some(permit)
-        };
-        let reply = self.reply.clone();
-        let title_reply = self.title_reply.clone();
-        let maintain = self.maintain.clone();
-        let (quality, max_side) = (self.quality, self.max_side);
-        let _ = thread::Builder::new()
-            .name("project-frame-aux".into())
-            .spawn(move || {
-                let _permit = permit;
-                if identity.check().is_err() {
-                    return;
-                }
-                let result = match job {
-                    AuxiliaryJob::Zoom(revision) if identity.is_current_revision(revision) => {
-                        let until = Instant::now() + ZOOM_VALIDITY;
-                        within(ZOOM_BUDGET, || {
-                            identity.tab.call_method(Page::GetLayoutMetrics(None))
-                        })
-                        .ok()
-                        .and_then(|metrics| {
-                            let visual = metrics.css_visual_viewport;
-                            let zoom = visual.zoom?;
-                            (positive(zoom) && positive(visual.scale)).then_some(Auxiliary::Zoom(
-                                ZoomSample {
-                                    revision,
-                                    zoom,
-                                    page_scale: visual.scale,
-                                    until,
-                                },
-                            ))
-                        })
-                    }
-                    AuxiliaryJob::Sharp(candidate) => identity
-                        .sharp_frame(candidate, quality, max_side)
-                        .map(Auxiliary::Sharp),
-                    AuxiliaryJob::Title(revision) if identity.is_current_revision(revision) => {
-                        if let Some((context, _permit)) = title_context {
-                            if let Some(title) = read_title(&identity, revision, context) {
-                                let _ = title_reply.try_send(title);
-                            }
-                        }
-                        None
-                    }
-                    AuxiliaryJob::Maintain => {
-                        maintain();
-                        None
-                    }
-                    _ => None,
-                };
-                if let Some(result) = result {
-                    let _ = reply.try_send(result);
-                }
-            });
     }
 }
 
@@ -572,8 +502,8 @@ impl StreamIdentity {
     fn sharp_frame(&self, candidate: SharpCandidate, quality: u32, max_side: u32) -> Option<Frame> {
         let current = || {
             self.check().is_ok()
-                && self.raster_sequence.load(Ordering::Acquire) == candidate.raster_sequence
-                && self.gate.spatial_revision() == Some(candidate.revision)
+                && self.raster() == candidate.stamp.raster
+                && self.gate.spatial_revision() == Some(candidate.stamp.revision)
         };
         if !current() || candidate.page_scale != 1.0 || candidate.zoom != 1.0 {
             return None;
@@ -636,9 +566,8 @@ impl StreamIdentity {
             return None;
         }
         Some(Frame {
+            stamp: candidate.stamp,
             spatial_input: true,
-            revision: candidate.revision,
-            sharp_raster: Some(candidate.raster_sequence),
             width,
             height,
             url: candidate.url,
@@ -655,54 +584,66 @@ enum FrameWatchAction {
 }
 
 struct FrameWatch {
-    initial_deadline: Instant,
-    delivered_revision: Option<u64>,
-    resume: Option<(Instant, bool)>,
+    revision: Option<u64>,
+    started: bool,
+    deadline: Option<Instant>,
+    primed: bool,
     rejected_since: Option<Instant>,
     last_rejection: &'static str,
 }
 
 impl FrameWatch {
-    fn new(now: Instant) -> Self {
+    fn new(revision: Option<u64>, now: Instant) -> Self {
         Self {
-            initial_deadline: now + FIRST_FRAME_BUDGET,
-            delivered_revision: None,
-            resume: None,
+            revision,
+            started: false,
+            deadline: revision.map(|_| now + FIRST_FRAME_BUDGET),
+            primed: false,
             rejected_since: None,
             last_rejection: "stale screencast frame",
         }
     }
 
-    fn poll(&mut self, revision: u64, now: Instant) -> Result<FrameWatchAction, StreamFailure> {
-        let Some(delivered) = self.delivered_revision else {
-            return if now >= self.initial_deadline {
-                Err(unavailable(if self.rejected_since.is_some() {
-                    self.last_rejection
+    fn poll(
+        &mut self,
+        revision: Option<u64>,
+        now: Instant,
+    ) -> Result<FrameWatchAction, StreamFailure> {
+        if self.revision != revision {
+            self.revision = revision;
+            self.deadline = revision.map(|_| {
+                now + if self.started {
+                    RESUME_FRAME_BUDGET
                 } else {
-                    "no initial screencast frame"
-                }))
-            } else {
-                Ok(FrameWatchAction::Wait)
-            };
-        };
+                    FIRST_FRAME_BUDGET
+                }
+            });
+            self.primed = false;
+            self.rejected_since = None;
+        }
+        if revision.is_none() {
+            return Ok(FrameWatchAction::Wait);
+        }
         if self
             .rejected_since
-            .is_some_and(|since| now - since >= FIRST_FRAME_BUDGET)
+            .is_some_and(|since| now.duration_since(since) >= FIRST_FRAME_BUDGET)
         {
             return Err(unavailable(self.last_rejection));
         }
-        if delivered != revision || self.resume.is_some() {
-            let (deadline, primed) = self
-                .resume
-                .get_or_insert((now + RESUME_FRAME_BUDGET, false));
-            if now >= *deadline {
-                if *primed {
-                    return Err(unavailable("no screencast frame after resuming"));
-                }
-                *primed = true;
-                *deadline += FIRST_FRAME_BUDGET;
-                return Ok(FrameWatchAction::Prime);
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            if self.primed || !self.started {
+                let reason = if self.rejected_since.is_some() {
+                    self.last_rejection
+                } else if self.primed {
+                    "no screencast frame after resuming"
+                } else {
+                    "no initial screencast frame"
+                };
+                return Err(unavailable(reason));
             }
+            self.primed = true;
+            self.deadline = Some(now + FIRST_FRAME_BUDGET);
+            return Ok(FrameWatchAction::Prime);
         }
         Ok(FrameWatchAction::Wait)
     }
@@ -712,20 +653,26 @@ impl FrameWatch {
         self.last_rejection = "stale screencast frame";
     }
 
-    fn delivered(&mut self, revision: u64, at: Instant) {
-        let before_deadline = self.delivered_revision.is_some() || at < self.initial_deadline;
-        let before_resume_expiry = self.resume.is_none_or(|(until, primed)| {
-            at < (if primed {
-                until
-            } else {
-                until + FIRST_FRAME_BUDGET
-            })
-        });
-        if before_deadline && before_resume_expiry {
-            self.delivered_revision = Some(revision);
-            self.resume = None;
-            self.rejected_since = None;
-        }
+    fn next_deadline(&self) -> Option<Instant> {
+        self.revision?;
+        earliest(
+            self.deadline,
+            self.rejected_since.map(|since| since + FIRST_FRAME_BUDGET),
+        )
+    }
+
+    fn delivered(&mut self, revision: u64) {
+        self.revision = Some(revision);
+        self.started = true;
+        self.deadline = None;
+        self.rejected_since = None;
+    }
+}
+
+fn earliest(left: Option<Instant>, right: Option<Instant>) -> Option<Instant> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (left, right) => left.or(right),
     }
 }
 
@@ -735,8 +682,7 @@ fn sharp_scale(width: u32, height: u32, dpr: f64, max_side: u32) -> f64 {
 
 struct SharpCandidate {
     arrived: Instant,
-    raster_sequence: u64,
-    revision: u64,
+    stamp: FrameStamp,
     width: u32,
     height: u32,
     viewport: Viewport,
@@ -746,23 +692,6 @@ struct SharpCandidate {
     zoom: f64,
 }
 
-impl SharpCandidate {
-    fn new(raw: &RawFrame, frame: &Frame, zoom: f64) -> Self {
-        Self {
-            arrived: Instant::now(),
-            raster_sequence: raw.raster_sequence,
-            revision: frame.revision,
-            width: frame.width,
-            height: frame.height,
-            viewport: frame.viewport,
-            url: frame.url.clone(),
-            title: frame.title.clone(),
-            page_scale: raw.geometry.page_scale,
-            zoom,
-        }
-    }
-}
-
 #[derive(Default)]
 struct SettledCapture {
     candidate: Option<SharpCandidate>,
@@ -770,14 +699,317 @@ struct SettledCapture {
 }
 
 impl SettledCapture {
-    fn take_due(&mut self, now: Instant) -> Option<SharpCandidate> {
-        if now - self.candidate.as_ref()?.arrived < SHARP_SETTLE
-            || self.attempted.is_some_and(|at| now - at < SHARP_COOLDOWN)
+    fn due_at(&self) -> Option<Instant> {
+        let settle = self.candidate.as_ref()?.arrived + SHARP_SETTLE;
+        Some(match self.attempted {
+            Some(at) => settle.max(at + SHARP_COOLDOWN),
+            None => settle,
+        })
+    }
+
+    fn take_due(&mut self) -> Option<SharpCandidate> {
+        if self.candidate.as_ref()?.arrived.elapsed() < SHARP_SETTLE
+            || self
+                .attempted
+                .is_some_and(|at| at.elapsed() < SHARP_COOLDOWN)
         {
             return None;
         }
-        self.attempted = Some(now);
+        self.attempted = Some(Instant::now());
         self.candidate.take()
+    }
+}
+
+#[derive(Default)]
+struct Observations {
+    latest: Option<(RawFrame, Frame)>,
+    zoom: Option<ZoomSample>,
+    proved_zoom: Option<f64>,
+    contradicted_raster: bool,
+    zoom_requested: bool,
+    zoom_after: Option<Instant>,
+    title: Option<TitleSample>,
+    title_requested: bool,
+    title_after: Option<Instant>,
+    sharp: SettledCapture,
+}
+
+enum Observation {
+    Zoom(FrameStamp, ZoomSample),
+    Sharp(Frame),
+}
+
+impl Observations {
+    fn delivered(&mut self, raw: RawFrame, frame: Frame, now: Instant) {
+        self.proved_zoom = self.zoom.map(|sample| sample.zoom);
+        self.contradicted_raster = false;
+        self.latest = Some((raw, frame));
+        self.zoom_requested = true;
+        self.title_requested = true;
+        self.settle_sharp(now);
+    }
+
+    fn settle_sharp(&mut self, now: Instant) {
+        let Some((raw, frame)) = &self.latest else {
+            return;
+        };
+        self.sharp.candidate =
+            self.zoom
+                .filter(|_| frame.spatial_input)
+                .map(|sample| SharpCandidate {
+                    arrived: now,
+                    stamp: frame.stamp,
+                    width: frame.width,
+                    height: frame.height,
+                    viewport: frame.viewport,
+                    url: frame.url.clone(),
+                    title: frame.title.clone(),
+                    page_scale: raw.geometry.page_scale,
+                    zoom: sample.zoom,
+                });
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        earliest(
+            self.zoom.map(|sample| sample.until),
+            earliest(
+                self.zoom_after.filter(|_| self.zoom_requested),
+                self.sharp.due_at(),
+            ),
+        )
+    }
+
+    fn update(
+        &mut self,
+        gate: &TabGate,
+        raster: &Mutex<u64>,
+        surface: &Mutex<SurfaceBaseline>,
+        now: Instant,
+        requested: bool,
+        observation: Option<Observation>,
+        title: Option<TitleSample>,
+    ) -> Option<Frame> {
+        let mut surface = surface.lock().unwrap_or_else(|e| e.into_inner());
+        let raster_is =
+            |stamp: FrameStamp| *raster.lock().unwrap_or_else(|e| e.into_inner()) == stamp.raster;
+        let revision_is = |revision| gate.spatial_revision() == Some(revision);
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|(_, f)| !revision_is(f.stamp.revision))
+        {
+            self.latest = None;
+            self.zoom = None;
+            self.proved_zoom = None;
+            self.sharp.candidate = None;
+            self.zoom_requested = false;
+            self.title_requested = false;
+        }
+        if let Some(title) = title.filter(|t| revision_is(t.revision)) {
+            self.title = Some(title);
+        }
+        let (raw, frame) = self.latest.as_mut()?;
+        let revision = frame.stamp.revision;
+        let sample = match &observation {
+            Some(Observation::Zoom(stamp, sample))
+                if !self.contradicted_raster
+                    && *stamp == frame.stamp
+                    && raster_is(*stamp)
+                    && now < sample.until =>
+            {
+                Some(*sample)
+            }
+            _ => None,
+        };
+        let expired = self.zoom.is_some_and(|sample| sample.until <= now);
+        let contradicted = self.proved_zoom.is_some_and(|proved_zoom| {
+            sample.is_some_and(|sample| sample.zoom != proved_zoom || !sample.matches(raw.geometry))
+        });
+        if expired || contradicted {
+            if expired && !contradicted && !raster_is(frame.stamp) {
+                // A queued newer raster can still paint. The expired proof cannot authorize it.
+                return None;
+            }
+            self.zoom = None;
+            self.sharp.candidate = None;
+            self.zoom_requested = requested && !contradicted;
+            let next = gate.invalidate_mapping(revision)?;
+            if let Some((base, _, _)) = surface.0.as_mut().filter(|(base, _, _)| *base == revision)
+            {
+                *base = next;
+            }
+            if !raster_is(frame.stamp) {
+                self.latest = None;
+                return None;
+            }
+            self.contradicted_raster = contradicted;
+            if let Some(title) = self.title.as_mut().filter(|t| t.revision == revision) {
+                title.revision = next;
+            }
+            raw.revision = Some(next);
+            frame.stamp.revision = next;
+            frame.spatial_input = false;
+            frame.viewport = raw.geometry.css_viewport(1.0, 1.0)?;
+            return Some(frame.clone());
+        }
+
+        self.zoom_requested |= requested && !self.contradicted_raster;
+        let raster_current = raster_is(frame.stamp);
+        let mut changed = false;
+        if let Some(title) = self
+            .title
+            .as_ref()
+            .filter(|title| title.revision == revision)
+        {
+            if title.title != frame.title {
+                frame.title.clone_from(&title.title);
+                changed = true;
+            }
+        }
+        if let Some(sample) = sample {
+            let emulation = gate.effective_emulation(revision);
+            if let Some(viewport) = raw.mapping(sample.page_confirmed, emulation, Some(sample), now)
+            {
+                if gate.refresh_mapping(revision, now, sample.until) {
+                    self.zoom = Some(sample);
+                    self.proved_zoom = Some(sample.zoom);
+                    if !frame.spatial_input {
+                        frame.spatial_input = true;
+                        frame.viewport = viewport;
+                        let promoted = frame.clone();
+                        self.settle_sharp(now);
+                        return Some(promoted);
+                    }
+                }
+            }
+        } else if let Some(Observation::Sharp(mut sharp)) = observation {
+            if raster_current && sharp.stamp == frame.stamp && frame.spatial_input {
+                sharp.title.clone_from(&frame.title);
+                *frame = sharp;
+                changed = true;
+            }
+        }
+        (changed && raster_current).then(|| frame.clone())
+    }
+
+    fn schedule(
+        &mut self,
+        identity: &StreamIdentity,
+        world: &WorldManager,
+        control: &Arc<StreamControl>,
+        now: Instant,
+        quality: u32,
+        max_side: u32,
+    ) {
+        let Some((raw, frame)) = &self.latest else {
+            return;
+        };
+        let stamp = frame.stamp;
+        if !identity.is_current_revision(stamp.revision) || identity.raster() != stamp.raster {
+            self.zoom_requested = false;
+            self.sharp.candidate = None;
+            return;
+        }
+        if self.zoom_requested && self.zoom_after.is_none_or(|at| now >= at) {
+            self.zoom_requested = false;
+            if raw.page.has_root()
+                && identity
+                    .gate
+                    .effective_emulation(stamp.revision)
+                    .dpr()
+                    .is_some()
+            {
+                self.zoom_after = Some(now + ZOOM_REFRESH);
+                observe_off_pump(identity, control, false, move |identity, mailbox| {
+                    if !identity.is_current_revision(stamp.revision) {
+                        return;
+                    }
+                    let until = Instant::now() + ZOOM_VALIDITY;
+                    let Some(visual) = within(ZOOM_BUDGET, || {
+                        identity.tab.call_method(Page::GetLayoutMetrics(None))
+                    })
+                    .ok()
+                    .map(|layout| layout.css_visual_viewport) else {
+                        return;
+                    };
+                    if let Some(zoom) = visual
+                        .zoom
+                        .filter(|zoom| positive(*zoom) && positive(visual.scale))
+                    {
+                        let sample = ZoomSample {
+                            revision: stamp.revision,
+                            zoom,
+                            page_scale: visual.scale,
+                            page_confirmed: true,
+                            until,
+                        };
+                        mailbox.signal(|m| m.observation = Some(Observation::Zoom(stamp, sample)));
+                    }
+                });
+            }
+        }
+        if self.title_requested && self.title_after.is_none_or(|at| now >= at) {
+            self.title_requested = false;
+            self.title_after = Some(now + Duration::from_secs(1));
+            if let Some(context) =
+                world.cached_project_title_context(identity.tab.get_target_id(), &raw.page)
+            {
+                observe_off_pump(identity, control, true, move |identity, mailbox| {
+                    if identity.is_current_revision(stamp.revision) {
+                        if let Some(title) = read_title(identity, stamp.revision, context) {
+                            mailbox.signal(|m| m.title = Some(title));
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(candidate) = self.sharp.take_due() {
+            observe_off_pump(identity, control, false, move |identity, mailbox| {
+                if let Some(frame) = identity.sharp_frame(candidate, quality, max_side) {
+                    mailbox.signal(|m| m.observation = Some(Observation::Sharp(frame)));
+                }
+            });
+        }
+    }
+}
+
+fn observe_off_pump(
+    identity: &StreamIdentity,
+    control: &Arc<StreamControl>,
+    title: bool,
+    observe: impl FnOnce(&StreamIdentity, &ObservationMailbox) + Send + 'static,
+) {
+    let Some(permit) = identity.gate.try_auxiliary(title) else {
+        return;
+    };
+    let identity = identity.clone();
+    let mailbox = ObservationMailbox {
+        generation: control.mailbox().generation,
+        control: control.clone(),
+    };
+    let _ = std::thread::Builder::new()
+        .name("project-frame-observe".into())
+        .spawn(move || {
+            let _permit = permit;
+            if mailbox.control.generation_is_live(mailbox.generation) && identity.check().is_ok() {
+                observe(&identity, &mailbox);
+            }
+        });
+}
+
+struct ObservationMailbox {
+    control: Arc<StreamControl>,
+    generation: u64,
+}
+
+impl ObservationMailbox {
+    fn signal(&self, update: impl FnOnce(&mut Mailbox)) {
+        self.control.signal(|mailbox| {
+            if !mailbox.stopped && mailbox.generation == self.generation {
+                update(mailbox);
+                mailbox.signaled = true;
+            }
+        });
     }
 }
 
@@ -785,6 +1017,7 @@ struct RawFrame {
     raster_sequence: u64,
     page: ProjectPage,
     revision: Option<u64>,
+    session_id: u32,
     data: String,
     geometry: Geometry,
 }
@@ -802,37 +1035,50 @@ struct Geometry {
 struct SurfaceBaseline(Option<(u64, Geometry, SystemTime)>);
 
 impl SurfaceBaseline {
-    fn observe(&mut self, gate: &TabGate, geometry: Geometry) -> Option<u64> {
-        let captured_at = geometry
-            .timestamp
-            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(seconds).ok()?));
+    fn observe(
+        &mut self,
+        gate: &TabGate,
+        raster: &Mutex<u64>,
+        geometry: Geometry,
+    ) -> (Option<FrameStamp>, bool) {
+        let captured_at = geometry.capture_time();
         if !geometry.valid() || (geometry.timestamp.is_some() && captured_at.is_none()) {
-            if !captured_at
+            let invalidated = !captured_at
                 .zip(self.0)
                 .is_some_and(|(at, (_, _, last))| at < last)
-            {
-                gate.revoke_ambiguous_surface(captured_at);
-            }
-            return None;
+                && gate.revoke_ambiguous_surface(captured_at);
+            return (None, invalidated);
         }
         let (baseline_revision, changed) = match self.0 {
             Some((revision, last, captured)) => {
                 if captured_at.is_some_and(|time| time < captured) {
-                    return None;
+                    return (None, false);
                 }
                 (Some(revision), !last.same_surface(&geometry))
             }
             None => (None, false),
         };
-        let revision = gate.admit_surface(captured_at, baseline_revision, changed)?;
-        if let Some(captured) = captured_at {
+        let (admitted, invalidated) =
+            gate.admit_surface(captured_at, baseline_revision, changed, raster);
+        if let (Some((revision, _)), Some(captured)) = (admitted, captured_at) {
             self.0 = Some((revision, geometry, captured));
         }
-        Some(revision)
+        (
+            admitted.map(|(revision, raster)| FrameStamp {
+                revision,
+                raster,
+            }),
+            invalidated,
+        )
     }
 }
 
 impl Geometry {
+    fn capture_time(self) -> Option<SystemTime> {
+        self.timestamp
+            .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::try_from_secs_f64(seconds).ok()?))
+    }
+
     fn valid(&self) -> bool {
         positive(self.width)
             && positive(self.height)
@@ -878,6 +1124,7 @@ struct ZoomSample {
     revision: u64,
     zoom: f64,
     page_scale: f64,
+    page_confirmed: bool,
     until: Instant,
 }
 
@@ -885,72 +1132,6 @@ impl ZoomSample {
     fn matches(self, geometry: Geometry) -> bool {
         (self.page_scale - geometry.page_scale).abs() <= 0.01
     }
-
-    fn contradicts(self, authorized_geometry: Geometry, old: Option<Self>) -> bool {
-        old.is_none_or(|old| old.zoom != self.zoom) || !self.matches(authorized_geometry)
-    }
-}
-
-enum AuxiliaryJob {
-    Zoom(u64),
-    Sharp(SharpCandidate),
-    Maintain,
-    Title(u64),
-}
-
-enum Auxiliary {
-    Zoom(ZoomSample),
-    Sharp(Frame),
-}
-
-impl RawFrame {
-    fn decode(&self, max_side: u32) -> Result<(Arc<[u8]>, u32, u32), &'static str> {
-        let jpeg = base64::prelude::BASE64_STANDARD
-            .decode(&self.data)
-            .ok()
-            .filter(|data| data.len() <= MAX_JPEG_BYTES)
-            .ok_or("invalid or oversized screencast JPEG")?;
-        let (width, height) = jpeg_dimensions(&jpeg).ok_or("invalid screencast JPEG dimensions")?;
-        if width.max(height) > max_side {
-            return Err("oversized screencast JPEG dimensions");
-        }
-        if !self.geometry.matches_image(width, height) {
-            return Err("screencast image geometry mismatch");
-        }
-        Ok((jpeg.into(), width, height))
-    }
-
-    fn mapping(&self, gate: &TabGate, sample: Option<ZoomSample>) -> Option<(Viewport, f64)> {
-        let revision = self.revision?;
-        let sample = sample.filter(|sample| {
-            sample.revision == revision
-                && sample.until > Instant::now()
-                && sample.matches(self.geometry)
-        })?;
-        let emulation = gate.effective_emulation(revision);
-        let dpr = emulation.dpr()? * sample.zoom;
-        if !self.page.has_root() || !positive(dpr) {
-            return None;
-        }
-        let mut viewport = self.geometry.css_viewport(sample.zoom, dpr)?;
-        if let EffectiveEmulation::Pane(pane) = emulation {
-            if (self.geometry.width - f64::from(pane.width)).abs() > 2.0
-                || (self.geometry.height - self.geometry.offset_top - f64::from(pane.height)).abs()
-                    > 2.0
-            {
-                return None;
-            }
-            if self.geometry.page_scale == 1.0 && sample.zoom == 1.0 {
-                viewport.width = f64::from(pane.width);
-                viewport.height = f64::from(pane.height);
-            }
-        }
-        Some((viewport, sample.zoom))
-    }
-}
-
-fn positive(value: f64) -> bool {
-    value.is_finite() && value > 0.0
 }
 
 struct TitleSample {
@@ -959,9 +1140,8 @@ struct TitleSample {
 }
 
 fn read_title(identity: &StreamIdentity, revision: u64, context: String) -> Option<TitleSample> {
-    let deadline = Instant::now() + TITLE_BUDGET;
-    let dispatch = within(TITLE_BUDGET, || {
-        identity.tab.send_method(Runtime::Evaluate {
+    let response = within(TITLE_BUDGET, || {
+        identity.tab.call_method(Runtime::Evaluate {
             expression: "document.title".into(),
             return_by_value: Some(true),
             generate_preview: Some(false),
@@ -979,50 +1159,15 @@ fn read_title(identity: &StreamIdentity, revision: u64, context: String) -> Opti
             unique_context_id: Some(context),
             serialization_options: None,
         })
-    });
-    let mut pending = match dispatch {
-        Ok(pending) => pending,
-        Err(error) => {
-            if error
-                .downcast_ref::<CommandTimeout>()
-                .is_some_and(|timeout| timeout.effect_unknown)
-            {
-                while identity.is_current_revision(revision) && identity.tab.is_transport_open() {
-                    thread::sleep(POLL);
-                }
-            }
-            return None;
-        }
-    };
-    loop {
-        if !identity.is_current_revision(revision) || !identity.tab.is_transport_open() {
-            return None;
-        }
-        match pending.poll() {
-            TargetCallPoll::Pending(next) => {
-                pending = next;
-                thread::sleep(Duration::from_millis(25));
-            }
-            TargetCallPoll::Settled(result) => {
-                let result = result.ok()?;
-                if Instant::now() >= deadline || result.exception_details.is_some() {
-                    return None;
-                }
-                let value = result.result.value?;
-                return Some(TitleSample {
-                    revision,
-                    title: bounded_title(value.as_str()?),
-                });
-            }
-        }
+    })
+    .ok()?;
+    if response.exception_details.is_some() {
+        return None;
     }
-}
-
-fn title_for(revision: u64, sample: Option<&TitleSample>) -> String {
-    sample
-        .filter(|sample| sample.revision == revision)
-        .map(|sample| sample.title.clone())
-        .unwrap_or_default()
+    Some(TitleSample {
+        revision,
+        title: bounded_title(response.result.value?.as_str()?),
+    })
 }
 
 fn bounded_title(title: &str) -> String {
@@ -1032,6 +1177,98 @@ fn bounded_title(title: &str) -> String {
         bounded.push('…');
     }
     bounded
+}
+
+impl RawFrame {
+    fn paint(
+        &self,
+        identity: &StreamIdentity,
+        max_side: u32,
+        zoom: Option<ZoomSample>,
+        title: Option<&TitleSample>,
+    ) -> Result<Frame, &'static str> {
+        let revision = self.revision.ok_or("stale screencast frame")?;
+        let jpeg = base64::prelude::BASE64_STANDARD
+            .decode(&self.data)
+            .ok()
+            .filter(|data| data.len() <= MAX_JPEG_BYTES)
+            .ok_or("invalid or oversized screencast JPEG")?;
+        let (width, height) = jpeg_dimensions(&jpeg).ok_or("invalid screencast JPEG dimensions")?;
+        if width.max(height) > max_side {
+            return Err("oversized screencast JPEG dimensions");
+        }
+        if !self.geometry.matches_image(width, height) {
+            return Err("screencast image geometry mismatch");
+        }
+        let mapping = self.mapping(
+            self.page.has_root(),
+            identity.gate.effective_emulation(revision),
+            zoom,
+            Instant::now(),
+        );
+        let viewport = mapping
+            .or_else(|| self.geometry.css_viewport(1.0, 1.0))
+            .ok_or("invalid screencast viewport")?;
+        let url = if self.page.has_root() {
+            self.page.url.to_string()
+        } else {
+            bounded_url(&identity.tab.cached_target_info().url, None).to_string()
+        };
+        Ok(Frame {
+            stamp: FrameStamp {
+                revision,
+                raster: self.raster_sequence,
+            },
+            spatial_input: mapping.is_some(),
+            width,
+            height,
+            url,
+            title: title
+                .filter(|sample| sample.revision == revision)
+                .map(|sample| sample.title.clone())
+                .unwrap_or_default(),
+            viewport,
+            jpeg: jpeg.into(),
+        })
+    }
+
+    fn mapping(
+        &self,
+        has_root: bool,
+        emulation: EffectiveEmulation,
+        sample: Option<ZoomSample>,
+        now: Instant,
+    ) -> Option<Viewport> {
+        let revision = self.revision?;
+        let sample = sample.filter(|sample| {
+            sample.revision == revision && now < sample.until && sample.matches(self.geometry)
+        })?;
+        if !has_root {
+            return None;
+        }
+        let dpr = emulation.dpr()? * sample.zoom;
+        if !positive(dpr) {
+            return None;
+        }
+        let mut viewport = self.geometry.css_viewport(sample.zoom, dpr)?;
+        if let EffectiveEmulation::Pane(pane) = emulation {
+            if (self.geometry.width - f64::from(pane.width)).abs() > 2.0
+                || (self.geometry.height - self.geometry.offset_top - f64::from(pane.height)).abs()
+                    > 2.0
+            {
+                return None;
+            }
+            if self.geometry.page_scale == 1.0 && sample.zoom == 1.0 {
+                viewport.width = f64::from(pane.width);
+                viewport.height = f64::from(pane.height);
+            }
+        }
+        Some(viewport)
+    }
+}
+
+fn positive(value: f64) -> bool {
+    value.is_finite() && value > 0.0
 }
 
 fn within<T>(duration: Duration, call: impl FnOnce() -> T) -> T {
@@ -1047,137 +1284,90 @@ fn unix_seconds(now: SystemTime) -> f64 {
 
 struct Started<'a> {
     tab: &'a Tab,
-    gate: Arc<TabGate>,
-    listener: Option<ScreencastListener>,
-    frames: Receiver<RawFrame>,
-    overflow: Arc<AtomicBool>,
-    ack_failed: Arc<AtomicBool>,
-}
-
-impl Started<'_> {
-    fn check(&self) -> Result<(), StreamFailure> {
-        if self.ack_failed.load(Ordering::Acquire) {
-            return Err(unavailable("screencast frame acknowledgement failed"));
-        }
-        if self.overflow.load(Ordering::Acquire) {
-            return Err(unavailable("screencast frame queue overflow"));
-        }
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), StreamFailure> {
-        let Some(listener) = self.listener.take() else {
-            return Ok(());
-        };
-        self.gate.invalidate_spatial();
-        let _ = self.tab.remove_event_listener(&listener);
-        within(CDP_BUDGET, || screencast::stop_screencast(self.tab))
-            .map_err(|_| unavailable("screencast stop failed"))
-    }
+    listener: ScreencastListener,
 }
 
 impl Drop for Started<'_> {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.tab.remove_event_listener(&self.listener);
+        let _ = within(CDP_BUDGET, || screencast::stop_screencast(self.tab));
     }
 }
 
-fn receive_frame<T>(
-    ack: impl FnOnce() -> bool,
-    enqueue: impl FnOnce() -> Result<(), TrySendError<T>>,
-    overflow: &AtomicBool,
-    ack_failed: &AtomicBool,
-) {
-    if matches!(enqueue(), Err(TrySendError::Full(_))) {
-        overflow.store(true, Ordering::Release);
-    }
-    if !ack() {
-        ack_failed.store(true, Ordering::Release);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn start(
-    tab: &Arc<Tab>,
+fn start<'a>(
+    tab: &'a Tab,
     world: WorldManager,
     gate: Arc<TabGate>,
-    raster_sequence: Arc<AtomicU64>,
+    raster_sequence: Arc<Mutex<u64>>,
     surface: Arc<Mutex<SurfaceBaseline>>,
+    control: &Arc<StreamControl>,
     quality: u32,
     max_side: u32,
-) -> Result<Started<'_>, StreamFailure> {
-    let (sender, frames) = mpsc::sync_channel(4);
-    let overflow = Arc::new(AtomicBool::new(false));
-    let ack_failed = Arc::new(AtomicBool::new(false));
+) -> Result<Started<'a>, StreamFailure> {
+    let generation = control.begin_generation();
+    let target_id = tab.get_target_id().clone();
     let listener = tab
         .add_event_listener(Arc::new({
-            let overflow = overflow.clone();
-            let ack_failed = ack_failed.clone();
-            let ack_tab = Arc::downgrade(tab);
-            let target_id = tab.get_target_id().clone();
-            let gate = gate.clone();
-            move |event: &Event| match event {
-                Event::PageFrameResized(_) => gate.invalidate_spatial(),
-                Event::PageScreencastFrame(event) => {
-                    let params = &event.params;
-                    receive_frame(
-                        || {
-                            ack_tab.upgrade().is_some_and(|tab| {
-                                within(CDP_BUDGET, || {
-                                    tab.send_method(Page::ScreencastFrameAck {
-                                        session_id: params.session_id,
-                                    })
-                                })
-                                .is_ok()
-                            })
-                        },
-                        || {
-                            let meta = &params.metadata;
-                            let geometry = Geometry {
-                                width: meta.device_width,
-                                height: meta.device_height,
-                                offset_top: meta.offset_top,
-                                page_scale: meta.page_scale_factor,
-                                timestamp: meta.timestamp,
-                            };
-                            let page = world.project_page(&target_id);
-                            let revision = surface.lock().unwrap().observe(&gate, geometry).filter(
-                                |_| match (page.cutoff, geometry.timestamp) {
-                                    (Some(cutoff), Some(captured)) => {
-                                        captured >= unix_seconds(cutoff)
-                                    }
-                                    _ => true,
-                                },
-                            );
-                            let sequence = raster_sequence.fetch_add(1, Ordering::AcqRel) + 1;
-                            let data = (revision.is_some()
-                                && params.data.len() <= MAX_BASE64_BYTES)
-                                .then(|| params.data.clone())
-                                .unwrap_or_default();
-                            let frame = RawFrame {
-                                raster_sequence: sequence,
+            let control = control.clone();
+            move |event: &Event| {
+                if !control.generation_is_live(generation) {
+                    return;
+                }
+                match event {
+                    Event::PageFrameResized(_) => {
+                        gate.invalidate_spatial();
+                        control.pane_changed();
+                        crate::changes::notify(crate::changes::BrowserChange::Tabs);
+                    }
+                    Event::PageScreencastFrame(event) => {
+                        let params = &event.params;
+                        let meta = &params.metadata;
+                        let geometry = Geometry {
+                            width: meta.device_width,
+                            height: meta.device_height,
+                            offset_top: meta.offset_top,
+                            page_scale: meta.page_scale_factor,
+                            timestamp: meta.timestamp,
+                        };
+                        let page = world.project_page(&target_id);
+                        let (stamp, invalidated) = {
+                            let mut surface = surface.lock().unwrap_or_else(|e| e.into_inner());
+                            if control.generation_is_live(generation)
+                                && !page.cutoff.zip(geometry.timestamp).is_some_and(
+                                    |(cutoff, captured)| captured < unix_seconds(cutoff),
+                                )
+                            {
+                                surface.observe(&gate, &raster_sequence, geometry)
+                            } else {
+                                (None, false)
+                            }
+                        };
+                        if invalidated {
+                            gate.wake_spatial();
+                        }
+                        let data = (stamp.is_some() && params.data.len() <= MAX_BASE64_BYTES)
+                            .then(|| params.data.clone())
+                            .unwrap_or_default();
+                        control.push_frame(
+                            generation,
+                            RawFrame {
+                                raster_sequence: stamp.map_or(0, |stamp| stamp.raster),
                                 data,
                                 page,
-                                revision,
+                                revision: stamp.map(|stamp| stamp.revision),
+                                session_id: params.session_id,
                                 geometry,
-                            };
-                            sender.try_send(frame)
-                        },
-                        &overflow,
-                        &ack_failed,
-                    );
+                            },
+                        );
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }))
         .map_err(|_| unavailable("screencast listener failed"))?;
     let started = Started {
         tab,
-        gate,
-        listener: Some(listener),
-        frames,
-        overflow,
-        ack_failed,
+        listener,
     };
     within(CDP_BUDGET, || {
         screencast::start_screencast(tab, quality, Some(max_side), Some(max_side))
@@ -1215,126 +1405,64 @@ fn jpeg_dimensions(mut data: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn late_observation_cannot_wake_a_restarted_or_stopped_cast() {
+        let control = StreamControl::new(640);
+        let generation = control.begin_generation();
+        let old = ObservationMailbox {
+            control: control.clone(),
+            generation,
+        };
+        let title = || TitleSample {
+            title: "sample".into(),
+            revision: 1,
+        };
+        old.signal(|m| m.title = Some(title()));
+        assert!(matches!(control.wait(None), Wake::Signal));
+        assert!(control.take_observations().2.is_some());
+
+        let current = ObservationMailbox {
+            control: control.clone(),
+            generation: control.begin_generation(),
+        };
+        old.signal(|m| m.title = Some(title()));
+        assert!(control.take_observations().2.is_none());
+        assert!(matches!(control.wait(Some(Instant::now())), Wake::Deadline));
+        current.signal(|m| m.title = Some(title()));
+        assert!(matches!(control.wait(None), Wake::Signal));
+        assert!(control.take_observations().2.is_some());
+        control.stop();
+        current.signal(|m| m.title = Some(title()));
+        assert!(control.take_observations().2.is_none());
+        assert!(matches!(control.wait(None), Wake::Stopped));
+    }
+
+    #[test]
     fn stream_watchdog_acks_during_a_long_write_then_waits_for_the_new_revision() {
         let now = Instant::now();
-        let mut watch = FrameWatch::new(now);
-        watch.delivered(1, now);
-        let (send, receive) = mpsc::sync_channel(4);
-        let overflow = AtomicBool::new(false);
-        let failed = AtomicBool::new(false);
-        let mut acked = Vec::new();
-        for id in 0..32 {
-            receive_frame(
-                || {
-                    acked.push(id);
-                    true
-                },
-                || send.try_send(id),
-                &overflow,
-                &failed,
-            );
-        }
-        assert_eq!(acked, (0..32).collect::<Vec<_>>());
-        assert_eq!(receive.try_iter().collect::<Vec<_>>(), [0, 1, 2, 3]);
-        assert!(overflow.load(Ordering::Acquire));
-        assert!(!failed.load(Ordering::Acquire));
-        assert!(matches!(watch.poll(2, now), Ok(FrameWatchAction::Wait)));
+        let mut watch = FrameWatch::new(Some(1), now);
+        watch.delivered(1);
+        watch.candidate(now);
+        assert!(matches!(watch.poll(None, now), Ok(FrameWatchAction::Wait)));
+        let after_tool = now + Duration::from_secs(60);
         assert!(matches!(
-            watch.poll(3, now + RESUME_FRAME_BUDGET),
+            watch.poll(None, after_tool),
+            Ok(FrameWatchAction::Wait)
+        ));
+        assert!(matches!(
+            watch.poll(Some(2), after_tool),
+            Ok(FrameWatchAction::Wait)
+        ));
+        assert!(matches!(
+            watch.poll(Some(2), after_tool + RESUME_FRAME_BUDGET),
             Ok(FrameWatchAction::Prime)
         ));
         assert!(matches!(
-            watch.poll(4, now + RESUME_FRAME_BUDGET + FIRST_FRAME_BUDGET),
-            Err(StreamFailure::Unavailable)
-        ));
-    }
-
-    #[test]
-    fn failed_maintenance_and_revision_churn_do_not_extend_the_initial_deadline() {
-        let now = Instant::now();
-        let mut watch = FrameWatch::new(now);
-        let mut scheduler = AuxiliarySchedule::new(now);
-        for revision in 1..6 {
-            let at = now + Duration::from_secs(revision);
-            assert!(matches!(
-                scheduler.next(at, None, false),
-                Some(AuxiliaryJob::Maintain)
-            ));
-            assert!(matches!(
-                watch.poll(revision, at),
-                Ok(FrameWatchAction::Wait)
-            ));
-        }
-        assert!(matches!(
-            watch.poll(6, now + FIRST_FRAME_BUDGET),
-            Err(StreamFailure::Unavailable)
-        ));
-    }
-
-    #[test]
-    fn zoom_refresh_compares_against_authorized_raster_not_previous_sample() {
-        let gate = Arc::new(TabGate::default());
-        gate.invalidate_spatial();
-        let revision = gate.display_revision();
-        let initial = ZoomSample {
-            revision,
-            zoom: 1.0,
-            page_scale: 1.0,
-            until: Instant::now() + ZOOM_VALIDITY,
-        };
-        let first = ZoomSample {
-            page_scale: 1.009,
-            ..initial
-        };
-        let drift = ZoomSample {
-            page_scale: 1.018,
-            ..initial
-        };
-        let raster = geometry(None);
-        assert!(!first.contradicts(raster, Some(initial)));
-        assert!(drift.contradicts(raster, Some(first)));
-        assert!(gate.refresh_mapping(revision, initial.until));
-        assert!(gate.publish_recent_spatial(revision));
-        let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
-        assert!(input.accepts_spatial(&revision.to_string()));
-        assert!(gate.invalidate_mapping(revision).is_some());
-        assert!(!input.accepts_spatial(&revision.to_string()));
-        assert!(!gate.refresh_mapping(revision, drift.until));
-    }
-
-    #[test]
-    fn ambiguous_current_geometry_revokes_but_older_malformed_data_does_not() {
-        let gate = Arc::new(TabGate::default());
-        gate.invalidate_spatial();
-        let revision = gate.display_revision();
-        let since = gate.spatial_since(revision).unwrap();
-        let stamp = unix_seconds(since + Duration::from_secs(1));
-        let mut baseline = SurfaceBaseline::default();
-        assert_eq!(
-            baseline.observe(&gate, geometry(Some(stamp))),
-            Some(revision)
-        );
-        assert!(gate.publish_spatial(revision));
-        let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
-        let invalid = Geometry {
-            page_scale: 0.0,
-            ..geometry(Some(stamp - 0.5))
-        };
-        assert_eq!(baseline.observe(&gate, invalid), None);
-        assert!(input.accepts_spatial(&revision.to_string()));
-        assert_eq!(
-            baseline.observe(
-                &gate,
-                Geometry {
-                    timestamp: Some(stamp + 0.5),
-                    ..invalid
-                }
+            watch.poll(
+                Some(2),
+                after_tool + RESUME_FRAME_BUDGET + FIRST_FRAME_BUDGET
             ),
-            None
-        );
-        assert!(!input.accepts_spatial(&revision.to_string()));
-        assert_ne!(gate.display_revision(), revision);
-        assert_eq!(baseline.observe(&gate, geometry(None)), None);
+            Err(StreamFailure::Unavailable)
+        ));
     }
 
     #[test]
@@ -1344,6 +1472,7 @@ mod tests {
         let old = gate.spatial_revision().unwrap();
         let since = gate.spatial_since(old).unwrap();
         let mut baseline = SurfaceBaseline::default();
+        let raster = Mutex::new(0);
         let geometry = |width, timestamp| Geometry {
             width,
             height: 480.0,
@@ -1354,38 +1483,243 @@ mod tests {
         let confirmed = unix_seconds(since + Duration::from_secs(1));
         let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
 
-        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), None);
-        assert_eq!(
-            baseline.observe(&gate, geometry(640.0, Some(confirmed))),
-            Some(old)
-        );
+        let mut observe = |geometry| {
+            baseline
+                .observe(&gate, &raster, geometry)
+                .0
+                .map(|stamp| stamp.revision)
+        };
+        assert_eq!(observe(geometry(640.0, None)), None);
+        assert_eq!(observe(geometry(640.0, Some(confirmed))), Some(old));
         assert!(gate.publish_spatial(old));
         assert!(input.accepts_spatial(&old.to_string()));
-        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), Some(old));
+        assert_eq!(observe(geometry(640.0, None)), Some(old));
 
-        assert_eq!(baseline.observe(&gate, geometry(800.0, None)), None);
+        assert_eq!(observe(geometry(800.0, None)), None);
         assert!(!input.accepts_spatial(&old.to_string()));
         assert!(!gate.publish_spatial(old));
         let next = gate.spatial_revision().unwrap();
         assert_ne!(next, old);
-        assert_eq!(baseline.observe(&gate, geometry(800.0, None)), None);
-        assert_eq!(baseline.observe(&gate, geometry(640.0, None)), None);
+        assert_eq!(observe(geometry(800.0, None)), None);
+        assert_eq!(observe(geometry(640.0, None)), None);
         assert_eq!(gate.spatial_revision(), Some(next));
         let after_ambiguity = gate.spatial_since(next).unwrap();
         let stale = unix_seconds(after_ambiguity - Duration::from_secs(1));
-        assert_eq!(baseline.observe(&gate, geometry(800.0, Some(stale))), None);
+        assert_eq!(observe(geometry(800.0, Some(stale))), None);
         assert!(!input.accepts_spatial(&next.to_string()));
 
         let recovered =
             (confirmed + 1.0).max(unix_seconds(after_ambiguity + Duration::from_secs(1)));
-        assert_eq!(
-            baseline.observe(&gate, geometry(800.0, Some(recovered))),
-            Some(next)
-        );
+        assert_eq!(observe(geometry(800.0, Some(recovered))), Some(next));
         assert!(!input.accepts_spatial(&next.to_string()));
         assert!(gate.publish_spatial(next));
         assert!(input.accepts_spatial(&next.to_string()));
         assert!(!input.accepts_spatial(&old.to_string()));
+    }
+
+    #[test]
+    fn same_geometry_admission_fences_old_raster_for_live_and_checkpoint_publication() {
+        let gate = TabGate::default();
+        gate.invalidate_spatial();
+        let revision = gate.spatial_revision().unwrap();
+        let since = gate.spatial_since(revision).unwrap();
+        let mut baseline = SurfaceBaseline::default();
+        let raster = Mutex::new(0);
+        let geometry = Geometry {
+            width: 640.0,
+            height: 480.0,
+            offset_top: 0.0,
+            page_scale: 1.0,
+            timestamp: Some(unix_seconds(since + Duration::from_secs(1))),
+        };
+        let (first, invalidated) = baseline.observe(&gate, &raster, geometry);
+        let first = first.unwrap();
+        assert!(!invalidated);
+        assert!(
+            with_raster_publication(&gate, &raster, first, false, true, |spatial| {
+                assert!(!spatial);
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+        );
+
+        let (rejected, invalidated) = baseline.observe(
+            &gate,
+            &raster,
+            Geometry {
+                timestamp: Some(unix_seconds(since - Duration::from_secs(1))),
+                ..geometry
+            },
+        );
+        assert!(rejected.is_none());
+        assert!(!invalidated);
+        assert_eq!(*raster.lock().unwrap(), first.raster);
+
+        let (second, invalidated) = baseline.observe(
+            &gate,
+            &raster,
+            Geometry {
+                timestamp: None,
+                ..geometry
+            },
+        );
+        let second = second.unwrap();
+        assert!(!invalidated);
+        assert_eq!(first.revision, second.revision);
+        assert_eq!(second.raster, first.raster + 1);
+        for live in [true, false] {
+            assert!(!with_raster_publication(
+                &gate,
+                &raster,
+                first,
+                false,
+                live,
+                |_| -> Result<(), ()> { panic!("displaced raster reached publication") }
+            )
+            .unwrap());
+            assert!(
+                with_raster_publication(&gate, &raster, second, false, live, |spatial| {
+                    assert!(!spatial);
+                    Ok::<_, ()>(())
+                })
+                .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn static_raster_expires_then_recovers_only_after_a_viewer_mapping_request() {
+        let gate = Arc::new(TabGate::default());
+        gate.set_effective_emulation(EffectiveEmulation::ToolTabDevice {
+            dpr: 2.0,
+        });
+        let revision = gate.spatial_revision().unwrap();
+        let stamp = FrameStamp {
+            revision,
+            raster: 1,
+        };
+        let raster = Mutex::new(stamp.raster);
+        let surface = Mutex::new(SurfaceBaseline::default());
+        let now = Instant::now();
+        let until = now + ZOOM_VALIDITY;
+        let raw = RawFrame {
+            raster_sequence: 1,
+            page: ProjectPage::default(),
+            revision: Some(revision),
+            session_id: 1,
+            data: String::new(),
+            geometry: Geometry {
+                width: 640.0,
+                height: 480.0,
+                offset_top: 0.0,
+                page_scale: 1.0,
+                timestamp: None,
+            },
+        };
+        let frame = Frame {
+            stamp,
+            spatial_input: false,
+            width: 640,
+            height: 480,
+            url: String::new(),
+            title: String::new(),
+            viewport: raw.geometry.css_viewport(1.0, 1.0).unwrap(),
+            jpeg: Arc::from([1, 2, 3]),
+        };
+        let sample = |stamp: FrameStamp, zoom, until| {
+            Observation::Zoom(
+                stamp,
+                ZoomSample {
+                    revision: stamp.revision,
+                    zoom,
+                    page_scale: 1.0,
+                    page_confirmed: true,
+                    until,
+                },
+            )
+        };
+        let mut observations = Observations::default();
+        observations.delivered(raw, frame, now);
+        assert!(!observations.latest.as_ref().unwrap().1.spatial_input);
+        let promoted = observations
+            .update(
+                &gate,
+                &raster,
+                &surface,
+                now,
+                false,
+                Some(sample(stamp, 1.0, until)),
+                None,
+            )
+            .unwrap();
+        assert!(promoted.spatial_input);
+        assert_eq!(promoted.viewport.device_scale_factor, 2.0);
+        let demoted = observations
+            .update(&gate, &raster, &surface, until, false, None, None)
+            .unwrap();
+        assert_eq!(demoted.stamp.raster, promoted.stamp.raster);
+        assert_ne!(demoted.stamp.revision, promoted.stamp.revision);
+        assert!(Arc::ptr_eq(&demoted.jpeg, &promoted.jpeg));
+        assert!(!demoted.spatial_input);
+        assert_eq!(observations.deadline(), None);
+        let later = until + Duration::from_secs(30);
+        assert!(observations
+            .update(&gate, &raster, &surface, later, false, None, None)
+            .is_none());
+        assert!(!observations.zoom_requested);
+
+        let control = StreamControl::new(640);
+        gate.set_mapping_waker(Some(Arc::new({
+            let control = control.clone();
+            move || control.request_mapping()
+        })));
+        gate.request_frame_mapping();
+        assert!(matches!(control.wait(None), Wake::Signal));
+        let (requested, _, _) = control.take_observations();
+        assert!(requested);
+        assert!(observations
+            .update(&gate, &raster, &surface, later, requested, None, None)
+            .is_none());
+        assert!(observations.zoom_requested);
+        let stale = sample(stamp, 1.0, later + ZOOM_VALIDITY);
+        assert!(observations
+            .update(&gate, &raster, &surface, later, false, Some(stale), None)
+            .is_none());
+        let exact = sample(demoted.stamp, 1.0, later + ZOOM_VALIDITY);
+        let renewed = observations
+            .update(&gate, &raster, &surface, later, false, Some(exact), None)
+            .unwrap();
+        assert!(renewed.spatial_input);
+        assert_eq!(renewed.stamp, demoted.stamp);
+        assert!(Arc::ptr_eq(&renewed.jpeg, &demoted.jpeg));
+
+        let contradicted = sample(renewed.stamp, 1.25, later + ZOOM_VALIDITY);
+        let demoted = observations
+            .update(
+                &gate,
+                &raster,
+                &surface,
+                later,
+                false,
+                Some(contradicted),
+                None,
+            )
+            .unwrap();
+        assert!(!demoted.spatial_input);
+        assert_ne!(demoted.stamp.revision, renewed.stamp.revision);
+        let stale_pixels = sample(demoted.stamp, 1.25, later + ZOOM_VALIDITY);
+        assert!(observations
+            .update(
+                &gate,
+                &raster,
+                &surface,
+                later,
+                true,
+                Some(stale_pixels),
+                None
+            )
+            .is_none());
+        assert!(!observations.zoom_requested);
     }
 
     #[test]
@@ -1407,138 +1741,6 @@ mod tests {
         assert_eq!(jpeg_dimensions(&encoded[..18]), None);
         assert_eq!(jpeg_dimensions(&[0xff, 0xd8, 0xff, 0xda, 0, 2]), None);
         assert_eq!(jpeg_dimensions(&[0xff, 0xd8, 0xff, 0xe0, 0, 1]), None);
-    }
-
-    fn geometry(timestamp: Option<f64>) -> Geometry {
-        Geometry {
-            width: 640.0,
-            height: 500.0,
-            offset_top: 20.0,
-            page_scale: 1.0,
-            timestamp,
-        }
-    }
-
-    #[test]
-    fn a_transition_rejects_late_pixels_even_at_the_same_dip_size() {
-        let gate = TabGate::default();
-        gate.invalidate_spatial();
-        let initial = gate.display_revision();
-        let start = gate.spatial_since(initial).unwrap();
-        let time = |ms| unix_seconds(start + Duration::from_millis(ms));
-        let mut surface = SurfaceBaseline::default();
-        assert_eq!(surface.observe(&gate, geometry(None)), None);
-        assert_eq!(
-            surface.observe(&gate, geometry(Some(time(20)))),
-            Some(initial)
-        );
-        assert!(gate.publish_spatial(initial));
-        gate.invalidate_spatial_at(start + Duration::from_millis(100));
-        let second = gate.display_revision();
-        assert!(!gate.publish_spatial(initial));
-        assert_eq!(surface.observe(&gate, geometry(Some(time(20)))), None);
-        assert_eq!(surface.observe(&gate, geometry(None)), None);
-        assert_eq!(
-            surface.observe(&gate, geometry(Some(time(110)))),
-            Some(second)
-        );
-        assert_eq!(surface.observe(&gate, geometry(Some(time(105)))), None);
-        let mut restarted = SurfaceBaseline::default();
-        gate.invalidate_spatial_at(start + Duration::from_millis(200));
-        assert_eq!(restarted.observe(&gate, geometry(None)), None);
-        assert_eq!(restarted.observe(&gate, geometry(Some(time(110)))), None);
-    }
-
-    #[test]
-    fn geometry_bounds_and_browser_zoom_are_independent_of_jpeg_density() {
-        let mut surface = geometry(Some(100.0));
-        surface.page_scale = 0.5;
-        assert!(surface.matches_image(320, 240));
-        let viewport = surface.css_viewport(1.25, 1.25 * 1.25).unwrap();
-        assert_eq!(
-            (
-                viewport.width,
-                viewport.height,
-                viewport.device_scale_factor
-            ),
-            (1024.0, 768.0, 1.5625)
-        );
-        for invalid in [
-            Geometry {
-                width: f64::NAN,
-                ..surface
-            },
-            Geometry {
-                height: f64::INFINITY,
-                ..surface
-            },
-            Geometry {
-                offset_top: -0.01,
-                ..surface
-            },
-            Geometry {
-                offset_top: 500.0,
-                ..surface
-            },
-            Geometry {
-                page_scale: 0.0,
-                ..surface
-            },
-            Geometry {
-                page_scale: f64::INFINITY,
-                ..surface
-            },
-            Geometry {
-                timestamp: Some(f64::NAN),
-                ..surface
-            },
-        ] {
-            assert!(!invalid.valid());
-            assert!(!invalid.matches_image(320, 240));
-        }
-        let jpeg = [0xff, 0xd8, 0xff, 0xc2, 0, 8, 8, 0x01, 0xe0, 0x02, 0x80, 3];
-        let mut raw = RawFrame {
-            raster_sequence: 1,
-            page: ProjectPage::default(),
-            revision: Some(1),
-            data: base64::prelude::BASE64_STANDARD.encode(jpeg),
-            geometry: surface,
-        };
-        assert!(raw.decode(640).is_ok());
-        assert_eq!(
-            raw.decode(639).unwrap_err(),
-            "oversized screencast JPEG dimensions"
-        );
-        raw.data = "oops".into();
-        assert_eq!(
-            raw.decode(640).unwrap_err(),
-            "invalid screencast JPEG dimensions"
-        );
-    }
-
-    #[test]
-    fn optional_lane_has_no_zoom_or_title_work_before_first_display_and_never_waits_for_a_probe() {
-        let now = Instant::now();
-        let mut schedule = AuxiliarySchedule::new(now);
-        let gate = Arc::new(TabGate::default());
-        assert!(schedule.next(now, None, true).is_none());
-        let permit = gate.try_auxiliary().unwrap();
-        assert!(gate.try_auxiliary().is_none());
-        let mut watch = FrameWatch::new(now);
-        watch.delivered(1, now);
-        assert!(matches!(
-            watch.poll(1, now + FIRST_FRAME_BUDGET),
-            Ok(FrameWatchAction::Wait)
-        ));
-        let aux = gate.clone();
-        drop(gate);
-        assert!(aux.try_auxiliary().is_none());
-        drop(permit);
-        assert!(aux.try_auxiliary().is_some());
-        assert!(matches!(
-            schedule.next(now + MAINTENANCE_INTERVAL, None, false),
-            Some(AuxiliaryJob::Maintain)
-        ));
     }
 
     #[test]

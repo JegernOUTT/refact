@@ -28,7 +28,6 @@ function ActionControl({
   action,
   item,
   endpointIdentity,
-  refresh,
   disabled,
   onDismiss,
   onDismissPending,
@@ -39,7 +38,6 @@ function ActionControl({
   action: DeskAction;
   item: WorkItem;
   endpointIdentity: string;
-  refresh: () => void;
   disabled: boolean;
   onDismiss?: (item: WorkItem) => void;
   onDismissPending?: (item: WorkItem) => void;
@@ -118,13 +116,11 @@ function ActionControl({
         if (!mounted.current) return;
         setResult(response.data);
         key.current = undefined;
-        refresh();
         return;
       }
       if (!mounted.current) return;
       setResult(response.data);
       key.current = undefined;
-      refresh();
     } catch {
       if (lifecycle && action.spec.action_id === "dismiss_not_a_problem")
         onDismissFailure?.(itemRef.current);
@@ -239,18 +235,11 @@ export function BuddyDeskActions({
   secondary?: ReactNode;
 }) {
   const { currentData, error, isFetching, refetch } =
-    useGetBuddyDeskActionsQuery(
-      {
-        id: item.id,
-        project_id: item.project.project_id,
-        endpoint_identity: endpointIdentity,
-      },
-      {
-        refetchOnMountOrArgChange: true,
-        refetchOnFocus: true,
-        refetchOnReconnect: true,
-      },
-    );
+    useGetBuddyDeskActionsQuery({
+      id: item.id,
+      project_id: item.project.project_id,
+      endpoint_identity: endpointIdentity,
+    });
   const actions = currentData?.data.filter(
     (action) =>
       action.artifact_id === artifact.artifact_id &&
@@ -285,7 +274,6 @@ export function BuddyDeskActions({
         endpointIdentity={endpointIdentity}
         disabled={isFetching}
         inline={inline}
-        refresh={() => void refetch()}
         onDismiss={onDismiss}
         onDismissPending={onDismissPending}
         onDismissFailure={onDismissFailure}

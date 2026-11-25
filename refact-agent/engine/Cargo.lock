@@ -5289,6 +5289,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -5536,6 +5537,7 @@ dependencies = [
  "tempfile",
  "tokenizers",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -5905,6 +5907,7 @@ dependencies = [
 name = "refact-python-kernel"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "glob",
  "hmac 0.13.0",

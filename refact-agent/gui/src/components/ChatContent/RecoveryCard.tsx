@@ -154,7 +154,6 @@ export function RecoveryCard({
       focused.blur();
     setPanel(null);
   }, [submissionKey]);
-  const cooldown = (recovery.retry_not_before_ms ?? 0) > now;
   const delayMs = Math.round(delay * 1000);
   const timeoutMs = Math.round(timeout * 1000);
   const valid =
@@ -263,7 +262,7 @@ export function RecoveryCard({
                             : recovery.state === "attempting"
                               ? "Request in progress"
                               : recovery.state === "waiting"
-                                ? `${cooldown ? "Provider cooldown" : "Retry"}${
+                                ? `Retry${
                                     recovery.next_retry_at_ms
                                       ? ` · ${Math.max(
                                           0,
@@ -407,7 +406,7 @@ export function RecoveryCard({
               variant="ghost"
               icon={RotateCcw}
               aria-label={active ? "Retry now" : "Retry"}
-              disabled={request.blocked || stopping || cooldown || !valid}
+              disabled={request.blocked || stopping || !valid}
               onClick={() =>
                 apply(active ? "recovery_retry_now" : "recovery_retry")
               }

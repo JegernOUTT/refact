@@ -1322,6 +1322,65 @@ type SharedIndexLoad = Shared<BoxFuture<'static, Result<Arc<CoordinatorLoadResul
 type RecoveryHydration = Vec<(TrajectoryIndexEntry, Option<TrajectoryIndexEntry>)>;
 type SharedRecoveryHydration = Shared<BoxFuture<'static, Result<Arc<RecoveryHydration>, String>>>;
 
+pub(super) struct PreparedRequiredUpsert {
+    state: Arc<AMutex<TrajectoryIndexDirectoryState>>,
+    before: Option<Arc<TrajectoryIndex>>,
+    after: Option<Arc<TrajectoryIndex>>,
+    mutation: TrajectoryIndexMutation,
+    locations: Arc<StdMutex<TrajectoryIndexEntryLocations>>,
+}
+
+impl PreparedRequiredUpsert {
+    pub(super) fn commit(
+        self,
+        still_installed: impl FnOnce() -> bool,
+        send: impl FnOnce(),
+    ) -> Result<(), String> {
+        let Self { state, before, after, mutation, locations } = self;
+        let TrajectoryIndexMutation::Upsert(entry) = &mutation else { unreachable!() };
+        let id = entry.id.clone();
+        let displayable = entry_counts_as_displayable_chat(entry);
+        let mut staged = Some((after, mutation, send));
+        let mut state = state.try_lock().map_err(|_| "Trajectory index directory busy")?;
+        if !match (&before, &state.index) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        } {
+            return Err("Trajectory index changed while preparing Required projection".into());
+        }
+        state.pending.try_reserve(1).map_err(|e| e.to_string())?;
+        let mut locations = locations.try_lock().map_err(|_| "Trajectory index locations busy")?;
+        // Only a pointer swap, pre-reserved queue append and synchronous broadcast after the
+        // source check. Drop retired directory-sized caches outside the mutation scope.
+        let retired = super::trajectory_archive::try_with_trajectory_mutation_lock(|| {
+            if !still_installed() {
+                return Err("Required snapshot was displaced before projection");
+            }
+            let (after, mutation, send) = staged.take().expect("projection commits once");
+            let retired = (std::mem::replace(&mut state.index, after), state.entries.take(), state.generation.take());
+            state.work_validation = None;
+            state.work_serialized_size = None;
+            state.generation_verified_at = None;
+            state.next_sequence += 1;
+            let sequence = state.next_sequence;
+            state.pending.push(PendingTrajectoryIndexMutation { sequence, mutation });
+            send();
+            Ok(retired)
+        }).ok_or("Trajectory mutation busy during Required projection")??;
+        // Still serialized with every upsert/remove in this directory. Hints do not contain
+        // snapshot contents, and a subsequent B publication cannot be overtaken here.
+        locations.register(&state.key, &id, displayable);
+        locations.set_verified_at(&state.key, None);
+        drop(locations);
+        drop(state);
+        drop(retired);
+        crate::coordination::catalog_cache::publish_session(&id);
+        record_coordinator_event(PerfComponent::TrajectoryIndexEnqueue);
+        Ok(())
+    }
+}
+
 impl Default for TrajectoryIndexCoordinator {
     fn default() -> Self {
         Self::new()
@@ -1733,6 +1792,27 @@ impl TrajectoryIndexCoordinator {
             .index
             .clone()
             .ok_or_else(|| "Work index unavailable".to_string())
+    }
+
+    pub(super) async fn prepare_required_upsert(
+        &self,
+        dir: &Path,
+        entry: TrajectoryIndexEntry,
+    ) -> Result<PreparedRequiredUpsert, String> {
+        validate_trajectory_index_entry(&entry)?;
+        let state = self.directory_state(dir).await?;
+        let before = state.try_lock().map_err(|_| "Trajectory index directory busy")?.index.clone();
+        let source = before.clone();
+        let (mutation, after) = tokio::task::spawn_blocking(move || {
+            let mutation = TrajectoryIndexMutation::Upsert(entry);
+            let after = source.map(|index| {
+                let mut index = (*index).clone();
+                apply_mutation_to_index(&mut index, &mutation)?;
+                Ok::<_, String>(Arc::new(index))
+            }).transpose()?;
+            Ok::<_, String>((mutation, after))
+        }).await.map_err(|e| e.to_string())??;
+        Ok(PreparedRequiredUpsert { state, before, after, mutation, locations: self.entry_locations.clone() })
     }
 
     pub async fn upsert(&self, dir: &Path, entry: TrajectoryIndexEntry) -> Result<(), String> {
@@ -4895,6 +4975,7 @@ pub fn meta_from_entry(_dir: &Path, entry: &TrajectoryIndexEntry) -> TrajectoryM
         _ => (None, None, None, None),
     };
     TrajectoryMeta {
+        persistence_pending: None,
         id: entry.id.clone(),
         title: entry.title.clone(),
         created_at: entry.created_at.clone(),

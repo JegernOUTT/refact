@@ -343,72 +343,40 @@ pub async fn set_tool_config(
 /// A wait-only cancellation signal; observing it never aborts the chat turn.
 #[derive(Clone)]
 pub(crate) struct WaitInterrupt {
-    pub(crate) abort_flag: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) wait_flag: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) notify: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) abort: tokio_util::sync::CancellationToken,
+    pub(crate) wait_only: tokio_util::sync::CancellationToken,
+    pub(crate) shutdown: tokio_util::sync::CancellationToken,
 }
 
 impl WaitInterrupt {
     pub(crate) async fn from_context(ccx: &Arc<AMutex<AtCommandsContext>>) -> Self {
-        let (app, chat_id, abort_flag) = {
+        let (app, chat_id, abort) = {
             let context = ccx.lock().await;
-            (
-                context.app.clone(),
-                context.chat_id.clone(),
-                context.abort_flag.clone(),
-            )
+            (context.app.clone(), context.chat_id.clone(), context.execution_cancellation.clone())
         };
         let session = app.chat.sessions.read().await.get(&chat_id).cloned();
-        let (wait_flag, notify) = if let Some(session) = session {
-            let session = session.lock().await;
-            (
-                session.wait_interrupt_flag.clone(),
-                Some(session.abort_notify.clone()),
-            )
+        let wait_only = if let Some(session) = session {
+            session.lock().await.wait_interrupt_token.clone()
         } else {
-            (Arc::new(std::sync::atomic::AtomicBool::new(false)), None)
+            tokio_util::sync::CancellationToken::new()
         };
-        Self {
-            abort_flag,
-            wait_flag,
-            notify,
-        }
+        Self { abort, wait_only, shutdown: app.gcx.shutdown.clone() }
     }
 
     pub(crate) fn interrupted(&self) -> bool {
-        self.abort_flag.load(std::sync::atomic::Ordering::SeqCst)
-            || self.wait_flag.load(std::sync::atomic::Ordering::SeqCst)
+        self.abort.is_cancelled() || self.wait_only.is_cancelled() || self.shutdown.is_cancelled()
     }
 
     pub(crate) fn reason(&self, elapsed_seconds: f64) -> String {
-        let cause = if self.wait_flag.load(std::sync::atomic::Ordering::SeqCst) {
-            "message arrived"
-        } else {
-            "user aborted"
-        };
+        let cause = if self.wait_only.is_cancelled() { "message arrived" } else { "user aborted" };
         format!("interrupted after {elapsed_seconds:.1}s: {cause}")
     }
 
     pub(crate) async fn wait(&self) {
-        loop {
-            let notified = self.notify.as_ref().map(|notify| notify.notified());
-            tokio::pin!(notified);
-            if let Some(notified) = notified.as_mut().as_pin_mut() {
-                notified.enable();
-            }
-            if self.interrupted() {
-                return;
-            }
-            tokio::select! {
-                _ = async {
-                    if let Some(notified) = notified.as_mut().as_pin_mut() {
-                        notified.await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                } => {},
-                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {},
-            }
+        tokio::select! {
+            _ = self.abort.cancelled() => {},
+            _ = self.wait_only.cancelled() => {},
+            _ = self.shutdown.cancelled() => {},
         }
     }
 }

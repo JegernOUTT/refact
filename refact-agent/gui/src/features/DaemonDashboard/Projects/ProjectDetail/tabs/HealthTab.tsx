@@ -11,10 +11,8 @@ import { Fact, ResourceView } from "./shared";
 import styles from "../ProjectDetail.module.css";
 
 type HealthTabProps = {
-  daemonBase: string;
   worker: DaemonWorker;
   openUrl: string;
-  onMutated: () => void;
 };
 
 function parseHealth(data: unknown): CodeIntelHealth | null {
@@ -35,24 +33,22 @@ function worstHealthFiles(
 }
 
 function HealthContent({
-  daemonBase,
   projectId,
   openUrl,
 }: {
-  daemonBase: string;
   projectId: string;
   openUrl: string;
 }) {
   const health = useProjectResource(
-    daemonBase,
-    projectId,
-    "/code-intel/health",
+    { topic: "codeintel.status", project_id: projectId, variant: "health-e30" },
     parseHealth,
   );
   const overview = useProjectResource(
-    daemonBase,
-    projectId,
-    "/code-intel/overview",
+    {
+      topic: "codeintel.status",
+      project_id: projectId,
+      variant: "overview-e30",
+    },
     parseOverview,
   );
 
@@ -62,9 +58,7 @@ function HealthContent({
         <h3 className={styles.sectionTitle}>Code health</h3>
         <ResourceView
           errorText="Code health could not be loaded."
-          onRetry={health.refetch}
-          resource={health.resource}
-          timeoutText="Code health request timed out."
+          resource={health}
         >
           {(data) => (
             <dl className={styles.factGrid}>
@@ -89,9 +83,9 @@ function HealthContent({
               <Fact
                 label="Dead code"
                 value={
-                  overview.resource.state === "ready" ? (
+                  overview.state === "ready" ? (
                     <a href={openUrl}>
-                      {overview.resource.data.dead_code_count} candidates
+                      {overview.data.dead_code_count} candidates
                     </a>
                   ) : (
                     "—"
@@ -106,9 +100,7 @@ function HealthContent({
         <h3 className={styles.sectionTitle}>Hotspots</h3>
         <ResourceView
           errorText="Hotspots could not be loaded."
-          onRetry={health.refetch}
-          resource={health.resource}
-          timeoutText="Hotspots request timed out."
+          resource={health}
         >
           {(data) =>
             data.files.length === 0 ? (
@@ -138,20 +130,11 @@ function HealthContent({
   );
 }
 
-export function HealthTab({
-  daemonBase,
-  worker,
-  openUrl,
-  onMutated,
-}: HealthTabProps) {
+export function HealthTab({ worker, openUrl }: HealthTabProps) {
   return (
     <div className={styles.tabBody}>
-      <WorkerGate onMutated={onMutated} worker={worker}>
-        <HealthContent
-          daemonBase={daemonBase}
-          openUrl={openUrl}
-          projectId={worker.project_id}
-        />
+      <WorkerGate worker={worker}>
+        <HealthContent openUrl={openUrl} projectId={worker.project_id} />
       </WorkerGate>
     </div>
   );

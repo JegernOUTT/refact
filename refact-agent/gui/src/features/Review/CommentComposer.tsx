@@ -10,7 +10,7 @@ import {
   type ReviewCommentRequest,
 } from "../../services/refact/review";
 import { newRequestKey } from "./model";
-import { useReviewReadOnly } from "./readOnly";
+import { useReviewAuthority, useReviewReadOnly } from "./readOnly";
 import styles from "./Review.module.css";
 
 export type CommentTarget =
@@ -75,6 +75,7 @@ export function CommentComposer({
   const [outcome, setOutcome] = useState<Outcome>({ kind: "idle" });
   const [addComment, { isLoading }] = useAddReviewCommentMutation();
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const locked = outcome.kind === "unknown";
 
   const send = async (request: ReviewCommentRequest) => {
@@ -102,7 +103,7 @@ export function CommentComposer({
   };
 
   const submit = () => {
-    if (isLoading || readOnly) return;
+    if (isLoading || !pin()) return;
     if (outcome.kind === "unknown") {
       void send(outcome.request);
       return;
@@ -132,7 +133,9 @@ export function CommentComposer({
           outcome.kind !== "idle" ? `${inputId}-status` : undefined
         }
         autoFocus={autoFocus}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          if (!locked) setDraft(event.target.value);
+        }}
         onKeyDown={(event) => {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();

@@ -92,7 +92,10 @@ impl OperatorLockOwner {
                 .map(|duration| duration.as_millis() as u64)
                 .unwrap_or(0),
             version: crate::version::VERSION.to_string(),
-            command: std::env::args().collect::<Vec<_>>().join(" "),
+            command: std::env::args_os()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" "),
         }
     }
 
@@ -2590,6 +2593,7 @@ impl OperatorStore {
             "INSERT INTO read_states(work_id,payload) VALUES(?1,?2) ON CONFLICT(work_id) DO UPDATE SET payload=excluded.payload",
             params![work_id, encode(&state)?],
         )?;
+        next_seq(&tx)?;
         tx.commit()?;
         Ok(state)
     }
@@ -2813,8 +2817,90 @@ impl OperatorStore {
         } else {
             tx.execute("DELETE FROM work_snoozes WHERE work_id=?1", [work_id])?;
         }
+        next_seq(&tx)?;
         tx.commit()?;
         Ok(state)
+    }
+
+    /// Global change high-water mark: the largest `change_seq` any write has allocated.
+    pub fn change_high_water(&self) -> Result<u64, OperatorStoreError> {
+        Ok(self
+            .connection
+            .query_row("SELECT COALESCE(max(seq),0) FROM changes", [], |r| r.get(0))?)
+    }
+
+    /// Changes after `after`, ascending, at most `limit` rows. `None` marks a change
+    /// that no single work item owns (executions and operator documents).
+    pub fn work_changes_after(
+        &self,
+        after: u64,
+        limit: usize,
+    ) -> Result<Vec<(Option<String>, u64)>, OperatorStoreError> {
+        let after = i64::try_from(after)
+            .map_err(|_| OperatorStoreError::InvalidInput("invalid change cursor"))?;
+        let mut statement = self.connection.prepare(
+            "SELECT work_id,seq FROM (
+                SELECT id AS work_id,change_seq AS seq FROM work_items WHERE change_seq>?1
+                UNION ALL SELECT json_extract(payload,'$.work_id'),change_seq FROM run_outcomes WHERE change_seq>?1
+                UNION ALL SELECT (SELECT w.id FROM work_items w WHERE json_extract(w.payload,'$.current_artifact_id')=a.artifact_id ORDER BY w.id LIMIT 1),a.change_seq FROM artifacts a WHERE a.change_seq>?1
+                UNION ALL SELECT NULL,change_seq FROM executions WHERE change_seq>?1
+                UNION ALL SELECT NULL,change_seq FROM operator_documents WHERE change_seq>?1
+            ) ORDER BY seq,work_id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![after, limit as i64], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, u64>(1)?))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rewrite_snooze_until(
+        &mut self,
+        work_id: &str,
+        until: &str,
+    ) -> Result<(), OperatorStoreError> {
+        self.connection.execute(
+            "UPDATE work_snoozes SET payload=json_set(payload,'$.until',?2) WHERE work_id=?1",
+            params![work_id, until],
+        )?;
+        Ok(())
+    }
+
+    /// Ids of a namespace's documents, most recently changed first.
+    pub fn latest_document_ids(
+        &self,
+        namespace: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, OperatorStoreError> {
+        document_key(namespace, "list")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id FROM operator_documents WHERE namespace=?1 GROUP BY id ORDER BY max(change_seq) DESC,id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![namespace, limit as i64], |row| row.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
+    }
+
+    /// Earliest expiry among snoozes that still hide a work item's current report.
+    pub fn earliest_active_snooze(
+        &self,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, OperatorStoreError> {
+        let mut statement = self.connection.prepare(
+            "SELECT json_extract(s.payload,'$.until') FROM work_snoozes s JOIN work_items w ON w.id=s.work_id
+             WHERE json_extract(s.payload,'$.artifact_id')=json_extract(w.payload,'$.current_artifact_id')
+               AND json_extract(s.payload,'$.artifact_revision')=json_extract(w.payload,'$.current_artifact_revision')
+               AND julianday(json_extract(s.payload,'$.until'))>julianday(?1)
+             ORDER BY julianday(json_extract(s.payload,'$.until')) LIMIT 1",
+        )?;
+        let until: Option<String> = statement
+            .query_row([chrono::Utc::now().to_rfc3339()], |row| row.get(0))
+            .optional()?;
+        until
+            .map(|until| {
+                chrono::DateTime::parse_from_rfc3339(&until)
+                    .map(|until| until.with_timezone(&chrono::Utc))
+                    .map_err(|_| OperatorStoreError::CorruptSchema("invalid work snooze timestamp"))
+            })
+            .transpose()
     }
 
     pub fn search_work_items(

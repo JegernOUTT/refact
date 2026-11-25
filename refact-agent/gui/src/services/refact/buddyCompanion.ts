@@ -83,15 +83,6 @@ export async function ensureCompanion(
     throw new Error("Invalid Buddy companion response");
   return value as CompanionMeta;
 }
-export async function getAttention(
-  config: CompanionConnection,
-  signal?: AbortSignal,
-) {
-  const value = await request(config, "/v1/buddy/attention", { signal });
-  if (!isAttentionSnapshot(value))
-    throw new Error("Invalid Buddy attention response");
-  return value;
-}
 function strings(value: Record<string, unknown>, keys: string[]) {
   return keys.every((key) => typeof value[key] === "string");
 }

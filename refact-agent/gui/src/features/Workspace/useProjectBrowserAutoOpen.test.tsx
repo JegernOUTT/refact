@@ -1,6 +1,5 @@
-import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
-import { server } from "../../utils/mockServer";
+import { describe, expect, it } from "vitest";
+import { browserEventBus } from "../../__fixtures__/browserEventBus";
 import type { AppStore } from "../../app/store";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
 import { applyChatEvent } from "../Chat/Thread/actions";
@@ -102,7 +101,6 @@ const snapshotWith = (chatId: string, messages: WireMessage[]) =>
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -127,22 +125,10 @@ const snapshotChunk = (chatId: string, messages: WireMessage[]) =>
     messages,
   });
 
-beforeEach(() => {
-  server.use(
-    http.post("*/v1/browser/project/status", () =>
-      HttpResponse.json({
-        project_id: "p",
-        running: false,
-        connected: false,
-        tabs: [],
-      }),
-    ),
-  );
-});
-
 function setup() {
   const { a, b, chat } = twoChatState();
   const { store } = render(<Subscriber />, { preloadedState: { chat } });
+  browserEventBus({ running: false, connected: false, tabs: [] }).start(store);
   store.dispatch(openTab(`chat:${a}`));
   store.dispatch(openTab(`chat:${b}`));
   return { a, b, store };
@@ -275,6 +261,9 @@ describe("project browser auto-open", () => {
     const { a, b, chat } = twoChatState();
     chat.threads[b].snapshot_received = false;
     const { store } = render(<Subscriber />, { preloadedState: { chat } });
+    browserEventBus({ running: false, connected: false, tabs: [] }).start(
+      store,
+    );
     store.dispatch(openTab(`chat:${a}`));
     store.dispatch(openTab(`chat:${b}`));
     store.dispatch(toolResult(b, "call-1", "tab-1"));

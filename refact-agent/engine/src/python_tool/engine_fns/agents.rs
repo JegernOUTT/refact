@@ -89,16 +89,6 @@ pub fn functions() -> Vec<EngineFn> {
             timeout: Some(std::time::Duration::from_secs(120)),
         },
         EngineFn {
-            name: "agents.checkpoints",
-            summary: "Workspace checkpoints of this chat (or of another idle chat), one per user message that has them. Listing does not prove a checkpoint can still be restored.",
-            class: EngineClass::Read,
-            input: || json!({"type":"object","additionalProperties":false,"properties":{"chat_id":{"type":"string","minLength":1},"limit":limit_schema()}}),
-            output: || Some(json!({"type":"object","required":["checkpoints","total","truncated"],"properties":{"checkpoints":{"type":"array","items":{"type":"object","properties":{"message_index":{"type":"integer"},"workspace_folder":{"type":"string"},"commit_hash":{"type":"string"}}}},"total":{"type":"integer"},"truncated":{"type":"boolean"}}})),
-            handler: checkpoints,
-            preview: None,
-            timeout: None,
-        },
-        EngineFn {
             name: "agents.set_task",
             summary: "Change a task's status, name, base branch or commit, or default agent model, after the user approves. Abandoning a task is destructive; a new base branch does not move existing worktrees.",
             class: EngineClass::Change,
@@ -156,16 +146,6 @@ pub fn functions() -> Vec<EngineFn> {
             output: || Some(json!({"type":"object","required":["deleted","skipped"],"properties":{"generated_at":{"type":"string"},"deleted":{"type":"array"},"skipped":{"type":"array"},"warnings":{"type":"array"}}})),
             handler: cleanup_worktrees,
             preview: Some(cleanup_worktrees_preview),
-            timeout: Some(std::time::Duration::from_secs(120)),
-        },
-        EngineFn {
-            name: "agents.restore_checkpoint",
-            summary: "Restore the workspace to a chat checkpoint (message_index from agents.checkpoints), after the user approves; the card lists the files that change.",
-            class: EngineClass::Destructive,
-            input: || json!({"type":"object","additionalProperties":false,"required":["message_index"],"properties":{"message_index":{"type":"integer","minimum":0},"chat_id":{"type":"string","minLength":1,"description":"This chat by default."}}}),
-            output: || Some(json!({"type":"object","required":["restored","files_changed","reverted_to","checkpoint_for_undo"],"properties":{"restored":{"type":"boolean"},"files_changed":{"type":"array"},"reverted_to":{"type":"string"},"checkpoint_for_undo":{"type":"object"}}})),
-            handler: restore_checkpoint,
-            preview: Some(restore_checkpoint_preview),
             timeout: Some(std::time::Duration::from_secs(120)),
         },
         EngineFn {
@@ -682,58 +662,6 @@ fn worktree_diff<'a>(
     })
 }
 
-fn checkpoints<'a>(
-    ctx: &'a EngineCtx,
-    args: &'a Value,
-) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
-    Box::pin(async move {
-        require_root_chat(ctx, "agents.checkpoints").await?;
-        let chat_id = args
-            .get("chat_id")
-            .and_then(Value::as_str)
-            .unwrap_or(&ctx.chat_id)
-            .to_string();
-        let messages = if chat_id == ctx.chat_id {
-            ctx.ccx.lock().await.messages.clone()
-        } else {
-            let session = ctx
-                .app
-                .chat
-                .sessions
-                .read()
-                .await
-                .get(&chat_id)
-                .cloned()
-                .ok_or_else(|| EngineError::Type(format!("no open chat {chat_id}")))?;
-            let session = session.try_lock().map_err(|_| {
-                EngineError::Failed(format!("chat {chat_id} is busy; try again when it is idle"))
-            })?;
-            if session.runtime.state != refact_chat_api::SessionState::Idle {
-                return Err(EngineError::Failed(format!(
-                    "chat {chat_id} is not idle; another chat's checkpoints are read only while it is idle"
-                )));
-            }
-            session.messages.clone()
-        };
-        let rows: Vec<Value> = messages
-            .iter()
-            .enumerate()
-            .flat_map(|(index, message)| {
-                message.checkpoints.iter().map(move |c| {
-                    json!({"message_index":index,"workspace_folder":c.workspace_folder.to_string_lossy(),"commit_hash":c.commit_hash})
-                })
-            })
-            .collect();
-        let total = rows.len();
-        let limit = limit(args);
-        let rows: Vec<Value> = rows.into_iter().rev().take(limit).collect();
-        Ok(EngineOutput::new(
-            json!({"checkpoints":rows,"total":total,"truncated":total > limit}),
-            format!("{total} checkpoints"),
-        ))
-    })
-}
-
 fn status_name(status: TaskStatus) -> String {
     serde_json::to_value(status)
         .ok()
@@ -909,7 +837,6 @@ const CANCEL_WARNING: &str =
 const DELETE_TASK_WARNING: &str = "The task folder with its board, documents and planner trajectories is removed and cannot be restored by the engine.";
 const CLEANUP_WARNING: &str =
     "Deleted worktrees and their uncommitted files cannot be restored by the engine.";
-const RESTORE_WARNING: &str = "Files changed after the checkpoint are overwritten; only the undo checkpoint created now can bring them back.";
 const FORGET_WARNING: &str = "Recorded authorship of file changes is erased, so later reviews cannot tell which agent wrote these files.";
 
 /// The run's privacy records (this chat's carried records, the session taint and the run's reads)
@@ -1627,235 +1554,6 @@ fn cleanup_worktrees<'a>(
             result.skipped.len()
         );
         Ok(EngineOutput::new(to_value(&result)?, text))
-    })
-}
-
-struct RestorePlan {
-    checkpoint: refact_core::chat_types::Checkpoint,
-    worktree_root: Option<std::path::PathBuf>,
-    chat_id: String,
-}
-
-async fn restore_plan(ctx: &EngineCtx, args: &Value) -> Result<RestorePlan, EngineError> {
-    require_root_chat(ctx, "agents.restore_checkpoint").await?;
-    let chat_id = args
-        .get("chat_id")
-        .and_then(Value::as_str)
-        .unwrap_or(&ctx.chat_id)
-        .to_string();
-    let index = args["message_index"].as_u64().unwrap_or_default() as usize;
-    let messages = if chat_id == ctx.chat_id {
-        ctx.ccx.lock().await.messages.clone()
-    } else {
-        let session = ctx
-            .app
-            .chat
-            .sessions
-            .read()
-            .await
-            .get(&chat_id)
-            .cloned()
-            .ok_or_else(|| EngineError::Type(format!("no open chat {chat_id}")))?;
-        let session = session.try_lock().map_err(|_| {
-            EngineError::Failed(format!("chat {chat_id} is busy; try again when it is idle"))
-        })?;
-        if session.runtime.state != refact_chat_api::SessionState::Idle {
-            return Err(EngineError::Permission(format!(
-                "chat {chat_id} is not idle; its checkpoints are restored only while it is idle"
-            )));
-        }
-        session.messages.clone()
-    };
-    let message = messages
-        .get(index)
-        .ok_or_else(|| EngineError::Type(format!("no message {index} in chat {chat_id}")))?;
-    let checkpoint = match message.checkpoints.as_slice() {
-        [one] => one.clone(),
-        [] => {
-            return Err(EngineError::Type(format!(
-                "message {index} has no checkpoint; agents.checkpoints lists them"
-            )))
-        }
-        _ => {
-            return Err(EngineError::Type(
-                "restoring a message with several checkpoints is not supported".into(),
-            ))
-        }
-    };
-    let meta = crate::call_validation::ChatMeta {
-        chat_id: chat_id.clone(),
-        ..Default::default()
-    };
-    let worktree_root =
-        crate::http::routers::v1::git::checkpoint_worktree_for_meta(ctx.app.gcx.clone(), &meta)
-            .await
-            .map(|w| w.root);
-    Ok(RestorePlan {
-        checkpoint,
-        worktree_root,
-        chat_id,
-    })
-}
-
-/// Files a restore lists on its card before it says how many more there are.
-const RESTORE_LISTED: usize = 50;
-
-/// What a restore will overwrite: each file with its status and a digest of its current bytes.
-async fn restore_targets(
-    ctx: &EngineCtx,
-    plan: &RestorePlan,
-) -> Result<
-    (
-        Vec<crate::git::FileChange>,
-        chrono::DateTime<chrono::Utc>,
-        refact_core::chat_types::Checkpoint,
-        Value,
-    ),
-    EngineError,
-> {
-    use crate::git::checkpoints::{
-        preview_changes_for_workspace_checkpoint, preview_changes_for_workspace_checkpoint_for_root,
-    };
-    let gcx = ctx.app.gcx.clone();
-    let (mut files, reverted_to, undo) = match &plan.worktree_root {
-        Some(root) => {
-            preview_changes_for_workspace_checkpoint_for_root(
-                gcx,
-                root,
-                &plan.checkpoint,
-                &plan.chat_id,
-            )
-            .await
-        }
-        None => {
-            preview_changes_for_workspace_checkpoint(gcx, &plan.checkpoint, &plan.chat_id).await
-        }
-    }
-    .map_err(EngineError::Failed)?;
-    files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    let mut state = Vec::new();
-    for change in &files {
-        let digest = match tokio::fs::read(&change.absolute_path).await {
-            Ok(bytes) => Some(super::digest(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(EngineError::Failed(format!(
-                    "cannot read a file the restore overwrites: {e}"
-                )))
-            }
-        };
-        state.push(json!([
-            change.relative_path.to_string_lossy(),
-            format!("{:?}", change.status),
-            digest
-        ]));
-    }
-    let state = json!({"checkpoint": plan.checkpoint.commit_hash, "files": state});
-    Ok((files, reverted_to, undo, state))
-}
-
-fn restore_checkpoint_preview<'a>(
-    ctx: &'a EngineCtx,
-    args: &'a Value,
-) -> BoxFuture<'a, Result<Preview, EngineError>> {
-    Box::pin(async move {
-        let plan = restore_plan(ctx, args).await?;
-        let (files, _, _, state) = restore_targets(ctx, &plan).await?;
-        let filter = PathFilter::new(ctx).await?;
-        let mut items = files
-            .iter()
-            .take(RESTORE_LISTED)
-            .map(|change| {
-                let path = change.absolute_path.to_string_lossy();
-                let label = if filter.allows(&path) {
-                    change.relative_path.to_string_lossy().into_owned()
-                } else {
-                    "<a file this chat's model may not see>".to_string()
-                };
-                let new = match change.status {
-                    crate::git::FileChangeStatus::ADDED => "added",
-                    crate::git::FileChangeStatus::DELETED => "deleted",
-                    crate::git::FileChangeStatus::MODIFIED => "modified back",
-                };
-                item("file", Some(json!(label)), Some(json!(new)))
-            })
-            .collect::<Vec<_>>();
-        let scope = Some(format!(
-            "workspace {}",
-            plan.checkpoint.workspace_folder.display()
-        ));
-        if items.is_empty() {
-            return Ok(Preview {
-                title: "restore a checkpoint".into(),
-                items,
-                scope,
-                class: EngineClass::Destructive,
-                warning: Some(RESTORE_WARNING.into()),
-                plan: super::Plan::nothing(),
-            });
-        }
-        let total = files.len();
-        items.push(item(
-            "files overwritten",
-            None,
-            Some(json!(if total > RESTORE_LISTED {
-                format!("{total} in total, the first {RESTORE_LISTED} listed above")
-            } else {
-                format!("{total} in total")
-            })),
-        ));
-        Ok(Preview {
-            title: "restore a checkpoint".into(),
-            items,
-            scope,
-            class: EngineClass::Destructive,
-            warning: Some(format!("{RESTORE_WARNING} {total} files are overwritten.")),
-            plan: previewed::plan(state),
-        })
-    })
-}
-
-fn restore_checkpoint<'a>(
-    ctx: &'a EngineCtx,
-    args: &'a Value,
-) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
-    use crate::git::checkpoints::{restore_workspace_checkpoint, restore_workspace_checkpoint_for_root};
-    Box::pin(async move {
-        let plan = restore_plan(ctx, args).await?;
-        let (files, reverted_to, undo, state) = restore_targets(ctx, &plan).await?;
-        previewed::take(ctx, "agents.restore_checkpoint", &state)?;
-        let gcx = ctx.app.gcx.clone();
-        match &plan.worktree_root {
-            Some(root) => {
-                restore_workspace_checkpoint_for_root(gcx, root, &plan.checkpoint, &plan.chat_id)
-                    .await
-            }
-            None => restore_workspace_checkpoint(gcx, &plan.checkpoint, &plan.chat_id).await,
-        }
-        .map_err(EngineError::Failed)?;
-        let filter = PathFilter::new(ctx).await?;
-        let changed: Vec<Value> = files
-            .iter()
-            .filter(|c| filter.allows(&c.absolute_path.to_string_lossy()))
-            .map(|c| json!({"path": c.relative_path.to_string_lossy(), "status": format!("{:?}", c.status).to_lowercase()}))
-            .collect();
-        let text = format!(
-            "restored {} files to {}",
-            files.len(),
-            reverted_to.to_rfc3339()
-        );
-        Ok(EngineOutput::new(
-            json!({
-                "restored": true,
-                "files_changed": changed,
-                "reverted_to": reverted_to.to_rfc3339(),
-                "checkpoint_for_undo": {
-                    "workspace_folder": undo.workspace_folder.to_string_lossy(),
-                    "commit_hash": undo.commit_hash,
-                },
-            }),
-            text,
-        ))
     })
 }
 

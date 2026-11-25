@@ -553,7 +553,6 @@ export const useIntegrations = ({
             )} integration's configuration was deleted successfully!`,
           ),
         );
-        await new Promise((resolve) => setTimeout(resolve, 1200));
         handleFormReturn();
       } finally {
         setIsDeletingIntegration(false);

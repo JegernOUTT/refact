@@ -12,6 +12,7 @@ const ENTRY_LIMIT: usize = 16_384;
 pub(crate) struct RuntimeDiagnostics {
     pub queue_progress: Option<Instant>,
     pub chat_progress: Option<Instant>,
+    pub(super) turn_progress: super::instant_progress::InstantProgress,
     pub accepted_at: Option<Instant>,
     pub accepted_count: u64,
     pub phase: Option<(&'static str, Instant)>,
@@ -352,10 +353,7 @@ mod tests {
     use crate::chat::types::DeltaOp;
 
     fn request(id: &str, command: serde_json::Value) -> CommandRequest {
-        let mut value = command;
-        value["client_request_id"] = json!(id);
-        value["priority"] = json!(false);
-        serde_json::from_value(value).unwrap()
+        crate::chat::test_command_request(id, command)
     }
 
     #[test]

@@ -146,6 +146,7 @@ impl Tool for ToolBuddyLaunchInvestigation {
         );
 
         let snapshot = TrajectorySnapshot {
+            persistence: None,
             recovery: None,
             recovery_policy: None,
             pending_browser_decision: None,
@@ -159,8 +160,7 @@ impl Tool for ToolBuddyLaunchInvestigation {
             tool_use: "agent".to_string(),
             messages: vec![initial_message],
             created_at,
-            boost_reasoning: false,
-            checkpoints_enabled: false,
+            boost_reasoning: Some(false),
             context_tokens_cap: None,
             auto_compression_cap: None,
             auto_compression_cap_pending: true,

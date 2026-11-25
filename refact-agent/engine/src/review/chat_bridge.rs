@@ -160,10 +160,7 @@ async fn flush_with_wake(
         if matches!(
             receipt.outcome,
             DeliveryOutcome::Delivered | DeliveryOutcome::Queued | DeliveryOutcome::Duplicate
-        ) && (receipt.outbox_durable
-            || receipt.trajectory_persistence
-                == crate::chat::delivery::TrajectoryPersistence::Committed)
-        {
+        ) {
             let id = item.id;
             with_store(root.clone(), move |s| s.settle_delivery(&id))
                 .await

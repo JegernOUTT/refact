@@ -742,29 +742,49 @@ fn tokens_from_response(
     }
 }
 
-pub async fn mcp_oauth_refresh_task(
+pub(super) async fn mcp_oauth_refresh_task(
     session_arc: Arc<AMutex<Box<dyn IntegrationSession>>>,
     config_path: String,
+    epoch: u64,
+    auth_manager: Arc<AMutex<AuthorizationManager>>,
 ) {
     use super::session_mcp::{SessionMCP, MCPAuthStatus};
 
+    let is_current = |mcp: &SessionMCP| {
+        mcp.accepts_status_epoch(epoch)
+            && mcp
+                .auth_manager
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &auth_manager))
+    };
+    let update_auth = async |observation: &mut u64, status| {
+        let mut session = session_arc.lock().await;
+        let Some(mcp) = session
+            .as_any_mut()
+            .downcast_mut::<SessionMCP>()
+            .filter(|mcp| is_current(mcp))
+        else {
+            return false;
+        };
+        if let Some(next) = mcp.set_refresh_auth_status(epoch, *observation, status) {
+            *observation = next;
+        }
+        true
+    };
     let mut retry_delay_secs = REFRESH_RETRY_BASE_SECS;
     loop {
         tokio::time::sleep(tokio::time::Duration::from_secs(retry_delay_secs)).await;
 
-        let auth_manager_arc = {
+        let mut observation = {
             let mut session_locked = session_arc.lock().await;
-            let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                Some(s) => s,
-                None => return,
+            let Some(mcp) = session_locked
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .filter(|mcp| is_current(mcp))
+            else {
+                return;
             };
-            mcp_session.auth_manager.clone()
-        };
-
-        let auth_manager_arc = match auth_manager_arc {
-            Some(am) => am,
-            // auth_manager not yet set (session still starting up); wait for next cycle
-            None => continue,
+            mcp.auth_status_observation()
         };
 
         let tokens = match load_tokens_from_config(&config_path).await {
@@ -772,10 +792,8 @@ pub async fn mcp_oauth_refresh_task(
             _ => {
                 retry_delay_secs = REFRESH_RETRY_BASE_SECS;
                 warn!("OAuth refresh task: no tokens in config {}", config_path);
-                let mut session_locked = session_arc.lock().await;
-                if let Some(mcp_session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>()
-                {
-                    mcp_session.auth_status = MCPAuthStatus::NeedsLogin;
+                if !update_auth(&mut observation, MCPAuthStatus::NeedsLogin).await {
+                    return;
                 }
                 // No tokens on disk — user must re-authenticate; keep looping in case
                 // tokens appear later (e.g., user completes OAuth flow in another tab).
@@ -793,11 +811,7 @@ pub async fn mcp_oauth_refresh_task(
             Ok(None) => {}
             Ok(Some(_)) => return,
             Err(_) => {
-                let mut session_locked = session_arc.lock().await;
-                if let Some(mcp_session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>()
-                {
-                    mcp_session.auth_status = MCPAuthStatus::NeedsReauth;
-                }
+                update_auth(&mut observation, MCPAuthStatus::NeedsReauth).await;
                 return;
             }
         }
@@ -807,22 +821,16 @@ pub async fn mcp_oauth_refresh_task(
                 "OAuth refresh task: no refresh token for {}; full re-authentication is required",
                 config_path
             );
-            let mut session_locked = session_arc.lock().await;
-            if let Some(mcp_session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                mcp_session.auth_status = MCPAuthStatus::NeedsReauth;
-            }
+            update_auth(&mut observation, MCPAuthStatus::NeedsReauth).await;
             return;
         }
 
-        {
-            let mut session_locked = session_arc.lock().await;
-            if let Some(mcp_session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                mcp_session.auth_status = MCPAuthStatus::Refreshing;
-            }
+        if !update_auth(&mut observation, MCPAuthStatus::Refreshing).await {
+            return;
         }
 
         let refresh_result = {
-            let am = auth_manager_arc.lock().await;
+            let am = auth_manager.lock().await;
             am.refresh_token().await
         };
 
@@ -836,16 +844,19 @@ pub async fn mcp_oauth_refresh_task(
                     &tokens.scopes,
                     tokens.bound_url.clone(),
                 );
-                if let Err(e) = save_tokens_to_config(&config_path, &new_tokens).await {
-                    warn!(
-                        "OAuth refresh task: failed to persist tokens for {}: {}",
-                        config_path, e
-                    );
+                let persisted = save_tokens_to_config(&config_path, &new_tokens).await;
+                if let Err(e) = persisted {
+                    warn!("OAuth refresh task: failed to persist tokens for {}: {}", config_path, e);
+                } else {
+                    let mut locked = session_arc.lock().await;
+                    if let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>()
+                        .filter(|mcp| is_current(mcp) && mcp.auth_status_observation() == observation)
+                    {
+                        mcp.publish_refreshed_oauth(&new_tokens);
+                    }
                 }
-                let mut session_locked = session_arc.lock().await;
-                if let Some(mcp_session) = session_locked.as_any_mut().downcast_mut::<SessionMCP>()
-                {
-                    mcp_session.auth_status = MCPAuthStatus::Authenticated;
+                if !update_auth(&mut observation, MCPAuthStatus::Authenticated).await {
+                    return;
                 }
             }
             Err(e) => {
@@ -865,15 +876,7 @@ pub async fn mcp_oauth_refresh_task(
                 } else {
                     MCPAuthStatus::Error(e.to_string())
                 };
-                {
-                    let mut session_locked = session_arc.lock().await;
-                    if let Some(mcp_session) =
-                        session_locked.as_any_mut().downcast_mut::<SessionMCP>()
-                    {
-                        mcp_session.auth_status = next_status;
-                    }
-                }
-                if permanent {
+                if !update_auth(&mut observation, next_status).await || permanent {
                     return;
                 }
                 retry_delay_secs = (retry_delay_secs * 2).min(REFRESH_RETRY_MAX_SECS);

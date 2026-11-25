@@ -322,7 +322,7 @@ fn read<'a>(
                 "chat {chat_id} is not a chat of this project; chats.read reads chats of this project only"
             )));
         }
-        let digest = history_gates::history_pin(&chat_id, file.as_deref(), &messages);
+        let digest = history_gates::history_pin(&chat_id, None, &messages);
         let total = messages.len();
         let span = range(args, total)?;
         let slice = &messages[span.start..span.end];
@@ -1163,12 +1163,10 @@ fn abort<'a>(
             (was, crate::chat::abort_chat_locked(&mut s, &request_id))
         };
         if save {
-            crate::chat::trajectories::maybe_save_trajectory_with_intent(
+            crate::chat::trajectories::maybe_save_trajectory_background(
                 ctx.app.clone(),
                 session.clone(),
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         Ok(EngineOutput::new(
             json!({"chat_id":id,"was_state":was,"aborted":true}),
@@ -1304,7 +1302,7 @@ fn fork<'a>(
         let source = other_chat(ctx, &id, false).await?;
         let messages = {
             let s = source.lock().await;
-            if history_gates::history_pin(&id, view.file.as_deref(), &s.messages) != view.digest() {
+            if history_gates::history_pin(&id, None, &s.messages) != view.digest() {
                 return Err(EngineError::Failed(format!(
                     "chats.fork: chat {id} changed since the preview; nothing was forked, call it again to see a fresh preview"
                 )));
@@ -1390,12 +1388,10 @@ fn fork<'a>(
                 }
                 s.increment_version();
             }
-            crate::chat::trajectories::maybe_save_trajectory_with_intent(
+            crate::chat::trajectories::maybe_save_trajectory_background(
                 ctx.app.clone(),
                 target.clone(),
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         if let Some(title) = args.get("title").and_then(Value::as_str) {
             queue_command(
@@ -1605,7 +1601,7 @@ fn compact<'a>(
         let model = args.get("model").and_then(Value::as_str);
         let version = {
             let s = session.lock().await;
-            if history_gates::history_pin(&id, view.file.as_deref(), &s.messages) != view.digest() {
+            if history_gates::history_pin(&id, None, &s.messages) != view.digest() {
                 return Err(EngineError::Failed(format!(
                     "chats.compact: chat {id} changed since the preview; nothing was compressed, call it again to see a fresh preview"
                 )));
@@ -1619,15 +1615,7 @@ fn compact<'a>(
             Some(version),
         )
         .await;
-        if result.applied {
-            crate::chat::trajectories::try_save_trajectory_with_intent(
-                ctx.app.clone(),
-                session.clone(),
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await
-            .map_err(EngineError::Failed)?;
-        } else {
+        if !result.applied {
             return Err(EngineError::Failed(format!(
                 "chat {id} was not compressed: {}",
                 result
@@ -2043,7 +2031,7 @@ fn cut_positions(cut: Cut, index: usize, len: usize) -> Vec<usize> {
 }
 
 /// V16 for the short forms, through the code of chats.patch: the card rows of what the cut
-/// discards besides its text (recorded usage and cost, file checkpoints), refused when its
+/// discards besides its text (recorded usage and cost), refused when its
 /// delivery ids would not all fit in that chat's duplicate filter.
 fn cut_rows(
     messages: &[crate::call_validation::ChatMessage],
@@ -2940,7 +2928,7 @@ struct TargetView {
 impl TargetView {
     /// The history pin of the view, computed only where a change uses it.
     fn digest(&self) -> String {
-        history_gates::history_pin(&self.id, self.file.as_deref(), &self.messages)
+        history_gates::history_pin(&self.id, None, &self.messages)
     }
 }
 
@@ -3303,7 +3291,7 @@ fn live_recheck(
     } else {
         ""
     };
-    if history_gates::history_pin(&view.id, view.file.as_deref(), &s.messages) != view.digest() {
+    if history_gates::history_pin(&view.id, None, &s.messages) != view.digest() {
         return Err(EngineError::Failed(format!(
             "chat {} changed since the preview{opened_note}; nothing was applied, call it again to see a fresh preview",
             view.id
@@ -3649,6 +3637,14 @@ fn patch_warning(view: &TargetView, plan: &PatchPlan) -> String {
     warning
 }
 
+fn patch_pin_state(view: &TargetView, approved: &Approved) -> Value {
+    let mut pin = pin_state(view, approved);
+    if view.loaded {
+        pin.as_object_mut().unwrap().remove("disk");
+    }
+    pin
+}
+
 fn patch_preview<'a>(
     ctx: &'a EngineCtx,
     args: &'a Value,
@@ -3711,7 +3707,7 @@ fn patch_preview<'a>(
             },
             warning: Some(warning),
             plan: Plan::new(
-                pin_state(&view, &approved),
+                patch_pin_state(&view, &approved),
                 PatchCallPlan {
                     items: items_digest(&plan.items),
                 },
@@ -3721,6 +3717,8 @@ fn patch_preview<'a>(
 }
 
 struct AppliedPatch {
+    version: u64,
+    digest: String,
     summary: refact_chat_history::history_patch::PatchSummary,
     inserted: Vec<refact_chat_history::history_patch::InsertedMessage>,
 }
@@ -3812,11 +3810,6 @@ async fn pass_test_gate(gates: &TestGates, id: &str) {
 #[cfg(test)]
 pub(super) static PATCH_LOCK_GATE: TestGates = std::sync::Mutex::new(Vec::new());
 
-/// Re-plans the patch on the live history under the chat's lock, then hands the commit to a task
-/// that saves the result over exactly the file the preview saw and only then puts it in memory:
-/// a conflict applies nothing, and once the save starts the task finishes the file and the live
-/// history together whatever happens to this call (T1). The index entry and the sidebar events
-/// follow the commit.
 #[allow(clippy::too_many_arguments)]
 async fn apply_patch(
     ctx: &EngineCtx,
@@ -3844,8 +3837,6 @@ async fn apply_patch(
                 view.id
             ))
         })?;
-    let save_mutex = session.lock().await.trajectory_save_mutex.clone();
-    let save = save_mutex.lock_owned().await;
     let mut s = session.clone().lock_owned().await;
     live_recheck(ctx, view, &s, opened, 0, approved)?;
     let carry = carry_records(records);
@@ -3869,59 +3860,15 @@ async fn apply_patch(
     let guard = crate::chat::NativeMutationGuard::enter_locked(session, &mut s)
         .map_err(EngineError::Permission)?;
     let (commit, summary, inserted) = PatchCommit::of(&s, planned);
-    let mut snapshot =
-        crate::chat::trajectories::trajectory_snapshot_with(&s, &commit.thread, &commit.messages);
-    snapshot.version = s.trajectory_version.saturating_add(1);
-    snapshot
-        .dropped_deliveries
-        .extend(commit.removed.iter().cloned());
-    let (gcx, disk, id) = (ctx.app.gcx.clone(), view.disk.clone(), view.id.clone());
-    let (committed, outcome) = tokio::sync::oneshot::channel();
-    *ctx.completing.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
-        "the approved patch of chat {id} was being saved and the engine completes it: that chat's file and live history change together or not at all; read it with chats.read to see the outcome"
-    ));
-    tokio::spawn(async move {
-        let held = (transition, save, guard);
-        let publication =
-            match crate::chat::trajectories::save_snapshot_if_unchanged(gcx, snapshot, &disk).await
-            {
-                Ok(publication) => publication,
-                Err(error) => {
-                    let _ = committed.send(Err(error));
-                    return;
-                }
-            };
-        commit.apply(&mut s);
-        let version = s.trajectory_version;
-        s.complete_trajectory_commit(version);
-        s.trajectory_commit_notify.notify_waiters();
-        let event = s.snapshot();
-        s.emit(event);
-        drop(s);
-        drop(held);
-        let _ = committed.send(Ok(()));
-        if let Err(error) = publication.publish().await {
-            tracing::warn!(
-                "chat {id} was patched and saved, but publishing it to the index failed: {error}"
-            );
-        }
-    });
-    let result = match outcome.await {
-        Ok(Ok(())) => Ok(AppliedPatch {
-            summary,
-            inserted,
-        }),
-        Ok(Err(error)) => Err(EngineError::Failed(format!(
-            "chat {} was not changed: {error}{opened_note}",
-            view.id
-        ))),
-        Err(_) => Err(EngineError::Failed(format!(
-            "the patch of chat {} stopped unexpectedly while it was being saved; whether it was applied is unknown, read it with chats.read",
-            view.id
-        ))),
-    };
-    *ctx.completing.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    result
+    commit.apply(&mut s);
+    let version = s.trajectory_version;
+    let digest = history_gates::history_pin(&view.id, None, &s.messages);
+    let event = s.snapshot();
+    s.emit(event);
+    drop(s);
+    drop((transition, guard));
+    crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), session.clone());
+    Ok(AppliedPatch { summary, inserted, version, digest })
 }
 
 fn patch<'a>(
@@ -3935,7 +3882,7 @@ fn patch<'a>(
         let view = target_view(ctx, &id).await?;
         require_idle(&id, &view.idle)?;
         let approved = Approved::of(ctx, &view).await;
-        let plan: PatchCallPlan = ctx.take_plan("chats.patch", &pin_state(&view, &approved))?;
+        let plan: PatchCallPlan = ctx.take_plan("chats.patch", &patch_pin_state(&view, &approved))?;
         send_clearance(ctx, &effective_model(ctx, &view.thread.model).await).await?;
         let records = run_records(ctx).await?;
         let (session, opened) = live_target(ctx, &view).await?;
@@ -3950,11 +3897,6 @@ fn patch<'a>(
             &plan.items,
         )
         .await?;
-        let file = crate::chat::trajectories::find_trajectory_path(ctx.app.gcx.clone(), &id).await;
-        let digest = {
-            let s = session.lock().await;
-            history_gates::history_pin(&id, file.as_deref(), &s.messages)
-        };
         let summary = &applied.summary;
         let ids: Vec<&str> = applied
             .inserted
@@ -3967,9 +3909,9 @@ fn patch<'a>(
             .map(|inserted| &inserted.tool_call_ids)
             .collect();
         Ok(EngineOutput::new(
-            json!({"chat_id":id,"digest":digest,"persisted":true,"opened":opened,"edited":summary.edited.len(),"removed":summary.removed.len(),"inserted":summary.inserted,"ids":ids,"tool_call_ids":tool_call_ids,"summary":summary}),
+            json!({"chat_id":id,"digest":applied.digest,"applied":true,"version":applied.version,"persistence":"pending","opened":opened,"edited":summary.edited.len(),"removed":summary.removed.len(),"inserted":summary.inserted,"ids":ids,"tool_call_ids":tool_call_ids,"summary":summary}),
             format!(
-                "patched {}: {} edited, {} removed, {} inserted, saved{}",
+                "patched {}: {} edited, {} removed, {} inserted, saving pending{}",
                 view.thread.title.chars().take(200).collect::<String>(),
                 summary.edited.len(),
                 summary.removed.len(),
@@ -4182,7 +4124,7 @@ fn regenerate_preview<'a>(
                 EngineClass::Change
             },
             warning,
-            plan: Plan::new(pin_state(&view, &Approved::of(ctx, &view).await), ()),
+            plan: Plan::new(patch_pin_state(&view, &Approved::of(ctx, &view).await), ()),
         })
     })
 }
@@ -4196,7 +4138,7 @@ fn regenerate<'a>(
         let view = target_view(ctx, &id).await?;
         require_idle(&id, &view.idle)?;
         let approved = Approved::of(ctx, &view).await;
-        ctx.take_plan::<()>("chats.regenerate", &pin_state(&view, &approved))?;
+        ctx.take_plan::<()>("chats.regenerate", &patch_pin_state(&view, &approved))?;
         let (session, opened) = live_target(ctx, &view).await?;
         let request_id = queue_built(ctx, &session, |s| {
             #[cfg(test)]
@@ -5133,19 +5075,6 @@ fn create<'a>(
             #[cfg(test)]
             test_hook(&format!("create:{}", s.thread.title), &mut s);
         }
-        let saved = crate::chat::trajectories::try_save_trajectory_with_intent(
-            ctx.app.clone(),
-            target.clone(),
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await;
-        if !matches!(saved, Ok(true)) {
-            discard_new_chat(ctx, &new_id, &target).await;
-            return Err(EngineError::Failed(format!(
-                "the new chat could not be saved{}; nothing was created",
-                saved.err().map(|e| format!(": {e}")).unwrap_or_default()
-            )));
-        }
         let request_id = if new.start {
             match queue_built(ctx, &target, |s| {
                 if approval_flags(&s.thread) != new.approval_flags {
@@ -5167,8 +5096,10 @@ fn create<'a>(
         } else {
             None
         };
+        crate::chat::trajectories::maybe_save_trajectory_background(ctx.app.clone(), target.clone());
+        let persisted = crate::chat::trajectories::live_trajectory_is_saved(&*target.lock().await);
         Ok(EngineOutput::new(
-            json!({"chat_id":new_id,"messages":count,"started":request_id.is_some(),"request_id":request_id,"persisted":true}),
+            json!({"chat_id":new_id,"messages":count,"started":request_id.is_some(),"request_id":request_id,"persisted":persisted}),
             format!(
                 "created chat {new_id} with {count} messages{}",
                 if request_id.is_some() {

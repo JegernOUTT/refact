@@ -357,9 +357,7 @@ mod tests {
                 .write()
                 .await
                 .insert(id.clone(), session.clone());
-            crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                .await
-                .unwrap();
+            crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
             let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), &id)
                 .await
                 .unwrap();

@@ -12,6 +12,7 @@ import { BuddyWorld } from "../../src/features/Buddy/BuddyWorld";
 import { createInitialSemanticState } from "../../src/features/Buddy/state";
 import { setBuddyTextPresence } from "../../src/features/Buddy/useBuddyTextPresence";
 import { PALETTES, STAGES } from "../../src/features/Buddy/constants";
+import { startEventBus } from "../../src/services/refact/eventBus/store";
 import "../../src/lib/render/web.css";
 
 const root = document.getElementById("refact-chat");
@@ -28,6 +29,7 @@ const store = setUpStore({
   },
 });
 const connected = params.get("connected") === "1";
+if (connected) store.dispatch(startEventBus());
 const playPreviewEnabled = params.get("play") === "1";
 const lowPower = params.get("lowpower") === "1";
 setBuddyTextPresence(params.get("textonly") === "1");

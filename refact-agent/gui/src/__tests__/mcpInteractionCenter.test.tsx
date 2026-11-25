@@ -5,6 +5,12 @@ import type { act as reactAct } from "react-dom/test-utils";
 
 import { MCPInteractionCenter } from "../components/MCPInteractionCenter";
 import { updateConfig, type Config } from "../features/Config/configSlice";
+import { topicKeyId } from "../services/refact/eventBus/protocol";
+import {
+  busProjectionReceived,
+  eventBusSlice,
+} from "../services/refact/eventBus/store";
+import type { AppStore } from "../app/store";
 import type { MCPInteraction } from "../services/refact/mcpInteractions";
 import { server } from "../utils/mockServer";
 import { render, screen, waitFor } from "../utils/test-utils";
@@ -34,12 +40,71 @@ function interaction(overrides: Partial<MCPInteraction>): MCPInteraction {
   } as MCPInteraction;
 }
 
+function publishInteractions(store: AppStore, interactions: MCPInteraction[]) {
+  const scope = { kind: "project" as const, project_id: "project-fixture" };
+  const topic = "mcp.interactions" as const;
+  act(() => {
+    store.dispatch(
+      eventBusSlice.actions.helloReceived({
+        kind: "worker",
+        instance_id: "instance-fixture",
+        project_id: scope.project_id,
+      }),
+    );
+    store.dispatch(
+      busProjectionReceived({
+        id: topicKeyId({ topic, scope }),
+        projection: {
+          ready: true,
+          frame: {
+            v: 1,
+            topic,
+            scope,
+            epoch: "mcp-fixture",
+            seq: "1",
+            subscription_revision: 1,
+            type: "snapshot",
+            payload: {
+              interactions: interactions.map(
+                ({ id, kind, created_at_ms, timeout_at_ms }) => ({
+                  id,
+                  kind,
+                  created_at_ms,
+                  timeout_at_ms,
+                }),
+              ),
+            },
+          },
+        },
+      }),
+    );
+  });
+}
+
 function mockInteractions(interactions: MCPInteraction[]) {
+  const requests = vi.fn();
   server.use(
-    http.get("*/v1/mcp/interactions", () => {
-      return HttpResponse.json({ interactions });
+    http.post("*/v1/mcp/interactions/detail", async ({ request }) => {
+      const body = (await request.json()) as { id: string };
+      requests(body, request.headers.get("Authorization"));
+      const target = interactions.find(({ id }) => id === body.id);
+      return target
+        ? HttpResponse.json(target)
+        : new HttpResponse(null, { status: 404 });
     }),
   );
+  return requests;
+}
+
+function renderCenter(
+  interactions: MCPInteraction[],
+  config?: Partial<Config>,
+) {
+  const result = render(<MCPInteractionCenter />, {
+    preloadedState: { config: { ...PRELOADED_STATE.config, ...config } },
+  });
+  publishInteractions(result.store, interactions);
+  return result;
 }
 
 function mockRespond(onBody: (body: unknown) => void = () => undefined) {
@@ -67,125 +132,24 @@ describe("MCPInteractionCenter", () => {
         connectionStatus: "failed" as const,
       },
     ]),
-  )("polling follows plugin endpoint readiness: %j", async (config) => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const requests = vi.fn();
-    server.use(
-      http.get("*/v1/mcp/interactions", () => {
-        requests();
-        return HttpResponse.json({ interactions: [] });
-      }),
-    );
-    const { store, unmount } = render(<MCPInteractionCenter />, {
-      preloadedState: {
-        config: { ...PRELOADED_STATE.config, ...config },
-      },
-    });
-
-    try {
-      await act(() => vi.advanceTimersByTimeAsync(6500));
-      expect(fetchSpy).not.toHaveBeenCalled();
-
-      act(() => {
-        store.dispatch(
-          updateConfig({
-            lspPort: 8001,
-            backendReady: true,
-            connectionStatus: "ready",
-          }),
-        );
+  )(
+    "shows only ready plugin interactions without implicit HTTP: %j",
+    async (config) => {
+      const pending = interaction({
+        kind: "sampling_approval",
+        preview: "Approval sentinel",
       });
-      await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
-      await act(() => vi.advanceTimersByTimeAsync(3100));
-      expect(requests).toHaveBeenCalledTimes(2);
-
-      act(() => {
-        store.dispatch(
-          updateConfig({ backendReady: false, connectionStatus: "failed" }),
-        );
-      });
-      await act(() => vi.advanceTimersByTimeAsync(6500));
-      expect(requests).toHaveBeenCalledTimes(2);
-
-      act(() => {
-        store.dispatch(
-          updateConfig({ backendReady: true, connectionStatus: "ready" }),
-        );
-      });
-      await act(() => vi.advanceTimersByTimeAsync(3100));
-      expect(requests).toHaveBeenCalledTimes(3);
-    } finally {
-      unmount();
-      fetchSpy.mockRestore();
-      vi.useRealTimers();
-    }
-  });
-
-  test.each([
-    interaction({ kind: "sampling_approval", preview: "Approval sentinel" }),
-    interaction({
-      message: "Authorization sentinel",
-      url: "https://example.com/oauth",
-    }),
-  ])(
-    "hides retained interactions without HTTP when unavailable: $kind",
-    async (pending) => {
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      const fetchSpy = vi.spyOn(globalThis, "fetch");
-      const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-      const requests: {
-        method: string;
-        url: string;
-        authorization: string | null;
-      }[] = [];
+      const requests = vi.fn();
       server.use(
-        http.all("*", ({ request }) => {
-          requests.push({
-            method: request.method,
-            url: request.url,
-            authorization: request.headers.get("Authorization"),
-          });
-          return HttpResponse.json({ interactions: [pending] });
+        http.all("*/v1/mcp/interactions*", () => {
+          requests();
+          return new HttpResponse(null, { status: 500 });
         }),
       );
-      const { store, user, unmount } = render(<MCPInteractionCenter />, {
-        preloadedState: {
-          config: {
-            ...PRELOADED_STATE.config,
-            apiKey: "sentinel-provider-key",
-            backendReady: true,
-            connectionStatus: "ready",
-          },
-        },
-      });
-
+      vi.useFakeTimers();
       try {
-        expect(await screen.findByRole("dialog")).toBeInTheDocument();
-        expect(requests).toEqual([
-          {
-            method: "GET",
-            url: "http://127.0.0.1:8001/v1/mcp/interactions",
-            authorization: "Bearer sentinel-provider-key",
-          },
-        ]);
-        fetchSpy.mockClear();
-        act(() => {
-          store.dispatch(
-            updateConfig({
-              lspPort: 0,
-              backendReady: false,
-              connectionStatus: "failed",
-            }),
-          );
-        });
+        const { store } = renderCenter([pending], config);
         expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-        await user.keyboard("{Escape}");
-        await act(() => vi.advanceTimersByTimeAsync(6500));
-        expect(fetchSpy).not.toHaveBeenCalled();
-        expect(openSpy).not.toHaveBeenCalled();
-        expect(requests).toHaveLength(1);
-
         act(() => {
           store.dispatch(
             updateConfig({
@@ -195,17 +159,17 @@ describe("MCPInteractionCenter", () => {
             }),
           );
         });
-        await act(() => vi.advanceTimersByTimeAsync(3100));
-        expect(screen.getByRole("dialog")).toBeInTheDocument();
-        expect(requests).toHaveLength(2);
+        publishInteractions(store, [pending]);
         expect(
-          requests.every(
-            ({ method, url }) =>
-              method === "GET" &&
-              url === "http://127.0.0.1:8001/v1/mcp/interactions",
-          ),
-        ).toBe(true);
-
+          screen.getByRole("button", { name: "Review request" }),
+        ).toBeInTheDocument();
+        expect(screen.queryByText("Approval sentinel")).not.toBeInTheDocument();
+        await act(async () => {
+          window.dispatchEvent(new Event("focus"));
+          document.dispatchEvent(new Event("visibilitychange"));
+          await vi.advanceTimersByTimeAsync(6500);
+        });
+        expect(requests).not.toHaveBeenCalled();
         act(() => {
           store.dispatch(
             updateConfig({
@@ -215,15 +179,11 @@ describe("MCPInteractionCenter", () => {
             }),
           );
         });
-        fetchSpy.mockClear();
-        unmount();
-        await act(() => vi.advanceTimersByTimeAsync(100));
-        expect(fetchSpy).not.toHaveBeenCalled();
-        expect(requests).toHaveLength(2);
+        expect(
+          screen.queryByRole("button", { name: "Review request" }),
+        ).not.toBeInTheDocument();
+        expect(requests).not.toHaveBeenCalled();
       } finally {
-        unmount();
-        fetchSpy.mockRestore();
-        openSpy.mockRestore();
         vi.useRealTimers();
       }
     },
@@ -233,42 +193,30 @@ describe("MCPInteractionCenter", () => {
     { dev: true },
     { engineServed: true },
     { lspUrl: "http://127.0.0.1:8001" },
-  ])("preserves configured web requests: %j", async (config) => {
-    const requests = vi.fn();
-    server.use(
-      http.get("*/v1/mcp/interactions", () => {
-        requests();
-        return HttpResponse.json({ interactions: [] });
-      }),
-    );
-    render(<MCPInteractionCenter />, {
-      preloadedState: {
-        config: { ...PRELOADED_STATE.config, host: "web", ...config },
-      },
+  ])("allows explicit review in configured web mode: %j", async (config) => {
+    const pending = interaction({
+      kind: "sampling_approval",
+      preview: "Approval sentinel",
     });
-
-    await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
+    const requests = mockInteractions([pending]);
+    const { user } = renderCenter([pending], { host: "web", ...config });
+    expect(requests).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Review request" }));
+    expect(await screen.findByText("Approval sentinel")).toBeInTheDocument();
+    expect(requests.mock.calls).toEqual([[{ id: pending.id }, "Bearer test"]]);
   });
 
-  test("renders nothing when no interactions", async () => {
-    mockInteractions([]);
-
-    render(<MCPInteractionCenter />, {
-      preloadedState: PRELOADED_STATE,
-    });
-
-    await waitFor(() => {
-      expect(
-        screen.queryByText("Server needs your input"),
-      ).not.toBeInTheDocument();
-    });
-    expect(screen.queryByText(/Server needs your input/i)).toBeNull();
-    expect(screen.queryByText(/Server requests AI sampling/i)).toBeNull();
+  test("renders nothing when the projection contains no interactions", () => {
+    renderCenter([]);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Review request" }),
+    ).not.toBeInTheDocument();
   });
 
   test("elicitation with schema submits typed content", async () => {
     let postedBody: unknown;
-    mockInteractions([
+    const pending = [
       interaction({
         message: "Choose deployment options",
         requested_schema: {
@@ -299,14 +247,14 @@ describe("MCPInteractionCenter", () => {
           required: ["project"],
         },
       }),
-    ]);
+    ];
+    mockInteractions(pending);
     mockRespond((body) => {
       postedBody = body;
     });
 
-    const { user } = render(<MCPInteractionCenter />, {
-      preloadedState: PRELOADED_STATE,
-    });
+    const { user } = renderCenter(pending);
+    await user.click(screen.getByRole("button", { name: "Review request" }));
 
     expect(
       await screen.findByText("Choose deployment options"),
@@ -341,7 +289,7 @@ describe("MCPInteractionCenter", () => {
 
   test("decline button POSTs decline", async () => {
     let postedBody: unknown;
-    mockInteractions([
+    const pending = [
       interaction({
         message: "Need input",
         requested_schema: {
@@ -350,14 +298,14 @@ describe("MCPInteractionCenter", () => {
           },
         },
       }),
-    ]);
+    ];
+    mockInteractions(pending);
     mockRespond((body) => {
       postedBody = body;
     });
 
-    const { user } = render(<MCPInteractionCenter />, {
-      preloadedState: PRELOADED_STATE,
-    });
+    const { user } = renderCenter(pending);
+    await user.click(screen.getByRole("button", { name: "Review request" }));
 
     await user.click(await screen.findByRole("button", { name: "Decline" }));
 
@@ -368,24 +316,24 @@ describe("MCPInteractionCenter", () => {
 
   test("sampling approval renders preview and allow posts accept", async () => {
     let postedBody: unknown;
-    mockInteractions([
+    const pending = [
       interaction({
         kind: "sampling_approval",
         preview: "User: summarize this repository",
         message_count: 3,
         max_tokens: 2048,
       }),
-    ]);
+    ];
+    mockInteractions(pending);
     mockRespond((body) => {
       postedBody = body;
     });
 
-    const { user } = render(<MCPInteractionCenter />, {
-      preloadedState: PRELOADED_STATE,
-    });
+    const { user } = renderCenter(pending);
+    await user.click(screen.getByRole("button", { name: "Review request" }));
 
     expect(
-      await screen.findByText("Server requests AI sampling"),
+      await screen.findByText("User: summarize this repository"),
     ).toBeInTheDocument();
     expect(
       screen.getByText("User: summarize this repository"),
@@ -405,16 +353,16 @@ describe("MCPInteractionCenter", () => {
 
   test("URL elicitation shows Open in browser", async () => {
     const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
-    mockInteractions([
+    const pending = [
       interaction({
         message: "Authorize the server",
         url: "https://example.com/oauth",
       }),
-    ]);
+    ];
+    mockInteractions(pending);
 
-    const { user } = render(<MCPInteractionCenter />, {
-      preloadedState: PRELOADED_STATE,
-    });
+    const { user } = renderCenter(pending);
+    await user.click(screen.getByRole("button", { name: "Review request" }));
 
     expect(await screen.findByText("Authorize the server")).toBeInTheDocument();
     expect(screen.getByText("https://example.com/oauth")).toBeInTheDocument();
@@ -431,5 +379,59 @@ describe("MCPInteractionCenter", () => {
     ).toBeInTheDocument();
 
     openSpy.mockRestore();
+  });
+
+  test("bus arrival does not move focus; dismissing a review does not respond", async () => {
+    const detail = interaction({ url: "https://example.com/oauth" });
+    mockInteractions([detail]);
+    const respond = vi.fn();
+    mockRespond(respond);
+    const { store, user } = render(
+      <>
+        <button>Existing focus</button>
+        <MCPInteractionCenter />
+      </>,
+      { preloadedState: PRELOADED_STATE },
+    );
+    screen.getByRole("button", { name: "Existing focus" }).focus();
+    publishInteractions(store, [detail]);
+    expect(
+      screen.getByRole("button", { name: "Existing focus" }),
+    ).toHaveFocus();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Review request" }));
+    await screen.findByRole("button", { name: "Open in browser" });
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(respond).not.toHaveBeenCalled();
+  });
+
+  test("an expired retained URL request cannot open the browser", async () => {
+    const detail = interaction({
+      url: "https://example.com/oauth",
+      timeout_at_ms: Date.now() + 60_000,
+    });
+    mockInteractions([detail]);
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      const { user } = renderCenter([detail]);
+      await user.click(screen.getByRole("button", { name: "Review request" }));
+      const openButton = await screen.findByRole("button", {
+        name: "Open in browser",
+      });
+      const now = vi.spyOn(Date, "now").mockReturnValue(detail.timeout_at_ms);
+      try {
+        await user.click(openButton);
+        expect(open).not.toHaveBeenCalled();
+        expect(
+          screen.getByText("This MCP request expired."),
+        ).toBeInTheDocument();
+        expect(screen.queryByText(detail.url ?? "unused")).toBeNull();
+      } finally {
+        now.mockRestore();
+      }
+    } finally {
+      open.mockRestore();
+    }
   });
 });

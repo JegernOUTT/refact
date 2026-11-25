@@ -4,6 +4,7 @@ import uuid
 import pytest
 import requests
 from tests.generic_test_case import GenericTestCase
+from event_bus_test_client import worker_bus_sync
 
 
 class TestTaskAgentFailure(GenericTestCase):
@@ -39,6 +40,11 @@ class TestTaskAgentFailure(GenericTestCase):
         except:
             pass
 
+    def board_snapshot(self):
+        with worker_bus_sync(self.base_url) as feed:
+            feed.subscribe(("task.board", None, self.task_id))
+            return feed.snapshot("task.board")
+
     def test_agent_streaming_error_marks_card_failed(self):
         planner_chat_id = f"planner-{self.task_id}"
         
@@ -60,9 +66,7 @@ class TestTaskAgentFailure(GenericTestCase):
         agent_id = uuid.uuid4().hex
         agent_chat_id = f"agent-T-1-{agent_id[:8]}"
         
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        assert board_resp.status_code == 200
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"][0]["column"] = "doing"
         board["cards"][0]["assignee"] = agent_id
@@ -105,9 +109,7 @@ class TestTaskAgentFailure(GenericTestCase):
         
         time.sleep(5)
         
-        board_after_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        assert board_after_resp.status_code == 200
-        board_after = board_after_resp.json()
+        board_after = self.board_snapshot()
         
         card = next((c for c in board_after["cards"] if c["id"] == "T-1"), None)
         assert card is not None
@@ -118,8 +120,7 @@ class TestTaskAgentFailure(GenericTestCase):
         agent_id_1 = uuid.uuid4().hex
         agent_id_2 = uuid.uuid4().hex
         
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"][0]["column"] = "doing"
         board["cards"][0]["assignee"] = agent_id_1
@@ -148,14 +149,13 @@ class TestTaskAgentFailure(GenericTestCase):
             )
         )
         
-        board_after = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board").json()
+        board_after = self.board_snapshot()
         card = next((c for c in board_after["cards"] if c["id"] == "T-1"), None)
         
         assert card["column"] == "doing", "Card should still be doing (ownership mismatch)"
 
     def test_already_failed_card_computes_all_finished(self):
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"].append({
             "id": "T-2",
@@ -197,8 +197,7 @@ class TestTaskAgentFailure(GenericTestCase):
             time.gmtime(time.time() - 25 * 60)
         )
         
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"][0]["column"] = "doing"
         board["cards"][0]["assignee"] = agent_id
@@ -215,7 +214,7 @@ class TestTaskAgentFailure(GenericTestCase):
         
         time.sleep(1)
         
-        board_after = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board").json()
+        board_after = self.board_snapshot()
         card = next((c for c in board_after["cards"] if c["id"] == "T-1"), None)
         
         assert card["column"] == "failed", "Card with old started_at should be marked failed"
@@ -228,8 +227,7 @@ class TestTaskAgentFailure(GenericTestCase):
             time.gmtime(time.time() - 25 * 60)
         )
         
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"][0]["column"] = "doing"
         board["cards"][0]["assignee"] = agent_id
@@ -245,7 +243,7 @@ class TestTaskAgentFailure(GenericTestCase):
         
         time.sleep(1)
         
-        board_after = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board").json()
+        board_after = self.board_snapshot()
         card = next((c for c in board_after["cards"] if c["id"] == "T-1"), None)
         
         assert card["column"] == "failed"
@@ -272,8 +270,7 @@ class TestTaskAgentFailure(GenericTestCase):
         agent_id = uuid.uuid4().hex
         agent_chat_id = f"agent-T-1-{agent_id[:8]}"
         
-        board_resp = requests.get(f"{self.base_url}/v1/tasks/{self.task_id}/board")
-        board = board_resp.json()
+        board = self.board_snapshot()
         
         board["cards"][0]["column"] = "doing"
         board["cards"][0]["assignee"] = agent_id

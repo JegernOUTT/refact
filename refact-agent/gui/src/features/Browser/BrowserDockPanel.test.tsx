@@ -1,5 +1,14 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { act as testingAct } from "@testing-library/react";
+import type { act as reactDomAct } from "react-dom/test-utils";
+import { describe, expect, it, vi } from "vitest";
+import {
+  browserEventBus,
+  browserFrame,
+  browserResourceKey,
+  mockFrameDecoder,
+} from "../../__fixtures__/browserEventBus";
+import { ProjectBrowserTabSurface } from "./ProjectBrowserTabSurface";
 import { server } from "../../utils/mockServer";
 import {
   createDefaultChatState,
@@ -20,6 +29,8 @@ import {
   BrowserDockPanel,
 } from "./BrowserDockPanel";
 import { BrowserRail } from "./BrowserRail";
+
+const act = testingAct as typeof reactDomAct;
 
 const tab = (
   tabId: string,
@@ -63,8 +74,8 @@ function setup(makeTabs: SetupTabs) {
     active_tab: null,
     tabs: currentTabs,
   });
+  const bus = browserEventBus(status());
   server.use(
-    http.post("*/v1/browser/project/status", () => HttpResponse.json(status())),
     http.post("*/v1/browser/project/tab", async ({ request }) => {
       const body = (await request.json()) as { op: string; tab_id?: string };
       requests.push(body);
@@ -72,8 +83,10 @@ function setup(makeTabs: SetupTabs) {
         currentTabs = currentTabs.filter((item) => item.tab_id !== body.tab_id);
       if (body.op === "new") {
         currentTabs = [...currentTabs, tab("tab-new", {})];
+        bus.status(status());
         return HttpResponse.json({ ...status(), new_tab_id: "tab-new" });
       }
+      bus.status(status());
       return HttpResponse.json(status());
     }),
   );
@@ -87,7 +100,8 @@ function setup(makeTabs: SetupTabs) {
     },
   });
   view.store.dispatch(openTab(`chat:${chatId}`));
-  return { ...view, chatId, otherId, requests };
+  bus.start(view.store);
+  return { ...view, chatId, otherId, requests, bus, status };
 }
 
 describe("Browser dock panel", () => {
@@ -145,23 +159,12 @@ describe("Browser dock panel", () => {
   });
 
   it("treats an already-gone tab as closed when the browser answers 410", async () => {
-    const { store, chatId } = setup(() => [tab("tab-a", { title: "Example" })]);
-    let statuses = 0;
-    let gone = false;
+    const { store, chatId, bus, status } = setup(() => [
+      tab("tab-a", { title: "Example" }),
+    ]);
     server.use(
-      http.post("*/v1/browser/project/status", () => {
-        statuses += 1;
-        return HttpResponse.json({
-          project_id: "test-project",
-          running: true,
-          connected: true,
-          runtime_id: "runtime-a",
-          active_tab: null,
-          tabs: gone ? [] : [tab("tab-a", { title: "Example" })],
-        });
-      }),
       http.post("*/v1/browser/project/tab", () => {
-        gone = true;
+        bus.status({ ...status(), tabs: [] });
         return HttpResponse.json({ detail: "unknown tab" }, { status: 410 });
       }),
     );
@@ -169,12 +172,11 @@ describe("Browser dock panel", () => {
     const close = await screen.findByRole("button", {
       name: "Close tab: Example",
     });
-    const before = statuses;
     fireEvent.click(close);
     await waitFor(() =>
       expect(selectBrowserViewOwners(store.getState())).toEqual({}),
     );
-    await waitFor(() => expect(statuses).toBeGreaterThan(before));
+    await screen.findByText(/No browser tabs yet/);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
@@ -216,15 +218,8 @@ describe("Browser dock panel", () => {
 
   it("offers to start a browser that is not running, without launching it itself", async () => {
     let starts = 0;
+    const bus = browserEventBus({ running: false, connected: false, tabs: [] });
     server.use(
-      http.post("*/v1/browser/project/status", () =>
-        HttpResponse.json({
-          project_id: "test-project",
-          running: false,
-          connected: false,
-          tabs: [],
-        }),
-      ),
       http.post("*/v1/browser/project/start", () => {
         starts += 1;
         return HttpResponse.json(
@@ -233,7 +228,7 @@ describe("Browser dock panel", () => {
         );
       }),
     );
-    render(<BrowserDockPanel />);
+    bus.start(render(<BrowserDockPanel />).store);
     fireEvent.click(
       await screen.findByRole("button", { name: "Start browser" }),
     );
@@ -258,14 +253,14 @@ describe("Browser dock panel in a task workspace", () => {
       active_tab: null,
       tabs: [tab("tab-a", { url: "https://example.test/a" })],
     };
+    const bus = browserEventBus(status);
     server.use(
-      http.post("*/v1/browser/project/status", () => HttpResponse.json(status)),
       http.post("*/v1/browser/project/tab", async ({ request }) => {
         requests.push(await request.json());
         return HttpResponse.json({ ...status, new_tab_id: "tab-new" });
       }),
     );
-    render(<BrowserDockPanel />, {
+    const { store } = render(<BrowserDockPanel />, {
       preloadedState: {
         chat,
         pages: [
@@ -279,6 +274,7 @@ describe("Browser dock panel in a task workspace", () => {
         ],
       },
     });
+    bus.start(store);
     expect(
       await screen.findByText(BROWSER_DOCK_TASK_CHAT_NOTE),
     ).toBeInTheDocument();
@@ -307,4 +303,75 @@ describe("Browser rail", () => {
     fireEvent.click(button);
     expect(selectWorkspaceDock(store.getState()).open).toBe(false);
   });
+});
+
+it("keeps a live dock and streaming tab on one feed for five idle minutes", async () => {
+  const status = {
+    running: true,
+    connected: true,
+    runtime_id: "runtime-a",
+    tabs: [tab("tab-b", { title: "Example B" })],
+  };
+  const bus = browserEventBus(status);
+  const frameKey = browserResourceKey("browser.frame", "tab-b");
+  const requests: string[] = [];
+  const record = ({ request }: { request: Request }) =>
+    requests.push(`${request.method} ${new URL(request.url).pathname}`);
+  server.events.on("request:start", record);
+  const width = vi
+    .spyOn(HTMLElement.prototype, "clientWidth", "get")
+    .mockReturnValue(800);
+  const height = vi
+    .spyOn(HTMLElement.prototype, "clientHeight", "get")
+    .mockReturnValue(400);
+  mockFrameDecoder();
+  server.use(
+    http.post("*/v1/browser/project/resize", () =>
+      HttpResponse.json({ applied: true }),
+    ),
+  );
+  const contents = (showTab: boolean) => (
+    <>
+      <BrowserDockPanel />
+      {showTab && <ProjectBrowserTabSurface tabId="tab-b" />}
+    </>
+  );
+  try {
+    const { store, rerender } = render(contents(true));
+    bus.start(store);
+    bus.frame(browserFrame({ spatial_input: false, spatial_revision: "" }));
+    await screen.findByRole("img", { name: "Browser page" });
+    expect(bus.has(frameKey)).toBe(true);
+    expect(requests).toEqual([
+      "GET /v1/event-bus",
+      "POST /v1/event-bus/control",
+      "POST /v1/browser/project/resize",
+      "POST /v1/event-bus/control",
+    ]);
+    const initialControls = bus.controls.length;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    for (let i = 0; i < 20; ++i) {
+      await act(async () => {
+        bus.heartbeat();
+        bus.status(status);
+        if (i === 0) bus.unavailable(frameKey);
+        if (i >= 4) bus.frame(browserFrame({ spatial_revision: String(i) }));
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+    }
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(initialControls);
+    expect(requests).toHaveLength(4);
+    vi.useRealTimers();
+    rerender(contents(false));
+    await waitFor(() => expect(bus.has(frameKey)).toBe(false));
+    expect(bus.controls).toHaveLength(initialControls + 1);
+    expect(requests.slice(4)).toEqual(["POST /v1/event-bus/control"]);
+  } finally {
+    vi.useRealTimers();
+    server.events.removeListener("request:start", record);
+    width.mockRestore();
+    height.mockRestore();
+    vi.restoreAllMocks();
+  }
 });

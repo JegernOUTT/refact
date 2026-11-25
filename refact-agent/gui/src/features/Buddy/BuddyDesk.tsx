@@ -120,8 +120,6 @@ function useDeskController({
     setRefreshNotice,
     setDismissalNotice,
     cancelRefresh: refreshState.cancelRefresh,
-    refetchList: () => void list.refetch(),
-    refetchUnread: workList.refetchUnread,
   });
   function resetList() {
     workList.resetPaging();

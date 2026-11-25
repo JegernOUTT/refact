@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import {
   Button,
@@ -8,19 +8,24 @@ import {
   SettingItem,
 } from "../../components/ui";
 import { TextArea } from "../../components/TextArea";
+import { useAppSelector } from "../../hooks/useAppSelector";
+import { resolveEngineBaseUrl } from "../../services/refact/apiUrl";
 import {
-  useGetBrowserSettingsQuery,
-  useSaveBrowserSettingsMutation,
+  BrowserSettingsError,
+  browserSettingsRequests,
+  useBrowserSettings,
 } from "../../services/refact/browserSettings";
 import type {
   BrowserCaptureSettings,
   BrowserGpuMode,
-  BrowserLaunchSettings,
   BrowserLifecycleSettings,
-  BrowserSettings,
+  BrowserSettingsPatch,
+  BrowserSettingsSnapshot,
   BrowserTimingSettings,
   BrowserViewportGroup,
   BrowserViewportSettings,
+  ProtectedBrowserLaunch,
+  PublicBrowserLaunch,
 } from "../../services/refact/browserSettings";
 import { SettingsGroup, SettingsSection } from "./SettingsSection";
 import styles from "./BrowserSettingsSection.module.css";
@@ -32,21 +37,9 @@ const GPU_OPTIONS: { value: BrowserGpuMode; label: string }[] = [
 ];
 
 function errorMessage(error: unknown): string {
-  if (!error || typeof error !== "object") return "The request failed.";
-  if ("error" in error && typeof error.error === "string") return error.error;
-  if ("data" in error) {
-    const data = error.data;
-    if (typeof data === "string") return data;
-    if (data && typeof data === "object") {
-      if ("message" in data && typeof data.message === "string") {
-        return data.message;
-      }
-      if ("detail" in data && typeof data.detail === "string") {
-        return data.detail;
-      }
-    }
-  }
-  return "The request failed.";
+  return error instanceof BrowserSettingsError
+    ? error.message
+    : "The request failed.";
 }
 
 function parseNumber(value: string, integer = true): number {
@@ -57,10 +50,17 @@ function parseNumber(value: string, integer = true): number {
 }
 
 function parseExtraArgs(value: string): string[] {
-  return value
-    .split(/[\n,]/)
-    .map((argument) => argument.trim())
-    .filter(Boolean);
+  return value.split("\n").filter((argument) => argument.trim().length > 0);
+}
+
+function changedFields<T extends object>(baseline: T, edits: Partial<T> = {}) {
+  const changed: Partial<T> = {};
+  for (const key of Object.keys(edits) as (keyof T)[]) {
+    if (JSON.stringify(edits[key]) !== JSON.stringify(baseline[key])) {
+      changed[key] = edits[key];
+    }
+  }
+  return Object.keys(changed).length ? changed : undefined;
 }
 
 interface NumberSettingProps {
@@ -129,52 +129,144 @@ function ViewportSettings({ label, onChange, value }: ViewportSettingsProps) {
 }
 
 export const BrowserSettingsSection: React.FC = () => {
-  const { data, error, isFetching } = useGetBrowserSettingsQuery(undefined);
-  const [saveSettings, saveState] = useSaveBrowserSettingsMutation();
-  const [draft, setDraft] = useState<BrowserSettings | null>(data ?? null);
-  const [extraArgsText, setExtraArgsText] = useState(
-    data?.launch.extra_args.join("\n") ?? "",
+  const { data, error, isFetching } = useBrowserSettings();
+  const endpoint = useAppSelector((state) =>
+    resolveEngineBaseUrl(state.config),
   );
+  const identity = useAppSelector((state) => state.eventBus.identity);
+  const apiKey = useAppSelector((state) => state.config.apiKey);
+  const requests = useMemo(
+    () => browserSettingsRequests(endpoint, apiKey),
+    [endpoint, apiKey],
+  );
+
+  if (isFetching && !data) {
+    return <p className={styles.status}>Loading browser settings…</p>;
+  }
+  if (!data) {
+    return (
+      <p className={styles.error} role="alert">
+        Could not load browser settings:{" "}
+        {error?.message ?? "No settings received."}
+      </p>
+    );
+  }
+  return (
+    <BrowserSettingsForm
+      key={JSON.stringify([
+        endpoint,
+        identity?.instance_id,
+        identity?.project_id,
+      ])}
+      data={data}
+      requests={requests}
+    />
+  );
+};
+
+type PublicSettingsPatch = Omit<
+  BrowserSettingsPatch,
+  "launch" | "protected_launch_revision"
+> & { launch?: Partial<PublicBrowserLaunch> };
+
+function BrowserSettingsForm({
+  data,
+  requests,
+}: {
+  data: BrowserSettingsSnapshot;
+  requests: ReturnType<typeof browserSettingsRequests>;
+}) {
+  const [edits, setEdits] = useState<PublicSettingsPatch>({});
+  const [acknowledged, setAcknowledged] = useState<{
+    source: BrowserSettingsSnapshot;
+    edits: PublicSettingsPatch;
+  }>();
+  const [privateLaunch, setPrivateLaunch] = useState<{
+    revision: string;
+    launch: ProtectedBrowserLaunch;
+    extraArgsText?: string;
+    edits: Partial<ProtectedBrowserLaunch>;
+  }>();
+  const [revealError, setRevealError] = useState<string | null>(null);
+  const [revealing, setRevealing] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const revealRequest = useRef<AbortController | null>(null);
+  const saveRequest = useRef<AbortController | null>(null);
+  const revision = data.protected_launch_revision;
 
   useEffect(() => {
-    if (data) {
-      setDraft(data);
-      setExtraArgsText(data.launch.extra_args.join("\n"));
-      setSaveError(null);
-    }
-  }, [data]);
+    setPrivateLaunch(undefined);
+    setRevealError(null);
+    setRevealing(false);
+    return () => revealRequest.current?.abort();
+  }, [revision, requests]);
 
-  const settingsToSave = useMemo<BrowserSettings | null>(
-    () =>
-      draft
-        ? {
-            ...draft,
-            launch: {
-              ...draft.launch,
-              extra_args: parseExtraArgs(extraArgsText),
-            },
-          }
-        : null,
-    [draft, extraArgsText],
-  );
-  const unchanged = useMemo(
-    () =>
-      settingsToSave === null ||
-      data === undefined ||
-      JSON.stringify(settingsToSave) === JSON.stringify(data),
-    [data, settingsToSave],
-  );
+  useEffect(() => {
+    setSaving(false);
+    return () => saveRequest.current?.abort();
+  }, [requests]);
 
-  const updateLaunch = <Key extends keyof BrowserLaunchSettings>(
+  const settled =
+    acknowledged?.source === data ? acknowledged.edits : undefined;
+  const baseline = {
+    launch: { ...data.launch, ...settled?.launch },
+    lifecycle: { ...data.lifecycle, ...settled?.lifecycle },
+    viewport: {
+      desktop: { ...data.viewport.desktop, ...settled?.viewport?.desktop },
+      mobile: { ...data.viewport.mobile, ...settled?.viewport?.mobile },
+      tablet: { ...data.viewport.tablet, ...settled?.viewport?.tablet },
+    },
+    timing: { ...data.timing, ...settled?.timing },
+    capture: { ...data.capture, ...settled?.capture },
+  };
+  const draft = {
+    launch: { ...baseline.launch, ...edits.launch },
+    lifecycle: { ...baseline.lifecycle, ...edits.lifecycle },
+    viewport: {
+      desktop: { ...baseline.viewport.desktop, ...edits.viewport?.desktop },
+      mobile: { ...baseline.viewport.mobile, ...edits.viewport?.mobile },
+      tablet: { ...baseline.viewport.tablet, ...edits.viewport?.tablet },
+    },
+    timing: { ...baseline.timing, ...edits.timing },
+    capture: { ...baseline.capture, ...edits.capture },
+  };
+  const privateDraft =
+    privateLaunch?.revision === revision ? privateLaunch : undefined;
+  const privateChanges = privateDraft
+    ? changedFields(privateDraft.launch, privateDraft.edits)
+    : undefined;
+  const desktop = changedFields(
+    baseline.viewport.desktop,
+    edits.viewport?.desktop,
+  );
+  const mobile = changedFields(
+    baseline.viewport.mobile,
+    edits.viewport?.mobile,
+  );
+  const tablet = changedFields(
+    baseline.viewport.tablet,
+    edits.viewport?.tablet,
+  );
+  const publicChanges: PublicSettingsPatch = {
+    launch: changedFields<PublicBrowserLaunch>(baseline.launch, edits.launch),
+    lifecycle: changedFields(baseline.lifecycle, edits.lifecycle),
+    viewport:
+      desktop ?? mobile ?? tablet ? { desktop, mobile, tablet } : undefined,
+    timing: changedFields(baseline.timing, edits.timing),
+    capture: changedFields(baseline.capture, edits.capture),
+  };
+  const unchanged =
+    !privateChanges && !Object.values(publicChanges).some(Boolean);
+
+  const updateLaunch = <Key extends keyof PublicBrowserLaunch>(
     key: Key,
-    value: BrowserLaunchSettings[Key],
+    value: PublicBrowserLaunch[Key],
   ) => {
-    setDraft((current) =>
-      current
-        ? { ...current, launch: { ...current.launch, [key]: value } }
-        : current,
-    );
+    setEdits((current) => ({
+      ...current,
+      launch: { ...current.launch, [key]: value },
+    }));
     setSaveError(null);
   };
 
@@ -182,11 +274,10 @@ export const BrowserSettingsSection: React.FC = () => {
     key: Key,
     value: BrowserLifecycleSettings[Key],
   ) => {
-    setDraft((current) =>
-      current
-        ? { ...current, lifecycle: { ...current.lifecycle, [key]: value } }
-        : current,
-    );
+    setEdits((current) => ({
+      ...current,
+      lifecycle: { ...current.lifecycle, [key]: value },
+    }));
     setSaveError(null);
   };
 
@@ -194,11 +285,13 @@ export const BrowserSettingsSection: React.FC = () => {
     key: keyof BrowserViewportGroup,
     value: BrowserViewportSettings,
   ) => {
-    setDraft((current) =>
-      current
-        ? { ...current, viewport: { ...current.viewport, [key]: value } }
-        : current,
-    );
+    setEdits((current) => ({
+      ...current,
+      viewport: {
+        ...current.viewport,
+        [key]: changedFields(baseline.viewport[key], value),
+      },
+    }));
     setSaveError(null);
   };
 
@@ -206,11 +299,10 @@ export const BrowserSettingsSection: React.FC = () => {
     key: Key,
     value: BrowserTimingSettings[Key],
   ) => {
-    setDraft((current) =>
-      current
-        ? { ...current, timing: { ...current.timing, [key]: value } }
-        : current,
-    );
+    setEdits((current) => ({
+      ...current,
+      timing: { ...current.timing, [key]: value },
+    }));
     setSaveError(null);
   };
 
@@ -218,37 +310,99 @@ export const BrowserSettingsSection: React.FC = () => {
     key: Key,
     value: BrowserCaptureSettings[Key],
   ) => {
-    setDraft((current) =>
-      current
-        ? { ...current, capture: { ...current.capture, [key]: value } }
-        : current,
+    setEdits((current) => ({
+      ...current,
+      capture: { ...current.capture, [key]: value },
+    }));
+    setSaveError(null);
+  };
+
+  const updatePrivate = <Key extends keyof ProtectedBrowserLaunch>(
+    key: Key,
+    value: ProtectedBrowserLaunch[Key],
+    extraArgsText?: string,
+  ) => {
+    setPrivateLaunch(
+      (current) =>
+        current && {
+          ...current,
+          extraArgsText: extraArgsText ?? current.extraArgsText,
+          edits: { ...current.edits, [key]: value },
+        },
     );
     setSaveError(null);
   };
 
-  const handleSave = async () => {
-    if (!settingsToSave) return;
-    setSaveError(null);
+  const handleReveal = async () => {
+    const request = new AbortController();
+    revealRequest.current = request;
+    setRevealError(null);
+    setRevealing(true);
     try {
-      const saved = await saveSettings(settingsToSave).unwrap();
-      setDraft(saved);
-      setExtraArgsText(saved.launch.extra_args.join("\n"));
+      const result = await requests.revealLaunch(request.signal);
+      if (!request.signal.aborted) {
+        if (result.revision === revision) {
+          setPrivateLaunch({ ...result, edits: {} });
+        } else {
+          setRevealError("Settings changed. Reveal them again to edit.");
+        }
+      }
     } catch (requestError) {
-      setSaveError(errorMessage(requestError));
+      if (!request.signal.aborted) setRevealError(errorMessage(requestError));
+    } finally {
+      if (!request.signal.aborted) setRevealing(false);
     }
   };
 
-  if (isFetching && !draft) {
-    return <p className={styles.status}>Loading browser settings…</p>;
-  }
-
-  if (!draft) {
-    return (
-      <p className={styles.error} role="alert">
-        Could not load browser settings: {errorMessage(error)}
-      </p>
-    );
-  }
+  const handleSave = async () => {
+    if (unchanged) return;
+    const request = new AbortController();
+    saveRequest.current = request;
+    setSaveError(null);
+    setSaving(true);
+    try {
+      await requests.save(
+        privateDraft && privateChanges
+          ? {
+              ...publicChanges,
+              launch: { ...publicChanges.launch, ...privateChanges },
+              protected_launch_revision: privateDraft.revision,
+            }
+          : publicChanges,
+        request.signal,
+      );
+      if (!request.signal.aborted) {
+        setAcknowledged({
+          source: data,
+          edits: {
+            launch: { ...settled?.launch, ...publicChanges.launch },
+            lifecycle: { ...settled?.lifecycle, ...publicChanges.lifecycle },
+            viewport: {
+              desktop: { ...settled?.viewport?.desktop, ...desktop },
+              mobile: { ...settled?.viewport?.mobile, ...mobile },
+              tablet: { ...settled?.viewport?.tablet, ...tablet },
+            },
+            timing: { ...settled?.timing, ...publicChanges.timing },
+            capture: { ...settled?.capture, ...publicChanges.capture },
+          },
+        });
+        setEdits((current) => (current === edits ? {} : current));
+        setPrivateLaunch(undefined);
+      }
+    } catch (requestError) {
+      if (!request.signal.aborted) {
+        setSaveError(errorMessage(requestError));
+        if (
+          requestError instanceof BrowserSettingsError &&
+          requestError.status === 409
+        ) {
+          setPrivateLaunch(undefined);
+        }
+      }
+    } finally {
+      if (!request.signal.aborted) setSaving(false);
+    }
+  };
 
   return (
     <SettingsSection
@@ -258,8 +412,8 @@ export const BrowserSettingsSection: React.FC = () => {
       actions={
         <Button
           variant="primary"
-          loading={saveState.isLoading}
-          disabled={saveState.isLoading || unchanged}
+          loading={saving}
+          disabled={saving || revealing || unchanged}
           onClick={() => void handleSave()}
         >
           Save
@@ -314,21 +468,6 @@ export const BrowserSettingsSection: React.FC = () => {
             onChange={(value) => updateLaunch("gpu", value as BrowserGpuMode)}
           />
         </SettingItem>
-        <SettingItem
-          title="Extra arguments"
-          description="Separate arguments with commas or new lines."
-        >
-          <TextArea
-            className={styles.control}
-            aria-label="Extra arguments"
-            rows={3}
-            value={extraArgsText}
-            onChange={(event) => {
-              setExtraArgsText(event.target.value);
-              setSaveError(null);
-            }}
-          />
-        </SettingItem>
         <SettingItem title="Downloads directory">
           <FieldText
             className={styles.control}
@@ -337,22 +476,79 @@ export const BrowserSettingsSection: React.FC = () => {
             onChange={(value) => updateLaunch("downloads_dir", value)}
           />
         </SettingItem>
-        <SettingItem title="Proxy server">
-          <FieldText
-            className={styles.control}
-            aria-label="Proxy server"
-            value={draft.launch.proxy_server}
-            onChange={(value) => updateLaunch("proxy_server", value)}
-          />
+        <SettingItem
+          title="Private launch settings"
+          description="Extra arguments and proxy settings may contain credentials and are hidden by default."
+        >
+          {privateDraft ? (
+            <Button
+              disabled={saving}
+              onClick={() => setPrivateLaunch(undefined)}
+            >
+              Hide private settings
+            </Button>
+          ) : (
+            <Button
+              disabled={saving || revealing}
+              loading={revealing}
+              onClick={() => void handleReveal()}
+            >
+              Reveal private settings
+            </Button>
+          )}
         </SettingItem>
-        <SettingItem title="Proxy bypass">
-          <FieldText
-            className={styles.control}
-            aria-label="Proxy bypass"
-            value={draft.launch.proxy_bypass}
-            onChange={(value) => updateLaunch("proxy_bypass", value)}
-          />
-        </SettingItem>
+        {revealError && (
+          <p className={styles.error} role="alert">
+            Could not reveal private launch settings: {revealError}
+          </p>
+        )}
+        {privateDraft && (
+          <>
+            <SettingItem
+              title="Extra arguments"
+              description="Enter one argument per line."
+            >
+              <TextArea
+                className={styles.control}
+                aria-label="Extra arguments"
+                rows={3}
+                disabled={saving}
+                value={
+                  privateDraft.extraArgsText ??
+                  privateDraft.launch.extra_args.join("\n")
+                }
+                onChange={(event) => {
+                  const value = event.target.value;
+                  updatePrivate("extra_args", parseExtraArgs(value), value);
+                }}
+              />
+            </SettingItem>
+            <SettingItem title="Proxy server">
+              <FieldText
+                className={styles.control}
+                aria-label="Proxy server"
+                disabled={saving}
+                value={
+                  privateDraft.edits.proxy_server ??
+                  privateDraft.launch.proxy_server
+                }
+                onChange={(value) => updatePrivate("proxy_server", value)}
+              />
+            </SettingItem>
+            <SettingItem title="Proxy bypass">
+              <FieldText
+                className={styles.control}
+                aria-label="Proxy bypass"
+                disabled={saving}
+                value={
+                  privateDraft.edits.proxy_bypass ??
+                  privateDraft.launch.proxy_bypass
+                }
+                onChange={(value) => updatePrivate("proxy_bypass", value)}
+              />
+            </SettingItem>
+          </>
+        )}
       </SettingsGroup>
 
       <SettingsGroup title="Lifecycle">
@@ -467,4 +663,4 @@ export const BrowserSettingsSection: React.FC = () => {
       </SettingsGroup>
     </SettingsSection>
   );
-};
+}

@@ -79,7 +79,6 @@ pub fn sanitize_message_for_new_thread(m: &ChatMessage) -> ChatMessage {
         finish_reason: None,
         reasoning_content: None,
         usage: None,
-        checkpoints: vec![],
         thinking_blocks: None,
         citations: vec![],
         server_content_blocks: vec![],

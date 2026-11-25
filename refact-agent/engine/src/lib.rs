@@ -63,6 +63,7 @@ pub mod caps;
 pub mod cli_dispatch;
 pub mod daemon;
 pub mod daemon_link;
+mod event_bus;
 pub mod global_context;
 pub mod indexing_utils;
 pub mod json_utils;
@@ -94,7 +95,7 @@ pub mod self_exec;
 pub mod self_update;
 pub mod subchat;
 #[cfg(test)]
-mod subchat_pressure_retry_tests;
+mod subchat_retry_tests;
 pub mod tokens;
 pub mod tool_jobs;
 pub mod tools;
@@ -244,8 +245,8 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     let (logs_writer, _guard) = if cmdline.logs_stderr {
         writer_is_stderr = true;
         tracing_appender::non_blocking(std::io::stderr())
-    } else if !cmdline.logs_to_file.is_empty() {
-        daemon::non_blocking_bounded_log_writer(std::path::Path::new(&cmdline.logs_to_file))
+    } else if !cmdline.logs_to_file.as_os_str().is_empty() {
+        daemon::non_blocking_bounded_log_writer(&cmdline.logs_to_file)
     } else {
         let _ = write!(std::io::stderr(), "This rust binary keeps logs as files, rotated daily. Try\ntail -f {}/logs/\nor use --logs-stderr for debugging. Any errors will duplicate here in stderr.\n\n", cache_dir.display());
         tracing_appender::non_blocking(
@@ -284,7 +285,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
         Ok(_) => {}
         Err(err) => {
             tracing::error!(
-                "failed to migrate config files from .cache to .config, exiting: {:?}",
+                "failed to migrate config files from .cache to .config: {:?}",
                 err
             );
         }
@@ -296,12 +297,19 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
             info!("{:>20} {}", k, v);
         }
         info!("cache dir: {}", cache_dir.display());
-        for (arg_n, arg_v) in env::args().enumerate() {
-            info!("cmdline[{}]: {:?}", arg_n, arg_v.as_str());
+        for (arg_n, arg_v) in env::args_os().enumerate() {
+            info!("cmdline[{}]: {:?}", arg_n, arg_v.to_string_lossy());
         }
     }
 
-    let byok_config_path = yaml_configs_try_create_all(gcx.clone()).await;
+    let byok_config_path = match yaml_configs_try_create_all(gcx.clone()).await {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("Refusing to start: {error}");
+            tracing::error!("Refusing to start: {error}");
+            std::process::exit(1);
+        }
+    };
     if cmdline.only_create_yaml_configs {
         println!("{}", byok_config_path);
         std::process::exit(0);
@@ -333,9 +341,6 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     // Start or connect to mcp servers
     let _ = running_integrations::load_integrations(gcx.clone(), &["**/*".to_string()]).await;
 
-    // not really needed, but it's nice to have an error message sooner if there's one
-    let _caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await;
-
     let mut background_tasks = start_background_tasks(gcx.clone(), &config_dir).await;
 
     let should_start_http = cmdline.http_port != 0;
@@ -344,6 +349,7 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
 
     let mut main_handle: Option<JoinHandle<()>> = None;
     if should_start_http {
+        event_bus::start(&gcx).await;
         main_handle = http::start_server(gcx.clone(), ask_shutdown_receiver).await;
     }
     if should_start_lsp {
@@ -381,7 +387,8 @@ pub async fn run_with_cmdline(cmdline: global_context::CommandLine) {
     if let Err(error) = named_cleanup {
         tracing::error!("named browser shutdown cleanup unconfirmed: {error}");
     }
-    git::checkpoints::abort_init_shadow_repos(gcx.clone()).await;
+    gcx.git_operations_abort_flag
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let exec_cleanup = gcx
         .exec_registry
         .cleanup_shutdown(EXEC_SHUTDOWN_CLEANUP_TIMEOUT)

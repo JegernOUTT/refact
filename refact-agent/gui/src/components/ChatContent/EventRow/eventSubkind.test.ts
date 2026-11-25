@@ -6,8 +6,9 @@ import {
   eventTone,
 } from "./eventSubkind";
 describe("event presentation", () => {
-  it("covers all 13 event kinds with human labels and icons", () => {
-    expect(EVENT_SUBKINDS).toHaveLength(13);
+  it("covers all 14 typed event kinds with human labels and icons", () => {
+    expect(EVENT_SUBKINDS).toHaveLength(14);
+    expect(EVENT_SUBKINDS).toContain("background_result");
     for (const kind of EVENT_SUBKINDS) {
       expect(eventSubkindIcon(kind)).toBeDefined();
       expect(eventSubkindLabel(kind)).not.toContain("_");

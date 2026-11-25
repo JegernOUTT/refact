@@ -144,14 +144,11 @@ async fn successful_commit_emits_postcompact_once_with_before_and_after_counts()
         &AtomicBool::new(false),
         "test-trigger",
         1,
-        |snapshot| async move {
-            assert_eq!(snapshot.version, version + 1);
-            Ok(())
-        },
     )
     .await
     .unwrap();
 
+    assert_eq!(session.lock().await.trajectory_version, version + 1);
     let payloads = tokio::fs::read_to_string(marker).await.unwrap();
     assert_eq!(payloads.lines().count(), 1);
     let payload: serde_json::Value = serde_json::from_str(payloads.trim()).unwrap();
@@ -166,7 +163,7 @@ async fn successful_commit_emits_postcompact_once_with_before_and_after_counts()
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial(permission_decision_hooks)]
-async fn failed_commit_never_emits_postcompact() {
+async fn cancelled_rebuild_never_emits_postcompact() {
     let (dir, gcx) = test_context().await;
     let marker = dir.path().join("postcompact-payloads");
     let command = format!("cat >> {}", marker.display());
@@ -187,10 +184,9 @@ async fn failed_commit_never_emits_postcompact() {
         &source,
         1,
         &thread,
-        &AtomicBool::new(false),
+        &AtomicBool::new(true),
         "test-trigger",
         1,
-        |_| async { Err("persistence failed".into()) },
     )
     .await
     .is_err());
@@ -351,7 +347,6 @@ async fn dropped_checking_wrapper_flushes_passive_events_once_without_waking() {
 #[tokio::test]
 #[serial_test::serial(permission_decision_hooks)]
 async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_held_event() {
-    use crate::chat::types::{ChatCommand, CommandRequest};
     use refact_core::chat_types::{DeliveryOutcome, PendingDelivery, PushMode};
 
     let (dir, gcx) = test_context().await;
@@ -384,20 +379,13 @@ async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_he
         .unwrap(),
         DeliveryOutcome::Queued
     );
-    s.command_queue.push_back(CommandRequest {
-        native_approval_guard: None,
-        supervision_guard: None,
-        client_request_id: "queued-user".into(),
-        priority: true,
-        command: ChatCommand::UserMessage {
-            content: serde_json::json!("command"),
-            attachments: vec![],
-            context_files: vec![],
-            suppress_auto_enrichment: true,
-            client_message_id: None,
-            app_context_ids: Vec::new(),
-        },
-    });
+    crate::chat::enqueue_test_send(
+        &mut s,
+        crate::chat::queued_user_message(
+            "queued-user",
+            serde_json::json!({"content": "command", "priority": true, "suppress_auto_enrichment": true}),
+        ),
+    );
     let session = Arc::new(Mutex::new(s));
     let abort = AtomicBool::new(false);
     let mut commit = Box::pin(commit_report_then_observe(
@@ -410,7 +398,6 @@ async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_he
         &abort,
         "test",
         1,
-        |_| async { Ok(()) },
     ));
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::select! {
@@ -432,91 +419,20 @@ async fn blocked_postcompact_cannot_let_new_delivery_or_user_command_overtake_he
             DeliveryOutcome::Delivered
         );
     }
-    let app = crate::app_state::AppState::from_gcx(gcx).await;
-    assert!(crate::chat::queue::inject_priority_messages_if_any(app, session.clone()).await);
     let s = session.lock().await;
     let tail: Vec<_> = s.messages[2..]
         .iter()
         .map(|m| m.content.content_text_only())
         .collect();
-    assert_eq!(tail, ["A", "B", "command"]);
+    assert_eq!(tail, ["A", "B"]);
     assert!(s.pending_deliveries.is_empty());
+    assert_eq!(s.command_queue.len(), 1);
+    assert!(s.command_queue[0].priority);
+    assert!(
+        s.has_queued_settings_pin("queued-user"),
+        "priority Send waits for the common pipeline"
+    );
     drop(s);
     tokio::fs::write(release, "release").await.unwrap();
     commit.await.unwrap();
-}
-
-#[cfg(unix)]
-#[tokio::test]
-#[serial_test::serial(permission_decision_hooks)]
-async fn cancelled_terminal_flush_finishes_persistence_after_writer_barrier() {
-    use refact_core::chat_types::{PendingDelivery, PushMode};
-
-    let (dir, gcx) = test_context().await;
-    let release = dir.path().join("deny-release");
-    write_hooks(
-        &gcx,
-        Some(&format!(
-            "while [ ! -f {} ]; do sleep 0.01; done; echo denied >&2; exit 2",
-            release.display()
-        )),
-        None,
-    )
-    .await;
-    crate::ext::hooks_runner::clear_hook_cache_for_tests();
-    let (s, _) = rebuild_fixture();
-    let session = Arc::new(Mutex::new(s));
-    let writer = session.lock().await.trajectory_save_mutex.clone();
-    let barrier = writer.lock().await;
-    let mut rebuild = Box::pin(rebuild_session(
-        gcx.clone(),
-        &session,
-        PendingContextRebuild {
-            model: None,
-            trigger: "test".into(),
-        },
-        None,
-        false,
-    ));
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        tokio::select! {
-            result = &mut rebuild => panic!("flush must block on writer: {result:?}"),
-            _ = async {
-                loop {
-                    let mut s = session.lock().await;
-                    if s.compression_phase == Some(CompressionPhase::Checking) {
-                        s.enqueue_delivery(PendingDelivery::with_id(
-                            "held", vec![ChatMessage::new("event".into(), "held".into())], PushMode::Append, "test", false,
-                        )).unwrap();
-                        tokio::fs::write(&release, "release").await.unwrap();
-                    }
-                    if s.compression_phase == Some(CompressionPhase::Skipped) { break; }
-                    drop(s);
-                    tokio::task::yield_now().await;
-                }
-            } => {}
-        }
-    }).await.unwrap();
-    let lock = session.lock().await;
-    drop(rebuild);
-    drop(barrier);
-    drop(lock);
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while Arc::strong_count(&session) != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let s = session.lock().await;
-    assert!(s.pending_deliveries.is_empty());
-    assert_eq!(s.messages.len(), 2);
-    assert_eq!(s.messages[1].content.content_text_only(), "held");
-    assert!(!s.trajectory_dirty);
-    drop(s);
-    let saved = crate::chat::trajectories::load_trajectory_for_chat(gcx, "compact-hooks")
-        .await
-        .unwrap();
-    assert!(saved.pending_deliveries.is_empty());
-    assert_eq!(saved.messages.len(), 2);
 }

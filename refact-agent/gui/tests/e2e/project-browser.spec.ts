@@ -15,12 +15,16 @@ import {
   createProjectRoot,
   Daemon,
   fixtureEnvironment,
+  installBrowserBusObserver,
   NON_LOOPBACK_HOST,
   seedLegacyProfile,
   startSite,
   Worker,
   writeChat,
   writeEngineConfig,
+  type BrowserBusObservation,
+  type BrowserFrame,
+  type BrowserStatus,
   type Fixture,
   type Site,
 } from "./project-browser/fixture";
@@ -31,34 +35,15 @@ test.skip(
 );
 
 const browserEndpoint = "/v1/browser/project/";
-const baseline = process.env.REFACT_PROJECT_BROWSER_BASELINE === "1";
-const acceptedInputStatus = baseline ? 200 : 202;
-
-type BrowserFrame = {
-  runtime_id: string;
-  tab_id: string;
-  url: string;
-  title: string;
-  width: number;
-  height: number;
-  viewport: { width: number; height: number };
-};
-
-type StatusTab = {
-  tab_id: string;
-  url: string;
-  title: string;
-  name: string | null;
-  opened_by_chat: string | null;
-  last_chat: string | null;
-};
-
-type BrowserStatus = {
-  running: boolean;
-  connected: boolean;
-  runtime_id?: string;
-  tabs: StatusTab[];
-};
+const busEndpoint = "/v1/event-bus";
+const acceptedInputStatus = 202;
+const browserCommands = new Set([
+  "start",
+  "tab",
+  "navigate",
+  "input",
+  "resize",
+]);
 
 const composer = (page: Page) => page.getByTestId("chat-form-textarea");
 const browserView = (page: Page) =>
@@ -104,23 +89,30 @@ async function observe(page: Page) {
   const frames = new Map<string, BrowserFrame>();
   const frameLog: { tab_id: string; url: string; title: string; at: number }[] =
     [];
-  const streamErrors: {
-    tab_id: string;
-    status: number | null;
-    detail: string;
-  }[] = [];
+  let status: BrowserStatus | undefined;
+  let statusSnapshots = 0;
+  const streamErrors: Extract<
+    BrowserBusObservation,
+    { type: "error" }
+  >["error"][] = [];
+  const interests: { tab_id: string; startAt: number; endAt: number | null }[] =
+    [];
+  const frameInterest = (tabId: string) =>
+    interests.findLast(
+      (entry) => entry.tab_id === tabId && entry.endAt === null,
+    );
   await page.exposeBinding(
     "__projectBrowserRecord",
-    (
-      _source,
-      record: {
-        type: string;
-        frame?: BrowserFrame;
-        error?: { tab_id: string; status: number | null; detail: string };
-      },
-    ) => {
-      if (record.error) streamErrors.push(record.error);
-      if (record.type === "frame" && record.frame) {
+    (_source, record: BrowserBusObservation) => {
+      if (record.type === "hello") {
+        status = undefined;
+        frames.clear();
+      } else if (record.type === "status") {
+        statusSnapshots++;
+        if (!record.status.busy) status = record.status;
+      } else if (record.type === "error") {
+        streamErrors.push(record.error);
+      } else {
         const frame = record.frame;
         frames.set(frame.tab_id, frame);
         if (frameLog.length === 128) frameLog.shift();
@@ -133,95 +125,7 @@ async function observe(page: Page) {
       }
     },
   );
-  await page.addInitScript(() => {
-    const nativeFetch = window.fetch;
-    window.fetch = async (...args) => {
-      const response = await nativeFetch(...args);
-      const signal =
-        args[1]?.signal ??
-        (args[0] instanceof Request ? args[0].signal : undefined);
-      if (
-        !response.url.includes("/v1/browser/project/frames/subscribe") ||
-        !response.ok ||
-        !response.body
-      )
-        return response;
-      const reader = response.clone().body!.getReader();
-      const body =
-        typeof args[1]?.body === "string"
-          ? (JSON.parse(args[1].body) as { tab_id?: string })
-          : {};
-      const tabId = body.tab_id ?? "";
-      signal?.addEventListener(
-        "abort",
-        () => {
-          void reader.cancel();
-        },
-        { once: true },
-      );
-      const report = (record: unknown) =>
-        (
-          window as unknown as {
-            __projectBrowserRecord: (record: unknown) => Promise<void>;
-          }
-        ).__projectBrowserRecord(record);
-      void (async () => {
-        let buffer = new Uint8Array(0);
-        try {
-          for (;;) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            const next = new Uint8Array(buffer.length + value.length);
-            next.set(buffer);
-            next.set(value, buffer.length);
-            buffer = next;
-            while (buffer.length >= 8) {
-              const view = new DataView(
-                buffer.buffer,
-                buffer.byteOffset,
-                buffer.byteLength,
-              );
-              const header = view.getUint32(0);
-              const payload = view.getUint32(4);
-              if (header > 65536 || payload > 16 * 1024 * 1024)
-                throw new Error("oversized stream record");
-              const length = 8 + header + payload;
-              if (buffer.length < length) break;
-              const parsed = JSON.parse(
-                new TextDecoder().decode(buffer.subarray(8, 8 + header)),
-              ) as { type: string };
-              if (parsed.type === "frame") {
-                if (!payload) throw new Error("empty stream frame");
-                await report({ type: "frame", frame: parsed });
-              } else if (parsed.type === "error") {
-                await report({
-                  type: "error",
-                  error: {
-                    tab_id: tabId,
-                    status: (parsed as { status?: number }).status ?? null,
-                    detail: JSON.stringify(parsed),
-                  },
-                });
-              } else if (parsed.type !== "heartbeat" || payload !== 0)
-                throw new Error("invalid stream record");
-              buffer = buffer.slice(length);
-            }
-          }
-          if (buffer.length && !signal?.aborted)
-            throw new Error("truncated stream record");
-        } catch (error) {
-          if (!signal?.aborted)
-            await report({
-              type: "observer-error",
-              error: { tab_id: tabId, status: null, detail: String(error) },
-            });
-        } finally {
-          reader.releaseLock();
-        }
-      })();
-      return response;
-    };
-  });
+  await page.addInitScript(installBrowserBusObserver);
   const requests: BrowserRequest[] = [];
   const pending = new Map<object, { entry: BrowserRequest; at: number }>();
   const byRequest = new Map<object, BrowserRequest>();
@@ -239,10 +143,15 @@ async function observe(page: Page) {
     open.entry.ms = at - open.at;
     if (status !== null) open.entry.status = status;
     open.entry.failure = failure;
+    if (open.entry.route === "event-bus")
+      for (const entry of interests) if (entry.endAt === null) entry.endAt = at;
   };
   page.on("request", (request) => {
     const url = new URL(request.url());
-    if (!url.pathname.includes(browserEndpoint)) return;
+    const isBus =
+      url.pathname.endsWith(busEndpoint) ||
+      url.pathname.endsWith(`${busEndpoint}/control`);
+    if (!isBus && !url.pathname.includes(browserEndpoint)) return;
     const body = JSON.parse(request.postData() || "{}") as {
       tab_id?: string;
       runtime_id?: string;
@@ -251,9 +160,11 @@ async function observe(page: Page) {
     };
     const at = Date.now();
     const entry: BrowserRequest = {
-      route: url.pathname.slice(
-        url.pathname.indexOf(browserEndpoint) + browserEndpoint.length,
-      ),
+      route: isBus
+        ? url.pathname.slice(url.pathname.indexOf(busEndpoint) + 4)
+        : url.pathname.slice(
+            url.pathname.indexOf(browserEndpoint) + browserEndpoint.length,
+          ),
       tab_id: body.tab_id ?? null,
       runtime_id: body.runtime_id ?? null,
       kind: body.kind ?? body.op ?? null,
@@ -294,21 +205,26 @@ async function observe(page: Page) {
       entry.status = response.status();
       entry.responseAt = Date.now();
     }
-    if (
-      baseline &&
-      response.ok() &&
-      url.pathname.endsWith(`${browserEndpoint}frame`)
-    ) {
-      void response.json().then((frame: BrowserFrame) => {
-        frames.set(frame.tab_id, frame);
-        if (frameLog.length === 128) frameLog.shift();
-        frameLog.push({
-          tab_id: frame.tab_id,
-          url: frame.url,
-          title: frame.title,
-          at: Date.now(),
-        });
-      });
+    if (url.pathname.endsWith(`${busEndpoint}/control`) && response.ok()) {
+      const body = JSON.parse(response.request().postData() ?? "{}") as {
+        replace?: { topic: string; scope: { resource_id?: string } }[];
+      };
+      if (body.replace) {
+        const next = new Set(
+          body.replace.flatMap(({ topic, scope }) =>
+            topic === "browser.frame" && scope.resource_id
+              ? [scope.resource_id]
+              : [],
+          ),
+        );
+        const at = Date.now();
+        for (const entry of interests) {
+          if (entry.endAt === null && !next.has(entry.tab_id)) entry.endAt = at;
+        }
+        for (const tabId of next)
+          if (!frameInterest(tabId))
+            interests.push({ tab_id: tabId, startAt: at, endAt: null });
+      }
     }
     if (url.pathname.includes(browserEndpoint) && response.status() >= 400) {
       void response
@@ -328,6 +244,10 @@ async function observe(page: Page) {
   return {
     frame: (tabId: string) => frames.get(tabId),
     frameLog,
+    status: () => status,
+    statusSnapshots: () => statusSnapshots,
+    interests,
+    frameInterest,
     streamErrors,
     responses,
     failures,
@@ -346,48 +266,38 @@ async function observe(page: Page) {
 }
 type Observer = Awaited<ReturnType<typeof observe>>;
 
-function invalidSubscribeAttempts(
+function invalidBusAttempts(
   requests: BrowserRequest[],
-  closedAt: Map<string, number> = new Map(),
-  restart?: { at: number; ready: number; identities: Set<string> },
+  restart?: { at: number; ready: number },
 ) {
   return requests.filter((request) => {
-    if (request.route !== "frames/subscribe") return false;
-    const refusedDuringRestart =
+    if (request.route !== "event-bus" && request.route !== "event-bus/control")
+      return false;
+    if (request.status === 200 && request.failure === null) return false;
+    if (
+      request.failure === "net::ERR_ABORTED" &&
+      (request.status === 200 || request.status === null)
+    )
+      return false;
+    return !(
       restart &&
-      request.failure === "net::ERR_CONNECTION_REFUSED" &&
       request.startAt >= restart.at &&
       request.endAt !== null &&
       request.endAt <= restart.ready &&
-      restart.identities.has(`${request.runtime_id}:${request.tab_id}`);
-    if (request.status === 200)
-      return request.failure !== null && request.failure !== "net::ERR_ABORTED";
-    if (request.status === null) {
-      if (request.failure === "net::ERR_ABORTED") return false;
-      return !refusedDuringRestart;
-    }
-    const closed = closedAt.get(request.tab_id ?? "");
-    const afterClose =
-      closed !== undefined && (request.responseAt ?? 0) >= closed;
-    const afterRestart =
-      restart !== undefined &&
-      restart.identities.has(`${request.runtime_id}:${request.tab_id}`) &&
-      (request.responseAt ?? 0) >= restart.at;
-    return !(
-      (request.status === 410 && afterClose) ||
-      ([404, 410].includes(request.status) && afterRestart)
+      (request.failure === "net::ERR_CONNECTION_REFUSED" ||
+        request.failure === "net::ERR_CONNECTION_RESET")
     );
   });
 }
 
-test("subscription audit checks each attempt and lifecycle boundaries", () => {
+test("event bus audit checks each attempt and worker restart boundaries", () => {
   const attempt = (
     status: number | null,
     failure: string | null = null,
   ): BrowserRequest => ({
-    route: "frames/subscribe",
-    tab_id: "tab",
-    runtime_id: "runtime",
+    route: "event-bus",
+    tab_id: null,
+    runtime_id: null,
     kind: null,
     started: "",
     ended: "",
@@ -401,35 +311,22 @@ test("subscription audit checks each attempt and lifecycle boundaries", () => {
   const ok = attempt(200);
   for (const status of [201, 204, 409, 500]) {
     const bad = attempt(status, "net::ERR_ABORTED");
-    expect(invalidSubscribeAttempts([bad, ok])).toEqual([bad]);
+    expect(invalidBusAttempts([bad, ok])).toEqual([bad]);
   }
-  expect(
-    invalidSubscribeAttempts([attempt(null, "net::ERR_ABORTED"), ok]),
-  ).toEqual([]);
-  expect(invalidSubscribeAttempts([attempt(null), ok])).toHaveLength(1);
+  expect(invalidBusAttempts([attempt(null, "net::ERR_ABORTED"), ok])).toEqual(
+    [],
+  );
+  expect(invalidBusAttempts([attempt(null), ok])).toHaveLength(1);
   const brokenStream = attempt(200, "net::ERR_CONNECTION_RESET");
-  expect(invalidSubscribeAttempts([brokenStream, ok])).toEqual([brokenStream]);
+  expect(invalidBusAttempts([brokenStream, ok])).toEqual([brokenStream]);
   const refused = attempt(null, "net::ERR_CONNECTION_REFUSED");
-  const restart = { at: 10, ready: 12, identities: new Set(["runtime:tab"]) };
-  expect(invalidSubscribeAttempts([refused], new Map(), restart)).toEqual([]);
-  expect(
-    invalidSubscribeAttempts([refused], new Map(), { ...restart, ready: 11 }),
-  ).toEqual([refused]);
-  expect(
-    invalidSubscribeAttempts([refused], new Map(), {
-      ...restart,
-      identities: new Set(["other:tab"]),
-    }),
-  ).toEqual([refused]);
-  const gone = attempt(410);
-  expect(invalidSubscribeAttempts([gone], new Map([["tab", 12]]))).toEqual([
-    gone,
+  expect(invalidBusAttempts([refused], { at: 10, ready: 12 })).toEqual([]);
+  expect(invalidBusAttempts([refused], { at: 10, ready: 11 })).toEqual([
+    refused,
   ]);
-  expect(invalidSubscribeAttempts([gone], new Map([["tab", 11]]))).toEqual([]);
-  expect(
-    invalidSubscribeAttempts([gone], new Map(), { ...restart, at: 12 }),
-  ).toEqual([gone]);
-  expect(invalidSubscribeAttempts([gone], new Map(), restart)).toEqual([]);
+  expect(invalidBusAttempts([refused], { at: 11, ready: 12 })).toEqual([
+    refused,
+  ]);
 });
 
 const timeline: { name: string; at: number; local: string }[] = [];
@@ -529,6 +426,36 @@ async function framePoint(
   };
 }
 
+async function spatialFrame(
+  page: Page,
+  net: Observer,
+  tab: string,
+  url: string,
+) {
+  await page.mouse.move(0, 0);
+  await frameImage(page).hover();
+  await expect(browserView(page)).toHaveAttribute(
+    "data-spatial-input",
+    "true",
+    {
+      timeout: 20_000,
+    },
+  );
+  await expect
+    .poll(
+      () => {
+        const frame = net.frame(tab);
+        return frame?.url === url && frame.spatial_input;
+      },
+      { timeout: 20_000 },
+    )
+    .toBe(true);
+  const frame = net.frame(tab);
+  if (frame?.url !== url || !frame.spatial_input)
+    throw new Error("No trusted Browser frame");
+  return frame;
+}
+
 async function openChat(page: Page, title: string) {
   const tab = workspaceTab(page, title);
   if (await tab.isVisible()) {
@@ -560,8 +487,8 @@ type RouteFailure = Observer["failures"][number];
 
 /**
  * The engine answers 409 when a tab's gate is held by another user, the renderer misses its
- * deadline, or the page is changing; the GUI keeps the last frame and retries. Only these
- * exact details on /frame and /resize are transient by contract; any 409 on /input or
+ * deadline, or the page is changing. Only these exact details on /resize are
+ * transient by contract; any 409 on /input or
  * /navigate is not.
  */
 const GATE_HOLDERS = [
@@ -573,15 +500,6 @@ const GATE_HOLDERS = [
 ] as const;
 
 const TRANSIENT_RENDERER_DETAILS: Record<string, readonly string[]> = {
-  frame: [
-    "a frame of this tab is already being captured; try again",
-    ...GATE_HOLDERS.filter((holder) => holder !== "a Browser-view frame").map(
-      (holder) =>
-        `this tab is busy with ${holder}; no frame was captured; try again`,
-    ),
-    "the browser did not return a frame in time; try again",
-    "the page is changing; no frame was captured; try again",
-  ],
   resize: [
     ...GATE_HOLDERS.map(
       (holder) =>
@@ -597,7 +515,7 @@ function isTransientRendererConflict(failure: RouteFailure) {
   const route = failure.path.slice(
     failure.path.indexOf(browserEndpoint) + browserEndpoint.length,
   );
-  if (route !== "frame" && route !== "resize") return false;
+  if (route !== "resize") return false;
   let detail = "";
   try {
     detail = (JSON.parse(failure.body) as { detail?: string }).detail ?? "";
@@ -690,49 +608,6 @@ async function keepDiagnostics(
           recursive: true,
         },
       );
-  }
-}
-
-/** The chat's tool messages exactly as the engine streams them to the GUI (snapshot event). */
-async function wireToolMessages(apiBase: string, chatId: string) {
-  const abort = new AbortController();
-  const response = await fetch(
-    `${apiBase}/v1/chats/subscribe?chat_id=${encodeURIComponent(chatId)}`,
-    { signal: abort.signal },
-  );
-  if (!response.ok || !response.body)
-    throw new Error(`subscribe: HTTP ${response.status}`);
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) throw new Error("subscribe stream ended without a snapshot");
-      buffer += decoder.decode(value, { stream: true });
-      for (const line of buffer.split("\n")) {
-        if (!line.startsWith("data: ")) continue;
-        let event: { type?: string; messages?: Record<string, unknown>[] };
-        try {
-          event = JSON.parse(line.slice(6)) as typeof event;
-        } catch {
-          continue;
-        }
-        if (event.type !== "snapshot") continue;
-        return (event.messages ?? [])
-          .filter((message) => message.role === "tool")
-          .map((message) => ({
-            tool_call_id: message.tool_call_id,
-            keys: Object.keys(message).sort(),
-            top_level_browser_project: message.browser_project ?? null,
-            extra_browser_project:
-              (message.extra as Record<string, unknown> | undefined)
-                ?.browser_project ?? null,
-          }));
-      }
-    }
-  } finally {
-    abort.abort();
   }
 }
 
@@ -855,7 +730,6 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
   const closedTabs = new Set<string>();
   const closedAt = new Map<string, number>();
   const beforeRestart = new Set<string>();
-  const restartIdentities = new Set<string>();
   let restartAt = 0;
   let restartReady = 0;
   let tabB = "";
@@ -914,9 +788,10 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         title: "Fixture login",
         railText: "Fixture login",
       });
+      const toolMessages = await alpha.wireToolMessages(chatOne);
       await writeFile(
         info.outputPath("wire-tool-messages.json"),
-        JSON.stringify(await wireToolMessages(alpha.origin, chatOne), null, 2),
+        JSON.stringify(toolMessages, null, 2),
       );
       await expect(workspaceTab(page!, "Fixture login")).toBeVisible();
       tabA = await visibleBrowserTab(
@@ -926,6 +801,31 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
           frame.url === `${site.origin}/login` &&
           frame.title === "Fixture login",
       );
+      const loginCall = site.llmCalls.find(
+        (call) => call.script === "login" && call.responded === "tool_call",
+      );
+      const observedFrame = net.frame(tabA);
+      if (!observedFrame?.runtime_id)
+        throw new Error("No observed tab runtime");
+      expect(loginCall?.toolCallId).toBeTruthy();
+      expect(toolMessages).toHaveLength(1);
+      const [wireTool] = toolMessages;
+      expect(wireTool.tool_call_id).toBe(loginCall?.toolCallId);
+      expect(wireTool.keys).toEqual(
+        expect.arrayContaining([
+          "role",
+          "content",
+          "tool_call_id",
+          "browser_project",
+        ]),
+      );
+      expect(wireTool.extra_browser_project).toBeNull();
+      expect(wireTool.top_level_browser_project).toStrictEqual({
+        open_browser_tab: true,
+        runtime_id: observedFrame.runtime_id,
+        tab_id: tabA,
+        tab_name: "Fixture login",
+      });
       await expectBrowserRightOfChat(page!);
       const login = site.lastVisit("/login", before);
       expect(login?.userAgent).toMatch(/Chrome\//);
@@ -944,8 +844,12 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
     });
 
     await test.step("sign in by clicking and typing inside the live frame", async () => {
-      const state = net.frame(tabA);
-      if (!state) throw new Error("No login frame");
+      const state = await spatialFrame(
+        page!,
+        net,
+        tabA,
+        `${site.origin}/login`,
+      );
       const image = frameImage(page!);
       const field = await framePoint(image, state, 91, 87);
       const submit = await framePoint(image, state, 215, 87);
@@ -963,10 +867,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       const window = () =>
         net.requests.filter(
           (request) =>
-            (request.startAt >= startedAt || request.endAt === null) &&
-            ["input", baseline ? "frame" : "frames/subscribe"].includes(
-              request.route,
-            ),
+            request.startAt >= startedAt && request.route === "input",
         );
       await expect
         .poll(() =>
@@ -976,10 +877,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         )
         .toBe(true);
       const inputs = window().filter((request) => request.route === "input");
-      const frames = window().filter(
-        (request) =>
-          request.route === (baseline ? "frame" : "frames/subscribe"),
-      );
+      const frames = net.interests;
       const overlapping = inputs.map((input) => ({
         input,
         frames: frames.filter(
@@ -999,7 +897,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       );
       expect(
         elapsed,
-        "click + type + submit must finish within 8 s: one 3 s renderer deadline for the frame showing the result, plus one 3 s input deadline, plus ~2 s for frame polling and the local navigation",
+        "click + type + submit must finish within 8 s: one 3 s renderer deadline for the frame showing the result, plus one 3 s input deadline, plus ~2 s for frame delivery and the local navigation",
       ).toBeLessThanOrEqual(8_000);
       expect(inputs.filter((input) => input.kind === "click").length).toBe(2);
       expect(inputs.filter((input) => input.kind === "text").length).toBe(
@@ -1013,11 +911,10 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         inputs.filter((input) => (input.ms ?? Infinity) >= 3_000),
         "no input reaches the 3 s input deadline",
       ).toEqual([]);
-      if (!baseline)
-        expect(
-          overlapping.some(({ frames: inFlight }) => inFlight.length > 0),
-          "an input must overlap the active stream",
-        ).toBe(true);
+      expect(
+        overlapping.some(({ frames: inFlight }) => inFlight.length > 0),
+        "an input must overlap the active stream",
+      ).toBe(true);
       expect(
         overlapping.filter(
           ({ input, frames: inFlight }) =>
@@ -1037,12 +934,13 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await expect
         .poll(() => net.frame(tabA)?.url, { timeout: 30_000 })
         .toBe(`${site.origin}/cadence`);
-      const state = net.frame(tabA);
-      if (!state) throw new Error("No cadence frame");
-      await expect(frameImage(page!)).toHaveAttribute(
-        "src",
-        baseline ? /^data:image\// : /^blob:/,
+      const state = await spatialFrame(
+        page!,
+        net,
+        tabA,
+        `${site.origin}/cadence`,
       );
+      await expect(frameImage(page!)).toHaveAttribute("src", /^blob:/);
       await page!.evaluate(
         ({ viewport, tabId }) => {
           const panes = [
@@ -1150,7 +1048,13 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       );
       const button = await framePoint(frameImage(page!), state, 60, 50);
       await page!.mouse.click(button.x, button.y);
-      const middle = await framePoint(frameImage(page!), state, 300, 350);
+      const scrolling = await spatialFrame(
+        page!,
+        net,
+        tabA,
+        `${site.origin}/cadence`,
+      );
+      const middle = await framePoint(frameImage(page!), scrolling, 300, 350);
       await page!.mouse.move(middle.x, middle.y);
       const visits = site.visits.length;
       await page!.mouse.wheel(0, 500);
@@ -1250,21 +1154,16 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
     });
 
     await test.step("closing the view, then another tool call reopens it on the signed-in page", async () => {
-      const priorStreams = net.requests.filter(
-        (request) =>
-          request.route === "frames/subscribe" && request.tab_id === tabA,
-      );
-      if (!baseline) expect(priorStreams.length).toBeGreaterThan(0);
-      const activeStream = priorStreams.at(-1)!;
+      const activeStream = net.frameInterest(tabA);
+      expect(activeStream).toBeDefined();
       await page!
         .getByRole("button", { name: "Close Fixture login", exact: true })
         .click();
       await expect(workspaceTab(page!, "Fixture login")).toHaveCount(0);
       await expect(browserView(page!)).toHaveCount(0);
-      if (!baseline)
-        await expect
-          .poll(() => activeStream.endAt, { timeout: 15_000 })
-          .not.toBeNull();
+      await expect
+        .poll(() => activeStream?.endAt, { timeout: 15_000 })
+        .not.toBeNull();
       await sendMessage(page!, say.plain);
       await expect(
         page!.getByText("Fixture model reply (plain).", { exact: true }),
@@ -1284,13 +1183,8 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
           frame.title === "Signed in as alpha-user",
       );
       expect(reopened).toBe(tabA);
-      if (!baseline)
-        expect(
-          net.requests.filter(
-            (request) =>
-              request.route === "frames/subscribe" && request.tab_id === tabA,
-          ).length,
-        ).toBeGreaterThan(priorStreams.length);
+      expect(net.frameInterest(tabA)).toBeDefined();
+      expect(net.frameInterest(tabA)).not.toBe(activeStream);
       expect(site.lastVisit("/check", before)?.cookie).toContain(
         "fixture_login=alpha-user",
       );
@@ -1328,8 +1222,12 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
               frame.url === `${site.origin}/login?wait=1`,
           );
         await expect.poll(() => loginFrame().length).toBeGreaterThan(0);
-        const state = net.frame(tabA);
-        if (!state) throw new Error("No login frame during the wait");
+        const state = await spatialFrame(
+          page!,
+          net,
+          tabA,
+          `${site.origin}/login?wait=1`,
+        );
         const image = frameImage(page!);
         const field = await framePoint(image, state, 91, 87);
         const submit = await framePoint(image, state, 215, 87);
@@ -1424,13 +1322,11 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       const items = panel
         .getByRole("list", { name: "Browser tabs" })
         .locator("li");
-      const statusTabs = async () =>
-        (
-          (await (
-            await alpha.request(`${browserEndpoint}status`, {})
-          ).json()) as BrowserStatus
-        ).tabs;
-      const initial = await statusTabs();
+      const statusTabs = () => net.status()?.tabs ?? [];
+      await expect
+        .poll(() => statusTabs().some((tab) => tab.tab_id === tabA))
+        .toBe(true);
+      const initial = statusTabs();
       await expect(items).toHaveCount(initial.length, { timeout: 20_000 });
       const own = items.filter({ hasText: "Fixture login" });
       await expect(own).toHaveCount(1);
@@ -1457,7 +1353,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         .poll(() => Boolean(net.frame(created)), { timeout: 30_000 })
         .toBe(true);
       await expectBrowserRightOfChat(page!);
-      const withNew = await statusTabs();
+      const withNew = statusTabs();
       const index = withNew.findIndex((tab) => tab.tab_id === created);
       expect(index).toBeGreaterThanOrEqual(0);
       expect(withNew[index].opened_by_chat).toBe(chatOne);
@@ -1473,7 +1369,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       await expect(
         page!.locator(`[data-browser-tab-id="${created}"]`),
       ).toHaveCount(0);
-      const after = (await statusTabs()).map((tab) => tab.tab_id);
+      const after = statusTabs().map((tab) => tab.tab_id);
       expect(after).not.toContain(created);
       expect(after).toContain(tabA);
 
@@ -1525,11 +1421,14 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       );
       expect(tabB).not.toBe(tabA);
       await expectBrowserRightOfChat(page!);
-      const status = (await (
-        await alpha.request(`${browserEndpoint}status`, {})
-      ).json()) as BrowserStatus;
-      const a = status.tabs.find((tab) => tab.tab_id === tabA);
-      const b = status.tabs.find((tab) => tab.tab_id === tabB);
+      await expect
+        .poll(
+          () =>
+            net.status()?.tabs.find((tab) => tab.tab_id === tabB)?.last_chat,
+        )
+        .toBe(chatTwo);
+      const a = net.status()?.tabs.find((tab) => tab.tab_id === tabA);
+      const b = net.status()?.tabs.find((tab) => tab.tab_id === tabB);
       expect(a?.url).toBe(`${site.origin}/check`);
       expect(a?.last_chat).toBe(chatOne);
       expect(b?.last_chat).toBe(chatTwo);
@@ -1554,14 +1453,16 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         "chat two's Browser view must not show in chat one's tab strip",
       ).toHaveCount(0);
       await picture(page!, info, "A09-switch-back-to-chat-one");
-      const returnRequestIndex = net.requests.length;
+      const previousSecondInterest = net.interests.findLast(
+        (entry) => entry.tab_id === tabB,
+      );
       await openChat(page!, "Alpha chat two");
       await expect(browserView(page!)).toHaveAttribute(
         "data-browser-tab-id",
         tabB,
         { timeout: 20_000 },
       );
-      if (!baseline) {
+      {
         await expect(
           browserView(page!).getByRole("textbox", {
             name: "Browser page input",
@@ -1570,22 +1471,12 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         await expect
           .poll(
             () => {
-              const subscription = net.requests
-                .slice(returnRequestIndex)
-                .findLast(
-                  (request) =>
-                    request.route === "frames/subscribe" &&
-                    request.tab_id === tabB,
-                );
+              const interest = net.frameInterest(tabB);
               return (
-                subscription?.status === 200 && subscription.endAt === null
+                interest !== undefined && interest !== previousSecondInterest
               );
             },
-            {
-              timeout: 20_000,
-              message:
-                "chat two must have a live subscription before worker stop",
-            },
+            { timeout: 20_000 },
           )
           .toBe(true);
         await expect(frameImage(page!)).toBeVisible();
@@ -1598,14 +1489,6 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
     });
 
     await test.step("restart the worker: the persisted view shows the closed state, one-click recovery opens a live signed-in tab, and the next tool call stays on it", async () => {
-      for (const request of net.requests)
-        if (
-          request.route === "frames/subscribe" &&
-          request.status === 200 &&
-          (request.tab_id === tabA || request.tab_id === tabB) &&
-          request.runtime_id
-        )
-          restartIdentities.add(`${request.runtime_id}:${request.tab_id}`);
       restartAt = Date.now();
       timeline.push({
         name: "worker-stop-start",
@@ -1633,10 +1516,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
         "a view must not start Chromium by itself",
       ).toBeVisible({ timeout: 30_000 });
       await expect(stale).toContainText("Browser rail");
-      const idle = (await (
-        await alpha.request(`${browserEndpoint}status`, {})
-      ).json()) as BrowserStatus;
-      expect(idle.running).toBe(false);
+      await expect.poll(() => net.status()?.running).toBe(false);
       const chatPane = leafSections(page!).filter({ has: composer(page!) });
       const paneBox = await chatPane.boundingBox();
       if (!paneBox) throw new Error("Chat pane has no bounds");
@@ -1667,13 +1547,14 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
       expect(beforeRestart.has(recovered)).toBe(false);
       await expect(browserView(page!).getByRole("alert")).toHaveCount(0);
       await expect(page!.getByRole("alert")).toHaveCount(0);
-      const recoveredStatus = (await (
-        await alpha.request(`${browserEndpoint}status`, {})
-      ).json()) as BrowserStatus;
-      expect(recoveredStatus.running).toBe(true);
-      expect(
-        recoveredStatus.tabs.find((tab) => tab.tab_id === recovered)?.last_chat,
-      ).toBe(chatOne);
+      await expect.poll(() => net.status()?.running).toBe(true);
+      await expect
+        .poll(
+          () =>
+            net.status()?.tabs.find((tab) => tab.tab_id === recovered)
+              ?.last_chat,
+        )
+        .toBe(chatOne);
       const beforeAddress = site.visits.length;
       await browserView(page!)
         .getByRole("textbox", { name: "Address" })
@@ -1738,35 +1619,38 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
     for (const net of observers) {
       expect(net.denied()).toEqual([]);
       expect(
-        net.streamErrors.filter(
-          (failure) =>
+        net.streamErrors.filter((failure) => {
+          const closed = closedAt.get(failure.tab_id);
+          return (
+            failure.code !== "unavailable" &&
             !(
-              (failure.status === 410 && closedTabs.has(failure.tab_id)) ||
-              ([404, 410].includes(failure.status ?? 0) &&
-                beforeRestart.has(failure.tab_id))
-            ),
-        ),
+              failure.code === "not_found" &&
+              ((closed !== undefined && failure.at >= closed) ||
+                (beforeRestart.has(failure.tab_id) && failure.at >= restartAt))
+            )
+          );
+        }),
       ).toEqual([]);
-      if (!baseline)
-        expect(
-          net.requests.filter((request) => request.route === "frame"),
-          "the pane must not poll /frame",
-        ).toEqual([]);
-      if (!baseline)
-        await expect
-          .poll(
-            () =>
-              invalidSubscribeAttempts(net.requests, closedAt, {
-                at: restartAt,
-                ready: restartReady,
-                identities: restartIdentities,
-              }),
-            {
-              message:
-                "every subscription attempt must receive HTTP 200 or have an explicitly expected terminal outcome",
-            },
-          )
-          .toEqual([]);
+      expect(
+        net
+          .browserResponses()
+          .filter(
+            ({ path }) =>
+              !browserCommands.has(
+                path.slice(
+                  path.indexOf(browserEndpoint) + browserEndpoint.length,
+                ),
+              ),
+          ),
+      ).toEqual([]);
+      await expect
+        .poll(() =>
+          invalidBusAttempts(net.requests, {
+            at: restartAt,
+            ready: restartReady,
+          }),
+        )
+        .toEqual([]);
       await settledFailures(net);
       recordTransientConflicts(info, [net]);
       expect(
@@ -1780,7 +1664,7 @@ test("standalone worker on 0.0.0.0 via a non-loopback host: chat-driven Browser 
             isTransientRendererConflict(failure)
           );
         }),
-        "Browser routes may only refuse tabs this test closed (410), tabs of the browser before the worker restart (404 not running / 410), or answer a transient renderer 409 on /frame or /resize",
+        "Browser routes may only refuse tabs this test closed (410), tabs of the browser before the worker restart (404 not running / 410), or answer a transient renderer 409 on /resize",
       ).toEqual([]);
     }
   } catch (error) {
@@ -1866,9 +1750,7 @@ for (const authEnabled of [false, true]) {
         dockPanel(page).getByRole("button", { name: "Start browser" }),
         "the Browser dock offers Start instead of launching Chromium itself",
       ).toBeVisible({ timeout: 20_000 });
-      const idle = await inPagePost(page, `${base}${browserEndpoint}status`);
-      expect(idle.status).toBe(200);
-      expect((JSON.parse(idle.body) as BrowserStatus).running).toBe(false);
+      await expect.poll(() => net.status()?.running).toBe(false);
       await picture(
         page,
         info,
@@ -1891,14 +1773,12 @@ for (const authEnabled of [false, true]) {
       if (!net.frame(tab)) throw new Error("No daemon login frame");
       const image = frameImage(page).filter({ visible: true });
       await expect(image).toHaveCount(1);
-      if (!baseline)
-        await expect(
-          browserView(page).getByRole("textbox", {
-            name: "Browser page input",
-          }),
-        ).toBeEnabled({ timeout: 20_000 });
-      const fresh = net.frame(tab);
-      if (!fresh) throw new Error("No fresh daemon login frame");
+      await expect(
+        browserView(page).getByRole("textbox", {
+          name: "Browser page input",
+        }),
+      ).toBeEnabled({ timeout: 20_000 });
+      const fresh = await spatialFrame(page, net, tab, `${site.origin}/login`);
       const field = await framePoint(image, fresh, 91, 87);
       const submit = await framePoint(image, fresh, 215, 87);
       const visits = site.visits.length;
@@ -1928,48 +1808,51 @@ for (const authEnabled of [false, true]) {
         .toBeGreaterThanOrEqual("daemon-user".length + 2);
       const start = await inPagePost(page, `${base}${browserEndpoint}start`);
       expect(start.status).toBe(200);
-      const status = await inPagePost(page, `${base}${browserEndpoint}status`);
-      expect(status.status).toBe(200);
-      expect((JSON.parse(status.body) as BrowserStatus).running).toBe(true);
-      expect(net.streamErrors).toEqual([]);
-      if (!baseline)
-        expect(
-          net.requests.filter((request) => request.route === "frame"),
-          "the pane must not poll /frame",
-        ).toEqual([]);
-      const routes = net.browserResponses();
-      expect(routes.filter(({ status }) => status === 401)).toEqual([]);
-      if (!baseline)
-        await expect
-          .poll(() => invalidSubscribeAttempts(net.requests), {
-            message:
-              "every subscription attempt must receive HTTP 200 or abort without a response",
-          })
-          .toEqual([]);
+      await expect.poll(() => net.status()?.running).toBe(true);
+      expect(
+        net.streamErrors.filter(({ code }) => code !== "unavailable"),
+      ).toEqual([]);
+      expect(
+        net
+          .browserResponses()
+          .filter(
+            ({ path }) =>
+              !browserCommands.has(
+                path.slice(
+                  path.indexOf(browserEndpoint) + browserEndpoint.length,
+                ),
+              ),
+          ),
+      ).toEqual([]);
+      expect(
+        net.browserResponses().filter(({ status }) => status === 401),
+      ).toEqual([]);
+      await expect.poll(() => invalidBusAttempts(net.requests)).toEqual([]);
       await settledFailures(net);
       recordTransientConflicts(info, [net]);
       expect(
         net.failures.filter((failure) => !isTransientRendererConflict(failure)),
-        "only transient renderer 409s on /frame or /resize are allowed",
+        "only transient renderer 409s on /resize are allowed",
       ).toEqual([]);
-      for (const route of ["status", baseline ? "frame" : "frames/subscribe"])
+      expect(net.statusSnapshots()).toBeGreaterThanOrEqual(2);
+      for (const route of [busEndpoint, `${busEndpoint}/control`])
         expect(
-          routes.some(
-            ({ path, status }) =>
-              path === `${base}${browserEndpoint}${route}` && status === 200,
+          net.responses.some(
+            ({ path, status }) => path === `${base}${route}` && status === 200,
           ),
         ).toBe(true);
       await expectNoCredentialUi(page);
       if (!authEnabled) {
-        const bare = await fetch(
-          `${daemon.origin}${base}${browserEndpoint}status`,
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: "{}",
-          },
-        );
-        expect(bare.status).toBe(200);
+        const controller = new AbortController();
+        try {
+          const bare = await fetch(`${daemon.origin}${base}${busEndpoint}`, {
+            headers: { Accept: "text/event-stream" },
+            signal: controller.signal,
+          });
+          expect(bare.status).toBe(200);
+        } finally {
+          controller.abort();
+        }
       }
       await picture(page, info, `${authEnabled ? "C" : "B"}01-${lane}`);
     } catch (error) {
@@ -2136,14 +2019,12 @@ for (const kind of ["same", "cross"] as const) {
       );
       const image = frameImage(page).filter({ visible: true });
       await expect(image).toHaveCount(1);
-      if (!baseline)
-        await expect(
-          browserView(page).getByRole("textbox", {
-            name: "Browser page input",
-          }),
-        ).toBeEnabled({ timeout: 20_000 });
-      const fresh = net.frame(tab);
-      if (!fresh) throw new Error("No fresh link frame");
+      await expect(
+        browserView(page).getByRole("textbox", {
+          name: "Browser page input",
+        }),
+      ).toBeEnabled({ timeout: 20_000 });
+      const fresh = await spatialFrame(page, net, tab, source);
       const point = await framePoint(
         image,
         fresh,
@@ -2266,7 +2147,7 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     observers.push(net);
     await context.tracing.start({ screenshots: true, snapshots: true });
     await page.goto(`${worker.origin}/?chat=${chat}`);
-    const url = `${site.origin}/regression${baseline ? "" : "?trace"}`;
+    const url = `${site.origin}/regression?trace`;
     const script = site.script("inputregression", {
       tab_name: "Input fixture",
       steps: [{ action: "navigate", url }],
@@ -2285,28 +2166,17 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
     const sink = browserView(page).getByRole("textbox", {
       name: "Browser page input",
     });
-    if (!baseline) await expect(sink).toBeEnabled({ timeout: 20_000 });
-    const fresh = net.frame(tab);
-    if (!fresh) throw new Error("No fresh input frame");
+    await expect(sink).toBeEnabled({ timeout: 20_000 });
+    const fresh = await spatialFrame(page, net, tab, url);
     const point = await framePoint(image, fresh, 100, 128);
     type InputEvent = { kind: string; value: unknown };
-    const events = (): InputEvent[] =>
-      baseline
-        ? site.visits.flatMap(({ path, user }) =>
-            path === "/regression-event" && user
-              ? [JSON.parse(user) as InputEvent]
-              : [],
-          )
-        : (JSON.parse(
-            site.lastVisit("/input-trace")?.user ?? "[]",
-          ) as InputEvent[]);
-    const inputRequests = () =>
-      net.requests.filter(
-        (request) => request.route === "input" && request.tab_id === tab,
+    const events = () =>
+      JSON.parse(site.lastVisit("/input-trace")?.user ?? "[]") as InputEvent[];
+    const sent = () =>
+      net.requests.flatMap(({ route, tab_id, kind, status }) =>
+        route === "input" && tab_id === tab ? [{ kind, status }] : [],
       );
     const accepted = (kind: string) => ({ kind, status: acceptedInputStatus });
-    const sent = () =>
-      inputRequests().map(({ kind, status }) => ({ kind, status }));
     await page.mouse.click(point.x, point.y);
     await expect
       .poll(
@@ -2349,7 +2219,7 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
         .filter(({ kind }) => kind === "keydown")
         .map(({ value }) => value),
     ).toEqual(expect.arrayContaining(["ArrowLeft", "Backspace"]));
-    if (!baseline) {
+    {
       const initialAccepted = [
         "click",
         "text",
@@ -2362,14 +2232,13 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
       await expect.poll(sent, { timeout: 20_000 }).toEqual(initialAccepted);
       await expect.poll(events, { timeout: 20_000 }).toEqual(initialTrace);
 
-      const subscriptions = () =>
-        net.requests.filter(
-          (request) =>
-            request.route === "frames/subscribe" && request.tab_id === tab,
-        );
-      const activeStream = subscriptions().at(-1);
+      const connections = () =>
+        net.requests.filter(({ route }) => route === "event-bus");
+      const activeStream = connections().at(-1);
       expect(activeStream).toMatchObject({ status: 200, endAt: null });
-      const attempts = subscriptions().length;
+      const attempts = connections().length;
+      const activeInterest = net.frameInterest(tab);
+      expect(activeInterest).toBeDefined();
       const paused = browserView(page).getByText(
         "Page not responding to input",
         { exact: true },
@@ -2382,8 +2251,11 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
             (response) => {
               const request = response.request();
               return (
-                new URL(request.url()).pathname === `${browserEndpoint}input` &&
-                request.postDataJSON()?.key === "Enter"
+                new URL(request.url()).pathname.endsWith(
+                  `${browserEndpoint}input`,
+                ) &&
+                (request.postDataJSON() as { key?: string } | null)?.key ===
+                  "Enter"
               );
             },
             { timeout: 10_000 },
@@ -2397,7 +2269,8 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
         expect(await written.json()).toMatchObject({ input_delivery: "sent" });
         await expect.poll(sent, { timeout: 10_000 }).toEqual(beforePause);
         await expect(paused).toBeVisible({ timeout: 12_000 });
-        await expect(sink).toBeDisabled();
+        await expect(sink).toHaveAttribute("aria-disabled", "true");
+        await expect(sink).not.toBeEditable();
         await expect(sink).toBeFocused();
         await page.keyboard.press("Backspace");
         expect(sent()).toEqual(beforePause);
@@ -2420,10 +2293,25 @@ test("remote input receives keys and Chromium insertText Unicode", async ({
           { kind: "keyup", value: "Enter" },
           { kind: "input", value: "a漢🙂!c" },
         ]);
-      expect(subscriptions()).toHaveLength(attempts);
+      expect(connections()).toHaveLength(attempts);
       expect(activeStream).toMatchObject({ status: 200, endAt: null });
+      expect(net.frameInterest(tab)).toBe(activeInterest);
       expect(net.streamErrors).toEqual([]);
     }
+    await expect
+      .poll(() => net.frame(tab)?.spatial_input, { timeout: 20_000 })
+      .toBe(false);
+    await expect(browserView(page)).toHaveAttribute(
+      "data-spatial-input",
+      "false",
+    );
+    await expect(image).toBeVisible();
+    await expect(sink).toBeEditable();
+    const beforeRecovery = sent();
+    await page.keyboard.insertText("?");
+    await expect.poll(sent).toEqual([...beforeRecovery, accepted("text")]);
+    await spatialFrame(page, net, tab, url);
+    expect(sent()).toEqual([...beforeRecovery, accepted("text")]);
     await picture(page, info, "input-unicode");
   } catch (error) {
     if (page && !page.isClosed()) await picture(page, info, "failure-input");
@@ -2475,7 +2363,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
     observers.push(net);
     await context.tracing.start({ screenshots: true, snapshots: true });
     await page.goto(`${worker.origin}/?chat=${chat}`);
-    const urlA = `${site.origin}/cycle?label=A${baseline ? "" : "&observe"}`;
+    const urlA = `${site.origin}/cycle?label=A&observe`;
     const urlB = `${site.origin}/cycle?label=B`;
     const script = site.script("cyclereg", {
       tab_name: "Cycle A",
@@ -2526,7 +2414,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
           if (g > r + 60 && b > r + 60) return 2;
           return null;
         });
-    if (!baseline) {
+    {
       await expect
         .poll(cyclePixel, {
           timeout: 20_000,
@@ -2579,7 +2467,7 @@ test("ten within-chat Browser tab round trips keep identity and advancing visibl
     await expect(workspaceTab(page, titleB)).toBeVisible({
       timeout: 30_000,
     });
-    if (!baseline) {
+    {
       const switchedTick = cycleStates().at(-1)?.ticks ?? 0;
       const hidden = () =>
         cycleStates().find(

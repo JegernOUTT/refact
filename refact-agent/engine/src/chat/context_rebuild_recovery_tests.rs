@@ -444,51 +444,6 @@ async fn preview_checks_model_without_consuming_runtime_owned_calls() {
 }
 
 #[tokio::test]
-async fn failed_persistence_is_fatal_redacted_and_never_publishes_a_report() {
-    let gcx = crate::global_context::tests::make_test_gcx().await;
-    let mut s = ChatSession::new("persist-failure".into());
-    s.add_message(msg("u", "user", "original context"));
-    let before = serde_json::to_value(&s.messages).unwrap();
-    s.active_compression_attempt = Some(1);
-    status(&mut s, CompressionPhase::Running, None);
-    let source = RebuildSource::capture(&s).unwrap();
-    let thread = s.thread.clone();
-    let session = Arc::new(Mutex::new(s));
-    let report = make_reconstruction_report(
-        vec![msg("rebuilt", "user", "summary")],
-        ReconstructionMetadata::default(),
-    )
-    .unwrap();
-    let secret = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef0123456789";
-    let error = commit_report_then_observe(
-        gcx,
-        &session,
-        report,
-        &source,
-        1,
-        &thread,
-        &std::sync::atomic::AtomicBool::new(false),
-        "manual",
-        1,
-        |_| async { Err(format!("disk failed: {secret}")) },
-    )
-    .await
-    .unwrap_err();
-    let mut s = session.lock().await;
-    assert_eq!(serde_json::to_value(&s.messages).unwrap(), before);
-    assert_eq!(s.compression_phase, Some(CompressionPhase::Failed));
-    assert_eq!(
-        record_rebuild_failure(&mut s, &error),
-        CompactionOutcome::LlmUnavailable
-    );
-    assert_eq!(s.runtime.state, SessionState::Error);
-    assert_eq!(s.compression_phase, Some(CompressionPhase::Failed));
-    assert!(s.runtime.error.as_ref().unwrap().contains("disk failed"));
-    assert!(!s.runtime.error.as_ref().unwrap().contains(secret));
-    assert!(!s.messages.iter().any(|m| m.role == "compression_report"));
-}
-
-#[tokio::test]
 async fn queued_rebuild_skip_emits_truthful_unapplied_notice_without_requeueing() {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let mut s = ChatSession::new("queued-pending".into());

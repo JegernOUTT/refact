@@ -17,6 +17,10 @@ use tokio::sync::Mutex;
 use crate::global_context::{GlobalContext, SharedGlobalContext};
 use super::{Job, Trigger};
 
+fn automation_changed() {
+    crate::event_bus::insight_topics::AUTOMATION_CHANGED.bump();
+}
+
 pub const PROJECT_SOURCE_OWNER: &str = "project-automation";
 
 pub struct GenericAutomationRuntime {
@@ -71,6 +75,26 @@ impl GenericAutomationRuntime {
                     .ok_or("automation runtime unavailable".to_string())?
                     .validate_source_authority(source)
             }));
+        let mut events = runtime.sources.subscribe();
+        let closed = gcx.client_state.cancellation();
+        let weak = Arc::downgrade(&runtime);
+        let shutdown = gcx.shutdown_flag.clone();
+        crate::event_bus::keyed::spawn(gcx, async move {
+            loop {
+                if shutdown.load(std::sync::atomic::Ordering::Relaxed) || weak.strong_count() == 0 {
+                    return;
+                }
+                tokio::select! {
+                    _ = closed.cancelled() => return,
+                    event = events.recv() => match event {
+                        Ok(event) if event.app_id == PROJECT_SOURCE_OWNER => automation_changed(),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => automation_changed(),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        _ => {}
+                    }
+                }
+            }
+        });
         Ok(runtime)
     }
 
@@ -119,7 +143,9 @@ impl GenericAutomationRuntime {
             let _gate = self.gate.lock().await;
             AutomationCatalog::open(&self.root)?.compare_and_swap(expected_revision, definitions)?
         };
-        self.tick().await?;
+        let result = self.tick().await;
+        automation_changed();
+        result?;
         Ok(document)
     }
 
@@ -135,7 +161,9 @@ impl GenericAutomationRuntime {
             self.journal.approve_definition(id, digest, approved)?;
             self.record_start(id, digest, approved);
         }
-        self.tick().await
+        let result = self.tick().await;
+        automation_changed();
+        result
     }
 
     pub async fn apply_exact(
@@ -176,12 +204,15 @@ impl GenericAutomationRuntime {
                 .await
                 {
                     self.journal.approve_definition(id, digest, false)?;
+                    automation_changed();
                     return Err(error);
                 }
             }
             self.record_start(id, digest, true);
         }
-        self.tick().await
+        let result = self.tick().await;
+        automation_changed();
+        result
     }
 
     /// Trusted human-confirmation adapter only. Private IPs are exact, never a global private-network grant.
@@ -395,6 +426,7 @@ impl GenericAutomationRuntime {
         if !valid {
             authority.blocked.insert(id.clone());
             self.journal.revoke_compiled_definition(&id, &digest)?;
+            automation_changed();
             return Err("canonical source authority changed".into());
         }
         Ok(())
@@ -600,7 +632,9 @@ impl GenericAutomationRuntime {
                 .approve_definition(id, &definition.security_digest()?, false)?;
             self.record_start(id, &definition.security_digest()?, false);
         }
-        self.tick().await
+        let result = self.tick().await;
+        automation_changed();
+        result
     }
 
     pub async fn run(self: &Arc<Self>, id: &str) -> Result<Value, String> {
@@ -673,6 +707,7 @@ impl GenericAutomationRuntime {
                             &definition.security_digest()?,
                             anchor,
                         )?;
+                        automation_changed();
                     }
                     continue;
                 }
@@ -694,6 +729,7 @@ impl GenericAutomationRuntime {
                             &definition.security_digest()?,
                             at,
                         )?;
+                        automation_changed();
                     }
                     Err(error) => {
                         // Capacity is transient; a terminal attempt must not hot-loop forever.
@@ -703,6 +739,7 @@ impl GenericAutomationRuntime {
                                 &definition.security_digest()?,
                                 at,
                             )?;
+                            automation_changed();
                         }
                         tracing::warn!(automation_id=%definition.id,"automation occurrence failed: {error}");
                     }
@@ -748,6 +785,7 @@ impl GenericAutomationRuntime {
             return Err("automation authorization changed".into());
         }
         effect.started = true;
+        automation_changed();
         let result = match &definition.action {
             AutomationAction::Legacy {
                 action,
@@ -828,6 +866,7 @@ impl GenericAutomationRuntime {
                 .map(|value| (value, "automation_channels")),
         )?;
         effect.finished = true;
+        automation_changed();
         result
     }
 
@@ -1085,6 +1124,7 @@ impl Drop for Effect<'_> {
                 None,
                 Some("effect interrupted"),
             );
+            automation_changed();
         }
     }
 }

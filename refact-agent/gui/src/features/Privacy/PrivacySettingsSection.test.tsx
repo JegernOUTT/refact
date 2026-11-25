@@ -1,13 +1,16 @@
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
 import { HttpResponse, http } from "msw";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import type {
   PrivacyPolicy,
   PrivacyPolicyResponse,
   PrivacyStatusResponse,
 } from "../../services/refact/privacy";
-import { integrationsApi } from "../../services/refact/integrations";
-import { mcpMarketplaceApi } from "../../services/refact/mcpMarketplace";
 import { server } from "../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../utils/test-utils";
 import { PrivacySettingsSection } from "./PrivacySettingsSection";
@@ -66,12 +69,8 @@ function mockPolicyEndpoints(
   onSave: (policy: PrivacyPolicy) => void,
   options: { failSave?: boolean } = {},
 ) {
-  let currentPolicy = policy;
+  const bus = privacyBus();
   server.use(
-    http.get("*/v1/privacy/policy", () =>
-      HttpResponse.json({ ...response, policy: currentPolicy }),
-    ),
-    http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
     http.post("*/v1/privacy/policy", async ({ request }) => {
       const saved = (await request.json()) as PrivacyPolicy;
       onSave(saved);
@@ -81,7 +80,7 @@ function mockPolicyEndpoints(
           { status: 500 },
         );
       }
-      currentPolicy = saved;
+      bus.update("settings.privacy-policy", { ...response, policy: saved });
       return HttpResponse.json({
         ...response,
         policy: saved,
@@ -90,27 +89,44 @@ function mockPolicyEndpoints(
   );
 }
 
-const realSetTimeout = setTimeout;
+let stopBus: (() => void) | undefined;
+afterEach(() => stopBus?.());
 
-async function advanceUntil(done: () => boolean, maxSteps = 80) {
-  for (let step = 0; step < maxSteps && !done(); step += 1) {
-    await vi.advanceTimersByTimeAsync(500);
-    await new Promise<void>((resolve) => realSetTimeout(resolve, 5));
-  }
+function privacyBus(
+  policy: PrivacyPolicyResponse = response,
+  summary: PrivacyStatusResponse = status,
+) {
+  return catalogEventBus({
+    "settings.privacy-policy": policy,
+    "settings.privacy-status": summary,
+  });
+}
+
+function mount() {
+  const view = render(<PrivacySettingsSection />, {
+    preloadedState: {
+      config: {
+        host: "web",
+        lspPort: 8001,
+        lspUrl: "http://127.0.0.1:8001",
+        apiKey: null,
+        themeProps: {},
+      },
+    },
+  });
+  view.store.dispatch(startEventBus());
+  stopBus = () => view.store.dispatch(stopEventBus());
+  return view;
 }
 
 describe("PrivacySettingsSection", () => {
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
   it("groups destinations by kind and saves a zone toggle only after Save changes", async () => {
     let savedPolicy: PrivacyPolicy | null = null;
     mockPolicyEndpoints((saved) => {
       savedPolicy = saved;
     });
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     const providerTab = await screen.findByRole("button", {
       name: /Model providers/,
@@ -147,7 +163,7 @@ describe("PrivacySettingsSection", () => {
       savedPolicy = saved;
     });
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     await view.user.click(
       await screen.findByRole("button", { name: /^trusted/, expanded: false }),
@@ -175,7 +191,7 @@ describe("PrivacySettingsSection", () => {
       savedPolicy = saved;
     });
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     expect(await screen.findByText("*.blocked")).toBeInTheDocument();
 
@@ -200,7 +216,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     await view.user.click(
       await screen.findByRole("button", { name: "Add zone" }),
@@ -226,7 +242,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     const name = await screen.findByRole("textbox", {
       name: "Zone name for secrets",
     });
@@ -257,7 +273,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     await view.user.click(
       await screen.findByRole("button", { name: "Add zone" }),
@@ -300,7 +316,7 @@ describe("PrivacySettingsSection", () => {
   it("keeps the access matrix collapsed until requested", async () => {
     mockPolicyEndpoints(() => undefined);
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
 
     const toggle = await screen.findByRole("button", { name: "Show matrix" });
     expect(
@@ -316,27 +332,23 @@ describe("PrivacySettingsSection", () => {
   });
 
   it("shows configuration and degraded-observation errors loudly", async () => {
-    server.use(
-      http.get("*/v1/privacy/policy", () =>
-        HttpResponse.json({
-          ...response,
-          error: "privacy.yaml: malformed glob",
-        } satisfies PrivacyPolicyResponse),
-      ),
-      http.get("*/v1/privacy/status", () =>
-        HttpResponse.json({
-          platform: "linux",
-          observation: {
-            platform_supported: true,
-            runtime_available: false,
-            last_error: "PTRACE_TRACEME is unavailable",
-          },
-          config_error: "privacy.yaml: malformed glob",
-        } satisfies PrivacyStatusResponse),
-      ),
+    privacyBus(
+      {
+        ...response,
+        error: "privacy.yaml: malformed glob",
+      },
+      {
+        platform: "linux",
+        observation: {
+          platform_supported: true,
+          runtime_available: false,
+          last_error: "PTRACE_TRACEME is unavailable",
+        },
+        config_error: "privacy.yaml: malformed glob",
+      },
     );
 
-    render(<PrivacySettingsSection />);
+    mount();
 
     expect(
       await screen.findByRole("alert", {
@@ -350,22 +362,17 @@ describe("PrivacySettingsSection", () => {
   });
 
   it("does not claim runtime availability before an observation attempt", async () => {
-    server.use(
-      http.get("*/v1/privacy/policy", () => HttpResponse.json(response)),
-      http.get("*/v1/privacy/status", () =>
-        HttpResponse.json({
-          platform: "linux",
-          observation: {
-            platform_supported: true,
-            runtime_available: false,
-            last_error: null,
-          },
-          config_error: null,
-        } satisfies PrivacyStatusResponse),
-      ),
-    );
+    privacyBus(response, {
+      platform: "linux",
+      observation: {
+        platform_supported: true,
+        runtime_available: false,
+        last_error: null,
+      },
+      config_error: null,
+    });
 
-    render(<PrivacySettingsSection />);
+    mount();
 
     expect(await screen.findByText("Runtime unknown")).toBeInTheDocument();
     expect(
@@ -377,7 +384,7 @@ describe("PrivacySettingsSection", () => {
 
   it("shows that folder patterns are recursive", async () => {
     mockPolicyEndpoints(() => undefined);
-    render(<PrivacySettingsSection />);
+    mount();
     expect(
       (
         await screen.findAllByText(
@@ -391,7 +398,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     await view.user.click(
       await screen.findByRole("button", { name: "Remove zone secrets" }),
     );
@@ -428,7 +435,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     await view.user.click(
       await screen.findByRole("button", { name: "Remove zone secrets" }),
     );
@@ -461,21 +468,17 @@ describe("PrivacySettingsSection", () => {
       ],
     };
     const savedPolicies: PrivacyPolicy[] = [];
-    let currentPolicy = threeZones;
+    const bus = privacyBus({ ...response, policy: threeZones });
     server.use(
-      http.get("*/v1/privacy/policy", () =>
-        HttpResponse.json({ ...response, policy: currentPolicy }),
-      ),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
       http.post("*/v1/privacy/policy", async ({ request }) => {
         const saved = (await request.json()) as PrivacyPolicy;
         savedPolicies.push(saved);
-        currentPolicy = saved;
+        bus.update("settings.privacy-policy", { ...response, policy: saved });
         return HttpResponse.json({ ...response, policy: saved });
       }),
     );
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     const name = await screen.findByRole("textbox", {
       name: "Zone name for internal",
     });
@@ -527,7 +530,7 @@ describe("PrivacySettingsSection", () => {
       failSave: true,
     });
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     await view.user.click(
       await screen.findByRole("button", { name: "Remove zone secrets" }),
     );
@@ -547,208 +550,38 @@ describe("PrivacySettingsSection", () => {
     ).toBeInTheDocument();
   });
 
-  it("refetches destinations after an integration is saved", async () => {
-    let destinations = response.destinations;
-    let policyFetches = 0;
+  it("applies pushed discovery without reading the retired policy endpoint", async () => {
+    let requests = 0;
+    const bus = privacyBus({ ...response, discovery_deferred: true });
     server.use(
       http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json({ ...response, destinations });
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-      http.post("*/v1/integration-save", () => HttpResponse.json({})),
-    );
-
-    const view = render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: /^trusted/, expanded: false });
-    expect(
-      screen.queryByRole("button", { name: /^http_unreal/ }),
-    ).not.toBeInTheDocument();
-    const fetchesBefore = policyFetches;
-
-    destinations = [
-      ...response.destinations,
-      { id: "http_unreal", kind: "provider", display_name: "http_unreal" },
-    ];
-    await view.store.dispatch(
-      integrationsApi.endpoints.saveIntegration.initiate({
-        filePath: "/home/user/.config/refact/integrations.d/http_unreal.yaml",
-        values: {},
+        requests += 1;
+        return HttpResponse.error();
       }),
     );
-
+    const view = mount();
+    await screen.findByRole("button", { name: "Add zone" });
+    bus.update("settings.privacy-policy", {
+      ...response,
+      destinations: [
+        ...response.destinations,
+        { id: "new-provider", kind: "provider", display_name: "New Provider" },
+      ],
+    });
     await view.user.click(
-      await screen.findByRole("button", {
-        name: /^http_unreal/,
-        expanded: false,
-      }),
+      await screen.findByRole("button", { name: /^New Provider/ }),
     );
-    expect(policyFetches).toBeGreaterThan(fetchesBefore);
     expect(
-      screen.getByRole("switch", { name: "Send secrets to http_unreal" }),
+      screen.getByRole("switch", { name: "Send secrets to New Provider" }),
     ).toBeInTheDocument();
-  });
-
-  it("refetches the privacy policy after an MCP marketplace install", async () => {
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json(response);
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-      http.post("*/v1/mcp/marketplace/install", () =>
-        HttpResponse.json({ config_path: "/tmp/mcp_x.yaml" }),
-      ),
-    );
-
-    const view = render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    const fetchesBefore = policyFetches;
-
-    await view.store.dispatch(
-      mcpMarketplaceApi.endpoints.installServer.initiate({ server_id: "x" }),
-    );
-
-    await waitFor(() => expect(policyFetches).toBeGreaterThan(fetchesBefore));
-  });
-
-  it("refetches on mount even when a policy is cached", async () => {
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json(response);
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-    );
-
-    const first = render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    expect(policyFetches).toBe(1);
-    first.unmount();
-
-    render(<PrivacySettingsSection />, { store: first.store });
-    await waitFor(() => expect(policyFetches).toBe(2));
-  });
-
-  it("polls again while destination discovery is deferred", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json({
-          ...response,
-          discovery_deferred: policyFetches < 2,
-        });
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-    );
-
-    render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    expect(policyFetches).toBe(1);
-
-    await vi.advanceTimersByTimeAsync(3000);
-    await waitFor(() => expect(policyFetches).toBe(2));
-
-    await vi.advanceTimersByTimeAsync(6000);
-    expect(policyFetches).toBe(2);
-  });
-
-  it("keeps polling after a rejected discovery refetch", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        if (policyFetches === 2) {
-          return HttpResponse.json({ detail: "boom" }, { status: 500 });
-        }
-        return HttpResponse.json({
-          ...response,
-          discovery_deferred: policyFetches < 3,
-        });
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-    );
-
-    render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    expect(policyFetches).toBe(1);
-
-    await advanceUntil(() => policyFetches >= 2);
-    expect(policyFetches).toBe(2);
-
-    await advanceUntil(() => policyFetches >= 3);
-    expect(policyFetches).toBe(3);
-
-    await vi.advanceTimersByTimeAsync(9000);
-    expect(policyFetches).toBe(3);
-  });
-
-  it("stops polling at the retry cap and polls again for a new episode", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json({ ...response, discovery_deferred: true });
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-      http.post("*/v1/integration-save", () => HttpResponse.json({})),
-    );
-
-    const view = render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    expect(policyFetches).toBe(1);
-
-    await advanceUntil(() => policyFetches >= 11, 200);
-    expect(policyFetches).toBe(11);
-
-    await vi.advanceTimersByTimeAsync(30000);
-    expect(policyFetches).toBe(11);
-
-    await view.store.dispatch(
-      integrationsApi.endpoints.saveIntegration.initiate({
-        filePath: "/home/user/.config/refact/integrations.d/http_unreal.yaml",
-        values: {},
-      }),
-    );
-    await waitFor(() => expect(policyFetches).toBe(12));
-
-    await advanceUntil(() => policyFetches >= 13);
-    expect(policyFetches).toBe(13);
-    await advanceUntil(() => policyFetches >= 14);
-    expect(policyFetches).toBe(14);
-  });
-
-  it("schedules no discovery polling after unmount", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    let policyFetches = 0;
-    server.use(
-      http.get("*/v1/privacy/policy", () => {
-        policyFetches += 1;
-        return HttpResponse.json({ ...response, discovery_deferred: true });
-      }),
-      http.get("*/v1/privacy/status", () => HttpResponse.json(status)),
-    );
-
-    const view = render(<PrivacySettingsSection />);
-    await screen.findByRole("button", { name: "Add zone" });
-    expect(policyFetches).toBe(1);
-
-    view.unmount();
-    await vi.advanceTimersByTimeAsync(30000);
-    expect(policyFetches).toBe(1);
+    expect(requests).toBe(0);
   });
 
   it("deletes the original server zone when a renamed unsaved zone is removed", async () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     const name = await screen.findByRole("textbox", {
       name: "Zone name for secrets",
     });
@@ -781,7 +614,7 @@ describe("PrivacySettingsSection", () => {
     const savedPolicies: PrivacyPolicy[] = [];
     mockPolicyEndpoints((saved) => savedPolicies.push(saved));
 
-    const view = render(<PrivacySettingsSection />);
+    const view = mount();
     await view.user.click(
       await screen.findByRole("button", { name: "Add zone" }),
     );

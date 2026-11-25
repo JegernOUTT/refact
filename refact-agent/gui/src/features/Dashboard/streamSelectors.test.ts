@@ -85,15 +85,7 @@ function makeState(
         generation: 1,
       },
     },
-    tasksApi: {
-      queries: {
-        "listTasks(undefined)": {
-          endpointName: "listTasks",
-          status: "fulfilled",
-          data: tasks,
-        },
-      },
-    },
+    tasksUI: { openTasks: [], list: tasks },
   } as unknown as RootState;
 }
 

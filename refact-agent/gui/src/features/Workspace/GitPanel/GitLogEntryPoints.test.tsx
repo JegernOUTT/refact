@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { http, HttpResponse } from "msw";
 import {
   fireEvent,
@@ -7,14 +7,23 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 import type { ReactNode } from "react";
 import { Provider } from "react-redux";
 
 import { setUpStore } from "../../../app/store";
-import { render } from "../../../utils/test-utils";
+import { render as renderWithStore } from "../../../utils/test-utils";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { updateConfig } from "../../Config/configSlice";
 import { useWorkspaceShortcuts } from "../useWorkspaceShortcuts";
 import { server } from "../../../utils/mockServer";
+import {
+  variantParams,
+  workspaceBusFixture,
+} from "../FilesPanel/workspaceBusFixture";
 import type { GitStatusRoot } from "../../../services/refact/gitRead";
 import { GitDock } from "./GitDock";
 import { GitPanel } from "./GitPanel";
@@ -51,24 +60,64 @@ const STATUS: GitStatusRoot = {
 
 let logCalls: URLSearchParams[] = [];
 
+let bus: ReturnType<typeof workspaceBusFixture> | undefined;
+
+let store: ReturnType<typeof renderWithStore>["store"] | undefined;
+
+function render(...args: Parameters<typeof renderWithStore>) {
+  const view = renderWithStore(...args);
+  store = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return view;
+}
+
+afterEach(() => {
+  store?.dispatch(stopEventBus());
+  store = undefined;
+  bus?.close();
+  bus = undefined;
+});
+
 function installHandlers() {
   logCalls = [];
+  bus = workspaceBusFixture(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic === "workspace.git") {
+      if (kind === "" || kind === "status") return { roots: [STATUS] };
+      if (kind === "branches") {
+        return {
+          roots: [
+            {
+              root: ROOT,
+              current: "main",
+              branches: [
+                { name: "main", is_head: true, upstream: "origin/main" },
+                { name: "feature/login", is_head: false, upstream: null },
+              ],
+            },
+          ],
+        };
+      }
+    }
+    if (topic === "workspace.worktrees" && (kind === "" || kind === "list")) {
+      const source = params.get("source_workspace_root") ?? ROOT;
+      return {
+        list: {
+          project_hash: "project",
+          source_workspace_root: source,
+          source_current_branch: "main",
+          source_branches: ["main"],
+          worktrees: [],
+        },
+        summary: { source_workspace_root: source, worktrees: [] },
+      };
+    }
+    return undefined;
+  });
   server.use(
-    http.get("*/v1/git/status", () => HttpResponse.json({ roots: [STATUS] })),
-    http.get("*/v1/git/branches", () =>
-      HttpResponse.json({
-        roots: [
-          {
-            root: ROOT,
-            current: "main",
-            branches: [
-              { name: "main", is_head: true, upstream: "origin/main" },
-              { name: "feature/login", is_head: false, upstream: null },
-            ],
-          },
-        ],
-      }),
-    ),
+    ...bus.handlers,
     http.get("*/v1/git/log", ({ request }) => {
       logCalls.push(new URL(request.url).searchParams);
       return HttpResponse.json({
@@ -107,15 +156,6 @@ function installHandlers() {
         branches: ["main"],
         files: [],
         files_truncated: false,
-      }),
-    ),
-    http.get("*/v1/worktrees", () =>
-      HttpResponse.json({
-        project_hash: "project",
-        source_workspace_root: ROOT,
-        source_current_branch: "main",
-        source_branches: ["main"],
-        worktrees: [],
       }),
     ),
   );

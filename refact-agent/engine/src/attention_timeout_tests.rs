@@ -113,7 +113,10 @@ async fn an_expired_low_priority_question_is_answered_with_its_default_once() {
         .unwrap()
         .question_id
         .clone();
-    let asked_at_ms = session.lock().await.pending_questions[0].asked_at_ms;
+    let (asked_at_ms, mut updates) = {
+        let live = session.lock().await;
+        (live.pending_questions[0].asked_at_ms, live.subscribe())
+    };
     let due = app
         .questions()
         .get(&question_id)
@@ -138,7 +141,21 @@ async fn an_expired_low_priority_question_is_answered_with_its_default_once() {
         crate::attention_delivery::apply_timeout_defaults(&app, due + Duration::seconds(1)).await,
         0
     );
-    wait_until_answered(&session).await;
+    let resolution = format!("attention-timeout:{question_id}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            updates.recv().await.unwrap();
+            let live = session.lock().await;
+            if live.pending_questions[0].status == PendingQuestionStatus::Answered
+                && live.messages.iter().any(|message| {
+                    message.extra.get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
+                        .and_then(serde_json::Value::as_str) == Some(resolution.as_str())
+                })
+            {
+                break;
+            }
+        }
+    }).await.expect("default answer continuation did not settle");
 
     let session = session.lock().await;
     let set = &session.pending_questions[0];
@@ -149,7 +166,10 @@ async fn an_expired_low_priority_question_is_answered_with_its_default_once() {
         Some(format!("attention-timeout:{question_id}").as_str())
     );
     assert_eq!(set.asked_at_ms, asked_at_ms);
-    assert_eq!(session.runtime.state, refact_chat_api::SessionState::Idle);
+    assert_eq!(session.messages.iter().filter(|message| {
+        message.role == "user" && message.extra.get(refact_chat_api::CLIENT_MESSAGE_ID_EXTRA_KEY)
+            .and_then(serde_json::Value::as_str) == Some(resolution.as_str())
+    }).count(), 1);
     assert!(session.messages.iter().any(|message| {
         message.role == "event"
             && message.content.content_text_only()

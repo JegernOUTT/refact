@@ -23,6 +23,17 @@ pub struct PythonWorkspace {
 const MANIFEST: &str = "state.json";
 /// The one pending manifest name of the layout before per-attempt names; still recovered.
 const PENDING_MANIFEST: &str = "state.json.new";
+fn legacy_fault_pending(dir: &Path) -> bool {
+    #[cfg(test)]
+    {
+        return SAVE_FAULTS.lock().unwrap().iter().any(|(path, step)| {
+            path == dir && matches!(step.as_str(), "manifest_written" | "manifest_write_cut")
+        });
+    }
+    #[cfg(not(test))]
+    { let _ = dir; false }
+}
+
 const LEGACY_GENERATION: &str = "state.monty";
 /// A file of unknown origin may be another engine's save in progress until it is this old.
 const UNKNOWN_FILE_GRACE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
@@ -124,6 +135,8 @@ impl std::error::Error for ResetReason {}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PersistOutcome {
     pub persisted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
     pub bytes: u64,
     /// What to tell about a large state, when it is due.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +331,51 @@ impl PythonWorkspace {
             return Ok(None);
         };
         Self::for_trajectory(app, chat_id, path).await.map(Some)
+    }
+
+    pub(crate) fn for_bus_chat(
+        app: &AppState,
+        chat: &crate::chat::types::ChatSession,
+        project: &Path,
+    ) -> Result<Self, String> {
+        use crate::chat::trajectories::{chat_folder_name, validate_trajectory_id};
+        let valid_id = |id: &str| validate_trajectory_id(id).map_err(|error| error.message);
+        let id = &chat.chat_id;
+        valid_id(id)?;
+        let base = project.join(".refact");
+        let dir = match (&chat.thread.task_meta, &chat.thread.buddy_meta) {
+            (Some(meta), None) => {
+                crate::tasks::storage::validate_task_id(&meta.task_id)?;
+                if !matches!(
+                    meta.role.as_str(),
+                    "planner" | "linked" | "agents" | "subchats"
+                ) {
+                    return Err("Python task storage is unavailable".into());
+                }
+                if let Some(agent) = &meta.agent_id {
+                    valid_id(agent)?;
+                }
+                crate::tasks::storage::get_task_trajectory_dir(
+                    &base.join("tasks").join(&meta.task_id),
+                    &meta.role,
+                    meta.agent_id.as_deref(),
+                )
+            }
+            (None, Some(_)) => base.join("buddy/chats/conversations"),
+            (None, None) => {
+                let root = chat.thread.root_chat_id.as_deref();
+                if let Some(root) = root {
+                    valid_id(root)?;
+                }
+                base.join("trajectories").join(chat_folder_name(id, root))
+            }
+            (Some(_), Some(_)) => return Err("Python workspace ownership is unavailable".into()),
+        };
+        Ok(Self::from_trajectory(
+            &dir.join(format!("{id}.json")),
+            id,
+            app.paths.config_dir.join("python_state.key"),
+        ))
     }
 
     async fn for_trajectory(app: &AppState, chat_id: &str, path: PathBuf) -> Result<Self, String> {
@@ -604,6 +662,22 @@ impl PythonWorkspace {
         state: NewState,
         max_state_bytes: u64,
     ) -> Result<PersistOutcome, String> {
+        self.record_snapshot_when(state, max_state_bytes, &|| true).await
+    }
+
+    pub(crate) async fn write_capture(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
+        use tokio::io::AsyncWriteExt;
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path).await.map_err(|e| e.to_string())?;
+        file.write_all(bytes).await.map_err(|e| e.to_string())?;
+        file.sync_all().await.map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn record_snapshot_when(
+        &self,
+        state: NewState,
+        max_state_bytes: u64,
+        current: &(impl Fn() -> bool + Sync),
+    ) -> Result<PersistOutcome, String> {
         let name = state
             .generation
             .file_name()
@@ -653,7 +727,7 @@ impl PythonWorkspace {
             variables_unknown: state.variables_unknown,
             taint: state.taint,
         };
-        self.publish_manifest(&meta).await?;
+        if !self.publish_manifest(&meta, current).await? { return Ok(PersistOutcome::default()); }
         if interrupted(&self.dir, "published") {
             return Err("interrupted".into());
         }
@@ -678,10 +752,9 @@ impl PythonWorkspace {
     }
     /// The manifest is written under a name of its own, made durable, then renamed over the
     /// current one; a pending manifest of another attempt is never written over.
-    async fn publish_manifest(&self, meta: &StateMeta) -> Result<(), String> {
-        let pending = self
-            .dir
-            .join(format!("{MANIFEST}.{}.new", uuid::Uuid::new_v4().simple()));
+    async fn publish_manifest(&self, meta: &StateMeta, current: &(impl Fn() -> bool + Sync)) -> Result<bool, String> {
+        let extension = if cfg!(test) && legacy_fault_pending(&self.dir) { "new" } else { "staging" };
+        let pending = self.dir.join(format!("{MANIFEST}.{}.{extension}", uuid::Uuid::new_v4().simple()));
         let data = serde_json::to_vec_pretty(meta).map_err(|e| e.to_string())?;
         if interrupted(&self.dir, "manifest_write_cut") {
             let _ = fs::write(&pending, &data[..data.len() / 2]).await;
@@ -706,8 +779,8 @@ impl PythonWorkspace {
         if interrupted(&self.dir, "manifest_written") {
             return Err("interrupted".into());
         }
-        let installed = install_manifest(&pending, &self.dir.join(MANIFEST)).await;
-        if installed.is_err() {
+        let installed = install_manifest_when(&pending, &self.dir.join(MANIFEST), current).await;
+        if !matches!(installed, Ok(true)) {
             let _ = fs::remove_file(&pending).await;
         }
         installed
@@ -741,7 +814,7 @@ impl PythonWorkspace {
                 .is_some_and(|age| age > UNKNOWN_FILE_GRACE);
             if (name.starts_with("state.monty.") && name.ends_with(".tmp"))
                 || name.starts_with("state.tmp.")
-                || (old && is_pending_manifest_name(name))
+                || (old && (is_pending_manifest_name(name) || (name.starts_with("state.json.") && name.ends_with(".staging"))))
             {
                 remove_file(&entry.path()).await?;
             } else if is_generation_name(name) && !keep.contains(&name) {
@@ -858,7 +931,9 @@ impl PythonWorkspace {
     pub async fn delete_for_chat(app: &AppState, chat_id: &str) -> Result<(), String> {
         app.python_tool.registry.drop_chat(chat_id).await;
         let workspace = Self::for_chat(app, chat_id).await?;
-        remove_dir(workspace.dir()).await
+        remove_dir(workspace.dir()).await?;
+        app.python_tool.registry.workspace_changed(chat_id);
+        Ok(())
     }
     /// Copies the source's last published state, artifacts and their ledger into a new chat.
     /// The destination is held for the copy, so its first run waits for it and says what was
@@ -888,6 +963,7 @@ impl PythonWorkspace {
         for note in outcome.notes(src_chat_id) {
             lease.note(note);
         }
+        app.python_tool.registry.workspace_changed(dst_chat_id);
         Ok(outcome)
     }
     /// While a run of the source is active, its artifacts changed since it started and without
@@ -926,6 +1002,7 @@ impl PythonWorkspace {
             Err(reason) => outcome.variables_not_copied = Some(reason),
         }
         let busy_since = active_run_start(&self.runs_dir());
+        let privacy_pending = run_privacy_pending(&self.dir);
         let artifacts = self.artifacts_dir();
         let canonical = fs::canonicalize(&artifacts).await.ok();
         let mut labelled = std::collections::HashSet::new();
@@ -956,7 +1033,7 @@ impl PythonWorkspace {
         }
         outcome.artifacts_skipped =
             copy_tree(&artifacts, &dst.artifacts_dir(), |relative, meta| {
-                busy_since.is_some_and(|since| {
+                (privacy_pending && busy_since.is_none()) || busy_since.is_some_and(|since| {
                     !labelled.contains(relative)
                         && meta.modified().map_or(true, |modified| {
                             modified + std::time::Duration::from_secs(2) >= since
@@ -1042,21 +1119,28 @@ async fn verify_digest(pinned: &PinnedState) -> Result<(), Check> {
 /// Replaces the manifest in one rename. Where the platform cannot replace atomically, the
 /// complete pending manifest stays until the rename, so the next start can finish it.
 async fn install_manifest(pending: &Path, manifest: &Path) -> Result<(), String> {
+    install_manifest_when(pending, manifest, &|| true).await.map(|_| ())
+}
+
+async fn install_manifest_when(pending: &Path, manifest: &Path, current: &(impl Fn() -> bool + Sync)) -> Result<bool, String> {
     if manifest
         .parent()
         .is_some_and(|dir| interrupted(dir, "install"))
     {
         return Err("Cannot publish Python state metadata: injected failure".into());
     }
-    crate::chat::trajectory_archive::with_trajectory_mutation_lock(fs::rename(pending, manifest))
-        .await
-        .map_err(|e| format!("Cannot publish Python state metadata: {e}"))?;
+    let installed = crate::chat::trajectory_archive::with_trajectory_mutation_lock(async {
+        if !current() { return Ok(false); }
+        fs::rename(pending, manifest).await.map_err(|e| format!("Cannot publish Python state metadata: {e}"))?;
+        Ok::<_, String>(true)
+    }).await?;
+    if !installed { return Ok(false); }
     if let Some(dir) = manifest.parent() {
         if let Err(e) = sync_dir(dir).await {
             tracing::warn!("Python state metadata may not be durable yet: {e}");
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A folder whose filesystem cannot sync folders is only warned about.
@@ -1349,6 +1433,8 @@ pub async fn enforce_project_quota(
                 .await
                 .map_err(|e| e.to_string())?;
             if meta.is_dir() {
+                // Keep the marker for abandoned output; pruning it would expose unlabelled files.
+                if fs::symlink_metadata(run.join(RUN_PRIVACY_PENDING)).await.is_ok() { continue; }
                 let data = match read_run_metadata(&run.join(RUN_SUMMARY_FILE)).await {
                     Some(summary) => Some(summary),
                     None => read_run_metadata(&run.join("run.json")).await,
@@ -1930,6 +2016,56 @@ mod artifacts_tests {
             existing.dir(),
             root.join(".refact/trajectories/unsaved-root/python/unsaved-child")
         );
+    }
+}
+
+pub(crate) use refact_python_kernel::protocol::RUN_PRIVACY_PENDING;
+
+pub(crate) async fn await_run_output(
+    registry: &crate::python_tool::registry::KernelRegistry,
+    path: &Path,
+) -> Result<(), String> {
+    let Some(dir) = refact_python_kernel::protocol::python_run_directory(path) else {
+        return Ok(());
+    };
+    let mut changes = registry.workspace_changes().0.subscribe();
+    let marker = dir.join(RUN_PRIVACY_PENDING);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            match fs::symlink_metadata(&marker).await {
+                Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Ok(()),
+                Err(_) => return Err("Python output publication is unavailable".into()),
+                Ok(_) => {}
+            }
+            if !ACTIVE_RUN_PATHS.get_or_init(Default::default).lock().unwrap().contains_key(dir) {
+                // Recheck after observing an inactive run: completion removes the marker first.
+                return match fs::symlink_metadata(&marker).await {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    _ => Err("Python output was not published".into()),
+                };
+            }
+            match changes.recv().await {
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => (),
+                Err(_) => return Err("Python output publication closed".into()),
+            }
+        }
+    }).await.map_err(|_| "Python output publication is still pending".to_string())?
+}
+
+pub(crate) fn run_privacy_pending(workspace: &Path) -> bool {
+    if active_run_start(&workspace.join("runs")).is_some() {
+        return true;
+    }
+    match std::fs::read_dir(workspace.join("runs")) {
+        Ok(runs) => runs.take(10_001).enumerate().any(|(index, run)| {
+            index == 10_000 || run.is_err() || run.is_ok_and(|run| {
+                match std::fs::symlink_metadata(run.path().join(RUN_PRIVACY_PENDING)) {
+                    Ok(_) => true,
+                    Err(e) => !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+                }
+            })
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
 }
 

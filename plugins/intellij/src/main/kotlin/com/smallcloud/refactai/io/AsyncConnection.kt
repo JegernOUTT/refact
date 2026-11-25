@@ -7,7 +7,6 @@ import com.google.gson.JsonSyntaxException
 import com.intellij.openapi.Disposable
 import com.intellij.util.text.findTextRange
 import org.apache.hc.client5.http.async.methods.AbstractBinResponseConsumer
-import org.apache.hc.client5.http.async.methods.SimpleHttpRequest
 import org.apache.hc.client5.http.config.RequestConfig
 import org.apache.hc.client5.http.impl.DefaultHttpRequestRetryStrategy
 import org.apache.hc.client5.http.impl.async.CloseableHttpAsyncClient
@@ -87,10 +86,6 @@ class AsyncConnection : Disposable {
 
     init {
         client.start()
-    }
-
-    fun ping(uri: URI) {
-        client.execute(SimpleHttpRequest.create(Method.GET, uri), null).get(5, TimeUnit.SECONDS)
     }
 
     fun get(

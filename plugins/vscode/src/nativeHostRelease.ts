@@ -123,11 +123,11 @@ export class NativeReleaseTransport implements ReleaseTransport {
     receipts?: ReleaseClaim[];
 }
 
-export function registerNativeHostRelease(context: vscode.ExtensionContext): void {
+export function registerNativeHostRelease(context: vscode.ExtensionContext): () => void {
     // Synchronous activation-time snapshot BEFORE any command registration/install.
     let running: RunningIdentity;
     try { running = Object.freeze({ ...installedIdentity(context.extensionPath, String(context.extension.packageJSON.version)), host_session_id: randomUUID() }); }
-    catch { console.warn('Native release unavailable: activation identity could not be captured'); return; }
+    catch { console.warn('Native release unavailable: activation identity could not be captured'); return () => undefined; }
     const ledger = new FileReleaseClaims(path.join(context.globalStorageUri.fsPath, 'host-release-claims'));
     const observe = async (): Promise<InstalledIdentity> => {
         const extension = vscode.extensions.getExtension(context.extension.id);
@@ -206,11 +206,11 @@ export function registerNativeHostRelease(context: vscode.ExtensionContext): voi
         await new HostReleaseOwner({ ...host, claims: async () => transport.receipts ?? [] }, transport).reconcile();
     };
     context.subscriptions.push(vscode.commands.registerCommand('refactaicmd.hostReleaseReconcile', reconcile));
-    // Bounded startup retry only reports observations; it NEVER dispatches installation.
-    let attempts = 0;
-    const timer = setInterval(() => {
-        if (++attempts > 30) { clearInterval(timer); return; }
-        if (global.rust_binary_blob?.project_id) { clearInterval(timer); void reconcile().catch(() => console.warn('Native release reconciliation pending')); }
-    }, 2000);
-    context.subscriptions.push({ dispose: () => clearInterval(timer) });
+    // The first project attachment reports observations; it NEVER dispatches installation.
+    let reconciled = false;
+    return () => {
+        if (reconciled || !global.rust_binary_blob?.project_id) { return; }
+        reconciled = true;
+        void reconcile().catch(() => console.warn('Native release reconciliation pending'));
+    };
 }

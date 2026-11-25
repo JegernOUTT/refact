@@ -363,8 +363,7 @@
     <script>
       const initialData = __REFACT_DAEMON_PICKER_DATA__;
       const state = { data: initialData };
-      let logSource = null;
-      let daemonLogSource = null;
+      let logRequest = null;
       let daemonLogsPaused = false;
 
       function escapeHtml(value) {
@@ -397,58 +396,32 @@
         return `${Math.floor(value / 3600)}h ${Math.floor((value % 3600) / 60)}m`;
       }
 
-      function appendLog(out, text) {
-        if (!out) return;
-        const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 48;
-        out.textContent += text + "\n";
-        if (atBottom) out.scrollTop = out.scrollHeight;
-      }
-
-      function streamUrl(projectId) {
-        return projectId
-          ? `/daemon/v1/logs/stream?project_id=${encodeURIComponent(projectId)}&tail=300`
-          : "/daemon/v1/logs/stream?tail=300";
-      }
-
       function openLogs(projectId, label, logPath) {
         closeLogs();
+        const request = logRequest = new AbortController();
         document.getElementById("log-modal").hidden = false;
         document.getElementById("log-modal-title").textContent = `Logs · ${label}`;
         document.getElementById("log-modal-path").textContent = logPath || "";
         const out = document.getElementById("log-modal-output");
-        out.textContent = "";
-        logSource = new EventSource(streamUrl(projectId));
-        logSource.onmessage = function (event) {
-          appendLog(out, event.data);
-        };
+        out.textContent = "Loading…";
+        fetch(`/daemon/v1/logs?project_id=${encodeURIComponent(projectId)}&tail=300`, {signal: request.signal})
+          .then(response => { if (!response.ok) throw new Error(`Log download failed (${response.status})`); return response.text(); })
+          .then(text => { if (logRequest === request) out.textContent = text; })
+          .catch(error => { if (logRequest === request) out.textContent = error.message; });
       }
 
       function closeLogs() {
-        if (logSource) {
-          logSource.close();
-          logSource = null;
-        }
-        const modal = document.getElementById("log-modal");
-        if (modal) modal.hidden = true;
+        if (logRequest) logRequest.abort();
+        logRequest = null;
+        document.getElementById("log-modal").hidden = true;
       }
 
-      function startDaemonLogs() {
-        stopDaemonLogs();
-        daemonLogsPaused = false;
-        document.getElementById("daemon-log-toggle").textContent = "Pause";
+      function renderDaemonLogs() {
+        if (daemonLogsPaused || !Array.isArray(busValues["daemon.logs"]?.lines)) return;
         const out = document.getElementById("daemon-log-output");
-        out.textContent = "";
-        daemonLogSource = new EventSource(streamUrl(null));
-        daemonLogSource.onmessage = function (event) {
-          appendLog(out, event.data);
-        };
-      }
-
-      function stopDaemonLogs() {
-        if (daemonLogSource) {
-          daemonLogSource.close();
-          daemonLogSource = null;
-        }
+        const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 48;
+        out.textContent = busValues["daemon.logs"].lines.join("\n");
+        if (atBottom) out.scrollTop = out.scrollHeight;
       }
 
       function render(data) {
@@ -506,47 +479,129 @@
         };
       }
 
-      async function refresh() {
-        const label = document.getElementById("refresh-state");
-        try {
-          const responses = await Promise.all([
-            fetch("/daemon/v1/status"),
-            fetch("/daemon/v1/workers"),
-          ]);
-          if (responses.some(function (response) { return response.status === 401; })) throw new Error("Authentication required. Open this page through the daemon launch URL.");
-          if (!responses[0].ok || !responses[1].ok) throw new Error("daemon request failed");
-          const status = await responses[0].json();
-          const workers = await responses[1].json();
-          state.data = mergeData(status, workers, state.data);
+      const busValues = Object.create(null);
+      const busTopics = ["daemon.identity", "daemon.projects", "daemon.workers", "daemon.logs", "daemon.settings"];
+      const daemonScope = {kind: "daemon"};
+      let disposed = false;
+      let busController;
+
+      function applyBusValue(topic, payload) {
+        busValues[topic] = payload;
+        if (topic === "daemon.logs") renderDaemonLogs();
+        if (topic === "daemon.settings" && !document.getElementById("settings-modal").hidden) fillSettings(payload);
+        if (["daemon.identity", "daemon.projects", "daemon.workers"].includes(topic)) {
+          const identity = busValues["daemon.identity"] || state.data.daemon || {};
+          const workers = busValues["daemon.workers"];
+          if (workers) {
+            const uptime = identity.started_at_ms ? Math.max(0, Math.floor((Date.now() - identity.started_at_ms) / 1000)) : 0;
+            state.data = mergeData({...identity, uptime_secs: uptime}, workers, state.data);
+          }
           render(state.data);
-          label.textContent = `Updated ${new Date().toLocaleTimeString()}`;
-        } catch (error) {
-          label.textContent = `Refresh failed: ${error.message || error}`;
+        }
+        document.getElementById("refresh-state").textContent = "Live";
+      }
+
+      async function readBus(controller) {
+        const response = await fetch("/daemon/v1/event-bus", {signal: controller.signal, cache: "no-store", headers: {Accept: "text/event-stream"}});
+        if (response.status === 401 || response.status === 403) return false;
+        if (!response.ok || !response.body) throw new Error(`Event bus unavailable (${response.status})`);
+        let activeRevision = 0, expectedRevision = 0, connectionId;
+        const chunks = new Map();
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        try {
+          for (;;) {
+            const {value, done} = await reader.read();
+            if (done) return true;
+            buffer += decoder.decode(value, {stream: true});
+            let boundary;
+            while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+              const line = buffer.slice(0, boundary);
+              buffer = buffer.slice(boundary + 2);
+              if (!line.startsWith("data:")) continue;
+              if (line.length > 256 * 1024 + 6) throw new Error("Oversized event bus record");
+              const frame = JSON.parse(line.slice(5));
+              if (frame.v !== 1) throw new Error("Unsupported event bus protocol");
+              if (frame.topic === "_bus") {
+                if (frame.type === "hello") {
+                  connectionId = frame.payload.connection_id;
+                  const result = await fetch("/daemon/v1/event-bus/control", {
+                    signal: controller.signal, method: "POST", headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({connection_id: connectionId, request_id: 1, replace: busTopics.map(topic => ({topic, scope: daemonScope}))}),
+                  });
+                  if (result.status === 401 || result.status === 403) return false;
+                  if (!result.ok) throw new Error(`Subscription refused (${result.status})`);
+                  expectedRevision = (await result.json()).subscription_revision;
+                } else if (frame.type === "subscription_ack" && frame.payload.request_id === 1 && frame.payload.subscription_revision === expectedRevision) {
+                  activeRevision = expectedRevision;
+                } else if (frame.type === "closing") {
+                  return frame.payload.code !== "revoked" && frame.payload.code !== "unauthorized";
+                }
+                continue;
+              }
+              if (frame.scope?.kind !== "daemon" || !busTopics.includes(frame.topic) || !activeRevision || frame.subscription_revision !== activeRevision) continue;
+              const payload = frame.payload;
+              if (frame.type === "snapshot" || frame.type === "delta") applyBusValue(frame.topic, payload);
+              else if (frame.type === "gap" || frame.type === "unavailable") chunks.delete(frame.topic);
+              else if (frame.type === "snapshot_begin") {
+                if (payload.encoding !== "base64-json" || payload.byte_length > 64 * 1024 * 1024) throw new Error("Unsupported snapshot size");
+                chunks.set(frame.topic, {epoch: frame.epoch, seq: frame.seq, size: payload.byte_length, count: payload.chunk_count, index: 0, offset: 0, data: new Uint8Array(payload.byte_length)});
+              } else if (frame.type === "snapshot_chunk" || frame.type === "snapshot_end") {
+                const tx = chunks.get(frame.topic);
+                if (!tx || tx.epoch !== frame.epoch || tx.seq !== frame.seq) throw new Error("Invalid snapshot sequence");
+                if (frame.type === "snapshot_end") {
+                  if (tx.count !== payload.chunk_count || tx.index !== tx.count || tx.offset !== tx.size) throw new Error("Incomplete snapshot");
+                  chunks.delete(frame.topic);
+                  applyBusValue(frame.topic, JSON.parse(new TextDecoder("utf-8", {fatal: true}).decode(tx.data)));
+                } else {
+                  const bytes = atob(payload.data);
+                  if (payload.index !== tx.index || tx.offset + bytes.length > tx.size) throw new Error("Invalid snapshot chunk");
+                  for (let i = 0; i < bytes.length; i++) tx.data[tx.offset++] = bytes.charCodeAt(i);
+                  tx.index++;
+                }
+              }
+            }
+            if (buffer.length > 256 * 1024 + 6) throw new Error("Oversized event bus frame");
+          }
+        } finally {
+          await reader.cancel().catch(() => {});
         }
       }
 
-      async function openSettings() {
-        document.getElementById("settings-modal").hidden = false;
-        const status = document.getElementById("settings-status");
-        status.textContent = "Loading…";
-        try {
-          const response = await fetch("/daemon/v1/settings");
-          if (!response.ok) throw new Error("failed to load settings");
-          const settings = await response.json();
-          document.getElementById("set-lan").checked = !!settings.lan_enabled;
-          document.getElementById("set-mdns").checked = !!settings.mdns_enabled;
-          document.getElementById("set-auth").checked = !!settings.auth_enabled;
-          document.getElementById("set-username").value = settings.username || "";
-          const password = document.getElementById("set-password");
-          password.value = "";
-          password.placeholder = settings.has_password ? "•••••••• (unchanged)" : "Set a password";
-          const mdns = (settings.urls && settings.urls.mdns) || "";
-          document.getElementById("settings-mdns-url").textContent =
-            settings.lan_enabled && mdns ? `Reachable at ${mdns}` : "";
-          status.textContent = "";
-        } catch (error) {
-          status.textContent = `Error: ${error.message || error}`;
+      async function connectBus() {
+        const label = document.getElementById("refresh-state");
+        let attempts = 0;
+        while (!disposed) {
+          busController = new AbortController();
+          try {
+            if (!await readBus(busController)) { label.textContent = "Authentication required"; return; }
+            label.textContent = "Disconnected";
+          } catch (error) {
+            if (disposed) return;
+            label.textContent = error.message;
+          }
+          await new Promise(resolve => setTimeout(resolve, Math.min(15000, 500 * 2 ** Math.min(attempts++, 5)) * (0.8 + Math.random() * 0.4)));
         }
+      }
+
+      function openSettings() {
+        document.getElementById("settings-modal").hidden = false;
+        document.getElementById("settings-status").textContent = "Loading…";
+        if (busValues["daemon.settings"]) fillSettings(busValues["daemon.settings"]);
+      }
+
+      function fillSettings(settings) {
+        document.getElementById("set-lan").checked = !!settings.lan_enabled;
+        document.getElementById("set-mdns").checked = !!settings.mdns_enabled;
+        document.getElementById("set-auth").checked = !!settings.auth_enabled;
+        document.getElementById("set-username").value = settings.username || "";
+        const password = document.getElementById("set-password");
+        password.value = "";
+        password.placeholder = settings.has_password ? "•••••••• (unchanged)" : "Set a password";
+        const mdns = (settings.urls && settings.urls.mdns) || "";
+        document.getElementById("settings-mdns-url").textContent = settings.lan_enabled && mdns ? `Reachable at ${mdns}` : "";
+        document.getElementById("settings-status").textContent = "";
       }
 
       function closeSettings() {
@@ -602,13 +657,9 @@
         }
       });
       document.getElementById("daemon-log-toggle").addEventListener("click", function () {
-        if (daemonLogsPaused) {
-          startDaemonLogs();
-        } else {
-          stopDaemonLogs();
-          daemonLogsPaused = true;
-          this.textContent = "Resume";
-        }
+        daemonLogsPaused = !daemonLogsPaused;
+        this.textContent = daemonLogsPaused ? "Resume" : "Pause";
+        renderDaemonLogs();
       });
       document.addEventListener("keydown", function (event) {
         if (event.key === "Escape") {
@@ -618,9 +669,8 @@
       });
 
       render(initialData);
-      startDaemonLogs();
-      refresh();
-      setInterval(refresh, 5000);
+      window.addEventListener("pagehide", () => { disposed = true; busController?.abort(); });
+      connectBus();
     </script>
   </body>
 </html>

@@ -81,10 +81,13 @@ pub struct ToolGroupResponse {
 }
 
 pub async fn handle_v1_get_tools(State(app): State<AppState>) -> Json<Vec<ToolGroupResponse>> {
-    let gcx = app.gcx.clone();
-    let tool_groups = get_available_tool_groups(gcx.clone()).await;
+    Json(tool_groups(app.gcx).await)
+}
 
-    let tool_groups: Vec<ToolGroupResponse> = tool_groups
+pub(crate) async fn tool_groups(
+    gcx: Arc<crate::global_context::GlobalContext>,
+) -> Vec<ToolGroupResponse> {
+    get_available_tool_groups(gcx).await
         .into_iter()
         .filter_map(|tool_group| {
             if tool_group.tools.is_empty() {
@@ -110,9 +113,17 @@ pub async fn handle_v1_get_tools(State(app): State<AppState>) -> Json<Vec<ToolGr
                 tools,
             })
         })
-        .collect();
+        .collect()
+}
 
-    Json(tool_groups)
+pub(crate) async fn tools_projection(
+    gcx: Arc<crate::global_context::GlobalContext>,
+) -> Vec<ToolGroupResponse> {
+    let mut groups = tool_groups(gcx).await;
+    for tool in groups.iter_mut().flat_map(|group| &mut group.tools) {
+        tool.spec.source.config_path.clear();
+    }
+    groups
 }
 
 #[derive(Deserialize)]
@@ -163,6 +174,7 @@ pub async fn handle_v1_post_tools(
         })?;
     }
     app.gcx.tool_catalog_generations.advance_integrations();
+    crate::event_bus::metadata::changed(&app.gcx);
 
     Ok(Json(ToolPostResponse {
         success: true,
@@ -303,7 +315,7 @@ pub async fn handle_v1_tools_execute(
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
-    wait_for_indexing_if_needed(gcx.clone()).await;
+    wait_for_indexing_if_needed(&gcx).await?;
 
     let tools_execute_post =
         serde_json::from_slice::<ToolsExecutePost>(&body_bytes).map_err(|e| {

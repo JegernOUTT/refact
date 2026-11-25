@@ -25,6 +25,9 @@ pub trait OsBackend: Send {
     fn cwd(&self) -> Option<String> {
         None
     }
+    fn pending_run_output(&self, _call: &OsFunctionCall) -> Option<std::path::PathBuf> {
+        None
+    }
     fn handle_result(&mut self, call: OsFunctionCall) -> ExtFunctionResult {
         match self.handle(call) {
             Ok(v) => v.into(),
@@ -251,6 +254,26 @@ impl Kernel {
                     message: e.to_string(),
                 }))?;
             }
+            KernelCommand::CaptureSnapshot { generation, max_bytes } => {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                let repl = self.session();
+                let dump = monty::dump("kernel.py", None, &[], SessionRef::Idle(&repl));
+                self.repl = Some(repl);
+                let (bytes, sha256, error) = match dump {
+                    Ok(dump) if dump.len() as u64 <= max_bytes.min(MAX_CAPTURE_BYTES) => {
+                        for chunk in dump.chunks(SNAPSHOT_CHUNK_BYTES) {
+                            io.emit(KernelEvent::SnapshotChunk {
+                                generation,
+                                data: STANDARD.encode(chunk),
+                            })?;
+                        }
+                        (dump.len() as u64, Some(Sha256::digest(&dump).iter().map(|byte| format!("{byte:02x}")).collect()), None)
+                    }
+                    Ok(dump) => (dump.len() as u64, None, None),
+                    Err(error) => (0, None, Some(error.to_string())),
+                };
+                io.emit(KernelEvent::CaptureDone { generation, bytes, sha256, error })?;
+            }
             KernelCommand::LoadSnapshot {
                 max_state_bytes,
                 path,
@@ -301,6 +324,9 @@ impl Kernel {
                 ..
             }
             | KernelCommand::GrepRevalidated {
+                ..
+            }
+            | KernelCommand::RunOutputReady {
                 ..
             } => {}
         }
@@ -719,7 +745,25 @@ impl Kernel {
                     }
                 }
                 ReplProgress::OsCall(call) => {
-                    let result = call.resume_with(print, |op| match op {
+                    let result = call.resume_with(print, |op| {
+                        if let Some(path) = self.os.pending_run_output(&op) {
+                            let answer = io.emit(KernelEvent::AwaitRunOutput {
+                                run_id: run_id.into(),
+                                path,
+                            }).and_then(|()| recv_active(io, run_id));
+                            match answer {
+                                Ok(KernelCommand::RunOutputReady { error: None, .. }) => (),
+                                Ok(KernelCommand::RunOutputReady { error: Some(error), .. }) => {
+                                    return exception("OSError", error).into();
+                                }
+                                Ok(KernelCommand::Shutdown) => {
+                                    self.shutdown = true;
+                                    return exception("OSError", "Python worker is shutting down".into()).into();
+                                }
+                                _ => return exception("OSError", "Python output read cancelled".into()).into(),
+                            }
+                        }
+                        match op {
                         OsFunctionCall::Import(args) => {
                             match crate::shims::module_file(&args.module) {
                                 Some(file) => ExtFunctionResult::ModuleFile(file),
@@ -727,6 +771,7 @@ impl Kernel {
                             }
                         }
                         op => self.os.handle_result(op),
+                        }
                     });
                     for mut event in self.os.take_events() {
                         match &mut event {
@@ -1090,6 +1135,9 @@ fn recv_active(io: &mut dyn KernelIo, active: &str) -> io::Result<KernelCommand>
                 run_id,
             }
             | KernelCommand::Results {
+                run_id, ..
+            }
+            | KernelCommand::RunOutputReady {
                 run_id, ..
             } if run_id != active => continue,
             _ => return Ok(cmd),

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 import {
   ArrowLeft,
@@ -28,7 +28,7 @@ import {
   Surface,
 } from "../../components/ui";
 import type { DataTableColumn, StatusDotStatus } from "../../components/ui";
-import { useConfig } from "../../hooks";
+import { useAppSelector, useConfig } from "../../hooks";
 import {
   resolveDaemonBaseUrl,
   type DaemonRelease,
@@ -40,11 +40,13 @@ import {
   useGetDaemonInfoQuery,
   useGetDaemonUpdateStatusQuery,
   useInstallDaemonUpdateMutation,
-  useLazyCheckDaemonUpdateQuery,
+  useDaemonUpdateOffer,
+  selectConnectedDaemonInstance,
   useRestartDaemonMutation,
   useShutdownDaemonMutation,
   useUpdateDaemonSettingsMutation,
 } from "../../services/refact/daemon";
+import { useBusConnection } from "../../services/refact/eventBus/store";
 import styles from "./RefactDaemonPage.module.css";
 import { RuntimeVersionsSummary } from "../RuntimeVersions/RuntimeVersions";
 
@@ -52,11 +54,6 @@ const MINUTE_SECONDS = 60;
 const HOUR_SECONDS = MINUTE_SECONDS * 60;
 const DAY_SECONDS = HOUR_SECONDS * 24;
 const SHORT_SHA_LENGTH = 12;
-const DAEMON_POLLING_INTERVAL_MS = 3000;
-const DAEMON_MAX_POLLING_INTERVAL_MS = 60000;
-const DAEMON_MAX_POLLING_FAILURES = 10;
-const UPDATE_POLLING_INTERVAL_MS = 1000;
-
 export type RefactDaemonPageProps = {
   backFromDaemon: () => void;
 };
@@ -270,7 +267,7 @@ function CronPendingValue({
 }
 
 function NetworkAccessCard() {
-  const { data, isLoading } = useGetDaemonSettingsQuery(undefined);
+  const { data, error, isLoading } = useGetDaemonSettingsQuery();
   const [updateSettings, updateState] = useUpdateDaemonSettingsMutation();
   const [form, setForm] = useState<DaemonSettingsForm | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -297,9 +294,8 @@ function NetworkAccessCard() {
   const lanAuthHint =
     form?.lan_enabled === true &&
     (!form.auth_enabled ||
-      form.username.trim().length === 0 ||
-      form.password.length === 0) &&
-    !(settings?.has_password === true && form.password.length === 0);
+      (form.username.trim().length === 0 && settings?.has_username !== true) ||
+      (form.password.length === 0 && settings?.has_password !== true));
 
   async function saveSettings() {
     if (!form) return;
@@ -323,7 +319,9 @@ function NetworkAccessCard() {
           {authHidden ? "Hidden by auth" : "Settings"}
         </Badge>
       </div>
-      {isLoading || !data ? (
+      {error ? (
+        <FieldError>Live daemon settings are unavailable.</FieldError>
+      ) : isLoading || !data ? (
         <LoadingState kind="skeleton" label="Loading daemon settings" />
       ) : authHidden ? (
         <EmptyState
@@ -367,9 +365,18 @@ function NetworkAccessCard() {
             }
           />
           <div className={styles.formGrid}>
-            <FieldStack label="Username" htmlFor="daemon-username">
+            <FieldStack
+              label="Username"
+              htmlFor="daemon-username"
+              helper={
+                settings.has_username
+                  ? "Leave empty to keep the current username."
+                  : undefined
+              }
+            >
               <FieldText
                 id="daemon-username"
+                placeholder={settings.has_username ? "unchanged" : undefined}
                 value={form.username}
                 onChange={(username) => setForm({ ...form, username })}
               />
@@ -441,15 +448,19 @@ function NetworkAccessCard() {
 }
 
 function ActionsCard() {
+  const instance = useAppSelector(selectConnectedDaemonInstance);
   const [restart, restartState] = useRestartDaemonMutation();
   const [shutdown, shutdownState] = useShutdownDaemonMutation();
   const [confirm, setConfirm] = useState<"restart" | "shutdown" | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   async function runRestart() {
-    await restart(undefined).unwrap();
-    setNotice("Daemon is restarting…");
-    setConfirm(null);
+    if (!instance) return;
+    const result = await restart({ instance });
+    if (!result.error) {
+      setNotice("Daemon is restarting…");
+      setConfirm(null);
+    }
   }
 
   async function runShutdown() {
@@ -473,6 +484,7 @@ function ActionsCard() {
         <Button
           leftIcon={RotateCw}
           loading={restartState.isLoading}
+          disabled={!instance}
           onClick={() => setConfirm("restart")}
           size="sm"
           variant="soft"
@@ -535,39 +547,33 @@ function UpdatesCard({
   version: string;
   executableSha256?: string;
 }) {
-  const [checkUpdates, checkState] = useLazyCheckDaemonUpdateQuery();
+  const {
+    instance,
+    offer,
+    error: checkError,
+    isChecking,
+    check,
+  } = useDaemonUpdateOffer();
   const [installUpdate, installState] = useInstallDaemonUpdateMutation();
-  const [shouldPollUpdates, setShouldPollUpdates] = useState(false);
-  const statusQuery = useGetDaemonUpdateStatusQuery(undefined, {
-    pollingInterval: shouldPollUpdates ? UPDATE_POLLING_INTERVAL_MS : 0,
-  });
+  const { data: updateStatus } = useGetDaemonUpdateStatusQuery();
   const [installError, setInstallError] = useState<string | null>(null);
-
-  const updateStatus = statusQuery.data;
-  const statusPolling = updateStatus
-    ? ["checking", "downloading", "restarting"].includes(updateStatus.phase)
-    : false;
+  const updating =
+    updateStatus?.phase === "checking" ||
+    updateStatus?.phase === "downloading" ||
+    updateStatus?.phase === "restarting";
   const releases = useMemo(
     () =>
-      [...(checkState.data?.releases ?? [])].sort((left, right) =>
+      [...(offer?.releases ?? [])].sort((left, right) =>
         compareVersionsDesc(left.version, right.version),
       ),
-    [checkState.data?.releases],
+    [offer?.releases],
   );
 
-  useEffect(() => {
-    if (!updateStatus) return;
-    setShouldPollUpdates(statusPolling);
-  }, [statusPolling, updateStatus]);
-
   async function install(versionTarget?: string) {
+    if (!instance || !offer || updating) return;
     setInstallError(null);
     try {
-      await installUpdate(
-        versionTarget ? { version: versionTarget } : {},
-      ).unwrap();
-      setShouldPollUpdates(true);
-      void statusQuery.refetch();
+      await installUpdate({ instance, version: versionTarget }).unwrap();
     } catch (error) {
       setInstallError(getErrorMessage(error, "update already in progress"));
     }
@@ -581,10 +587,10 @@ function UpdatesCard({
           <p>Check for daemon releases and install an available update.</p>
         </div>
         <Badge
-          tone={checkState.data?.update_available ? "success" : "muted"}
+          tone={offer?.update_available ? "success" : "muted"}
           variant="soft"
         >
-          {checkState.data?.update_available ? "Update available" : "Current"}
+          {offer?.update_available ? "Update available" : "Current"}
         </Badge>
       </div>
       <dl className={styles.statsGrid}>
@@ -597,31 +603,29 @@ function UpdatesCard({
         />
       </dl>
       <Button
-        loading={checkState.isFetching}
-        onClick={() => void checkUpdates({ refresh: true })}
+        loading={isChecking}
+        disabled={!instance}
+        onClick={check}
         size="sm"
         variant="soft"
       >
         Check for updates
       </Button>
-      {checkState.error ? (
+      {checkError ? (
         <FieldError>
-          {getErrorMessage(checkState.error, "Could not check for updates.")}
+          {getErrorMessage(checkError, "Could not check for updates.")}
         </FieldError>
       ) : null}
-      {checkState.data ? (
+      {offer ? (
         <div className={styles.updateSummary}>
-          <p>
-            Latest version: {checkState.data.latest_version ?? "None reported"}
-          </p>
-          {checkState.data.update_available ? (
+          <p>Latest version: {offer.latest_version ?? "None reported"}</p>
+          {offer.update_available ? (
             <Button
               size="sm"
               variant="primary"
               loading={installState.isLoading}
-              onClick={() =>
-                void install(checkState.data?.latest_version ?? undefined)
-              }
+              disabled={updating}
+              onClick={() => void install(offer.latest_version ?? undefined)}
             >
               Install latest
             </Button>
@@ -647,6 +651,7 @@ function UpdatesCard({
                 size="sm"
                 variant="soft"
                 loading={installState.isLoading}
+                disabled={updating}
                 onClick={() => void install(release.version)}
               >
                 Install
@@ -662,7 +667,7 @@ function UpdatesCard({
             tone={
               updateStatus.phase === "failed"
                 ? "danger"
-                : statusPolling
+                : updating
                   ? "accent"
                   : "muted"
             }
@@ -687,56 +692,62 @@ function UpdatesCard({
 export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
   const config = useConfig();
   const daemonBaseUrl = resolveDaemonBaseUrl(config);
-  const [pollingInterval, setPollingInterval] = useState(
-    DAEMON_POLLING_INTERVAL_MS,
+  const identity = useAppSelector((state) => state.eventBus.identity);
+  const rootSurface = config.host === "web" && config.surface === "dashboard";
+  if (
+    !rootSurface ||
+    (identity &&
+      (identity.kind !== "daemon" || identity.project_id !== undefined))
+  ) {
+    return (
+      <main className={styles.page}>
+        <Button leftIcon={ArrowLeft} onClick={backFromDaemon} size="sm">
+          Back
+        </Button>
+        <h1>Refact Daemon</h1>
+        <RuntimeVersionsSummary />
+        <EmptyState
+          icon={Lock}
+          title="Daemon dashboard required"
+          description="This workspace connection cannot view daemon-wide information. Open the daemon dashboard and sign in there if prompted."
+          action={
+            <a
+              href={`${daemonBaseUrl}/`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open daemon dashboard
+            </a>
+          }
+        />
+      </main>
+    );
+  }
+  return (
+    <RootDaemonPage
+      key={`${daemonBaseUrl}:${identity?.instance_id ?? "pending"}`}
+      daemonBaseUrl={daemonBaseUrl}
+      backFromDaemon={backFromDaemon}
+    />
   );
-  const [pollingStopped, setPollingStopped] = useState(false);
-  const pollingFailuresRef = useRef(0);
+}
+
+function RootDaemonPage({
+  backFromDaemon,
+  daemonBaseUrl,
+}: RefactDaemonPageProps & { daemonBaseUrl: string }) {
   const {
     data,
-    error,
-    fulfilledTimeStamp,
-    isError,
-    isFetching,
+    error: projectionError,
+    isFetching: projectionsFetching,
     isLoading,
     refetch,
-  } = useGetDaemonInfoQuery(undefined, {
-    pollingInterval: pollingStopped ? 0 : pollingInterval,
-  });
-
-  useEffect(() => {
-    if (isFetching || !isError) return;
-
-    const nextFailures = Math.min(
-      pollingFailuresRef.current + 1,
-      DAEMON_MAX_POLLING_FAILURES,
-    );
-    pollingFailuresRef.current = nextFailures;
-    if (nextFailures >= DAEMON_MAX_POLLING_FAILURES) {
-      setPollingStopped(true);
-    } else {
-      setPollingInterval(
-        Math.min(
-          DAEMON_POLLING_INTERVAL_MS * 2 ** nextFailures,
-          DAEMON_MAX_POLLING_INTERVAL_MS,
-        ),
-      );
-    }
-  }, [isError, isFetching]);
-
-  useEffect(() => {
-    if (fulfilledTimeStamp === undefined) return;
-    pollingFailuresRef.current = 0;
-    setPollingStopped(false);
-    setPollingInterval(DAEMON_POLLING_INTERVAL_MS);
-  }, [fulfilledTimeStamp]);
-
-  const retryPolling = useCallback(() => {
-    pollingFailuresRef.current = 0;
-    setPollingStopped(false);
-    setPollingInterval(DAEMON_POLLING_INTERVAL_MS);
-    void refetch();
-  }, [refetch]);
+  } = useGetDaemonInfoQuery();
+  const { status: busStatus, error: busError } = useBusConnection();
+  const busFailed = busStatus === "failed";
+  const error = busFailed ? busError : projectionError;
+  const isFetching = !busFailed && projectionsFetching;
+  const canReset = busStatus === "connected";
 
   const columns = useMemo<DataTableColumn<DaemonWorker>[]>(
     () => [
@@ -824,7 +835,7 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
     <EmptyState
       icon={Lock}
       title="Workers hidden — daemon auth enabled"
-      description="The daemon status endpoint is public, but this daemon requires its auth token before it exposes worker details."
+      description="The existing daemon connection does not grant access to worker details."
     />
   ) : (
     "No workers reported by daemon."
@@ -844,16 +855,14 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
             Runtime status
           </div>
           <h1>Refact Daemon</h1>
-          <p>
-            Live status from the daemon root used by this GUI. Auto-refreshes
-            every few seconds.
-          </p>
+          <p>Live status from the authenticated daemon dashboard connection.</p>
         </div>
         <ButtonGroup className={styles.headerActions}>
           <Button
             leftIcon={RefreshCw}
             loading={isFetching}
-            onClick={retryPolling}
+            onClick={refetch}
+            disabled={!canReset}
             size="sm"
             variant="soft"
           >
@@ -866,26 +875,33 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
         daemonOverride={
           status
             ? {
-                state: isError ? "last_observed" : "observed",
+                state:
+                  busStatus !== "connected" || error
+                    ? "last_observed"
+                    : "observed",
                 version: status.version,
                 source: "daemon",
-                observedAtMs: fulfilledTimeStamp,
               }
             : undefined
         }
       />
 
-      {isLoading ? (
+      {isLoading && !busFailed ? (
         <LoadingState kind="skeleton" label="Loading daemon status" />
-      ) : error && !data ? (
+      ) : busFailed || (error && !data) ? (
         <ErrorState
-          title="Daemon unreachable"
-          description="The GUI could not reach the daemon status endpoint. Check that the daemon is running and reachable from this webview."
+          title={
+            error?.status === 401 || error?.status === 403
+              ? "Daemon authentication required"
+              : "Daemon unavailable"
+          }
+          description="The dashboard could not load daemon observations. Check the connection and daemon authentication."
           retry={
             <Button
               leftIcon={RefreshCw}
               loading={isFetching}
-              onClick={retryPolling}
+              onClick={refetch}
+              disabled={!canReset}
               size="sm"
             >
               Retry
@@ -900,8 +916,11 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
                 <h2>Daemon status</h2>
                 <p>{daemonBaseUrl}</p>
               </div>
-              <Badge tone={isFetching ? "accent" : "success"} variant="soft">
-                {isFetching ? "Refreshing" : "Live"}
+              <Badge
+                tone={canReset && !isFetching ? "success" : "accent"}
+                variant="soft"
+              >
+                {!canReset ? busStatus : isFetching ? "Refreshing" : "Live"}
               </Badge>
             </div>
             <dl className={styles.statsGrid}>
@@ -963,7 +982,7 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
           <ActionsCard />
           <UpdatesCard
             version={status.version}
-            executableSha256={status.executable_sha256}
+            executableSha256={status.executable_sha256 ?? undefined}
           />
         </div>
       ) : (
@@ -975,7 +994,8 @@ export function RefactDaemonPage({ backFromDaemon }: RefactDaemonPageProps) {
             <Button
               leftIcon={RefreshCw}
               loading={isFetching}
-              onClick={retryPolling}
+              onClick={refetch}
+              disabled={!canReset}
               size="sm"
             >
               Refresh

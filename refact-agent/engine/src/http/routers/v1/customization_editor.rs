@@ -13,12 +13,10 @@ use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::files_correction::get_project_dirs;
 use crate::yaml_configs::customization_registry::{
-    load_merged_registry, load_registry_from_dir, invalidate_all_registry_caches, ConfigScope,
+    load_merged_registry, invalidate_all_registry_caches, ConfigScope,
 };
 
-use crate::yaml_configs::project_configs_bootstrap::{
-    global_configs_try_create_all, project_configs_ensure_dirs,
-};
+use crate::yaml_configs::customization_types::ProjectRegistry;
 use crate::buddy::drafts::{draft_kind_str, DraftTarget, DraftValidationError};
 use crate::buddy::types::DraftKind;
 
@@ -162,28 +160,26 @@ pub struct ConsumedDraft {
     pub draft_id: String,
 }
 
-#[derive(Serialize)]
-pub struct RegistryResponse {
-    pub modes: Vec<ConfigItem>,
-    pub subagents: Vec<ConfigItem>,
-    pub toolbox_commands: Vec<ConfigItem>,
-    pub code_lens: Vec<ConfigItem>,
-    pub errors: Vec<ErrorItem>,
-    pub has_project_root: bool,
+#[derive(Default, Serialize)]
+pub(crate) struct RegistrySummary {
+    modes: Vec<ConfigItem>,
+    subagents: Vec<ConfigItem>,
+    toolbox_commands: Vec<ConfigItem>,
+    code_lens: Vec<ConfigItem>,
+    error_count: usize,
+    has_project_root: bool,
+    project_revision: Option<String>,
 }
 
 #[derive(Serialize)]
-pub struct ConfigItem {
-    pub id: String,
-    pub kind: String,
-    pub title: String,
-    pub file_path: String,
-    pub specific: bool,
-    pub scope: String,
-    pub global_path: String,
-    pub local_path: String,
-    pub global_exists: bool,
-    pub local_exists: bool,
+struct ConfigItem {
+    id: String,
+    kind: &'static str,
+    title: String,
+    specific: bool,
+    scope: &'static str,
+    global_revision: Option<String>,
+    local_revision: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -192,51 +188,83 @@ pub struct ErrorItem {
     pub error: String,
 }
 
-pub async fn handle_v1_customization_registry(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let config_dir = gcx.config_dir.clone();
-    let dirs = get_project_dirs(gcx.clone()).await;
-    let project_root = dirs.first().cloned();
+fn revision_hasher() -> impl std::hash::Hasher {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    KEY.get_or_init(RandomState::new).build_hasher()
+}
 
-    let _ = global_configs_try_create_all(&config_dir).await;
-    if let Some(ref root) = project_root {
-        let _ = project_configs_ensure_dirs(root).await;
-    }
+fn project_revision(root: &std::path::Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut digest = revision_hasher();
+    root.hash(&mut digest);
+    format!("{:016x}", digest.finish())
+}
 
-    let registry = load_merged_registry(&config_dir, project_root.as_deref()).await;
-    let _global_registry = load_registry_from_dir(&config_dir).await;
-    let local_refact_dir = project_root.as_ref().map(|p| p.join(".refact"));
-
-    let make_config_item = |id: &str, kind: &str, title: &str, specific: bool| -> ConfigItem {
-        let global_path = config_dir.join(kind).join(format!("{}.yaml", id));
-        let local_path = local_refact_dir
-            .as_ref()
-            .map(|d| d.join(kind).join(format!("{}.yaml", id)));
-        let global_exists = global_path.exists();
-        let local_exists = local_path.as_ref().map(|p| p.exists()).unwrap_or(false);
-        let effective_scope = if local_exists { "local" } else { "global" };
-        let effective_path = if local_exists {
-            local_path.as_ref().unwrap().display().to_string()
-        } else {
-            global_path.display().to_string()
-        };
-        ConfigItem {
-            id: id.to_string(),
-            kind: kind.to_string(),
-            title: title.to_string(),
-            file_path: effective_path,
-            specific,
-            scope: effective_scope.to_string(),
-            global_path: global_path.display().to_string(),
-            local_path: local_path
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
-            global_exists,
-            local_exists,
+fn local_destination_matches(
+    root: Option<&std::path::Path>,
+    expected: Option<&str>,
+    scope: ConfigScope,
+) -> bool {
+    match (scope, expected) {
+        (ConfigScope::Local, Some(expected)) => {
+            root.is_some_and(|root| project_revision(root) == expected)
         }
-    };
+        _ => true,
+    }
+}
+
+fn file_revision(metadata: &std::fs::Metadata) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut digest = revision_hasher();
+    metadata.modified().ok().hash(&mut digest);
+    metadata.len().hash(&mut digest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.dev().hash(&mut digest);
+        metadata.ino().hash(&mut digest);
+        metadata.ctime().hash(&mut digest);
+        metadata.ctime_nsec().hash(&mut digest);
+    }
+    format!("{:016x}", digest.finish())
+}
+
+pub(crate) fn registry_summary(
+    registry: &ProjectRegistry,
+    config_dir: &std::path::Path,
+    project_root: Option<&std::path::Path>,
+) -> RegistrySummary {
+    let revision = project_root.map(project_revision);
+    let local_refact_dir = project_root.map(|path| path.join(".refact"));
+    let make_config_item =
+        |id: &str, kind: &'static str, title: &str, specific: bool| -> ConfigItem {
+            let revision = |dir: &std::path::Path| {
+                if validate_id(id).is_err() {
+                    return None;
+                }
+                std::fs::metadata(dir.join(kind).join(format!("{id}.yaml")))
+                    .ok()
+                    .filter(std::fs::Metadata::is_file)
+                    .as_ref()
+                    .map(file_revision)
+            };
+            let global_revision = revision(config_dir);
+            let local_revision = local_refact_dir.as_deref().and_then(revision);
+            ConfigItem {
+                id: id.to_owned(),
+                kind,
+                title: title.chars().take(256).collect(),
+                specific,
+                scope: if local_revision.is_some() {
+                    "local"
+                } else {
+                    "global"
+                },
+                global_revision,
+                local_revision,
+            }
+        };
 
     let mut modes: Vec<_> = Vec::new();
     let mut seen_mode_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -300,23 +328,15 @@ pub async fn handle_v1_customization_registry(
         .collect();
     code_lens.sort_by(|a, b| a.title.cmp(&b.title).then_with(|| a.id.cmp(&b.id)));
 
-    let response = RegistryResponse {
+    RegistrySummary {
         modes,
         subagents,
         toolbox_commands,
         code_lens,
-        errors: registry
-            .errors
-            .iter()
-            .map(|e| ErrorItem {
-                file_path: e.file_path.clone(),
-                error: e.error.clone(),
-            })
-            .collect(),
+        error_count: registry.errors.len(),
         has_project_root: project_root.is_some(),
-    };
-
-    json_response(StatusCode::OK, &response)
+        project_revision: revision,
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,6 +345,10 @@ pub struct GetConfigQuery {
     pub scope: Option<String>,
     #[serde(default)]
     pub draft_id: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub project_revision: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -333,6 +357,8 @@ pub struct ConfigDetailResponse {
     pub file_path: String,
     pub raw_yaml: String,
     pub scope: String,
+    pub revision: String,
+    pub version: String,
 }
 
 pub async fn handle_v1_customization_get(
@@ -431,24 +457,59 @@ pub async fn handle_v1_customization_get(
         }
     };
 
+    if !local_destination_matches(
+        project_root.as_deref(),
+        query.project_revision.as_deref(),
+        scope,
+    ) {
+        return json_error(StatusCode::CONFLICT, "customization project changed");
+    }
     if !file_path.exists() {
         return json_error(StatusCode::NOT_FOUND, "config not found");
     }
 
-    let raw_yaml = match tokio::fs::read_to_string(&file_path).await {
-        Ok(content) => content,
+    let mut file = match tokio::fs::File::open(&file_path).await {
+        Ok(file) => file,
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
+    let revision = match file.metadata().await {
+        Ok(metadata) => file_revision(&metadata),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    if query
+        .revision
+        .as_ref()
+        .is_some_and(|expected| expected != &revision)
+    {
+        return json_error(
+            StatusCode::CONFLICT,
+            "configuration changed; reopen the file",
+        );
+    }
+    let mut raw_yaml = String::new();
+    if let Err(e) = tokio::io::AsyncReadExt::read_to_string(&mut file, &mut raw_yaml).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    if !file
+        .metadata()
+        .await
+        .is_ok_and(|metadata| file_revision(&metadata) == revision)
+    {
+        return json_error(StatusCode::CONFLICT, "configuration changed during read");
+    }
 
     let config: serde_json::Value = match serde_yaml::from_str(&raw_yaml) {
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, &format!("yaml parse error: {}", e)),
     };
 
+    let version = crate::buddy::resources::customization::digest(raw_yaml.as_bytes());
     let response = ConfigDetailResponse {
         config,
+        version,
         file_path: file_path.display().to_string(),
         raw_yaml,
+        revision,
         scope: match scope {
             ConfigScope::Global => "global",
             ConfigScope::Local => "local",
@@ -460,9 +521,18 @@ pub async fn handle_v1_customization_get(
 }
 
 #[derive(Deserialize)]
+pub struct Destination {
+    revision: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct SaveConfigRequest {
     #[serde(default)]
+    pub project_revision: Option<String>,
+    #[serde(default)]
     pub expected_version: Option<String>,
+    #[serde(default)]
+    pub destination: Option<Destination>,
     pub config: serde_json::Value,
     #[serde(default)]
     pub scope: Option<String>,
@@ -543,15 +613,44 @@ pub async fn handle_v1_customization_save(
         }
     };
 
-    if let Some(parent) = file_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+    if !local_destination_matches(
+        project_root.as_deref(),
+        request.project_revision.as_deref(),
+        scope,
+    ) {
+        return json_error(StatusCode::CONFLICT, "customization project changed");
     }
-
-    let previous = match tokio::fs::read(&file_path).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+    let (previous, destination_revision) = match tokio::fs::File::open(&file_path).await {
+        Ok(mut file) => {
+            let revision = match file.metadata().await {
+                Ok(metadata) => file_revision(&metadata),
+                Err(error) => {
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string())
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(error) = tokio::io::AsyncReadExt::read_to_end(&mut file, &mut bytes).await {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+            }
+            if !file
+                .metadata()
+                .await
+                .is_ok_and(|metadata| file_revision(&metadata) == revision)
+            {
+                return json_error(StatusCode::CONFLICT, "customization version changed");
+            }
+            (Some(bytes), Some(revision))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
         Err(error) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string()),
     };
+    if request
+        .destination
+        .as_ref()
+        .is_some_and(|destination| destination.revision != destination_revision)
+    {
+        return json_error(StatusCode::CONFLICT, "customization destination changed");
+    }
     if let Some(expected) = &request.expected_version {
         let actual = previous
             .as_ref()
@@ -659,6 +758,8 @@ pub async fn handle_v1_customization_save(
 
 #[derive(Deserialize)]
 pub struct CreateConfigRequest {
+    #[serde(default)]
+    pub project_revision: Option<String>,
     pub id: String,
     pub config: serde_json::Value,
     #[serde(default)]
@@ -725,6 +826,13 @@ pub async fn handle_v1_customization_create(
         return json_error(StatusCode::BAD_REQUEST, &e);
     }
 
+    if !local_destination_matches(
+        project_root.as_deref(),
+        request.project_revision.as_deref(),
+        scope,
+    ) {
+        return json_error(StatusCode::CONFLICT, "customization project changed");
+    }
     if let Some(parent) = file_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -791,7 +899,11 @@ pub async fn handle_v1_customization_create(
 #[derive(Deserialize)]
 pub struct DeleteConfigQuery {
     #[serde(default)]
+    pub project_revision: Option<String>,
+    #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -812,6 +924,21 @@ pub async fn handle_v1_customization_delete(
             Ok(target) => target,
             Err((status, message)) => return json_error(status, &message),
         };
+    if !local_destination_matches(
+        project_root.as_deref(),
+        query.project_revision.as_deref(),
+        scope,
+    ) {
+        return json_error(StatusCode::CONFLICT, "customization project changed");
+    }
+    if let Some(expected) = query.revision.as_deref() {
+        if !tokio::fs::metadata(&file_path)
+            .await
+            .is_ok_and(|metadata| file_revision(&metadata) == expected)
+        {
+            return json_error(StatusCode::CONFLICT, "customization destination changed");
+        }
+    }
     match delete_customization_file(gcx, &file_path, scope, project_root.as_deref()).await {
         Ok(response) => json_response(StatusCode::OK, &response),
         Err((status, message)) => json_error(status, &message),

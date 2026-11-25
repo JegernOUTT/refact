@@ -8,6 +8,21 @@ pub fn now_ms() -> u64 {
     chrono::Utc::now().timestamp_millis().max(0) as u64
 }
 
+pub(crate) fn automatic_retry_delay_ms(
+    policy: &RecoveryPolicy,
+    retries_used: u32,
+    error: &super::stream_core::LlmStreamError,
+) -> u64 {
+    use refact_core::retry_policy::{classify_user_error, UserErrorCategory};
+    match classify_user_error(&error.message) {
+        UserErrorCategory::ProviderRateLimit => policy.delay_ms,
+        UserErrorCategory::NetworkFailure => 250_u64
+            .saturating_mul(1_u64 << retries_used.min(62))
+            .min(policy.delay_ms),
+        _ => policy.delay_ms.max(error.retry_after_ms()),
+    }
+}
+
 pub fn validate_policy_patch(patch: &serde_json::Value) -> Result<(), String> {
     if let Some(value) = patch.get("recovery_policy") {
         if !value.is_null() {
@@ -108,7 +123,6 @@ pub fn exhaust_deadline(session: &mut ChatSession, budget: &Arc<RecoveryBudget>)
             },
             next_retry_at_ms: None,
             deadline_at_ms: Some(now_ms()),
-            retry_not_before_ms: None,
             terminal_reason: None,
             attempts: Vec::new(),
         });
@@ -127,45 +141,20 @@ pub async fn within_budget<T>(
     session_arc: &Arc<Mutex<ChatSession>>,
     future: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let (budget, notify) = {
+    let (budget, cancellation) = {
         let session = session_arc.lock().await;
-        (
-            session.recovery_budget.clone(),
-            session.abort_notify.clone(),
-        )
+        (session.recovery_budget.clone(), session.execution_cancellation.clone())
     };
     let Some(budget) = budget else {
         return Some(future.await);
     };
-    let cancelled = async {
-        loop {
-            let aborted = notify.notified();
-            tokio::pin!(aborted);
-            aborted.as_mut().enable();
-            if session_arc.lock().await.abort_flag.load(Ordering::SeqCst) {
-                return;
-            }
-            aborted.await;
-        }
-    };
-    if budget.check().is_err() {
-        if budget.deadline_remaining().is_zero() {
-            exhaust_deadline(&mut *session_arc.lock().await, &budget);
-        }
-        return None;
-    }
-    let remaining = budget.deadline_remaining();
     tokio::select! {
         biased;
-        _ = cancelled => None,
-        _ = async {
-            if remaining == std::time::Duration::MAX {
-                std::future::pending::<()>().await;
-            } else {
-                tokio::time::sleep(remaining).await;
+        _ = cancellation.cancelled() => None,
+        _ = budget.stopped() => {
+            if budget.deadline_remaining().is_zero() {
+                exhaust_deadline(&mut *session_arc.lock().await, &budget);
             }
-        } => {
-            exhaust_deadline(&mut *session_arc.lock().await, &budget);
             None
         },
         output = future => Some(output),
@@ -198,33 +187,17 @@ pub async fn handle_failure(
     let info = refact_core::retry_policy::user_error_info(
         refact_core::retry_policy::classify_user_error(&error.message),
     );
-    let diagnostic = RecoveryError {
-        category: if error.is_cooldown() {
-            "ProviderCooldown".into()
-        } else {
-            format!("{:?}", info.category)
-        },
-        title: if error.is_cooldown() {
-            "Provider cooldown"
-        } else {
-            info.title
-        }
-        .into(),
-        explanation: if error.is_cooldown() {
-            "The provider is temporarily unavailable and has requested a cooldown."
-        } else {
-            info.explanation
-        }
-        .into(),
-        suggested_action: if error.is_cooldown() {
-            "Wait for the provider cooldown to expire."
-        } else {
-            info.suggested_action
-        }
-        .into(),
-        is_retryable: error.is_cooldown() || info.is_retryable,
+    let mut diagnostic = RecoveryError {
+        category: format!("{:?}", info.category),
+        title: info.title.into(),
+        explanation: info.explanation.into(),
+        suggested_action: info.suggested_action.into(),
+        is_retryable: info.is_retryable,
         raw_error: super::diagnostics::safe_provider_error_diagnostic(&error.message),
     };
+    if error.partial_output_emitted {
+        diagnostic.suggested_action = "The provider already returned partial output. Review it, then retry or continue manually.".into();
+    }
     let (budget, notify, retry_notify, next_at, run_id) = {
         let mut s = session_arc.lock().await;
         if s.abort_flag.load(Ordering::SeqCst) || error.retry_decision().is_user_cancelled() {
@@ -253,7 +226,6 @@ pub async fn handle_failure(
                 retries_used: 0,
                 latest_error: diagnostic.clone(),
                 next_retry_at_ms: None,
-                retry_not_before_ms: None,
                 deadline_at_ms: Some(
                     now.saturating_add(
                         budget
@@ -270,25 +242,20 @@ pub async fn handle_failure(
         record.latest_error = diagnostic.clone();
         let no_new_send = record
             .attempts
-            .iter()
-            .rev()
-            .find(|attempt| attempt.outcome != "admission_deferred")
+            .last()
             .is_some_and(|attempt| attempt.retry_number == record.retries_used);
         record.attempts.push(RecoveryAttempt {
             at_ms: now,
             retry_number: record.retries_used,
             error: Some(diagnostic),
-            outcome: if error.is_cooldown() {
-                "admission_deferred".into()
-            } else {
-                "failed".into()
-            },
+            outcome: "failed".into(),
         });
         if record.attempts.len() > 101 {
             record.attempts.remove(0);
         }
-        record.retry_not_before_ms = error.retry_not_before_ms();
-        let eligible = (error.is_cooldown() || (!no_new_send && budget.sends_used() > 0))
+        let eligible = error.permits_automatic_retry()
+            && !no_new_send
+            && budget.sends_used() > 0
             && (record.manual
                 || (record.policy.mode == RecoveryMode::Transient
                     && error.retry_decision().is_retryable_transient()));
@@ -300,9 +267,11 @@ pub async fn handle_failure(
         } else {
             RecoveryState::NeedsAction
         };
-        let next = now
-            .saturating_add(record.policy.delay_ms)
-            .max(record.retry_not_before_ms.unwrap_or(0));
+        let next = now.saturating_add(automatic_retry_delay_ms(
+            &record.policy,
+            record.retries_used,
+            error,
+        ));
         record.next_retry_at_ms = (record.state == RecoveryState::Waiting).then_some(next);
         if exhausted {
             record.terminal_reason = Some(
@@ -349,16 +318,15 @@ pub async fn handle_failure(
         }
         (
             budget,
-            s.abort_notify.clone(),
+            s.execution_cancellation.clone(),
             s.recovery_notify.clone(),
             next,
             run_id,
         )
     };
-    super::trajectories::maybe_save_trajectory_background_with_intent(
+    super::trajectories::maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        super::types::TrajectoryCommitIntent::Checkpoint,
     );
     drop(operation);
     wait_for_retry(session_arc, budget, notify, retry_notify, next_at, run_id).await
@@ -367,14 +335,11 @@ pub async fn handle_failure(
 pub async fn wait_for_retry(
     session_arc: &Arc<Mutex<ChatSession>>,
     budget: Arc<RecoveryBudget>,
-    notify: Arc<tokio::sync::Notify>,
+    cancellation: tokio_util::sync::CancellationToken,
     retry_notify: Arc<tokio::sync::Notify>,
     next_at: u64,
     run_id: String,
 ) -> bool {
-    let aborted = notify.notified();
-    tokio::pin!(aborted);
-    aborted.as_mut().enable();
     {
         let s = session_arc.lock().await;
         if s.abort_flag.load(Ordering::SeqCst) || budget.check().is_err() {
@@ -384,8 +349,8 @@ pub async fn wait_for_retry(
     let wait = std::time::Duration::from_millis(next_at.saturating_sub(now_ms()));
     let elapsed = tokio::select! {
         biased;
-        _ = &mut aborted => false,
-        _ = tokio::time::sleep(budget.deadline_remaining()) => false,
+        _ = cancellation.cancelled() => false,
+        _ = budget.stopped() => false,
         _ = tokio::time::sleep(wait) => true,
         _ = retry_notify.notified() => true,
     };
@@ -404,8 +369,7 @@ pub async fn wait_for_retry(
     };
     record.revision = record.revision.saturating_add(1);
     record.next_retry_at_ms = None;
-    let ready =
-        elapsed && budget.check().is_ok() && record.retry_not_before_ms.unwrap_or(0) <= now_ms();
+    let ready = elapsed && budget.check().is_ok();
     record.state = if ready {
         RecoveryState::Attempting
     } else {
@@ -479,7 +443,6 @@ mod tests {
                 raw_error: "redacted".into(),
             },
             next_retry_at_ms: Some(now_ms() + 60_000),
-            retry_not_before_ms: None,
             deadline_at_ms: Some(now_ms() + 120_000),
             terminal_reason: None,
             attempts: Vec::new(),
@@ -506,7 +469,7 @@ mod tests {
             .expect("draft stream must exist before Stop");
         session.draft_message.as_mut().unwrap().content =
             crate::call_validation::ChatContent::SimpleText("accepted partial".into());
-        let notify = session.abort_notify.clone();
+        let notify = session.execution_cancellation.clone();
         let retry = session.recovery_notify.clone();
         let session = Arc::new(Mutex::new(session));
         let mut waiter = Box::pin(wait_for_retry(
@@ -547,7 +510,7 @@ mod tests {
         let mut session = ChatSession::new("recovery-stale".into());
         session.runtime.recovery = Some(record(policy));
         session.runtime.recovery.as_mut().unwrap().run_id = "replacement".into();
-        let notify = session.abort_notify.clone();
+        let notify = session.execution_cancellation.clone();
         let retry = session.recovery_notify.clone();
         let session = Arc::new(Mutex::new(session));
         assert!(!wait_for_retry(&session, budget, notify, retry, now_ms(), "run".into()).await);
@@ -571,24 +534,22 @@ mod tests {
         super::super::stream_core::LlmStreamError {
             message: message.into(),
             partial_output_emitted: true,
-            pressure_failure: None,
-            admission_refusal: None,
         }
     }
 
     #[tokio::test]
-    async fn handle_failure_preserves_partial_before_linked_error() {
+    async fn handle_failure_after_visible_output_requires_manual_retry() {
         let app = failure_test_app().await;
         let mut session = ChatSession::new("failure-partial".into());
-        session.recovery_budget = Some(Arc::new(RecoveryBudget::new(RecoveryPolicy {
-            mode: RecoveryMode::Off,
-            ..RecoveryPolicy::default()
-        })));
+        let budget = Arc::new(RecoveryBudget::new(RecoveryPolicy::default()));
+        budget.reserve_send().unwrap();
+        session.recovery_budget = Some(budget.clone());
         session.start_stream().unwrap();
         session.draft_message.as_mut().unwrap().content =
             crate::call_validation::ChatContent::SimpleText("accepted partial".into());
         let session = Arc::new(Mutex::new(session));
-        let error = stream_error("LLM error (401 Unauthorized): expired token");
+        let error = stream_error("LLM error (503 Service Unavailable): overloaded");
+        assert!(error.retry_decision().is_retryable_transient());
         assert!(!handle_failure(&app, &session, &error).await);
         let session = session.lock().await;
         assert_eq!(session.messages.len(), 2);
@@ -603,6 +564,8 @@ mod tests {
         let record = session.runtime.recovery.as_ref().unwrap();
         assert_eq!(record.state, RecoveryState::NeedsAction);
         assert_eq!(record.attempts.len(), 1);
+        assert!(record.next_retry_at_ms.is_none());
+        assert_eq!(budget.sends_used(), 1);
         let message = &session.messages[1];
         assert_eq!(message.role, "error");
         assert_eq!(message.extra["recovery_operation_id"], record.operation_id);

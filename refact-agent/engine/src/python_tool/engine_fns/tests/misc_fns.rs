@@ -103,12 +103,15 @@ async fn stats_estimate_cost_with_and_without_pricing() {
     );
     caps.model_caps = std::sync::Arc::new(model_caps);
     {
-        let mut state = app.gcx.caps_state.write().await;
-        state.caps = Some(std::sync::Arc::new(caps));
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            std::sync::Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let m = run(
         &app,

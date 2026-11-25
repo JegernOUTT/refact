@@ -37,10 +37,16 @@ pub enum DesiredControl {
 pub async fn active(
     app: &crate::app_state::AppState,
 ) -> Result<Arc<GenericAutomationRuntime>, String> {
-    let root = crate::files_correction::get_active_project_path(app.gcx.clone())
+    active_project(app.gcx.clone()).await
+}
+
+pub(crate) async fn active_project(
+    gcx: crate::global_context::SharedGlobalContext,
+) -> Result<Arc<GenericAutomationRuntime>, String> {
+    let root = crate::files_correction::get_active_project_path(gcx.clone())
         .await
         .ok_or("no active project for automations")?;
-    super::generic_runtime::runtime(app.gcx.clone(), root).await
+    super::generic_runtime::runtime(gcx, root).await
 }
 
 pub fn check_revision(

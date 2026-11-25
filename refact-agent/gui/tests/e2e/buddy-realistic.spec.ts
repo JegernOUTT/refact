@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { configureBuddyFixtureBus } from "./buddy-event-bus-fixture";
 
 const BUDDY_ROUTE = "/tests/e2e/route-showcase.html?route=buddy";
 const ENABLED_ROUTE = `${BUDDY_ROUTE}&operator=enabled`;
@@ -347,46 +348,6 @@ function deskAction(seed: Seed) {
   };
 }
 
-const EMPTY_DECISIONS = {
-  schema_version: 1,
-  project_root: project.canonical_root,
-  coverage: "loaded_native_sessions",
-  truncated: false,
-  questions: [],
-};
-
-const EMPTY_APPROVALS = {
-  schema_version: 1,
-  project_root: project.canonical_root,
-  engine_identity: "showcase-engine",
-  coverage: "loaded_native_sessions",
-  truncated: false,
-  warnings: [],
-  sessions: [],
-};
-
-const EMPTY_NATIVE_WORK = {
-  schema_version: 1,
-  project_root: project.canonical_root,
-  coverage: "loaded_native_sessions",
-  next_cursor: null,
-  sessions: [],
-};
-
-const SUPERVISION_CONTEXT = {
-  schema_version: 1,
-  project: null,
-  worker: null,
-  authenticated_owner: null,
-  features: {
-    storage: false,
-    actions: false,
-    supervision: false,
-    improvement: false,
-    editorial: false,
-  },
-};
-
 function seedById(id: string): Seed | undefined {
   return SEEDS.find((seed) => seed.id === id);
 }
@@ -395,10 +356,7 @@ function seedByArtifact(id: string): Seed | undefined {
   return SEEDS.find((seed) => seed.artifact === id);
 }
 
-async function installOperatorRoutes(
-  page: Page,
-  options: { nativeFails?: boolean } = {},
-) {
+async function installOperatorRoutes(page: Page) {
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
     const path = url.pathname;
@@ -472,28 +430,6 @@ async function installOperatorRoutes(
       });
     }
 
-    const fail = options.nativeFails === true;
-    if (path === "/v1/buddy/decisions/current") {
-      return fail
-        ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-        : route.fulfill({ json: EMPTY_DECISIONS });
-    }
-    if (path === "/v1/buddy/approvals/current") {
-      return fail
-        ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-        : route.fulfill({ json: EMPTY_APPROVALS });
-    }
-    if (path === "/v1/buddy/supervision/context") {
-      return fail
-        ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-        : route.fulfill({ json: SUPERVISION_CONTEXT });
-    }
-    if (path === "/v1/buddy/native-work") {
-      return fail
-        ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-        : route.fulfill({ json: EMPTY_NATIVE_WORK });
-    }
-
     return route.fulfill({
       status: 503,
       json: { detail: "Not part of the realistic fixture" },
@@ -509,7 +445,18 @@ async function openBuddy(
     nativeFails?: boolean;
   },
 ) {
-  await installOperatorRoutes(page, { nativeFails: options.nativeFails });
+  const unavailable = { status: "unavailable" };
+  await configureBuddyFixtureBus(
+    page,
+    options.nativeFails
+      ? {
+          "buddy.decisions": unavailable,
+          "buddy.approvals": unavailable,
+          "buddy.work": unavailable,
+        }
+      : {},
+  );
+  await installOperatorRoutes(page);
   await page.setViewportSize({ width: options.width, height: FOLD_PX });
   await page.goto(options.route ?? ENABLED_ROUTE);
   await page.getByTestId("buddy-home-content").waitFor();
@@ -787,7 +734,7 @@ test.describe("Buddy with realistic saved work", () => {
     for (const copy of REASSURING_EMPTY_COPY) {
       await expect(
         page.getByText(copy, { exact: false }),
-        `a 503 rendered the reassuring copy "${copy}"`,
+        `an unavailable projection rendered the reassuring copy "${copy}"`,
       ).toHaveCount(0);
     }
     await expect(page.getByRole("alert").first()).toBeVisible();

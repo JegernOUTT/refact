@@ -3526,7 +3526,6 @@ mod tests {
                 sessions.insert("planner".into(), Arc::new(AMutex::new(parent)));
                 sessions.insert("worker-chat".into(), Arc::new(AMutex::new(child)));
             }
-            let (defaults_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
             let mut caps = CodeAssistantCaps::default();
             caps.chat_models.insert(
                 "model".into(),
@@ -3539,13 +3538,15 @@ mod tests {
                 }),
             );
             {
-                let mut state = gcx.caps_state.write().await;
-                state.caps = Some(Arc::new(caps));
-                state.loaded_project_root = Some(defaults_root);
-                state.last_attempted_ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                crate::global_context::tests::install_stamped_caps(
+                    &gcx,
+                    Arc::new(caps),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .await;
             }
             let ccx = Arc::new(AMutex::new(
                 AtCommandsContext::new_from_app(
@@ -3987,7 +3988,7 @@ mod tests {
         assert!(!request.env.keys().any(|key| key.starts_with("SCCACHE_")));
         {
             use crate::http::routers::v1::buddy_native_approvals::{
-                handle_approval_response, handle_current_approvals, NativeApprovalRequest,
+                handle_approval_response, NativeApprovalRequest,
             };
             let session = fixture.app.chat.sessions.read().await["planner"].clone();
             let mut session = session.lock().await;
@@ -4013,13 +4014,9 @@ mod tests {
                 Some(index),
             );
             drop(session);
-            let snapshot = serde_json::to_value(
-                handle_current_approvals(axum::extract::State(fixture.app.clone()))
-                    .await
-                    .unwrap()
-                    .0,
-            )
-            .unwrap();
+            let snapshot = crate::http::routers::v1::buddy_decisions::native_snapshot(
+                &fixture.app, refact_runtime_api::event_bus::Topic::BuddyApprovals,
+            ).await;
             let pending = snapshot["sessions"]
                 .as_array()
                 .unwrap()

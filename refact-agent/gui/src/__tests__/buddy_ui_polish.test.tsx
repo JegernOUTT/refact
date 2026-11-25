@@ -1,3 +1,10 @@
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../features/Buddy/__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
+
 import { describe, expect, it, vi } from "vitest";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -8,7 +15,6 @@ import { setUpStore } from "../app/store";
 import { actionLabel } from "../features/Buddy/buddyOpportunityActions";
 import { BuddyHome } from "../features/Buddy/BuddyHome";
 import { formatCompactNumber } from "../features/Buddy/buddyUtils";
-import { setBuddySnapshot } from "../features/Buddy/buddySlice";
 import { navigateFromBuddyPage } from "../features/Buddy/executeBuddyAction";
 import { push } from "../features/Pages/pagesSlice";
 import type { BuddyPage } from "../features/Buddy/types";
@@ -16,6 +22,11 @@ import {
   CONFIG_STATE,
   makePolishSnapshot as makeSnapshot,
 } from "../features/Buddy/__tests__/buddyHomeFixtures";
+
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
 
 type CapturedThunk = (
   dispatch: (action: unknown) => unknown,
@@ -160,10 +171,6 @@ describe("buddy UI polish", () => {
 
   it("BuddyHome_container_renders_split_subcomponents", async () => {
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 1, successful_calls: 1, total_tokens: 10 },
@@ -174,14 +181,16 @@ describe("buddy UI polish", () => {
       ),
     );
 
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot()));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot())]);
 
-    const { user } = render(<BuddyHome />, {
-      preloadedState: { ...CONFIG_STATE, buddy: store.getState().buddy },
+    const { user } = render(<BuddyHomeWithBridge />, {
+      store,
     });
 
-    expect(screen.getByTestId("buddy-presence")).toBeInTheDocument();
+    expect(await screen.findByTestId("buddy-presence")).toBeInTheDocument();
     const world = await screen.findByTestId("buddy-world");
     expect(screen.getByTestId("buddy-world-canvas")).toBeInTheDocument();
     expect(screen.getByTestId("buddy-world-character")).toBeInTheDocument();

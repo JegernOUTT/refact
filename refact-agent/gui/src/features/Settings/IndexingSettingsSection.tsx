@@ -8,7 +8,6 @@ import {
   StatusBadge,
 } from "../../components/ui";
 import type { SettingsListEditorItem } from "../../components/ui";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import {
   useGetIndexingSettingsQuery,
   useSaveIndexingSettingsMutation,
@@ -17,7 +16,7 @@ import type {
   IndexingSettingsConfig,
   IndexingSettingsScope,
 } from "../../services/refact/indexingSettings";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
 import { SettingsGroup, SettingsSection } from "./SettingsSection";
 import styles from "./IndexingSettingsSection.module.css";
 
@@ -45,49 +44,85 @@ function statusTone(state: string): "success" | "danger" | "accent" | "muted" {
 }
 
 function IndexingStatus() {
-  const visible = useIsDocumentVisible();
-  const { data, error, isLoading } = useGetRagStatusQuery(undefined, {
-    pollingInterval: visible ? 3000 : 0,
-  });
-  const codeGraphError = data?.codegraph?.error ?? data?.codegraph_error;
+  const indexing = useIndexingStatus();
 
-  if (isLoading) {
-    return <p className={styles.muted}>Loading live indexing status…</p>;
-  }
-  if (error !== undefined || !data) {
-    return (
-      <p className={styles.muted} role="status">
-        Live indexing status is unavailable. Settings can still be edited.
-      </p>
-    );
-  }
-
-  const codeGraphState = data.codegraph?.state ?? data.codegraph_alive;
+  const status = indexing.status === "ready" ? indexing.data : undefined;
+  const fileIndex = status?.file_index;
 
   return (
     <div className={styles.statusGrid}>
-      <div className={styles.statusCard}>
-        <div className={styles.statusHeading}>
-          <strong>CodeGraph</strong>
-          <StatusBadge
-            status={codeGraphState || "idle"}
-            label={codeGraphState || "Unavailable"}
-            tone={statusTone(codeGraphState)}
-          />
-        </div>
-        <p className={styles.muted}>
-          {data.codegraph
-            ? `${data.codegraph.queued} file${
-                data.codegraph.queued === 1 ? "" : "s"
-              } queued`
-            : "No CodeGraph details reported."}
-        </p>
-        {codeGraphError ? (
-          <p className={styles.error} role="alert">
-            {codeGraphError}
+      {status ? (
+        <div className={styles.statusCard}>
+          <div className={styles.statusHeading}>
+            <strong>CodeGraph</strong>
+            <StatusBadge
+              status={status.state}
+              label={status.state}
+              tone={statusTone(status.state)}
+            />
+          </div>
+          <p className={styles.muted}>
+            {status.queued} file{status.queued === 1 ? "" : "s"} queued
           </p>
-        ) : null}
-      </div>
+          {status.counts && (
+            <p className={styles.muted}>
+              {status.counts.files} indexed files · {status.counts.nodes} nodes
+              · {status.counts.edges} edges
+            </p>
+          )}
+          {status.cross_file_edges !== null && (
+            <p className={styles.muted}>
+              {status.cross_file_edges} cross-file edges ·{" "}
+              {status.cross_file_ready ? "Ready" : "Not ready"}
+            </p>
+          )}
+          {Boolean(status.parse_failures) && (
+            <p className={styles.muted}>
+              {status.parse_failures} parse failures.{" "}
+              {status.parse_failure_note}
+            </p>
+          )}
+        </div>
+      ) : (
+        <p className={styles.muted} role="status">
+          {indexing.status === "connecting"
+            ? "Loading live indexing status…"
+            : "Live indexing status is unavailable. Settings can still be edited."}
+        </p>
+      )}
+      {fileIndex && (
+        <div className={styles.statusCard}>
+          <div className={styles.statusHeading}>
+            <strong>File inventory</strong>
+            <StatusBadge
+              status={fileIndex.state}
+              label={fileIndex.state}
+              tone={
+                fileIndex.complete ? "success" : statusTone(fileIndex.state)
+              }
+            />
+          </div>
+          <p className={styles.muted}>
+            {fileIndex.entries} files · {fileIndex.scanned} scanned ·{" "}
+            {fileIndex.skipped_over_cap} skipped over cap
+          </p>
+          {fileIndex.incomplete_reason && (
+            <p className={styles.muted}>
+              Incomplete: {fileIndex.incomplete_reason.replace(/_/g, " ")}
+            </p>
+          )}
+        </div>
+      )}
+      {indexing.refetch && (
+        <div>
+          <Button loading={indexing.isFetching} onClick={indexing.refetch}>
+            Refresh indexing status
+          </Button>
+          {indexing.refreshError && (
+            <p role="status">{indexing.refreshError}</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

@@ -1,7 +1,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use async_trait::async_trait;
 use regex::Regex;
@@ -25,8 +26,6 @@ use crate::worktrees::scope::ExecutionScope;
 
 const DEFAULT_MAX_DURATION_MS: u64 = 30_000;
 const MIN_MAX_DURATION_MS: u64 = 1_000;
-const IDLE_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
-const ABORT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const DEFAULT_MAX_EVENTS: usize = 100;
 const MAX_MAX_EVENTS: usize = 1_000;
 const DEFAULT_MAX_LINE_BYTES: usize = 8_192;
@@ -90,14 +89,14 @@ impl Tool for ToolProcessSubscribe {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let parsed = parse_subscribe_args(args)?;
-        let (gcx, exec_registry, chat_id, execution_scope, abort_flag) = {
+        let (gcx, exec_registry, chat_id, execution_scope, cancellation) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.runtime.exec_registry.clone(),
                 ccx_lock.chat_id.clone(),
                 ccx_lock.execution_scope.clone(),
-                ccx_lock.abort_flag.clone(),
+                ccx_lock.execution_cancellation.clone(),
             )
         };
         let workspace = current_workspace(gcx.clone(), execution_scope.as_ref()).await;
@@ -120,7 +119,7 @@ impl Tool for ToolProcessSubscribe {
                 max_line_bytes: parsed.max_line_bytes,
                 push: parsed.push,
             },
-            abort_flag,
+            cancellation,
         );
 
         Ok(tool_result(
@@ -169,10 +168,10 @@ fn spawn_process_subscription(
     process_id: ExecProcessId,
     chat_id: String,
     config: SubscriptionConfig,
-    abort_flag: Arc<AtomicBool>,
+    cancellation: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        run_process_subscription(gcx, exec_registry, process_id, chat_id, config, abort_flag).await;
+        run_process_subscription(gcx, exec_registry, process_id, chat_id, config, cancellation).await;
     })
 }
 
@@ -182,7 +181,7 @@ async fn run_process_subscription(
     process_id: ExecProcessId,
     chat_id: String,
     config: SubscriptionConfig,
-    abort_flag: Arc<AtomicBool>,
+    cancellation: CancellationToken,
 ) {
     let mut output_rx = exec_registry.subscribe_output();
     let mut state = SubscriptionState::new(
@@ -192,113 +191,86 @@ async fn run_process_subscription(
     );
     let push = config.push;
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
-    let timeout = tokio::time::sleep(config.max_duration);
-    tokio::pin!(timeout);
-    let wait_process_id = process_id.clone();
-    let process_finished = exec_registry.wait(&wait_process_id);
+    let deadline = Instant::now() + config.max_duration;
+    let process_finished = exec_registry.wait(&process_id);
     tokio::pin!(process_finished);
     let mut input_finished = false;
+    let capacity = match app.chat.sessions.read().await.get(&chat_id).cloned() {
+        Some(session) => session.lock().await.delivery_capacity.clone(),
+        None => return,
+    };
     loop {
-        if gcx.shutdown_flag.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed) {
-            break;
+        let changed = capacity.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        if cancellation.is_cancelled() || gcx.shutdown.is_cancelled() {
+            return;
         }
-        if input_finished {
-            if state.needs_timer() {
-                state.finalize_ready_summary(Instant::now());
-                if !flush_events(
-                    &app,
-                    &chat_id,
-                    &process_id,
-                    push,
-                    &mut state.events,
-                    &mut state.pending_delivery,
-                    abort_flag.clone(),
-                )
-                .await
-                {
-                    break;
-                }
-            } else {
-                break;
+        state.finalize_ready_summary(Instant::now());
+        if state.has_events() || state.pending_delivery.is_some() {
+            let flushing = flush_events(&app, &chat_id, &process_id, push,
+                &mut state.events, &mut state.pending_delivery, cancellation.clone());
+            let flushed = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return,
+                _ = gcx.shutdown.cancelled() => return,
+                result = flushing => result,
+            };
+            if !flushed {
+                return;
             }
-            tokio::time::sleep(IDLE_FLUSH_INTERVAL).await;
+            if state.pending_delivery.is_some() {
+                tokio::select! {
+                    _ = cancellation.cancelled() => return,
+                    _ = gcx.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep_until(deadline) => return,
+                    _ = &mut changed => continue,
+                }
+            }
             continue;
         }
+        if input_finished {
+            return;
+        }
+        let summary_at = state.active_summary.as_ref().map(|summary| summary.started_at + RATE_LIMIT_WINDOW);
+        let summary_deadline = async {
+            match summary_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
-            _ = &mut timeout, if !input_finished => {
-                let now = Instant::now();
-                state.flush_pending_line(now);
+            _ = cancellation.cancelled() => return,
+            _ = gcx.shutdown.cancelled() => return,
+            _ = tokio::time::sleep_until(deadline) => {
+                state.flush_pending_line(Instant::now());
                 state.finalize_summaries();
-                if !flush_events(
-                    &app,
-                    &chat_id,
-                    &process_id,
-                    push,
-                    &mut state.events,
-                    &mut state.pending_delivery,
-                    abort_flag.clone(),
-                ).await {
-                    break;
-                }
                 input_finished = true;
             },
-            _ = wait_for_abort(abort_flag.clone()) => break,
-            received = output_rx.recv(), if !input_finished => match received {
-                Ok(chunk) => {
-                    if should_process_chunk(&chunk, &process_id) {
-                        if state.push_text(&chunk.text, Instant::now()) {
-                            state.finalize_summaries();
-                            input_finished = true;
-                        }
-                        if !flush_events(
-                            &app,
-                            &chat_id,
-                            &process_id,
-                            push,
-                            &mut state.events,
-                    &mut state.pending_delivery,
-                            abort_flag.clone(),
-                        ).await {
-                            break;
-                        }
+            _ = summary_deadline => {},
+            received = output_rx.recv() => match received {
+                Ok(chunk) if should_process_chunk(&chunk, &process_id) => {
+                    if state.push_text(&chunk.text, Instant::now()) {
+                        state.finalize_summaries();
+                        input_finished = true;
                     }
                 }
+                Ok(_) => {},
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
                     tracing::warn!("process subscription lagged by {count} output chunk(s)");
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             },
-            result = &mut process_finished, if !input_finished => {
+            result = &mut process_finished => {
                 if let Err(error) = result {
                     tracing::debug!("process subscription wait ended for {process_id}: {error}");
                 }
-                let now = Instant::now();
-                state.flush_pending_line(now);
+                state.flush_pending_line(Instant::now());
                 state.finalize_summaries();
                 input_finished = true;
             },
-            _ = tokio::time::sleep(IDLE_FLUSH_INTERVAL), if state.needs_timer() => {
-                state.finalize_ready_summary(Instant::now());
-                if !flush_events(
-                    &app,
-                    &chat_id,
-                    &process_id,
-                    push,
-                    &mut state.events,
-                    &mut state.pending_delivery,
-                    abort_flag.clone(),
-                ).await {
-                    break;
-                }
-            }
         }
-    }
-}
-
-async fn wait_for_abort(abort_flag: Arc<AtomicBool>) {
-    while !abort_flag.load(Ordering::Relaxed) {
-        tokio::time::sleep(ABORT_POLL_INTERVAL).await;
     }
 }
 
@@ -458,10 +430,6 @@ impl SubscriptionState {
         !self.events.is_empty()
     }
 
-    fn needs_timer(&self) -> bool {
-        self.has_events() || self.active_summary.is_some() || self.pending_delivery.is_some()
-    }
-
     fn reached_cap(&self) -> bool {
         self.event_count >= self.max_events
     }
@@ -554,9 +522,9 @@ async fn flush_events(
     push: PushMode,
     events: &mut VecDeque<SubscribeEvent>,
     pending: &mut Option<PendingDelivery>,
-    abort_flag: Arc<AtomicBool>,
+    cancellation: CancellationToken,
 ) -> bool {
-    if app.gcx.shutdown_flag.load(Ordering::Relaxed) || abort_flag.load(Ordering::Relaxed) {
+    if app.gcx.shutdown.is_cancelled() || cancellation.is_cancelled() {
         return false;
     }
     if pending.is_none() && !events.is_empty() {
@@ -577,10 +545,8 @@ async fn flush_events(
                 *pending = None;
             }
             Err(error) => {
-                // Retain the same envelope/id on backpressure or transient failure.
-                // The caller retries on its bounded timer, and stops on shutdown/abort.
                 tracing::warn!(%chat_id, %process_id, "subscription delivery retained: {error}");
-                tokio::time::sleep(IDLE_FLUSH_INTERVAL).await;
+
             }
         }
     }
@@ -1038,7 +1004,7 @@ mod tests {
             .map(|n| SubscribeEvent::Line(n.to_string()))
             .collect();
         let mut pending = None;
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = CancellationToken::new();
         let process = ExecProcessId("exec_retry".into());
         assert!(
             flush_events(
@@ -1098,6 +1064,7 @@ mod tests {
         assert_eq!(subscribe_events(&session).await.len(), 25);
         assert!(pending.is_none());
         assert!(events.is_empty());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved =
             crate::chat::trajectories::load_trajectory_for_chat(gcx.clone(), "retry-subscribe")
                 .await
@@ -1111,7 +1078,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             (0..25).map(|n| n.to_string()).collect::<Vec<_>>()
         );
-        gcx.shutdown_flag.store(true, Ordering::Relaxed);
+        gcx.shutdown.cancel();
         assert!(
             !flush_events(
                 &app,
@@ -1258,7 +1225,7 @@ mod tests {
                 max_line_bytes: DEFAULT_MAX_LINE_BYTES,
                 push: PushMode::Append,
             },
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
         );
 
         let _ = gcx.exec_registry.wait(&process_id).await.unwrap();
@@ -1285,7 +1252,7 @@ mod tests {
                 max_line_bytes: DEFAULT_MAX_LINE_BYTES,
                 push: PushMode::Append,
             },
-            Arc::new(AtomicBool::new(false)),
+            CancellationToken::new(),
         );
 
         tokio::time::timeout(Duration::from_secs(1), handle)

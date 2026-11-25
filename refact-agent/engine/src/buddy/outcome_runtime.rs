@@ -18,6 +18,49 @@ use super::artifacts::{ArtifactDraft, ArtifactMaterialization};
 use super::work_items::{problem_summary_from_title, SubjectKey, WorkItemDraft};
 
 pub const MAX_OUTCOME_EVIDENCE: usize = 12;
+const CHANGE_HINT_CAP: usize = 64;
+
+/// Write-only change signal shared by every clone of one runtime. The watch value is
+/// the store's change high-water mark; it advances only when a write committed a new
+/// `change_seq`, never on reads. Hints name the work item of writes whose rows carry
+/// no `change_seq` of their own (read state, snooze).
+#[derive(Clone)]
+struct ChangeFeed {
+    high_water: Arc<tokio::sync::watch::Sender<u64>>,
+    hints: Arc<Mutex<std::collections::VecDeque<(String, u64)>>>,
+}
+
+impl ChangeFeed {
+    fn new(store: &OperatorStore) -> Self {
+        let initial = store.change_high_water().unwrap_or(0);
+        Self {
+            high_water: Arc::new(tokio::sync::watch::channel(initial).0),
+            hints: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+        }
+    }
+
+    fn observe(&self, store: &OperatorStore, work_id: Option<&str>) {
+        let Ok(high_water) = store.change_high_water() else {
+            return;
+        };
+        if high_water <= *self.high_water.borrow() {
+            return;
+        }
+        if let (Some(work_id), Ok(mut hints)) = (work_id, self.hints.lock()) {
+            hints.push_back((work_id.to_string(), high_water));
+            while hints.len() > CHANGE_HINT_CAP {
+                hints.pop_front();
+            }
+        }
+        self.high_water.send_if_modified(|current| {
+            let advanced = high_water > *current;
+            if advanced {
+                *current = high_water;
+            }
+            advanced
+        });
+    }
+}
 
 #[cfg(test)]
 #[path = "outcome_supersede_tests.rs"]
@@ -329,6 +372,7 @@ pub struct OutcomeRuntime {
     housekeeping_failures: Arc<Mutex<HashMap<String, u32>>>,
     pending_publications: Arc<Mutex<HashMap<String, PendingWorkflowPublication>>>,
     publication_retry: Arc<tokio::sync::Mutex<()>>,
+    changes: ChangeFeed,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -475,6 +519,26 @@ impl OutcomeRuntime {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Operator store change high-water mark; changes only after a committed write.
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.high_water.subscribe()
+    }
+
+    /// Work items touched by writes without a row `change_seq`, after `after`.
+    pub(crate) fn change_hints_after(&self, after: u64) -> Vec<(String, u64)> {
+        self.changes
+            .hints
+            .lock()
+            .map(|hints| {
+                hints
+                    .iter()
+                    .filter(|(_, seq)| *seq > after)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) async fn briefing_inputs(
         &self,
     ) -> Result<
@@ -506,6 +570,7 @@ impl OutcomeRuntime {
     ) -> Result<T, OperatorStoreError> {
         let store = self.store.clone();
         let closed = self.closed.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -513,17 +578,18 @@ impl OutcomeRuntime {
             if closed.load(Ordering::Acquire) {
                 return Err(OperatorStoreError::Conflict("outcome runtime is shut down"));
             }
-            operation(
-                guard
-                    .as_mut()
-                    .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?,
-            )
+            let store = guard
+                .as_mut()
+                .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
+            let result = operation(store);
+            changes.observe(store, None);
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("operator repository task failed"))?
     }
 
-    async fn read<T: Send + 'static>(
+    pub(crate) async fn read<T: Send + 'static>(
         &self,
         read: impl FnOnce(&OperatorStore) -> Result<T, OperatorStoreError> + Send + 'static,
     ) -> Result<T, OperatorStoreError> {
@@ -631,6 +697,7 @@ impl OutcomeRuntime {
     ) -> Result<Option<WorkSnooze>, OperatorStoreError> {
         let store = self.store.clone();
         let closed = self.closed.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -638,10 +705,12 @@ impl OutcomeRuntime {
             if closed.load(Ordering::Acquire) {
                 return Err(OperatorStoreError::Conflict("outcome runtime is shut down"));
             }
-            guard
+            let store = guard
                 .as_mut()
-                .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?
-                .snooze_work(&id, &artifact_id, revision, minutes)
+                .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
+            let result = store.snooze_work(&id, &artifact_id, revision, minutes);
+            changes.observe(store, Some(&id));
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("snooze task failed"))?
@@ -698,6 +767,7 @@ impl OutcomeRuntime {
     ) -> Result<ReadState, OperatorStoreError> {
         let store = self.store.clone();
         let closed = self.closed.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -705,10 +775,12 @@ impl OutcomeRuntime {
             if closed.load(Ordering::Acquire) {
                 return Err(OperatorStoreError::Conflict("outcome runtime is shut down"));
             }
-            guard
+            let store = guard
                 .as_mut()
-                .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?
-                .mark_work_read(&id, &artifact_id, revision)
+                .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
+            let result = store.mark_work_read(&id, &artifact_id, revision);
+            changes.observe(store, Some(&id));
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("read-state task failed"))?
@@ -764,6 +836,7 @@ impl OutcomeRuntime {
         let store = self.store.clone();
         let closed = self.closed.clone();
         let worker = self.worker.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -774,7 +847,10 @@ impl OutcomeRuntime {
             let store = guard
                 .as_mut()
                 .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
-            super::desk_actions::execute_action(store, worker, &work_id, &action_id, request)
+            let result =
+                super::desk_actions::execute_action(store, worker, &work_id, &action_id, request);
+            changes.observe(store, Some(&work_id));
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("action task failed"))?
@@ -842,6 +918,7 @@ impl OutcomeRuntime {
         project: ProjectIdentity,
         worker: WorkerIdentity,
     ) -> Self {
+        let changes = ChangeFeed::new(&store);
         Self {
             store: Arc::new(Mutex::new(Some(store))),
             project,
@@ -850,6 +927,7 @@ impl OutcomeRuntime {
             housekeeping_failures: Arc::new(Mutex::new(HashMap::new())),
             pending_publications: Arc::new(Mutex::new(HashMap::new())),
             publication_retry: Arc::new(tokio::sync::Mutex::new(())),
+            changes,
         }
     }
 
@@ -923,6 +1001,7 @@ impl OutcomeRuntime {
     ) -> Result<(), OperatorStoreError> {
         let store = self.store.clone();
         let closed = self.closed.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -933,10 +1012,12 @@ impl OutcomeRuntime {
             let store = guard
                 .as_mut()
                 .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
-            match checkpoint {
+            let result = match checkpoint {
                 Some(checkpoint) => store.checkpoint_workflow(&start, checkpoint),
                 None => store.begin_workflow(&start),
-            }
+            };
+            changes.observe(store, None);
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("active run writer task failed"))?
@@ -959,6 +1040,7 @@ impl OutcomeRuntime {
         }
         let store = Arc::clone(&self.store);
         let closed = Arc::clone(&self.closed);
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut store = store
                 .lock()
@@ -969,15 +1051,19 @@ impl OutcomeRuntime {
             let store = store
                 .as_mut()
                 .ok_or(OperatorStoreError::Conflict("outcome runtime is shut down"))?;
-            store.retain_run_checkpoint(&mut outcome)?;
-            if reuse_recorded_completion_time {
-                if let Some(recorded) = store.get_run_outcome(&outcome.run_id)? {
-                    outcome.evidence =
-                        merge_checkpoint_evidence(recorded.value.evidence, outcome.evidence)?;
-                    outcome.ended_at = recorded.value.ended_at;
+            let result = (|| {
+                store.retain_run_checkpoint(&mut outcome)?;
+                if reuse_recorded_completion_time {
+                    if let Some(recorded) = store.get_run_outcome(&outcome.run_id)? {
+                        outcome.evidence =
+                            merge_checkpoint_evidence(recorded.value.evidence, outcome.evidence)?;
+                        outcome.ended_at = recorded.value.ended_at;
+                    }
                 }
-            }
-            store.append_run_outcome(&outcome)
+                store.append_run_outcome(&outcome)
+            })();
+            changes.observe(store, None);
+            result
         })
         .await
         .map_err(|_| OperatorStoreError::Conflict("outcome writer task failed"))?
@@ -1152,6 +1238,7 @@ impl OutcomeRuntime {
         let report = super::jobs::autonomous_chats::redact_and_cap_text(&report, 8_000);
         let store = self.store.clone();
         let closed = self.closed.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let mut guard = store
                 .lock()
@@ -1162,14 +1249,16 @@ impl OutcomeRuntime {
             let store = guard
                 .as_mut()
                 .ok_or_else(|| "outcome runtime is shut down".to_string())?;
-            publish_report_in_store_with_uncertainty(
+            let result = publish_report_in_store_with_uncertainty(
                 store,
                 outcome,
                 subject,
                 title,
                 report,
                 uncertainty,
-            )
+            );
+            changes.observe(store, None);
+            result
         })
         .await
         .map_err(|_| "assessment writer task failed".to_string())?
@@ -1195,6 +1284,7 @@ impl OutcomeRuntime {
             Ok::<(), OperatorStoreError>(())
         })
         .await;
+        super::operator_runtime::notify_operator_lifecycle();
     }
 }
 

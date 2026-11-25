@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { render, screen, waitFor } from "../../utils/test-utils";
-import { server } from "../../utils/mockServer";
+import { chatModesSnapshot, server } from "../../utils/mockServer";
 import { Toolbar, type Tab } from "./Toolbar";
 import { createChatWithId, switchToThread } from "../../features/Chat/Thread";
 import { push } from "../../features/Pages/pagesSlice";
@@ -33,7 +33,6 @@ const chatModesResponse = {
       tools_count: 1,
       thread_defaults: {
         include_project_info: true,
-        checkpoints_enabled: true,
         auto_approve_editing_tools: false,
         auto_approve_dangerous_commands: false,
       },
@@ -59,7 +58,7 @@ function useToolbarHandlers(tasks: TaskMeta[] = []) {
   server.use(
     http.get("*/v1/tasks", () => HttpResponse.json(tasks)),
     http.post("*/v1/tasks", () => HttpResponse.json(createdTask)),
-    http.get("*/v1/chat-modes", () => HttpResponse.json(chatModesResponse)),
+    chatModesSnapshot(chatModesResponse),
     http.post("*/v1/chats/:id/commands", () =>
       HttpResponse.json({ status: "queued" }),
     ),
@@ -277,14 +276,10 @@ describe("Toolbar pane-only workspace navigation", () => {
       makeSurfaceKey("chat", reviewId),
     );
     expect(state.pages.at(-1)).toEqual({ name: "chat" });
-    await waitFor(() => {
-      expect(commands).toHaveBeenCalledWith(
-        expect.objectContaining({
-          type: "set_params",
-          patch: expect.objectContaining({ mode: "review" }) as unknown,
-        }),
-      );
-    });
+    expect(
+      state.chat.threads[reviewId]?.settings_intent?.ordinary,
+    ).toMatchObject({ mode: "review" });
+    expect(commands).not.toHaveBeenCalled();
   });
 
   it("creates a New Task from the split button menu and opens the task workspace", async () => {

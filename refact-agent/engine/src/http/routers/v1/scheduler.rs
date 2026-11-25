@@ -39,29 +39,6 @@ fn automation_authorize(headers: &axum::http::HeaderMap) -> Result<(), ScratchEr
     }
     Ok(())
 }
-pub async fn handle_v1_scheduler_automation_get(
-    State(app): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
-    let rt = automation::active(&app).await.map_err(automation_error)?;
-    automation::list(&rt, None)
-        .await
-        .map(Json)
-        .map_err(automation_error)
-}
-pub async fn handle_v1_scheduler_automation_detail(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    headers: axum::http::HeaderMap,
-) -> Result<Json<serde_json::Value>, ScratchError> {
-    automation_authorize(&headers)?;
-    let rt = automation::active(&app).await.map_err(automation_error)?;
-    automation::list(&rt, Some(&id))
-        .await
-        .map(Json)
-        .map_err(automation_error)
-}
 pub async fn handle_v1_scheduler_automation_post(
     State(app): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -192,6 +169,12 @@ pub struct CronRunResponse {
 pub async fn handle_v1_scheduler_cron_get(
     State(app): State<AppState>,
 ) -> Result<Json<Vec<CronTaskResponse>>, ScratchError> {
+    project_cron(app.gcx).await.map(Json)
+}
+
+pub(crate) async fn project_cron(
+    gcx: crate::global_context::SharedGlobalContext,
+) -> Result<Vec<CronTaskResponse>, ScratchError> {
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     let tz = scheduler_timezone();
 
@@ -202,7 +185,7 @@ pub async fn handle_v1_scheduler_cron_get(
         .map(|task| task_response(task, now_ms, tz))
         .collect::<Vec<_>>();
 
-    let durable = active_durable_cron_store(app.gcx.clone())
+    let durable = active_durable_cron_store(gcx)
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if let Some(store) = durable {
@@ -221,7 +204,7 @@ pub async fn handle_v1_scheduler_cron_get(
             .cmp(&b.next_fire_at_ms)
             .then(a.id.cmp(&b.id))
     });
-    Ok(Json(tasks))
+    Ok(tasks)
 }
 
 pub async fn handle_v1_scheduler_cron_post(

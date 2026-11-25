@@ -37,7 +37,6 @@ const TASK_PLANNER_SYNTHETIC: ChatModeInfo = {
   ui: { order: 999, tags: ["tasks", "planning"] },
   thread_defaults: {
     include_project_info: false,
-    checkpoints_enabled: false,
     auto_approve_editing_tools: false,
     auto_approve_dangerous_commands: false,
   },

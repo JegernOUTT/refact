@@ -21,10 +21,9 @@ export const Providers: React.FC<ProvidersProps> = ({
   host,
   embedded,
 }) => {
-  const { data: configuredProvidersData, isSuccess } =
-    useGetConfiguredProvidersQuery();
+  const { data: configuredProvidersData } = useGetConfiguredProvidersQuery();
 
-  if (!isSuccess) return <Spinner spinning />;
+  if (!configuredProvidersData) return <Spinner spinning />;
 
   const providersView = (
     <ProvidersView

@@ -1,23 +1,28 @@
-import { act } from "react-dom/test-utils";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
 import { activeProvider } from "../__fixtures__/providers";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { readMetadataSection } from "../services/refact/clientState";
+import {
+  type TopicKey,
+  topicKeyId,
+} from "../services/refact/eventBus/protocol";
+import { readCapsSnapshot } from "../services/refact/caps";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { setUpStore, type AppStore } from "../app/store";
 import { InnerApp } from "./App";
 import { updateConfig } from "./Config/configSlice";
 import { setBackendStatus } from "./Connection";
 import { push } from "./Pages/pagesSlice";
-import { capsApi, providersApi } from "../services/refact";
+import { providersApi, selectProviderCatalog } from "../services/refact";
 import { render, screen, waitFor } from "../utils/test-utils";
-import {
-  chatSessionSubscribe,
-  goodPing,
-  goodUser,
-  server,
-  sidebarSubscribe,
-} from "../utils/mockServer";
+import { server } from "../utils/mockServer";
+
+const act = rtlAct as typeof DomAct;
 
 vi.mock("../components/Toolbar", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
@@ -98,18 +103,43 @@ vi.mock("./Buddy/BuddyHome", async () => {
   };
 });
 
-const CAPS_ERROR = "caps exploded";
+const CAPS_ERROR = "Model capabilities could not be loaded.";
 const LOGIN_HEADING = "Unable to Load Providers";
 const ACCESS_LOSS_GRACE_MS = 3_000;
 
-type CapsOutcome = "ok" | "error";
+const capsUnavailable = { status: "unavailable" };
 
-function useCapsHandler(outcome: { current: CapsOutcome }) {
-  return http.get("*/v1/caps", () =>
-    outcome.current === "error"
-      ? HttpResponse.json({ detail: CAPS_ERROR }, { status: 500 })
-      : HttpResponse.json(STUB_CAPS_RESPONSE),
-  );
+const capsKey: TopicKey = {
+  topic: "catalog.caps",
+  scope: { kind: "project", project_id: "project-fixture" },
+};
+const openStores: AppStore[] = [];
+function selectCaps(store: AppStore) {
+  const frame = store.getState().eventBus.byKey[topicKeyId(capsKey)]?.frame;
+  const caps = readCapsSnapshot(readMetadataSection(frame?.payload, "caps"));
+  return caps ? { status: "ready", data: caps } : undefined;
+}
+
+function mockCaps(initial: unknown = STUB_CAPS_RESPONSE) {
+  const bus = catalogEventBus({
+    "catalog.caps": { schema_version: 1, sections: { caps: initial } },
+    "provider.catalog": { providers: [activeProvider] },
+    "provider.readiness": { providers: [activeProvider] },
+  });
+  return {
+    ...bus,
+    pushCaps: (value: unknown) =>
+      bus.update("catalog.caps", { schema_version: 1, section: "caps", value }),
+  };
+}
+
+function renderApp(store: AppStore) {
+  const result = render(<InnerApp />, { store });
+  openStores.push(store);
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+  return result;
 }
 
 function createAppStore() {
@@ -118,7 +148,8 @@ function createAppStore() {
       apiKey: "test",
       lspPort: 8001,
       themeProps: {},
-      host: "vscode",
+      host: "web",
+      lspUrl: "http://127.0.0.1:8001",
     },
     pages: [{ name: "history" }],
   });
@@ -129,6 +160,10 @@ function createAppStore() {
   return store;
 }
 
+function queryBanner() {
+  return document.querySelector('[data-element="caps-providers-error-banner"]');
+}
+
 function lastPageName(store: AppStore) {
   const pages = store.getState().pages;
   return pages[pages.length - 1]?.name;
@@ -137,22 +172,20 @@ function lastPageName(store: AppStore) {
 async function waitForBootstrap(store: AppStore) {
   await waitFor(() => {
     const state = store.getState();
-    expect(capsApi.endpoints.getCaps.select(undefined)(state).isSuccess).toBe(
-      true,
-    );
-    expect(
-      providersApi.endpoints.getConfiguredProviders.select(undefined)(state)
-        .isSuccess,
-    ).toBe(true);
+    expect(selectCaps(store)?.status).toBe("ready");
+    expect(selectProviderCatalog(state)).toBeDefined();
   });
 }
 
 beforeEach(() => {
   vi.useRealTimers();
-  server.use(goodPing, goodUser, sidebarSubscribe, chatSessionSubscribe);
+  sessionStorage.clear();
+  localStorage.clear();
+  window.history.replaceState(null, "", "/");
 });
 
 afterEach(() => {
+  for (const store of openStores.splice(0)) store.dispatch(stopEventBus());
   vi.useRealTimers();
 });
 
@@ -160,12 +193,8 @@ describe("App-level caps/providers error surface", () => {
   it.each(["model toggle", "provider update"] as const)(
     "keeps the selected provider mounted during caps refresh after a %s",
     async (action) => {
-      let refreshStarted = false;
-      let holdRefresh = false;
-      let releaseRefresh: () => void = () => undefined;
-      const refreshGate = new Promise<void>((resolve) => {
-        releaseRefresh = resolve;
-      });
+      const feed = mockCaps();
+      const legacyHits = vi.fn();
       let modelEnabled = false;
       server.use(
         http.get("*/v1/providers", () =>
@@ -195,100 +224,93 @@ describe("App-level caps/providers error surface", () => {
         http.post("*/v1/providers/openai", () =>
           HttpResponse.json({ success: true }),
         ),
-        http.get("*/v1/caps", async () => {
-          if (holdRefresh) {
-            refreshStarted = true;
-            await refreshGate;
-          }
-          return HttpResponse.json({
-            ...STUB_CAPS_RESPONSE,
-            ...(holdRefresh ? { chat_default_model: "refreshed-model" } : {}),
-          });
+        http.get("*/v1/caps", () => {
+          legacyHits();
+          return HttpResponse.json(STUB_CAPS_RESPONSE);
         }),
       );
       const store = createAppStore();
-      const { user } = render(<InnerApp />, { store });
-      try {
-        await waitForBootstrap(store);
-        act(() => {
-          store.dispatch(push({ name: "providers page" }));
-        });
-        await user.click(
-          await screen.findByRole("button", { name: /^OpenAI openai/ }),
-        );
-        await screen.findByText("navigation-model");
-        const heading = screen.getByRole("heading", {
-          name: "OpenAI Configuration",
-        });
-        holdRefresh = true;
+      const { user } = renderApp(store);
+      await waitForBootstrap(store);
+      act(() => {
+        store.dispatch(push({ name: "providers page" }));
+      });
+      await user.click(
+        await screen.findByRole("button", { name: /^OpenAI openai/ }),
+      );
+      await user.click(
+        await screen.findByRole("button", {
+          name: "Discover available models",
+        }),
+      );
+      await screen.findByText("navigation-model");
+      const heading = screen.getByRole("heading", {
+        name: "OpenAI Configuration",
+      });
 
-        if (action === "model toggle") {
-          await user.click(screen.getByRole("switch"));
-        } else {
-          await act(async () => {
-            await store
-              .dispatch(
-                providersApi.endpoints.updateProvider.initiate({
-                  providerName: "openai",
-                  settings: { display_name: "OpenAI" },
-                }),
-              )
-              .unwrap();
-          });
-        }
-
-        await waitFor(() => expect(refreshStarted).toBe(true));
-        expect(
-          capsApi.endpoints.getCaps.select(undefined)(store.getState()).data,
-        ).toEqual(STUB_CAPS_RESPONSE);
-        expect(heading).toBeInTheDocument();
-        expect(
-          screen.queryByRole("heading", { name: "Configured providers" }),
-        ).not.toBeInTheDocument();
-
-        releaseRefresh();
-        await waitFor(() => {
-          expect(
-            capsApi.endpoints.getCaps.select(undefined)(store.getState()).data
-              ?.chat_default_model,
-          ).toBe("refreshed-model");
+      if (action === "model toggle") {
+        await user.click(screen.getByRole("switch"));
+      } else {
+        await act(async () => {
+          await store
+            .dispatch(
+              providersApi.endpoints.updateProvider.initiate({
+                providerName: "openai",
+                settings: { display_name: "OpenAI" },
+              }),
+            )
+            .unwrap();
         });
-        expect(heading).toBeInTheDocument();
-        expect(screen.getByRole("switch")).toHaveAttribute(
-          "aria-checked",
-          String(modelEnabled),
-        );
-      } finally {
-        releaseRefresh();
       }
+
+      expect(selectCaps(store)).toMatchObject({
+        status: "ready",
+        data: { chat_default_model: STUB_CAPS_RESPONSE.chat_default_model },
+      });
+      expect(heading).toBeInTheDocument();
+      expect(
+        screen.queryByRole("heading", { name: "Configured providers" }),
+      ).not.toBeInTheDocument();
+
+      act(() =>
+        feed.pushCaps({
+          ...STUB_CAPS_RESPONSE,
+          chat_default_model: "refreshed-model",
+        }),
+      );
+      await waitFor(() =>
+        expect(selectCaps(store)).toMatchObject({
+          status: "ready",
+          data: { chat_default_model: "refreshed-model" },
+        }),
+      );
+      expect(legacyHits).not.toHaveBeenCalled();
+      expect(heading).toBeInTheDocument();
+      expect(screen.getByRole("switch")).toHaveAttribute(
+        "aria-checked",
+        String(modelEnabled),
+      );
     },
   );
 
   it("keeps the current page and shows the banner when caps fails after bootstrap", async () => {
-    const caps: { current: CapsOutcome } = { current: "ok" };
+    const feed = mockCaps();
     server.use(
       http.get("*/v1/providers", () =>
         HttpResponse.json({ providers: [activeProvider] }),
       ),
-      useCapsHandler(caps),
     );
     const store = createAppStore();
 
-    render(<InnerApp />, { store });
+    renderApp(store);
     await waitForBootstrap(store);
 
-    caps.current = "error";
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    await act(async () => {
-      await store.dispatch(
-        capsApi.endpoints.getCaps.initiate(undefined, { forceRefetch: true }),
-      );
-    });
+    act(() => feed.pushCaps(capsUnavailable));
 
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent(CAPS_ERROR);
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+    const alert = await screen.findByText(CAPS_ERROR);
+    expect(alert.closest('[role="alert"]')).toBe(queryBanner());
+    expect(queryBanner()?.querySelector("button")).toHaveTextContent("Retry");
 
     act(() => {
       vi.advanceTimersByTime(ACCESS_LOSS_GRACE_MS * 2);
@@ -299,51 +321,50 @@ describe("App-level caps/providers error surface", () => {
       screen.queryByRole("heading", { name: LOGIN_HEADING }),
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("dashboard")).toBeInTheDocument();
-    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(queryBanner()).toHaveTextContent(CAPS_ERROR);
   });
 
   it("clears the banner after a successful retry and stays on the page", async () => {
-    const caps: { current: CapsOutcome } = { current: "ok" };
+    const feed = mockCaps();
     server.use(
       http.get("*/v1/providers", () =>
         HttpResponse.json({ providers: [activeProvider] }),
       ),
-      useCapsHandler(caps),
     );
     const store = createAppStore();
 
-    const { user } = render(<InnerApp />, { store });
+    const { user } = renderApp(store);
     await waitForBootstrap(store);
 
-    caps.current = "error";
-    await act(async () => {
-      await store.dispatch(
-        capsApi.endpoints.getCaps.initiate(undefined, { forceRefetch: true }),
-      );
-    });
-    await screen.findByRole("alert");
-
-    caps.current = "ok";
-    await user.click(screen.getByRole("button", { name: "Retry" }));
+    act(() => feed.pushCaps(capsUnavailable));
+    await screen.findByText(CAPS_ERROR);
+    const retry = queryBanner()?.querySelector("button");
+    if (!retry) throw new Error("Caps banner did not render its retry action");
+    await user.click(retry);
 
     await waitFor(() => {
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(queryBanner()).not.toBeInTheDocument();
     });
     expect(lastPageName(store)).toBe("history");
     expect(screen.getByTestId("dashboard")).toBeInTheDocument();
+    expect(
+      feed.controls.some(
+        (request) =>
+          request.reset?.some(({ topic }) => topic === "catalog.caps"),
+      ),
+    ).toBe(true);
   });
 
   it("falls back to the login page when caps fails during boot", async () => {
-    const caps: { current: CapsOutcome } = { current: "error" };
+    mockCaps(capsUnavailable);
     server.use(
       http.get("*/v1/providers", () =>
         HttpResponse.json({ providers: [activeProvider] }),
       ),
-      useCapsHandler(caps),
     );
     const store = createAppStore();
 
-    render(<InnerApp />, { store });
+    renderApp(store);
 
     expect(
       await screen.findByRole("heading", { name: LOGIN_HEADING }),
@@ -354,30 +375,20 @@ describe("App-level caps/providers error surface", () => {
   });
 
   it("still pops back to the login page when the session loses authorization", async () => {
-    const caps: { current: CapsOutcome } = { current: "ok" };
-    let providersUnauthorized = false;
-    server.use(
-      http.get("*/v1/providers", () =>
-        providersUnauthorized
-          ? HttpResponse.json({ detail: "unauthorized" }, { status: 401 })
-          : HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      useCapsHandler(caps),
-    );
+    const bus = mockCaps();
     const store = createAppStore();
 
-    render(<InnerApp />, { store });
+    renderApp(store);
     await waitForBootstrap(store);
 
-    providersUnauthorized = true;
     vi.useFakeTimers({ shouldAdvanceTime: true });
     await act(async () => {
-      await store.dispatch(
-        providersApi.endpoints.getConfiguredProviders.initiate(undefined, {
-          forceRefetch: true,
-        }),
-      );
+      await Promise.resolve();
+      bus.revoke();
     });
+    await waitFor(() =>
+      expect(store.getState().eventBus.error?.status).toBe(403),
+    );
 
     act(() => {
       vi.advanceTimersByTime(ACCESS_LOSS_GRACE_MS);

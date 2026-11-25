@@ -150,12 +150,15 @@ async fn gcx_with_models_and_modes(
         .unwrap_or_else(|| "test/cache-openai".to_string());
     {
         let app = AppState::from_gcx(gcx.clone()).await;
-        let mut state = app.model.caps.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
 
     (gcx, temp)

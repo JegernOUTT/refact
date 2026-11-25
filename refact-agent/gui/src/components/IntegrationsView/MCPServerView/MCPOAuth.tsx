@@ -1,49 +1,40 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { integrationsApi } from "../../../services/refact/integrations";
-import type {
-  MCPAuthStatus,
-  MCPServerInfo,
-} from "../../../services/refact/mcpServerInfo";
+import { useMcpOauthStatus } from "../../../services/refact/mcpServerInfo";
+import { useIntegrationScope } from "../../../hooks/useGetIntegrationDataByPathQuery";
+import { useAppSelector } from "../../../hooks/useAppSelector";
 import { useOpenUrl } from "../../../hooks/useOpenUrl";
 import { Badge, Button, FieldTextarea, Flex, Spinner, Text } from "../../ui";
 import styles from "./MCPOAuth.module.css";
 
 type MCPOAuthProps = {
   configPath: string;
-  connectionStatus?: MCPServerInfo["status"];
-  authStatus?: MCPAuthStatus;
-  pollingIntervalMs?: number;
-  onAuthenticated?: () => void;
+  authStatus?: string;
 };
 
-function getStatusName(status: unknown): string | null {
-  if (typeof status === "string") return status;
-  if (
-    typeof status === "object" &&
-    status !== null &&
-    "status" in status &&
-    typeof status.status === "string"
-  ) {
-    return status.status;
-  }
-  return null;
-}
+export const MCPOAuth: React.FC<MCPOAuthProps> = (props) => {
+  const scope = useIntegrationScope();
+  const identity = useAppSelector((state) => state.eventBus.identity);
+  if (scope === null || !props.configPath) return null;
+  return (
+    <MCPOAuthControls
+      key={JSON.stringify([
+        scope,
+        identity?.project_id,
+        identity?.instance_id,
+        props.configPath,
+      ])}
+      {...props}
+    />
+  );
+};
 
-export const MCPOAuth: React.FC<MCPOAuthProps> = ({
+const MCPOAuthControls: React.FC<MCPOAuthProps> = ({
   configPath,
-  connectionStatus,
   authStatus,
-  pollingIntervalMs = 3000,
-  onAuthenticated,
 }) => {
   const openUrl = useOpenUrl();
-
-  const [pollingInterval, setPollingInterval] = useState(pollingIntervalMs);
-
-  const { data: status, isLoading } = integrationsApi.useMcpOauthStatusQuery(
-    configPath,
-    { pollingInterval, skip: !configPath },
-  );
+  const { data: status, isError } = useMcpOauthStatus(configPath);
   const [oauthStart] = integrationsApi.useMcpOauthStartMutation();
   const [oauthExchange] = integrationsApi.useMcpOauthExchangeMutation();
   const [oauthLogout] = integrationsApi.useMcpOauthLogoutMutation();
@@ -61,59 +52,24 @@ export const MCPOAuth: React.FC<MCPOAuthProps> = ({
       setWaitingForCallback(false);
       setSessionId(null);
       setAuthorizeUrl(null);
+      setCode("");
     }
   }, [waitingForCallback, status?.authenticated]);
 
-  const wasAuthenticatedRef = useRef<{
-    configPath: string;
-    value: boolean;
-  } | null>(null);
-  useEffect(() => {
-    const authenticated = status?.authenticated;
-    if (authenticated === undefined) return;
-    const previous = wasAuthenticatedRef.current;
-    wasAuthenticatedRef.current = { configPath, value: authenticated };
-    if (
-      previous?.configPath === configPath &&
-      !previous.value &&
-      authenticated
-    ) {
-      onAuthenticated?.();
-    }
-  }, [configPath, status?.authenticated, onAuthenticated]);
-
-  useEffect(() => {
-    const connectionStatusName = getStatusName(connectionStatus);
-    const authStatusName = getStatusName(authStatus);
-    const authDiscoveryPending =
-      connectionStatusName === "needs_auth" &&
-      (authStatusName === "needs_login" || authStatusName === "needs_reauth") &&
-      (status === undefined || !status.needs_login);
-    const serverAuthCheckActive =
-      connectionStatusName === "connecting" ||
-      connectionStatusName === "reconnecting" ||
-      authDiscoveryPending;
-    const shouldPoll =
-      !status?.authenticated &&
-      (waitingForCallback ||
-        serverAuthCheckActive ||
-        (status !== undefined &&
-          (status.auth_type === "oauth2_pkce" ||
-            (status.needs_login && status.oauth_available))));
-    setPollingInterval(shouldPoll ? pollingIntervalMs : 0);
-  }, [
-    authStatus,
-    connectionStatus,
-    pollingIntervalMs,
-    waitingForCallback,
-    status,
-  ]);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
 
   const handleStartOAuth = async () => {
     setError(null);
     setIsWorking(true);
     try {
       const result = await oauthStart({ config_path: configPath }).unwrap();
+      if (!active.current) return;
       setSessionId(result.session_id);
       setAuthorizeUrl(result.authorize_url);
       openUrl(result.authorize_url);
@@ -171,23 +127,23 @@ export const MCPOAuth: React.FC<MCPOAuthProps> = ({
     setWaitingForCallback(false);
   };
 
-  if (isLoading) return null;
+  if (
+    isError &&
+    (authStatus === "needs_login" || authStatus === "needs_reauth")
+  ) {
+    return (
+      <Text role="status" size="2" color="gray">
+        OAuth status is unavailable.
+      </Text>
+    );
+  }
   if (!status) return null;
   const oauthConfigured = status.auth_type === "oauth2_pkce";
   const oauthOffered = status.needs_login && status.oauth_available;
   if (!oauthConfigured && !oauthOffered) return null;
 
-  const expiresAtMs = Number.isFinite(status.expires_at)
-    ? status.expires_at
-    : typeof status.expires_at === "string"
-      ? Date.parse(status.expires_at)
-      : null;
-  const isExpired =
-    expiresAtMs != null && expiresAtMs !== 0 && expiresAtMs < Date.now();
-  const expiryDate =
-    expiresAtMs != null && !Number.isNaN(expiresAtMs)
-      ? new Date(expiresAtMs)
-      : null;
+  const expiryDate = status.expires_at > 0 ? new Date(status.expires_at) : null;
+  const isExpired = expiryDate !== null && status.expires_at < Date.now();
 
   if (status.authenticated) {
     return (

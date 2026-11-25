@@ -1,4 +1,3 @@
-use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,11 +6,9 @@ use std::time::{Duration, Instant};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::HeaderMap;
 use axum::middleware;
-use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, delete, get, post};
 use axum::{Json, Router};
-use futures::Stream;
 use hyper::{Server, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,23 +18,9 @@ use crate::daemon::config::DaemonConfig;
 use crate::daemon::state::{DaemonState, DaemonUpdateState, UpdatePhase};
 
 #[path = "runtime_routes.rs"]
-mod runtime_routes;
+pub(super) mod runtime_routes;
 
 const UPDATE_CHECK_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
-
-#[derive(Debug, Serialize)]
-struct StatusResponse {
-    pid: u32,
-    version: String,
-    executable_sha256: Option<String>,
-    installed_image_sha256: Option<String>,
-    running_image_sha256: Option<String>,
-    port: u16,
-    started_at_ms: u64,
-    uptime_secs: u64,
-    workers: u64,
-    cron_pending: std::collections::HashMap<String, u64>,
-}
 
 #[derive(Debug, Deserialize)]
 struct ShutdownRequest {
@@ -53,14 +36,6 @@ struct UpdateCheckQuery {
 #[derive(Debug, Deserialize)]
 struct UpdateInstallRequest {
     version: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct EventsQuery {
-    #[serde(default)]
-    follow: bool,
-    after_seq: Option<u64>,
-    last_event_id: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,15 +108,11 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             "/dist/chat/*path",
             get(crate::daemon::web::handle_daemon_gui_asset),
         )
-        .route("/cron/status", get(cron_status))
-        .route("/daemon/v1/status", get(status))
         .route("/daemon/v1/doctor", get(crate::daemon::doctor::handle))
-        .route("/daemon/v1/settings", get(get_settings))
         .route("/daemon/v1/settings", post(update_settings))
         .route("/daemon/v1/restart", post(restart))
         .route("/daemon/v1/update/check", get(update_check))
         .route("/daemon/v1/update/install", post(update_install))
-        .route("/daemon/v1/update/status", get(update_status))
         .route(
             "/daemon/v1/projects/:id/candidate-installation/:hash/observation",
             get(observe_candidate_installation),
@@ -199,15 +170,16 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             post(gui_owner_observation).layer(DefaultBodyLimit::max(4096)),
         )
         .route("/daemon/v1/shutdown", post(shutdown))
-        .route("/daemon/v1/events", get(events))
-        .route("/daemon/v1/workers", get(workers))
         .route("/daemon/v1/logs", get(logs))
-        .route("/daemon/v1/logs/stream", get(logs_stream))
         .route(
             "/daemon/v1/fs/browse",
             post(crate::daemon::fs_browse::browse),
         )
         .route("/daemon/v1/worker-status", post(worker_status))
+        .route(
+            "/daemon/v1/internal/worker-ready",
+            post(worker_ready).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             "/daemon/v1/buddy/worker-projection",
             post(buddy_worker_projection).layer(DefaultBodyLimit::max(65_536)),
@@ -228,14 +200,6 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             post(crate::daemon::projects::open_project),
         )
         .route(
-            "/daemon/v1/projects",
-            get(crate::daemon::projects::list_projects),
-        )
-        .route(
-            "/daemon/v1/projects/:id",
-            get(crate::daemon::projects::get_project),
-        )
-        .route(
             "/daemon/v1/projects/:id",
             delete(crate::daemon::projects::forget_project),
         )
@@ -251,7 +215,8 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
             "/daemon/v1/projects/:id/stop",
             post(crate::daemon::projects::stop_project_worker),
         )
-        .layer(DefaultBodyLimit::disable());
+        .layer(DefaultBodyLimit::disable())
+        .merge(super::event_bus::routes());
     let proxy = Router::new()
         .route("/p/:project_id/v1", any(crate::daemon::proxy::proxy_v1))
         .route(
@@ -293,47 +258,30 @@ pub fn make_router(state: Arc<DaemonState>, port: u16) -> Router {
         .with_state((state, port))
 }
 
-pub async fn serve(
+pub(super) fn prepare(
     listener: TcpListener,
     state: Arc<DaemonState>,
     port: u16,
-) -> Result<(), String> {
+) -> Result<impl std::future::Future<Output = Result<(), String>>, String> {
     let router = make_router(state.clone(), port);
-    let server = Server::from_tcp(listener)
-        .map_err(|error| format!("failed to create daemon server: {error}"))?
+    let listener = Server::from_tcp(listener)
+        .map_err(|error| format!("failed to create daemon server: {error}"))?;
+    super::event_bus::start_local_sources(state.clone(), port);
+    let server = listener
         .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(wait_for_shutdown(state));
-    server
-        .await
-        .map_err(|error| format!("daemon server error: {error}"))
+    Ok(async move {
+        server
+            .await
+            .map_err(|error| format!("daemon server error: {error}"))
+    })
 }
 
-async fn status(State((state, port)): State<(Arc<DaemonState>, u16)>) -> Json<StatusResponse> {
-    let uptime_secs =
-        Duration::from_millis(crate::daemon::state::now_ms().saturating_sub(state.started_at_ms))
-            .as_secs();
-    let executable_sha256 =
-        tokio::task::spawn_blocking(crate::daemon::state::current_executable_sha256)
-            .await
-            .unwrap_or(None);
-    let running_image_sha256 = None;
-    // Health polling must not rehash the kernel and installed images on every
-    // request. Exact native-image reconciliation belongs to the authenticated
-    // candidate-installation observation endpoint; null here means unobserved,
-    // never that the installed and running images are equal.
-    let installed_image_sha256 = None;
-    Json(StatusResponse {
-        pid: std::process::id(),
-        version: state.version.clone(),
-        executable_sha256,
-        port,
-        installed_image_sha256,
-        running_image_sha256,
-        started_at_ms: state.started_at_ms,
-        uptime_secs,
-        workers: state.supervisor.worker_count().await,
-        cron_pending: state.cron_pending_snapshot().await,
-    })
+async fn wait_for_shutdown(state: Arc<DaemonState>) {
+    let mut shutdown = state.shutdown_receiver();
+    if !state.is_shutting_down() {
+        let _ = shutdown.recv().await;
+    }
 }
 
 async fn shutdown(
@@ -425,6 +373,7 @@ async fn update_install(
             finished_at_ms: None,
         };
     }
+    state.event_bus.changed();
     let task_state = state.clone();
     let task_version = target_version.clone();
     let handle = tokio::spawn(async move {
@@ -443,6 +392,7 @@ async fn update_install(
                     update_state.detail = Some(format!("installed {}", outcome.installed_version));
                     update_state.finished_at_ms = Some(crate::daemon::state::now_ms());
                 }
+                task_state.event_bus.changed();
                 match spawn_daemon_relaunch(&task_state) {
                     Ok(()) => task_state.request_shutdown("self_update".to_string()),
                     Err(error) => {
@@ -451,6 +401,7 @@ async fn update_install(
                         update_state.detail = Some(format!(
                             "update installed, but daemon relaunch failed: {error}; restart the daemon manually"
                         ));
+                        task_state.event_bus.changed();
                     }
                 }
             }
@@ -459,6 +410,7 @@ async fn update_install(
                 update_state.phase = UpdatePhase::Failed;
                 update_state.detail = Some(error);
                 update_state.finished_at_ms = Some(crate::daemon::state::now_ms());
+                task_state.event_bus.changed();
             }
         }
     });
@@ -1185,12 +1137,6 @@ async fn execute_host_release(
     Ok(json!({"action_result": outcome, "native_observation": record.map(|r| r.value)}))
 }
 
-async fn update_status(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-) -> Json<DaemonUpdateState> {
-    Json(state.update_state.lock().await.clone())
-}
-
 fn update_phase_active(phase: &UpdatePhase) -> bool {
     matches!(
         phase,
@@ -1210,18 +1156,35 @@ async fn set_update_phase(
     if target_version.is_some() {
         update_state.target_version = target_version;
     }
+    state.event_bus.changed();
 }
 
-async fn workers(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-) -> Json<Vec<crate::daemon::state::WorkerRow>> {
-    Json(state.worker_rows().await)
+pub(super) async fn bus_update(state: &DaemonState) -> DaemonUpdateState {
+    let mut update = state.update_state.lock().await.clone();
+    update.detail = match update.phase {
+        UpdatePhase::Failed => Some("update failed".into()),
+        UpdatePhase::Restarting => Some("restart in progress".into()),
+        _ => None,
+    };
+    update.target_version = update.target_version.filter(|version| {
+        version.len() <= 128
+            && version
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    });
+    update
 }
 
-async fn cron_status(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-) -> Json<crate::daemon::cron_clock::CronClockStatus> {
-    Json(crate::daemon::cron_clock::status(&state).await)
+pub(super) async fn bus_projects(state: &DaemonState) -> Vec<crate::daemon::projects::ProjectView> {
+    let mut entries = state.projects.read().await.list();
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    entries
+        .into_iter()
+        .map(|entry| crate::daemon::projects::ProjectView {
+            workspace_busy: state.supervisor.workspace_busy(&entry.id),
+            entry,
+        })
+        .collect()
 }
 
 async fn logs(
@@ -1243,12 +1206,13 @@ async fn logs(
 }
 
 #[derive(Debug, Serialize)]
-struct SettingsResponse {
+pub(super) struct SettingsResponse {
     bind: String,
     lan_enabled: bool,
     mdns_enabled: bool,
     auth_enabled: bool,
     username: Option<String>,
+    has_username: bool,
     has_password: bool,
     hostname_local: String,
     urls: crate::daemon::state::DaemonUrls,
@@ -1271,18 +1235,22 @@ fn bind_is_loopback(bind: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn get_settings(
-    State((state, port)): State<(Arc<DaemonState>, u16)>,
-) -> Json<SettingsResponse> {
+pub(super) fn bus_settings(state: &DaemonState, port: u16) -> SettingsResponse {
     let info = state.daemon_info(port, state.config.bind.clone());
     let lan_enabled = !bind_is_loopback(&state.config.bind);
     let mdns_enabled = state.config.mdns.enabled.unwrap_or(lan_enabled);
-    Json(SettingsResponse {
+    SettingsResponse {
         bind: state.config.bind.clone(),
         lan_enabled,
         mdns_enabled,
         auth_enabled: state.config.auth.enabled,
-        username: state.config.auth.username.clone(),
+        username: None,
+        has_username: state
+            .config
+            .auth
+            .username
+            .as_deref()
+            .is_some_and(|name| !name.is_empty()),
         has_password: state
             .config
             .auth
@@ -1292,58 +1260,17 @@ async fn get_settings(
             .unwrap_or(false),
         hostname_local: info.hostname_local,
         urls: info.urls,
-    })
+    }
 }
 
 async fn update_settings(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Response {
-    let mut config = state.config.clone();
-    config.bind = if request.lan_enabled {
-        "0.0.0.0".to_string()
-    } else {
-        "127.0.0.1".to_string()
+    let config = match settings_config(state.config.clone(), request) {
+        Ok(config) => config,
+        Err(error) => return settings_error(error),
     };
-    config.mdns.enabled = Some(request.mdns_enabled);
-    config.auth.enabled = request.auth_enabled;
-    config.auth.username = request
-        .username
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty());
-    if let Some(password) = request.password.filter(|value| !value.is_empty()) {
-        config.auth.password = Some(password);
-    }
-    if request.lan_enabled {
-        if !config.auth.enabled {
-            return settings_error("Enabling LAN access requires authentication to be enabled.");
-        }
-        let has_username = config
-            .auth
-            .username
-            .as_deref()
-            .map(|value| !value.is_empty())
-            .unwrap_or(false);
-        let has_password = config
-            .auth
-            .password
-            .as_deref()
-            .map(|value| !value.is_empty())
-            .unwrap_or(false);
-        if !has_username || !has_password {
-            return settings_error("Enabling LAN access requires a username and password.");
-        }
-    }
-    if config.auth.enabled
-        && config
-            .auth
-            .token
-            .as_deref()
-            .map(|value| value.trim().is_empty())
-            .unwrap_or(true)
-    {
-        config.auth.token = Some(crate::daemon::auth::generate_token());
-    }
     if let Err(error) =
         crate::daemon::config::save_to_path(&config, &crate::daemon::paths::daemon_config_path())
             .await
@@ -1366,6 +1293,57 @@ async fn update_settings(
     }
     state.request_shutdown("settings_changed".to_string());
     Json(json!({"success": true, "restarting": true})).into_response()
+}
+
+fn settings_config(
+    mut config: DaemonConfig,
+    request: UpdateSettingsRequest,
+) -> Result<DaemonConfig, &'static str> {
+    config.bind = if request.lan_enabled {
+        "0.0.0.0".to_string()
+    } else {
+        "127.0.0.1".to_string()
+    };
+    config.mdns.enabled = Some(request.mdns_enabled);
+    config.auth.enabled = request.auth_enabled;
+    if let Some(username) = request.username {
+        let username = username.trim();
+        config.auth.username = (!username.is_empty()).then(|| username.to_owned());
+    }
+    if let Some(password) = request.password.filter(|value| !value.is_empty()) {
+        config.auth.password = Some(password);
+    }
+    if request.lan_enabled {
+        if !config.auth.enabled {
+            return Err("Enabling LAN access requires authentication to be enabled.");
+        }
+        let has_username = config
+            .auth
+            .username
+            .as_deref()
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        let has_password = config
+            .auth
+            .password
+            .as_deref()
+            .map(|value| !value.is_empty())
+            .unwrap_or(false);
+        if !has_username || !has_password {
+            return Err("Enabling LAN access requires a username and password.");
+        }
+    }
+    if config.auth.enabled
+        && config
+            .auth
+            .token
+            .as_deref()
+            .map(|value| value.trim().is_empty())
+            .unwrap_or(true)
+    {
+        config.auth.token = Some(crate::daemon::auth::generate_token());
+    }
+    Ok(config)
 }
 
 fn settings_error(message: &str) -> Response {
@@ -1400,153 +1378,6 @@ fn daemon_relaunch_command(executable: &std::path::Path) -> std::process::Comman
         command.process_group(0);
     }
     command
-}
-
-async fn logs_stream(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-    Query(query): Query<LogsQuery>,
-) -> Response {
-    let path = match log_path(&state, query.project_id.as_deref()).await {
-        Ok(path) => path,
-        Err(response) => return response,
-    };
-    let initial_tail = query.tail.clamp(1, 10_000);
-    let mut shutdown_rx = state.shutdown_receiver();
-    let stream = async_stream::stream! {
-        let initial = tail_file(&path, initial_tail).await.unwrap_or_default();
-        for line in initial.lines() {
-            yield Ok::<Event, Infallible>(Event::default().data(line.to_string()));
-        }
-        let mut cursor = LogTailCursor::default();
-        if let Ok(mut file) = tokio::fs::File::open(&path).await {
-            if let Ok(meta) = file.metadata().await {
-                let len = meta.len();
-                cursor.head = log_head(&mut file, len).await;
-                cursor.offset = len;
-            }
-        }
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => break,
-                _ = tokio::time::sleep(Duration::from_millis(1000)) => {
-                    let (text, next, error) = read_log_tail(&path, cursor).await;
-                    cursor = next;
-                    if let Some(error) = error {
-                        yield Ok(Event::default().data(format!("[refact: {error}]")));
-                        continue;
-                    }
-                    if !text.is_empty() {
-                        let redacted = crate::daemon::auth::redact_daemon_query_token(&text);
-                        for line in redacted.lines() {
-                            yield Ok(Event::default().data(line.to_string()));
-                        }
-                    }
-                }
-            }
-        }
-    };
-    Sse::new(stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-const LOG_STREAM_READ_CAP: u64 = 256 * 1024;
-const LOG_STREAM_HEAD_LEN: u64 = 256;
-
-#[derive(Default)]
-struct LogTailCursor {
-    offset: u64,
-    head: Vec<u8>,
-}
-
-async fn log_head(file: &mut tokio::fs::File, len: u64) -> Vec<u8> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-    let want = len.min(LOG_STREAM_HEAD_LEN);
-    if want == 0 {
-        return Vec::new();
-    }
-    if file.seek(std::io::SeekFrom::Start(0)).await.is_err() {
-        return Vec::new();
-    }
-    let mut buf = vec![0u8; want as usize];
-    match file.read_exact(&mut buf).await {
-        Ok(_) => buf,
-        Err(_) => Vec::new(),
-    }
-}
-
-async fn read_log_tail(
-    path: &std::path::Path,
-    cursor: LogTailCursor,
-) -> (String, LogTailCursor, Option<String>) {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (String::new(), LogTailCursor::default(), None);
-        }
-        Err(error) => {
-            return (
-                String::new(),
-                cursor,
-                Some(format!("failed to open log: {error}")),
-            )
-        }
-    };
-    let len = match file.metadata().await {
-        Ok(meta) => meta.len(),
-        Err(error) => {
-            return (
-                String::new(),
-                cursor,
-                Some(format!("failed to stat log: {error}")),
-            )
-        }
-    };
-    let head = log_head(&mut file, len).await;
-    let rotated = !cursor.head.is_empty() && (head != cursor.head || len < cursor.offset);
-    let start = if rotated { 0 } else { cursor.offset.min(len) };
-    if len <= start {
-        return (
-            String::new(),
-            LogTailCursor {
-                offset: len,
-                head,
-            },
-            None,
-        );
-    }
-    let to_read = (len - start).min(LOG_STREAM_READ_CAP);
-    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
-        return (
-            String::new(),
-            LogTailCursor {
-                offset: start,
-                head,
-            },
-            Some("failed to seek log".to_string()),
-        );
-    }
-    let mut buf = vec![0u8; to_read as usize];
-    if let Err(error) = file.read_exact(&mut buf).await {
-        return (
-            String::new(),
-            LogTailCursor {
-                offset: start,
-                head,
-            },
-            Some(format!("failed to read log: {error}")),
-        );
-    }
-    (
-        String::from_utf8_lossy(&buf).to_string(),
-        LogTailCursor {
-            offset: start + to_read,
-            head,
-        },
-        None,
-    )
 }
 
 fn native_user_auth_configured(auth: &crate::daemon::config::AuthConfig) -> bool {
@@ -1706,6 +1537,23 @@ async fn buddy_project_projection(
     }
 }
 
+async fn worker_ready(
+    State((state, _)): State<(Arc<DaemonState>, u16)>,
+    Json(ready): Json<crate::daemon_link::WorkerReadyReport>,
+) -> Response {
+    if state.is_shutting_down() {
+        return StatusCode::GONE.into_response();
+    }
+    if state
+        .supervisor
+        .mark_lsp_bound(&ready.project_id, ready.pid, &ready.instance_token)
+        .await
+    {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    StatusCode::CONFLICT.into_response()
+}
+
 async fn worker_status(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     Json(report): Json<crate::daemon_link::WorkerStatusReport>,
@@ -1722,107 +1570,14 @@ async fn worker_status(
     }
 }
 
-async fn events(
-    State((state, _)): State<(Arc<DaemonState>, u16)>,
-    headers: HeaderMap,
-    Query(query): Query<EventsQuery>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let rx = query.follow.then(|| state.events.subscribe());
-    let cursor = event_cursor(&headers, &query).unwrap_or(0);
-    let initial = state.events.replay_after(cursor).await;
-    let events = state.events.clone();
-    let mut shutdown_rx = state.shutdown_receiver();
-    let stream = async_stream::stream! {
-        let mut last_seq = cursor;
-        if let Some(gap) = initial.gap {
-            let event = resync_event(&gap);
-            if event.seq > last_seq {
-                last_seq = event.seq;
-                yield Ok(sse_event(&event));
-            }
-        }
-        for event in initial.events {
-            if event.seq > last_seq {
-                last_seq = event.seq;
-                yield Ok(sse_event(&event));
-            }
-        }
-        if let Some(mut rx) = rx {
-            loop {
-                tokio::select! {
-                    result = rx.recv() => match result {
-                        Ok(event) => {
-                            if event.seq > last_seq {
-                                last_seq = event.seq;
-                                yield Ok(sse_event(&event));
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            let replay = events.replay_after(last_seq).await;
-                            if let Some(gap) = replay.gap {
-                                let event = resync_event(&gap);
-                                if event.seq > last_seq {
-                                    last_seq = event.seq;
-                                    yield Ok(sse_event(&event));
-                                }
-                            }
-                            for event in replay.events {
-                                if event.seq > last_seq {
-                                    last_seq = event.seq;
-                                    yield Ok(sse_event(&event));
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    },
-                    _ = shutdown_rx.recv() => break,
-                }
-            }
-        }
-    };
-    Sse::new(stream).keep_alive(KeepAlive::default())
-}
-
-fn event_cursor(headers: &HeaderMap, query: &EventsQuery) -> Option<u64> {
-    query
-        .after_seq
-        .or(query.last_event_id)
-        .or_else(|| header_seq(headers, "last-event-id"))
-}
-
-fn header_seq(headers: &HeaderMap, name: &str) -> Option<u64> {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-}
-
-fn resync_event(gap: &crate::daemon::events::EventReplayGap) -> crate::daemon::events::DaemonEvent {
-    crate::daemon::events::DaemonEvent {
-        seq: gap.oldest_seq.saturating_sub(1),
-        ts_ms: crate::daemon::state::now_ms(),
-        kind: "daemon_events_resync_required".to_string(),
-        project_id: None,
-        payload: json!({
-            "requested_after_seq": gap.requested_after_seq,
-            "oldest_seq": gap.oldest_seq,
-            "latest_seq": gap.latest_seq,
-        }),
-    }
-}
-
 async fn log_path(state: &Arc<DaemonState>, project_id: Option<&str>) -> Result<PathBuf, Response> {
     let Some(project_id) = project_id.filter(|value| !value.is_empty()) else {
         return Ok(state.daemon_dir.join("logs").join("daemon.log"));
     };
     let registry = state.projects.read().await;
-    match registry.get(project_id) {
-        Some(entry) => Ok(state
-            .daemon_dir
-            .join("logs")
-            .join(format!("worker-{}.log", entry.slug))),
-        None => Err((StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response()),
-    }
+    registry
+        .project_log_path(&state.daemon_dir, project_id)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response())
 }
 
 async fn tail_file(path: &std::path::Path, tail: usize) -> Result<String, String> {
@@ -1856,23 +1611,195 @@ async fn tail_file(path: &std::path::Path, tail: usize) -> Result<String, String
     Ok(crate::daemon::auth::redact_daemon_query_token(&out))
 }
 
-fn sse_event(event: &crate::daemon::events::DaemonEvent) -> Event {
-    Event::default()
-        .id(event.seq.to_string())
-        .event("daemon")
-        .data(serde_json::to_string(event).unwrap_or_else(|_| "{}".to_string()))
-}
-
-async fn wait_for_shutdown(state: Arc<DaemonState>) {
-    let mut rx = state.shutdown_receiver();
-    let _ = rx.recv().await;
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::events::EventBus;
     use crate::daemon::projects::ProjectRegistry;
+
+    #[tokio::test]
+    async fn rest_project_logs_are_root_only_and_follow_the_registered_owner() {
+        use axum::extract::ConnectInfo;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events.jsonl")),
+            Some("root-auth-fixture".into()),
+            dir.path().to_path_buf(),
+            0,
+        );
+        let router = make_router(state.clone(), 0);
+        let request = |id: Option<&str>, root_auth: bool, cookie: Option<&str>| {
+            let uri = id.map_or_else(
+                || "/daemon/v1/logs".to_string(),
+                |id| format!("/daemon/v1/logs?project_id={id}"),
+            );
+            let mut request = axum::http::Request::builder().uri(uri);
+            if root_auth {
+                request = request.header("authorization", "Bearer root-auth-fixture");
+            }
+            if let Some(cookie) = cookie {
+                request = request.header("cookie", cookie);
+            }
+            let mut request = request.body(axum::body::Body::empty()).unwrap();
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 12], 40000))));
+            router.clone().oneshot(request)
+        };
+        let root = dir.path().join("first").join("duplicate");
+        let other_root = dir.path().join("second").join("duplicate");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        let original = state
+            .projects
+            .write()
+            .await
+            .open(root.clone())
+            .await
+            .unwrap();
+        let old = super::super::paths::project_worker_log_path(dir.path(), &original.id, &root);
+        let directory = dir.path().join("logs");
+        let legacy = directory.join("worker-duplicate.log");
+        let rotated = directory.join("worker-duplicate.log.1");
+        std::fs::create_dir(&directory).unwrap();
+        let old_text = "first project\nGET /x?daemon_token=never-returned&chat=1\n";
+        let retained = [
+            (&old, old_text),
+            (&legacy, "old active\n"),
+            (&rotated, "old rotation\n"),
+        ];
+        for (path, text) in retained {
+            std::fs::write(path, text).unwrap();
+        }
+        std::fs::write(directory.join("daemon.log"), "daemon\n").unwrap();
+        let project_cookie = format!(
+            "{}={}",
+            crate::daemon::auth::DAEMON_AUTH_COOKIE,
+            crate::daemon::auth::project_cookie_value(&original.id, "root-auth-fixture")
+        );
+        for cookie in [None, Some(project_cookie.as_str())] {
+            let response = request(Some(&original.id), false, cookie).await.unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        let response = request(None, true, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap()[..],
+            b"daemon\n"
+        );
+
+        assert!(state
+            .projects
+            .write()
+            .await
+            .forget(&original.id)
+            .await
+            .unwrap());
+        let response = request(Some(&original.id), true, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let replacement = state.projects.write().await.open(other_root).await.unwrap();
+        assert_eq!(replacement.slug, original.slug);
+        let response = request(Some(&replacement.id), true, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(hyper::body::to_bytes(response.into_body())
+            .await
+            .unwrap()
+            .is_empty());
+
+        let replacement_path = super::super::paths::project_worker_log_path(
+            dir.path(),
+            &replacement.id,
+            &replacement.root,
+        );
+        std::fs::write(&replacement_path, "replacement only\n").unwrap();
+        let response = request(Some(&replacement.id), true, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap()[..],
+            b"replacement only\n"
+        );
+
+        let reopened = state.projects.write().await.open(root).await.unwrap();
+        assert_eq!(reopened.id, original.id);
+        assert_ne!(reopened.slug, original.slug);
+        let response = request(Some(&reopened.id), true, None).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap()[..],
+            b"first project\nGET /x?daemon_token=<redacted>&chat=1\n"
+        );
+        for (path, text) in retained {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_settings_partial_save_preserves_redacted_basic_auth() {
+        use crate::daemon::auth::{remote_authorized, DaemonAuthPolicy};
+
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        config.auth.username = Some("fixture-user".into());
+        config.auth.password = Some("fixture-password".into());
+        config.auth.token = Some("fixture-token".into());
+        let initial = json!({"lan_enabled": true, "mdns_enabled": true, "auth_enabled": true});
+        let mut null_username = initial.clone();
+        null_username["username"] = serde_json::Value::Null;
+        for patch in [initial.clone(), null_username] {
+            let updated =
+                settings_config(config.clone(), serde_json::from_value(patch).unwrap()).unwrap();
+            let auth = DaemonAuthPolicy {
+                username: updated.auth.username,
+                password: updated.auth.password,
+                ..DaemonAuthPolicy::default()
+            };
+            let request = axum::http::Request::builder()
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Basic Zml4dHVyZS11c2VyOmZpeHR1cmUtcGFzc3dvcmQ=",
+                )
+                .body(())
+                .unwrap();
+            assert!(remote_authorized(&request, &auth));
+        }
+        let mut clear = initial;
+        clear["username"] = json!(" ");
+        assert_eq!(
+            settings_config(
+                config.clone(),
+                serde_json::from_value(clear.clone()).unwrap()
+            )
+            .err(),
+            Some("Enabling LAN access requires a username and password.")
+        );
+        clear["lan_enabled"] = json!(false);
+        let cleared =
+            settings_config(config.clone(), serde_json::from_value(clear).unwrap()).unwrap();
+        assert!(cleared.auth.username.is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events.jsonl")),
+            None,
+            dir.path().to_path_buf(),
+            0,
+        );
+        let settings = serde_json::to_value(bus_settings(&state, 8488)).unwrap();
+        assert_eq!(settings["has_username"], true);
+        assert!(settings["username"].is_null());
+        let wire = settings.to_string();
+        assert!(
+            !wire.contains("fixture-user")
+                && !wire.contains("fixture-password")
+                && !wire.contains("fixture-token")
+        );
+    }
 
     async fn native_router_fixture() -> (
         tempfile::TempDir,
@@ -3136,48 +3063,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sse_daemon_events_replay_streams_and_terminates() {
-        use hyper::{Body, Request, StatusCode};
-        use tower::ServiceExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_state(&dir).await;
-        state
-            .events
-            .emit("sse_smoke_event", None, json!({"n": 1}))
-            .await
-            .unwrap();
-        let response = make_router(state, 8488)
-            .oneshot(
-                Request::builder()
-                    .uri("/daemon/v1/events")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            response
-                .headers()
-                .get("content-type")
-                .and_then(|value| value.to_str().ok()),
-            Some("text/event-stream")
-        );
-        let body = tokio::time::timeout(
-            Duration::from_secs(5),
-            hyper::body::to_bytes(response.into_body()),
-        )
-        .await
-        .expect("events stream without follow must terminate")
-        .unwrap();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(text.contains("event:daemon"), "body: {text:?}");
-        assert!(text.contains("sse_smoke_event"), "body: {text:?}");
-        assert!(text.contains("id:1"), "body: {text:?}");
-    }
-
-    #[tokio::test]
     async fn daemon_router_restart_returns_success_and_requests_shutdown() {
         use hyper::{Body, Request, StatusCode};
         use tower::ServiceExt;
@@ -3349,7 +3234,7 @@ mod tests {
         );
         let encoded = base64::prelude::BASE64_STANDARD.encode("alice:hunter2");
         let mut request = Request::builder()
-            .uri("/daemon/v1/projects")
+            .uri("/daemon/v1/event-bus")
             .header("Authorization", format!("Basic {encoded}"))
             .body(Body::empty())
             .unwrap();
@@ -3647,7 +3532,7 @@ mod tests {
         );
 
         let mut trusted = Request::builder()
-            .uri("/daemon/v1/projects")
+            .uri("/daemon/v1/doctor")
             .header(header::ORIGIN, "http://refactai")
             .body(Body::empty())
             .unwrap();
@@ -3669,7 +3554,7 @@ mod tests {
 
         for origin in ["http://evil.example", "null"] {
             let mut request = Request::builder()
-                .uri("/daemon/v1/projects")
+                .uri("/daemon/v1/doctor")
                 .header(header::ORIGIN, origin)
                 .body(Body::empty())
                 .unwrap();
@@ -3688,7 +3573,7 @@ mod tests {
         }
 
         let mut remote = Request::builder()
-            .uri("/daemon/v1/projects")
+            .uri("/daemon/v1/doctor")
             .header(header::ORIGIN, "http://refactai")
             .body(Body::empty())
             .unwrap();

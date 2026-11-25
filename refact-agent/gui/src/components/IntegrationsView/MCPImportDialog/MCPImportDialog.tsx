@@ -12,9 +12,9 @@ import {
 } from "../../ui";
 import {
   useImportMcpConfigMutation,
-  useGetProjectMcpConfigQuery,
   type McpImportResponse,
 } from "../../../services/refact/mcpMarketplace";
+import { useIntegrationCatalog } from "../../../services/refact/integrations";
 import styles from "./MCPImportDialog.module.css";
 import { isRecord } from "../../../utils/isRecord";
 
@@ -173,9 +173,7 @@ export function MCPImportDialog() {
   >({});
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [importMcpConfig, { isLoading }] = useImportMcpConfigMutation();
-  const { data: projectConfigData } = useGetProjectMcpConfigQuery(undefined, {
-    skip: !open,
-  });
+  const { data: projectConfigData } = useIntegrationCatalog(open);
 
   const projectServerCount = useMemo(
     () =>

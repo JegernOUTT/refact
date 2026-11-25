@@ -264,6 +264,7 @@ diff = await git("diff")
     let python = &message.extra["python"];
     assert_eq!(message.tool_failed, Some(false), "{python}");
     let run_dir = Path::new(python["run_dir"].as_str().unwrap());
+    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &run_dir.join("result.json")).await.unwrap();
     let read_json = |path: &str| -> Value {
         serde_json::from_slice(&std::fs::read(run_dir.join(path)).unwrap()).unwrap()
     };

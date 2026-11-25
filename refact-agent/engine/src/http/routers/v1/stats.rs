@@ -7,30 +7,44 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use axum::extract::{Query, State};
 use axum::response::Result;
 use hyper::{Body, Response, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
 use crate::stats::event::{canonicalize_mode_for_stats, LlmCallEvent};
 use crate::stats::reader::{aggregate_summary, read_stats_events_from_dirs};
 
+pub(crate) const MAX_EVENTS_OFFSET: usize = 100_000;
+
 const SUMMARY_CACHE_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Clone, Deserialize, Eq, Hash, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, Eq, Hash, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct StatsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct StatsEventsQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub success: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
 }
 
@@ -299,11 +313,11 @@ pub(crate) async fn llm_summary_body(
     .map_err(|e| scratch_internal(format!("stats summary task failed: {}", e)))?
 }
 
-pub async fn handle_v1_stats_llm_events(
-    State(app): State<AppState>,
-    Query(params): Query<StatsEventsQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let stats_dirs = crate::stats::get_stats_dirs_for_read(app.gcx.clone()).await;
+pub(crate) async fn project_llm_events(
+    gcx: crate::global_context::SharedGlobalContext,
+    params: StatsEventsQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    let stats_dirs = crate::stats::get_stats_dirs_for_read(gcx).await;
     let limit = params.limit.unwrap_or(100).min(1000);
     let offset = params.offset.unwrap_or(0);
     let target = offset.saturating_add(limit);
@@ -325,12 +339,5 @@ pub async fn handle_v1_stats_llm_events(
         limit,
         offset,
     };
-    let body = serde_json::to_string(&resp)
-        .map_err(|e| scratch_internal(format!("serialization error: {}", e)))?;
-    json_response(body)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+    serde_json::to_value(&resp).map_err(|e| scratch_internal(format!("serialization error: {}", e)))
 }

@@ -1,12 +1,16 @@
 import { http, HttpResponse } from "msw";
-import { setupListeners } from "@reduxjs/toolkit/query";
-import { afterEach, describe, it, expect, vi } from "vitest";
-import { act } from "react-dom/test-utils";
-import { render, screen, fireEvent, waitFor } from "../../utils/test-utils";
+import { beforeEach, describe, it, expect, vi } from "vitest";
+import { screen, fireEvent, waitFor, within } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { BuddyNativeDecisions } from "./BuddyNativeDecisions";
+import { resetBuddyPersistentState } from "./ui";
 import { parseNativeDecisionSnapshot } from "../../services/refact/buddyDecisions";
-import { setUpStore } from "../../app/store";
+import {
+  act,
+  installNativeBuddyBus,
+  nativeBuddySnapshot,
+  renderNativeBuddy,
+} from "./__tests__/nativeBuddyBusFixture";
 
 const question = {
   tool_call_id: "ask-1",
@@ -43,26 +47,19 @@ const work = {
   next_cursor: null,
   sessions: [workSession],
 };
-const config = {
-  config: { host: "vscode" as const, lspPort: 8001, themeProps: {} },
+const decisionsFrame = (body = snapshot, revision?: number) =>
+  nativeBuddySnapshot("buddy.decisions", body, revision);
+const workFrame = (body = work) => nativeBuddySnapshot("buddy.work", body);
+const resolution = {
+  project_root: row.project_root,
+  chat_id: row.chat_id,
+  tool_call_id: question.tool_call_id,
+  asked_at_ms: question.asked_at_ms,
 };
 
-const originalVisibilityState = Object.getOwnPropertyDescriptor(
-  document,
-  "visibilityState",
-);
-const originalHidden = Object.getOwnPropertyDescriptor(document, "hidden");
-
-afterEach(() => {
-  vi.useRealTimers();
-  if (originalVisibilityState)
-    Object.defineProperty(document, "visibilityState", originalVisibilityState);
-  else Reflect.deleteProperty(document, "visibilityState");
-  if (originalHidden) Object.defineProperty(document, "hidden", originalHidden);
-  else Reflect.deleteProperty(document, "hidden");
-});
-
 describe("Buddy native decisions", () => {
+  beforeEach(() => resetBuddyPersistentState());
+
   it("rejects unknown versions, invalid choices and duplicate question IDs", () => {
     expect(() =>
       parseNativeDecisionSnapshot({ ...snapshot, schema_version: 2 }),
@@ -81,16 +78,8 @@ describe("Buddy native decisions", () => {
   });
 
   it("headlines a decision with the chat title and keeps the id as secondary detail", async () => {
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/native-work", () => HttpResponse.json(work)),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json(row),
-      ),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    installNativeBuddyBus([decisionsFrame(), workFrame()]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     expect(
       await screen.findByText("Finish multi-agent parity M1–M10"),
     ).toBeTruthy();
@@ -105,21 +94,14 @@ describe("Buddy native decisions", () => {
       chat_id: chatId,
       question: { ...question, tool_call_id: "ask-untitled" },
     };
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json({ ...snapshot, questions: [untitled] }),
-      ),
-      http.get("*/v1/buddy/native-work", () =>
-        HttpResponse.json({
-          ...work,
-          sessions: [{ ...workSession, chat_id: chatId, title: "   " }],
-        }),
-      ),
-      http.get("*/v1/buddy/decisions/questions/:chat/:tool", () =>
-        HttpResponse.json(untitled),
-      ),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    installNativeBuddyBus([
+      decisionsFrame({ ...snapshot, questions: [untitled] }),
+      workFrame({
+        ...work,
+        sessions: [{ ...workSession, chat_id: chatId, title: "   " }],
+      }),
+    ]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     expect(
       await screen.findByText("Question from an untitled chat"),
     ).toBeTruthy();
@@ -128,18 +110,11 @@ describe("Buddy native decisions", () => {
   });
 
   it("does not borrow a chat title from another project root", async () => {
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/native-work", () =>
-        HttpResponse.json({ ...work, project_root: "/other" }),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json(row),
-      ),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    installNativeBuddyBus([
+      decisionsFrame(),
+      workFrame({ ...work, project_root: "/other" }),
+    ]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     expect(
       await screen.findByText("Question from an untitled chat"),
     ).toBeTruthy();
@@ -147,15 +122,9 @@ describe("Buddy native decisions", () => {
   });
 
   it("sends a native answer once and waits for native resolution rather than HTTP queue acceptance", async () => {
-    let state = "pending";
     const commands: Record<string, unknown>[] = [];
+    const bus = installNativeBuddyBus([decisionsFrame()]);
     server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json({ ...row, question: { ...question, status: state } }),
-      ),
       http.post(
         "*/v1/buddy/decisions/questions/chat-a/ask-1",
         async ({ request }) => {
@@ -164,7 +133,7 @@ describe("Buddy native decisions", () => {
         },
       ),
     );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    renderNativeBuddy(<BuddyNativeDecisions />);
     const choice = await screen.findByRole("radio", { name: "Yes" });
     await waitFor(() => expect(choice).toBeEnabled());
     fireEvent.click(choice);
@@ -179,28 +148,57 @@ describe("Buddy native decisions", () => {
       answers: [{ id: "continue", answer: true }],
     });
     expect(screen.queryByText(/Answered — confirmed/)).toBeNull();
-    state = "answered";
+    await bus.push(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          questions: [],
+          recent: [{ ...resolution, durable: false, status: null }],
+        },
+        2,
+      ),
+    );
+    expect(screen.getByText(/Answer queued/)).toBeTruthy();
+    expect(screen.queryByText(/Answered — confirmed/)).toBeNull();
+    bus.setSnapshot(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          questions: [],
+          recent: [{ ...resolution, durable: true, status: "answered" }],
+        },
+        3,
+      ),
+    );
     fireEvent.click(
       screen.getByRole("button", { name: "Refresh decision status" }),
     );
     expect(await screen.findByText(/Answered — confirmed/)).toBeTruthy();
+    expect(bus.controls.at(-1)?.reset?.map(({ topic }) => topic)).toEqual([
+      "buddy.decisions",
+    ]);
+    expect(bus.buddyRequests).toEqual([expect.stringMatching(/^POST /)]);
     expect(commands).toHaveLength(1);
   });
 
   it("blocks a stale card when another client cancelled the native question", async () => {
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json({
-          ...row,
-          question: { ...question, status: "cancelled" },
-        }),
+    const bus = installNativeBuddyBus([decisionsFrame()]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
+    expect(await screen.findByRole("radio", { name: "Yes" })).toBeEnabled();
+    await bus.push(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          questions: [],
+          recent: [{ ...resolution, durable: true, status: "cancelled" }],
+        },
+        2,
       ),
     );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
-    expect(await screen.findByText(/Cancelled in the chat/)).toBeTruthy();
+    expect(screen.getByText(/Cancelled in the chat/)).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Submit answer" }),
     ).toBeDisabled();
@@ -208,86 +206,72 @@ describe("Buddy native decisions", () => {
   });
 
   it("shows a newly asked question without a manual refresh and keeps prior cards", async () => {
-    let questions = [row];
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json({ ...snapshot, questions }),
-      ),
-      http.get("*/v1/buddy/decisions/questions/:chat/:tool", ({ params }) =>
-        HttpResponse.json({
-          ...row,
-          chat_id: String(params.chat),
-          question: { ...question, tool_call_id: String(params.tool) },
-        }),
+    const bus = installNativeBuddyBus([decisionsFrame()]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
+    expect(await screen.findByText("Chat chat-a")).toBeTruthy();
+    await bus.push(
+      decisionsFrame(
+        {
+          ...snapshot,
+          questions: [
+            row,
+            {
+              ...row,
+              chat_id: "chat-b",
+              question: { ...question, tool_call_id: "ask-2" },
+            },
+          ],
+        },
+        2,
       ),
     );
-    vi.useFakeTimers();
-    const view = render(<BuddyNativeDecisions />, { preloadedState: config });
-    try {
-      await vi.waitFor(async () => {
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(50);
-        });
-        expect(screen.getByText("Chat chat-a")).toBeTruthy();
-      });
-      questions = [
-        row,
-        {
-          ...row,
-          chat_id: "chat-b",
-          question: { ...question, tool_call_id: "ask-2" },
-        },
-      ];
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      await vi.waitFor(async () => {
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(50);
-        });
-        expect(screen.getByText("Chat chat-b")).toBeTruthy();
-      });
-      expect(screen.getByText("Chat chat-a")).toBeTruthy();
-    } finally {
-      view.unmount();
-      vi.useRealTimers();
-    }
+    fireEvent.click(screen.getByRole("button", { name: "1 more question" }));
+    expect(screen.getByText("Chat chat-b")).toBeTruthy();
+    expect(screen.getByText("Chat chat-a")).toBeTruthy();
+    expect(bus.controls).toHaveLength(1);
   });
 
-  it("keeps an acknowledged card visible after the list drops it and never claims resolution", async () => {
-    let listed = [row];
-    let state = "pending";
-    let lists = 0;
+  it("keeps an acknowledged card visible after the list drops it and never claims resolution from absence alone", async () => {
+    const bus = installNativeBuddyBus([decisionsFrame()]);
     server.use(
-      http.get("*/v1/buddy/decisions/current", () => {
-        lists++;
-        return HttpResponse.json({ ...snapshot, questions: listed });
-      }),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json({ ...row, question: { ...question, status: state } }),
-      ),
       http.post("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
         HttpResponse.json({ status: "queued" }),
       ),
     );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    const view = renderNativeBuddy(<BuddyNativeDecisions />);
     const choice = await screen.findByRole("radio", { name: "Yes" });
-    await waitFor(() => expect(choice).toBeEnabled());
+    expect(choice).toBeEnabled();
     fireEvent.click(choice);
     fireEvent.click(screen.getByRole("button", { name: "Submit answer" }));
     expect(await screen.findByText(/Answer queued/)).toBeTruthy();
-    listed = [];
-    const seen = lists;
+    const empty = decisionsFrame({ ...snapshot, questions: [] }, 2);
+    bus.setSnapshot(empty);
     fireEvent.click(screen.getByRole("button", { name: "Refresh questions" }));
-    await waitFor(() => expect(lists).toBeGreaterThan(seen));
+    await waitFor(() => {
+      const projection = Object.values(
+        view.store.getState().eventBus.byKey,
+      ).find(({ frame } = {}) => frame?.topic === "buddy.decisions");
+      expect(projection?.frame?.payload).toEqual(empty.payload);
+      expect(projection?.ready).toBe(true);
+    });
+    expect(bus.controls.at(-1)?.reset?.map(({ topic }) => topic)).toEqual([
+      "buddy.decisions",
+    ]);
     expect(screen.getByText("Chat chat-a")).toBeTruthy();
     expect(screen.queryByText(/No pending questions/)).toBeNull();
     expect(screen.queryByText(/Answered — confirmed/)).toBeNull();
-    state = "answered";
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh decision status" }),
+    await bus.push(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          questions: [],
+          recent: [{ ...resolution, durable: true, status: "answered" }],
+        },
+        3,
+      ),
     );
-    expect(await screen.findByText(/Answered — confirmed/)).toBeTruthy();
+    expect(screen.getByText(/Answered — confirmed/)).toBeTruthy();
   });
 
   it("keeps a typed draft across ordinary list updates for the same question", async () => {
@@ -297,262 +281,121 @@ describe("Buddy native decisions", () => {
       questions: [{ id: "why", type: "free_text", text: "Why continue?" }],
     };
     const textRow = { ...row, question: freeText };
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json({ ...snapshot, questions: [textRow] }),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-text", () =>
-        HttpResponse.json(textRow),
-      ),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    const bus = installNativeBuddyBus([
+      decisionsFrame({ ...snapshot, questions: [textRow] }),
+    ]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     const field = await screen.findByRole("textbox", {
       name: "Why continue?",
     });
     await waitFor(() => expect(field).toBeEnabled());
     fireEvent.change(field, { target: { value: "keep this draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Refresh questions" }));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("textbox", { name: "Why continue?" }),
-      ).toHaveValue("keep this draft"),
+    await bus.push(decisionsFrame({ ...snapshot, questions: [textRow] }, 2));
+    expect(screen.getByRole("textbox", { name: "Why continue?" })).toHaveValue(
+      "keep this draft",
     );
   });
 
   it("does not confirm a different question instance as answered", async () => {
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json({
-          ...row,
-          question: { ...question, asked_at_ms: 2, status: "answered" },
-        }),
+    const bus = installNativeBuddyBus([decisionsFrame()]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
+    const original = await screen.findByRole("listitem", { name: "Question" });
+    const choice = within(original).getByRole("radio", { name: "Yes" });
+    fireEvent.click(choice);
+    expect(
+      within(original).getByRole("button", { name: "Submit answer" }),
+    ).toBeEnabled();
+    await bus.push(
+      nativeBuddySnapshot(
+        "buddy.decisions",
+        {
+          ...snapshot,
+          questions: [{ ...row, question: { ...question, asked_at_ms: 2 } }],
+          recent: [
+            {
+              ...resolution,
+              asked_at_ms: 3,
+              durable: true,
+              status: "answered",
+            },
+          ],
+        },
+        2,
       ),
     );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
-    expect(await screen.findByText(/This question changed/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "1 more question" }));
+    const staleCard = screen.getByRole("alert").closest("li");
+    if (!staleCard) throw new Error("Expected the stale question card");
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /This question changed/,
+    );
     expect(screen.queryByText(/Answered — confirmed/)).toBeNull();
     expect(
-      screen.getByRole("button", { name: "Submit answer" }),
+      within(staleCard).getByRole("button", { name: "Submit answer" }),
     ).toBeDisabled();
   });
 
   it("does not carry questions or answer drafts across a changed response root", async () => {
-    let current = snapshot;
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(current),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json(row),
-      ),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+    const bus = installNativeBuddyBus([decisionsFrame()]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     const choice = await screen.findByRole("radio", { name: "Yes" });
-    await waitFor(() => expect(choice).toBeEnabled());
     fireEvent.click(choice);
-    current = { ...snapshot, project_root: "/other", questions: [] };
-    fireEvent.click(screen.getByRole("button", { name: "Refresh questions" }));
-    await waitFor(() => expect(screen.queryByText("Chat chat-a")).toBeNull());
+    expect(choice).toBeChecked();
+    await bus.push(
+      decisionsFrame({ ...snapshot, project_root: "/other", questions: [] }, 2),
+    );
+    expect(screen.queryByText("Chat chat-a")).toBeNull();
     expect(screen.queryByRole("button", { name: "Submit answer" })).toBeNull();
   });
 
   it("renders nothing at all when there are no questions", async () => {
-    let lists = 0;
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () => {
-        lists++;
-        return HttpResponse.json({ ...snapshot, questions: [] });
-      }),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
-    await waitFor(() => expect(lists).toBeGreaterThan(0));
+    const empty = decisionsFrame({ ...snapshot, questions: [] });
+    installNativeBuddyBus([empty]);
+    const view = renderNativeBuddy(<BuddyNativeDecisions />);
+    await waitFor(() => {
+      const projection = Object.values(
+        view.store.getState().eventBus.byKey,
+      ).find(({ frame } = {}) => frame?.topic === "buddy.decisions");
+      expect(projection?.frame?.payload).toEqual(empty.payload);
+      expect(projection?.ready).toBe(true);
+    });
     expect(screen.queryByTestId("buddy-home-questions")).toBeNull();
     expect(
       screen.queryByRole("button", { name: "Refresh questions" }),
     ).toBeNull();
   });
 
-  it("shows an error with a retry instead of an empty state when the request fails", async () => {
-    let lists = 0;
-    let offline = true;
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () => {
-        lists++;
-        return offline
-          ? HttpResponse.json({ error: "mode down" }, { status: 503 })
-          : HttpResponse.json({ ...snapshot, questions: [] });
-      }),
-    );
-    render(<BuddyNativeDecisions />, { preloadedState: config });
+  it("shows an error with a retry instead of an empty state when the topic is unavailable", async () => {
+    const bus = installNativeBuddyBus([
+      nativeBuddySnapshot("buddy.decisions", { status: "unavailable" }),
+    ]);
+    renderNativeBuddy(<BuddyNativeDecisions />);
     expect(await screen.findByText("Couldn't load questions.")).toBeTruthy();
     expect(screen.queryByText(/No pending questions/)).toBeNull();
-    const retry = screen.getByRole("button", { name: "Retry" });
-    const seen = lists;
-    offline = false;
-    fireEvent.click(retry);
+    bus.setSnapshot(decisionsFrame({ ...snapshot, questions: [] }, 2));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() =>
-      expect(screen.queryByText("Couldn't load questions.")).toBeNull(),
+      expect(screen.queryByTestId("buddy-home-questions")).toBeNull(),
     );
-    expect(lists).toBeGreaterThan(seen);
-    expect(screen.queryByTestId("buddy-home-questions")).toBeNull();
+    expect(bus.controls.at(-1)?.reset?.map(({ topic }) => topic)).toEqual([
+      "buddy.decisions",
+    ]);
+    expect(bus.buddyRequests).toEqual([]);
   });
 
-  it("stops the repoll loop while the request keeps failing", async () => {
-    let lists = 0;
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () => {
-        lists++;
-        return HttpResponse.json({ error: "mode down" }, { status: 503 });
-      }),
-    );
-    const view = render(<BuddyNativeDecisions />, { preloadedState: config });
-    try {
-      await screen.findByText("Couldn't load questions.");
-      const settled = lists;
-      vi.useFakeTimers();
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(30000);
-      });
-      expect(lists).toBe(settled);
-    } finally {
-      vi.useRealTimers();
-      view.unmount();
-    }
-  });
-
-  it("pauses decision polling while hidden and refetches on resume", async () => {
-    let reads = 0;
-    let visibility: DocumentVisibilityState = "visible";
-    let hidden = false;
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibility,
-    });
-    Object.defineProperty(document, "hidden", {
-      configurable: true,
-      get: () => hidden,
-    });
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () => {
-        reads += 1;
-        return HttpResponse.json(snapshot);
-      }),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () =>
-        HttpResponse.json(row),
-      ),
-    );
+  it("does not retry an unavailable topic without user interaction", async () => {
     vi.useFakeTimers();
-    const store = setUpStore(config);
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(<BuddyNativeDecisions />, { store });
-    try {
-      await vi.waitFor(async () => {
-        await act(async () => {
-          await vi.advanceTimersByTimeAsync(10);
-        });
-        expect(reads).toBe(1);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(12500);
-      });
-      const visibleReads = reads;
-      expect(visibleReads).toBeGreaterThanOrEqual(3);
-
-      act(() => {
-        visibility = "hidden";
-        hidden = true;
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      const hiddenReads = reads;
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      expect(reads).toBe(hiddenReads);
-      expect(hiddenReads).toBeLessThanOrEqual(visibleReads + 1);
-
-      act(() => {
-        visibility = "visible";
-        hidden = false;
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(reads).toBe(visibleReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      expect(reads).toBe(visibleReads + 2);
-    } finally {
-      stopListeners();
-      view.unmount();
-    }
-  });
-
-  it("pauses question-status polling while hidden and refetches on resume", async () => {
-    let statusReads = 0;
-    let visibility: DocumentVisibilityState = "visible";
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibility,
-    });
-    server.use(
-      http.get("*/v1/buddy/decisions/current", () =>
-        HttpResponse.json(snapshot),
-      ),
-      http.get("*/v1/buddy/decisions/questions/chat-a/ask-1", () => {
-        statusReads += 1;
-        return HttpResponse.json(row);
-      }),
+    const bus = installNativeBuddyBus(
+      [nativeBuddySnapshot("buddy.decisions", { status: "busy" })],
+      { heartbeat: true },
     );
-    vi.useFakeTimers();
-    const store = setUpStore(config);
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(<BuddyNativeDecisions />, { store });
-    try {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(6500);
-      });
-      const visibleReads = statusReads;
-      expect(visibleReads).toBeGreaterThanOrEqual(3);
-
-      act(() => {
-        visibility = "hidden";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(9000);
-      });
-      expect(statusReads).toBe(visibleReads);
-
-      act(() => {
-        visibility = "visible";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(statusReads).toBe(visibleReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(3000);
-      });
-      expect(statusReads).toBe(visibleReads + 2);
-    } finally {
-      stopListeners();
-      view.unmount();
-    }
+    renderNativeBuddy(<BuddyNativeDecisions />);
+    await vi.waitFor(() =>
+      expect(screen.getByText("Couldn't load questions.")).toBeTruthy(),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(30_000));
+    expect(screen.getByText("Couldn't load questions.")).toBeTruthy();
+    expect(bus.controls).toHaveLength(1);
+    expect(bus.buddyRequests).toEqual([]);
   });
 });

@@ -142,13 +142,15 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     );
     caps.defaults.chat_default_model = MODEL.into();
     {
-        let mut state = app.model.caps.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root.clone());
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let target = app.chat.sessions.read().await[CHAT].clone();
     let mut sender = crate::chat::types::ChatSession::new(SENDER.into());
@@ -159,7 +161,6 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
             chat.thread.model = MODEL.into();
             chat.work_project_root = project_root.clone();
             chat.thread.include_project_info = false;
-            chat.thread.checkpoints_enabled = false;
             chat.add_message(ChatMessage::new("system".into(), "system".into()));
         }
         target.add_message(ChatMessage::new("user".into(), "start the old run".into()));
@@ -167,10 +168,7 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
     };
     let mut target_log = target_events.resubscribe();
     let mut sender_events = sender.subscribe();
-    let typed = serde_json::from_value(json!({
-        "client_request_id":"typed", "type":"user_message", "content":"send urgent"
-    }))
-    .unwrap();
+    let typed = crate::chat::queued_user_message("typed", json!({"content":"send urgent"}));
     crate::chat::queue::latch_turn_origin(&mut sender, &typed);
     let sender_thread = sender.thread.clone();
     app.chat
@@ -253,6 +251,8 @@ async fn preempting_an_attached_python_turn_does_not_deliver_or_wake_later() {
         panic!("expected one sender result: {messages:?}")
     };
     assert_eq!(sent.extra["python"]["status"], "completed", "{sent:?}");
+    let output = std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
+    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &output).await.unwrap();
     let result: Value = serde_json::from_slice(
         &std::fs::read(
             std::path::Path::new(sent.extra["python"]["run_dir"].as_str().unwrap())
@@ -488,13 +488,15 @@ async fn detached_python_delivers_once_without_polling_and_public_stop_delivers_
         }),
     );
     {
-        let mut state = app.gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root.clone());
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let session = app.chat.sessions.read().await[CHAT].clone();
     let mut events = {

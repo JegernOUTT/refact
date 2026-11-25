@@ -178,19 +178,6 @@ describe("taskDocumentsApi URLs", () => {
       "https://engine.example/root/v1/tasks/task%20%3F%23%252F/planner-chats/planner%2Fold%20%3F%23%252F",
     );
     fetchMock.mockClear();
-    fetchMock.mockResolvedValueOnce(jsonResponse([]));
-    const planners = store.dispatch(
-      tasksApi.endpoints.listTaskTrajectories.initiate({
-        taskId,
-        role: "planner",
-      }),
-    );
-    await planners.unwrap();
-    planners.unsubscribe();
-    expect(firstRequest(fetchMock).url).toBe(
-      "https://engine.example/root/v1/tasks/task%20%3F%23%252F/trajectories/planner",
-    );
-    fetchMock.mockClear();
     fetchMock.mockResolvedValueOnce(
       jsonResponse({ new_chat_id: "new", messages_count: 0 }),
     );
@@ -224,12 +211,10 @@ describe("taskDocumentsApi URLs", () => {
     store.dispatch(trajectoriesApi.util.resetApiState());
   });
 
-  it("listTaskDocuments uses relative URL in Vite dev web mode", async () => {
+  it("getTaskDocument uses a relative authenticated URL in Vite dev web mode", async () => {
     const fetchMock = vi.fn<FetchLike>();
     vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({ task_id: "task/1", documents: [] }),
-    );
+    fetchMock.mockResolvedValueOnce(jsonResponse(validDetail));
     const store = createTestStore({
       host: "web",
       dev: true,
@@ -239,8 +224,9 @@ describe("taskDocumentsApi URLs", () => {
     });
 
     const request = store.dispatch(
-      taskDocumentsApi.endpoints.listTaskDocuments.initiate({
+      taskDocumentsApi.endpoints.getTaskDocument.initiate({
         taskId: "task/1",
+        slug: "main-plan",
       }),
     );
     await request;
@@ -248,7 +234,7 @@ describe("taskDocumentsApi URLs", () => {
 
     const fetchRequest = firstRequest(fetchMock);
     expect(relativeUrlPath(fetchRequest.url)).toBe(
-      "/v1/task/task%2F1/documents",
+      "/v1/task/task%2F1/documents/main-plan",
     );
     expect(fetchRequest.headers.get("authorization")).toBe("Bearer test-token");
   });

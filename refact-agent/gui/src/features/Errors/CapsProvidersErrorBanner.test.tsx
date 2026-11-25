@@ -1,16 +1,22 @@
-import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
-import { setUpStore } from "../../app/store";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import { setUpStore, type AppStore } from "../../app/store";
 import { updateConfig } from "../Config/configSlice";
 import { setBackendStatus } from "../Connection";
 import { useProviderBootstrapState } from "../../hooks";
 import type { ProviderListItem } from "../../services/refact";
 import { render, screen, waitFor } from "../../utils/test-utils";
-import { server } from "../../utils/mockServer";
 import { CapsProvidersErrorBanner } from "./CapsProvidersErrorBanner";
 import { setError } from "./errorsSlice";
+
+const act = rtlAct as typeof DomAct;
 
 const activeProvider: ProviderListItem = {
   name: "openai",
@@ -24,95 +30,95 @@ const activeProvider: ProviderListItem = {
 };
 
 const Harness = () => {
-  const { retry, isRetrying } = useProviderBootstrapState();
-  return <CapsProvidersErrorBanner onRetry={retry} isRetrying={isRetrying} />;
+  const { retry, isRetrying, capsQuery, providersQuery } =
+    useProviderBootstrapState();
+  return (
+    <CapsProvidersErrorBanner
+      onRetry={retry}
+      isRetrying={isRetrying}
+      capsError={capsQuery.error}
+      providerError={providersQuery.error}
+    />
+  );
 };
 
-function renderBanner() {
+const stores: AppStore[] = [];
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  vi.useRealTimers();
+});
+const capsUnavailable = {
+  schema_version: 1,
+  sections: { caps: { status: "unavailable" } },
+};
+function renderBanner(unavailable = true) {
+  const bus = catalogEventBus({
+    "provider.catalog": { providers: [activeProvider] },
+    "provider.readiness": { providers: [activeProvider] },
+    ...(unavailable && { "catalog.caps": capsUnavailable }),
+  });
   const store = setUpStore({
     config: {
       apiKey: "test",
       lspPort: 8001,
       themeProps: {},
-      host: "vscode",
+      host: "web",
+      lspUrl: "http://127.0.0.1:8001",
     },
   });
   store.dispatch(
     updateConfig({ backendReady: true, connectionStatus: "ready" }),
   );
   store.dispatch(setBackendStatus({ status: "online" }));
-  return { ...render(<Harness />, { store }), store };
+  const rendered = render(<Harness />, { store });
+  stores.push(store);
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+  return { ...rendered, store, bus };
 }
-
-beforeEach(() => {
-  vi.useRealTimers();
-  server.use(http.get("*/v1/ping", () => HttpResponse.text("pong")));
-});
 
 describe("CapsProvidersErrorBanner", () => {
   it("surfaces a post-boot caps failure exactly once with a Retry", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      http.get("*/v1/caps", () =>
-        HttpResponse.json({ detail: "caps exploded" }, { status: 500 }),
-      ),
-    );
-
     renderBanner();
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("caps exploded");
+    expect(alert).toHaveTextContent("Model capabilities could not be loaded.");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
   });
 
   it("re-issues caps and providers on Retry and clears on success", async () => {
-    let providersHits = 0;
-    let capsHits = 0;
-    server.use(
-      http.get("*/v1/providers", () => {
-        providersHits += 1;
-        return HttpResponse.json({ providers: [activeProvider] });
-      }),
-      http.get("*/v1/caps", () => {
-        capsHits += 1;
-        if (capsHits === 1) {
-          return HttpResponse.json(
-            { detail: "caps exploded" },
-            { status: 500 },
-          );
-        }
-        return HttpResponse.json(STUB_CAPS_RESPONSE);
-      }),
+    const { user, store, bus } = renderBanner(false);
+    await waitFor(() =>
+      expect(
+        bus.controls
+          .flatMap(({ replace }) => replace ?? [])
+          .map(({ topic }) => topic),
+      ).toContain("catalog.caps"),
     );
-
-    const { user, store } = renderBanner();
-
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("catalog.caps", { code: "unavailable" }, "unavailable");
+    });
     const retryButton = await screen.findByRole("button", { name: "Retry" });
-    const providersHitsBeforeRetry = providersHits;
 
     await user.click(retryButton);
 
     await waitFor(() => {
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     });
-    expect(providersHits).toBeGreaterThan(providersHitsBeforeRetry);
-    expect(capsHits).toBeGreaterThan(1);
+    expect(
+      bus.controls
+        .at(-1)
+        ?.reset?.map(({ topic }) => topic)
+        .sort(),
+    ).toEqual(["catalog.caps", "provider.catalog", "provider.readiness"]);
+    expect(bus.opens).toHaveLength(1);
     expect(store.getState().error.capsProviders.message).toBeNull();
   });
 
   it("stays dismissed once the user dismisses it", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      http.get("*/v1/caps", () =>
-        HttpResponse.json({ detail: "caps exploded" }, { status: 500 }),
-      ),
-    );
-
     const { user } = renderBanner();
 
     await user.click(await screen.findByRole("button", { name: "Dismiss" }));
@@ -123,15 +129,6 @@ describe("CapsProvidersErrorBanner", () => {
   });
 
   it("dismisses the banner without dropping a stored route error", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      http.get("*/v1/caps", () =>
-        HttpResponse.json({ detail: "caps exploded" }, { status: 500 }),
-      ),
-    );
-
     const { user, store } = renderBanner();
 
     await screen.findByRole("alert");
@@ -146,15 +143,6 @@ describe("CapsProvidersErrorBanner", () => {
   });
 
   it("keeps a route error out of the banner while a caps failure is stored", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      http.get("*/v1/caps", () =>
-        HttpResponse.json({ detail: "caps exploded" }, { status: 500 }),
-      ),
-    );
-
     const { store } = renderBanner();
 
     await screen.findByRole("alert");
@@ -163,20 +151,18 @@ describe("CapsProvidersErrorBanner", () => {
     await waitFor(() => {
       expect(store.getState().error.message).toBe("deleting integrations.");
     });
-    expect(store.getState().error.capsProviders.message).toBe("caps exploded");
-    expect(screen.getByRole("alert")).toHaveTextContent("caps exploded");
+    expect(store.getState().error.capsProviders.message).toBeNull();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Model capabilities could not be loaded.",
+    );
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 
   it("ignores errors that belong to a route-local surface", async () => {
-    server.use(
-      http.get("*/v1/providers", () =>
-        HttpResponse.json({ providers: [activeProvider] }),
-      ),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
+    const { store } = renderBanner(false);
+    await waitFor(() =>
+      expect(store.getState().connection.backendStatus).toBe("online"),
     );
-
-    const { store } = renderBanner();
     store.dispatch(setError("deleting integrations."));
 
     await waitFor(() => {

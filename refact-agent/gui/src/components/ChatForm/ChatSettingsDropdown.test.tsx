@@ -2,8 +2,8 @@ import { describe, expect, test, beforeEach } from "vitest";
 import { http, HttpResponse } from "msw";
 import { fireEvent, screen, waitFor } from "../../utils/test-utils";
 import { applyChatEvent } from "../../features/Chat/Thread/actions";
-import { render } from "../../utils/test-utils";
-import { server, goodCaps } from "../../utils/mockServer";
+import { server } from "../../utils/mockServer";
+import { composerRenderer } from "./composerBusFixture";
 import { createDefaultChatState } from "../../utils/test-utils";
 import { ChatSettingsDropdown } from "./ChatSettingsDropdown";
 import { ChatThreadProvider } from "../../features/Chat/Thread";
@@ -37,7 +37,6 @@ const modes = [
     tools_count: 12,
     thread_defaults: {
       include_project_info: true,
-      checkpoints_enabled: true,
       auto_approve_editing_tools: false,
       auto_approve_dangerous_commands: false,
     },
@@ -45,11 +44,8 @@ const modes = [
   },
 ];
 
-const goodChatModes = http.get("*/v1/chat-modes", () =>
-  HttpResponse.json({ modes, errors: [] }),
-);
-
-const goodPing = http.get("*/v1/ping", () => HttpResponse.text("pong"));
+let caps = STUB_CAPS_RESPONSE;
+const render = composerRenderer({ modes }, () => caps);
 
 const queuedChatCommand = http.post("*/v1/chats/:id/commands", () =>
   HttpResponse.json({ status: "queued" }),
@@ -57,7 +53,8 @@ const queuedChatCommand = http.post("*/v1/chats/:id/commands", () =>
 
 describe("ChatSettingsDropdown", () => {
   beforeEach(() => {
-    server.use(goodCaps, goodChatModes, goodPing, queuedChatCommand);
+    caps = STUB_CAPS_RESPONSE;
+    server.use(queuedChatCommand);
   });
 
   test("turning reasoning on clears temperature", async () => {
@@ -302,20 +299,16 @@ describe("ChatSettingsDropdown", () => {
   test.each(["clear", "raise"])(
     "can %s a saved 200K request limit on a 1M model without changing compression",
     async (operation) => {
-      server.use(
-        http.get("*/v1/caps", () =>
-          HttpResponse.json({
-            ...STUB_CAPS_RESPONSE,
-            chat_models: {
-              ...STUB_CAPS_RESPONSE.chat_models,
-              "openai/o1": {
-                ...STUB_CAPS_RESPONSE.chat_models["openai/o1"],
-                n_ctx: 1000000,
-              },
-            },
-          }),
-        ),
-      );
+      caps = {
+        ...STUB_CAPS_RESPONSE,
+        chat_models: {
+          ...STUB_CAPS_RESPONSE.chat_models,
+          "openai/o1": {
+            ...STUB_CAPS_RESPONSE.chat_models["openai/o1"],
+            n_ctx: 1000000,
+          },
+        },
+      };
       const chat = chatStateWithReasoning(false);
       const threadId = chat.current_thread_id;
       chat.threads[threadId].thread.context_tokens_cap = 200000;

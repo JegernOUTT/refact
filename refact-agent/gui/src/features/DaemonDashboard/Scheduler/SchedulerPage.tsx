@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 
 import { Badge, Button, FieldError } from "../../../components/ui";
 import { selectConfig } from "../../Config/configSlice";
 import { useAppSelector } from "../../../hooks";
 import {
   resolveDaemonBaseUrl,
-  useGetCronStatusQuery,
+  useGetDaemonSchedulerStatusQuery,
   useGetDaemonInfoQuery,
   useRestartProjectMutation,
 } from "../../../services/refact/daemon";
@@ -14,16 +14,13 @@ import { CreateJobDialog } from "./CreateJobDialog";
 import { CrossProjectJobList } from "./CrossProjectJobList";
 import {
   deleteProjectCron,
-  fetchCrossProjectCron,
-  fetchProjectCronTasks,
   formatRelativeMs,
   runProjectCron,
   setProjectCronEnabled,
-  type ProjectCronGroup,
 } from "./schedulerFanout";
+import type { CronTask } from "../../../services/refact/schedulerApi";
+import { useDaemonWorkerProjections } from "./useDaemonWorkerProjections";
 import styles from "./Scheduler.module.css";
-
-const DAEMON_POLLING_INTERVAL_MS = 5_000;
 
 function clockLabel(status: {
   enabled: boolean;
@@ -42,71 +39,45 @@ function clockLabel(status: {
 export function SchedulerPage() {
   const config = useAppSelector(selectConfig);
   const daemonBase = resolveDaemonBaseUrl(config);
-  const { data: daemonInfo } = useGetDaemonInfoQuery(undefined, {
-    pollingInterval: DAEMON_POLLING_INTERVAL_MS,
-  });
-  const { data: cronStatus } = useGetCronStatusQuery(undefined, {
-    pollingInterval: DAEMON_POLLING_INTERVAL_MS,
-  });
+  const {
+    data: daemonInfo,
+    error: daemonError,
+    isLoading,
+  } = useGetDaemonInfoQuery();
+  const { data: cronStatus } = useGetDaemonSchedulerStatusQuery();
   const [restartProject] = useRestartProjectMutation();
 
-  const workers = useMemo(() => daemonInfo?.workers ?? [], [daemonInfo]);
+  const workers = daemonInfo?.workers ?? [];
   const cronPending = daemonInfo?.status.cron_pending ?? {};
+  const readyWorkers = workers.filter(isReadyWorker);
   const stoppedWorkers = workers.filter((worker) => !isReadyWorker(worker));
+  const projections = useDaemonWorkerProjections<CronTask[]>(
+    "scheduler.cron",
+    readyWorkers.map((worker) => worker.project_id),
+  );
+  const groups = readyWorkers
+    .map((worker) => {
+      const projection = projections.get(worker.project_id);
+      const tasks = projection?.data;
+      return {
+        projectId: worker.project_id,
+        slug: worker.slug,
+        tasks: Array.isArray(tasks) ? tasks : [],
+        error: !projection?.isLoading && !Array.isArray(tasks),
+      };
+    })
+    .sort((left, right) => left.slug.localeCompare(right.slug));
+  const loading =
+    isLoading ||
+    [...projections.values()].some((projection) => projection.isLoading);
+  const hadErrors = Boolean(daemonError) || groups.some((group) => group.error);
 
-  const [groups, setGroups] = useState<ProjectCronGroup[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [hadErrors, setHadErrors] = useState(false);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [wakingProjectId, setWakingProjectId] = useState<string | null>(null);
 
-  const hasInfo = daemonInfo !== undefined;
-
-  useEffect(() => {
-    if (!hasInfo) return;
-    const controller = new AbortController();
-    setLoading(true);
-    void fetchCrossProjectCron(daemonBase, workers, controller.signal)
-      .then((result) => {
-        if (controller.signal.aborted) return;
-        setGroups(result.groups);
-        setHadErrors(result.hadErrors);
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setLoading(false);
-      });
-    return () => controller.abort();
-  }, [daemonBase, hasInfo, workers]);
-
-  const refreshProject = useCallback(
-    async (projectId: string) => {
-      try {
-        const tasks = await fetchProjectCronTasks(daemonBase, projectId);
-        setGroups((current) =>
-          current.map((group) =>
-            group.projectId === projectId
-              ? { ...group, tasks, error: false }
-              : group,
-          ),
-        );
-      } catch {
-        setGroups((current) =>
-          current.map((group) =>
-            group.projectId === projectId ? { ...group, error: true } : group,
-          ),
-        );
-      }
-    },
-    [daemonBase],
-  );
-
-  async function withTaskAction(
-    projectId: string,
-    taskId: string,
-    action: () => Promise<void>,
-  ) {
+  async function withTaskAction(taskId: string, action: () => Promise<void>) {
     setBusyTaskId(taskId);
     setActionError(null);
     try {
@@ -116,29 +87,24 @@ export function SchedulerPage() {
         error instanceof Error ? error.message : "Scheduler request failed",
       );
     } finally {
-      await refreshProject(projectId);
       setBusyTaskId(null);
     }
   }
 
   const handleRunNow = (projectId: string, id: string) =>
-    void withTaskAction(projectId, id, () =>
-      runProjectCron(daemonBase, projectId, id),
-    );
+    void withTaskAction(id, () => runProjectCron(daemonBase, projectId, id));
 
   const handleToggleEnabled = (
     projectId: string,
     id: string,
     enabled: boolean,
   ) =>
-    void withTaskAction(projectId, id, () =>
+    void withTaskAction(id, () =>
       setProjectCronEnabled(daemonBase, projectId, id, enabled),
     );
 
   const handleDelete = (projectId: string, id: string) =>
-    void withTaskAction(projectId, id, () =>
-      deleteProjectCron(daemonBase, projectId, id),
-    );
+    void withTaskAction(id, () => deleteProjectCron(daemonBase, projectId, id));
 
   async function handleWake(projectId: string) {
     setWakingProjectId(projectId);
@@ -205,7 +171,6 @@ export function SchedulerPage() {
 
       <CreateJobDialog
         daemonBase={daemonBase}
-        onCreated={(projectId) => void refreshProject(projectId)}
         onOpenChange={setCreateOpen}
         onWake={(projectId) => void handleWake(projectId)}
         open={createOpen}

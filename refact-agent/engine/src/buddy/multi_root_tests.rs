@@ -1,15 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
-use hyper::StatusCode;
+use axum::extract::State;
 use tokio::sync::Mutex;
 
 use crate::app_state::AppState;
 use crate::chat::types::ChatSession;
-use crate::http::routers::v1::{
-    buddy_attention, buddy_decisions, buddy_native_approvals, buddy_native_work,
-};
+use crate::http::routers::v1::buddy_decisions::native_snapshot;
+use refact_runtime_api::event_bus::Topic;
 
 struct MultiRoot {
     _temp: tempfile::TempDir,
@@ -107,10 +105,6 @@ async fn insert_with_root(
     session
 }
 
-fn native_work_query(after: Option<&str>) -> Query<buddy_native_work::NativeWorkQuery> {
-    Query(serde_json::from_value(serde_json::json!({ "after": after })).unwrap())
-}
-
 #[tokio::test]
 async fn busy_foreign_session_does_not_make_buddy_snapshots_unavailable() {
     let fixture = multi_root(true).await;
@@ -119,35 +113,19 @@ async fn busy_foreign_session_does_not_make_buddy_snapshots_unavailable() {
     let foreign = insert(app, "b-foreign", &fixture.foreign).await;
     let _busy = foreign.lock().await;
 
-    let approvals = buddy_native_approvals::handle_current_approvals(State(app.clone()))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("approvals snapshot");
-    let approvals = serde_json::to_value(&approvals.0).unwrap();
+    let approvals = native_snapshot(app, Topic::BuddyApprovals).await;
     assert_eq!(approvals["sessions"][0]["chat_id"], "a-own");
     assert_eq!(approvals["sessions"].as_array().unwrap().len(), 1);
 
-    let decisions = buddy_decisions::handle_current_decisions(State(app.clone()))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("decisions snapshot");
-    let decisions = serde_json::to_value(&decisions.0).unwrap();
+    let decisions = native_snapshot(app, Topic::BuddyDecisions).await;
     assert_eq!(decisions["questions"].as_array().unwrap().len(), 1);
     assert_eq!(decisions["questions"][0]["chat_id"], "a-own");
 
-    let work = buddy_native_work::handle_native_work(State(app.clone()), native_work_query(None))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("native work snapshot");
-    let work = serde_json::to_value(&work.0).unwrap();
+    let work = native_snapshot(app, Topic::BuddyWork).await;
     assert_eq!(work["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(work["sessions"][0]["chat_id"], "a-own");
 
-    let attention = buddy_attention::handle_current_attention(State(app.clone()))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("attention snapshot");
-    let attention = serde_json::to_value(&attention.0).unwrap();
+    let attention = native_snapshot(app, Topic::BuddyAttention).await;
     assert_eq!(attention["busy_chat_ids"], serde_json::json!([]));
 }
 
@@ -156,15 +134,9 @@ async fn busy_own_root_session_still_reports_busy() {
     let fixture = multi_root(true).await;
     let own = insert(&fixture.app, "a-own", &fixture.own).await;
     let _busy = own.lock().await;
-    let error = buddy_native_approvals::handle_current_approvals(State(fixture.app.clone()))
-        .await
-        .err()
-        .expect("a busy own-root session must not be silently skipped");
-    assert_eq!(error.status_code, StatusCode::SERVICE_UNAVAILABLE);
-    let attention = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .unwrap();
-    let attention = serde_json::to_value(&attention.0).unwrap();
+    let error = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
+    assert_eq!(error["status"], "busy");
+    let attention = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
     assert_eq!(attention["busy_chat_ids"], serde_json::json!(["a-own"]));
 }
 
@@ -180,52 +152,21 @@ async fn foreign_sessions_never_truncate_own_rows_or_become_the_cursor() {
     }
     insert(app, "z-foreign", &fixture.foreign).await;
 
-    let approvals = buddy_native_approvals::handle_current_approvals(State(app.clone()))
-        .await
-        .unwrap();
-    let approvals = serde_json::to_value(&approvals.0).unwrap();
+    let approvals = native_snapshot(app, Topic::BuddyApprovals).await;
     assert_eq!(approvals["sessions"].as_array().unwrap().len(), 25);
     assert_eq!(approvals["truncated"], false);
 
-    let decisions = buddy_decisions::handle_current_decisions(State(app.clone()))
-        .await
-        .unwrap();
-    let decisions = serde_json::to_value(&decisions.0).unwrap();
+    let decisions = native_snapshot(app, Topic::BuddyDecisions).await;
     assert_eq!(decisions["questions"].as_array().unwrap().len(), 25);
     assert_eq!(decisions["truncated"], false);
 
-    let page = buddy_native_work::handle_native_work(State(app.clone()), native_work_query(None))
-        .await
-        .unwrap();
-    let page = serde_json::to_value(&page.0).unwrap();
-    let ids: Vec<_> = page["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["chat_id"].as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(ids.len(), 20);
-    assert!(ids.iter().all(|id| id.starts_with("m-own-")));
-    assert_eq!(page["next_cursor"], "m-own-19");
-
-    let page = buddy_native_work::handle_native_work(
-        State(app.clone()),
-        native_work_query(Some("m-own-19")),
-    )
-    .await
-    .unwrap();
-    let page = serde_json::to_value(&page.0).unwrap();
-    let ids: Vec<_> = page["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|row| row["chat_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        ids,
-        vec!["m-own-20", "m-own-21", "m-own-22", "m-own-23", "m-own-24"]
-    );
-    assert_eq!(page["next_cursor"], serde_json::Value::Null);
+    let page = native_snapshot(app, Topic::BuddyWork).await;
+    let ids: Vec<_> = page["sessions"].as_array().unwrap().iter()
+        .map(|row| row["chat_id"].as_str().unwrap()).collect();
+    assert_eq!(ids, (0..25).map(|i| format!("m-own-{i:02}")).collect::<Vec<_>>());
+    assert_eq!(&ids[20..], ["m-own-20", "m-own-21", "m-own-22", "m-own-23", "m-own-24"]);
+    assert_eq!(page["truncated"], false);
+    assert!(page["next_cursor"].is_null());
 }
 
 #[tokio::test]
@@ -233,11 +174,7 @@ async fn attention_resolves_the_bound_root_in_multi_root_workspaces() {
     let fixture = multi_root(true).await;
     insert(&fixture.app, "own-chat", &fixture.own).await;
     insert(&fixture.app, "foreign-chat", &fixture.foreign).await;
-    let snapshot = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .map_err(|e| (e.status_code, e.message))
-        .expect("multi-root attention must resolve Buddy's bound root");
-    let snapshot = serde_json::to_value(&snapshot.0).unwrap();
+    let snapshot = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
     assert_eq!(
         snapshot["project_root"],
         fixture.own.to_string_lossy().as_ref()
@@ -254,11 +191,8 @@ async fn attention_resolves_the_bound_root_in_multi_root_workspaces() {
 #[tokio::test]
 async fn attention_keeps_rejecting_unscoped_workspaces() {
     let fixture = multi_root(false).await;
-    let error = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .err()
-        .expect("multiple roots without a bound Buddy are ambiguous");
-    assert_eq!(error.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    let error = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
+    assert_eq!(error["status"], "unavailable");
 
     let fixture = multi_root(true).await;
     *fixture
@@ -268,11 +202,8 @@ async fn attention_keeps_rejecting_unscoped_workspaces() {
         .workspace_folders
         .lock()
         .unwrap() = vec![fixture.foreign.clone()];
-    let detached = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .err()
-        .expect("a detached Buddy root must not fall back to another root");
-    assert_eq!(detached.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    let detached = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
+    assert_eq!(detached["status"], "unavailable");
 
     *fixture
         .app
@@ -281,11 +212,8 @@ async fn attention_keeps_rejecting_unscoped_workspaces() {
         .workspace_folders
         .lock()
         .unwrap() = vec![];
-    let empty = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .err()
-        .expect("zero roots must be rejected");
-    assert_eq!(empty.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    let empty = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
+    assert_eq!(empty["status"], "unavailable");
 }
 
 fn diagnostic(message: &str) -> super::diagnostics::DiagnosticContext {
@@ -303,7 +231,7 @@ fn diagnostic(message: &str) -> super::diagnostics::DiagnosticContext {
 }
 
 #[tokio::test]
-async fn diagnostics_list_and_resolve_use_buddys_bound_root() {
+async fn diagnostics_projection_and_resolve_use_buddys_bound_root() {
     let fixture = multi_root(true).await;
     super::storage::append_diagnostic(&fixture.own, &diagnostic("own failure"))
         .await
@@ -317,14 +245,20 @@ async fn diagnostics_list_and_resolve_use_buddys_bound_root() {
             .unwrap(),
         fixture.own
     );
-    let listed = crate::http::routers::v1::buddy::handle_v1_buddy_diagnostics_list(State(
-        fixture.app.clone(),
-    ))
-    .await
-    .map_err(|e| e.message)
-    .unwrap()
-    .0;
-    let messages: Vec<_> = listed.iter().map(|d| d.error_message.as_str()).collect();
+    let gcx = &fixture.app.gcx;
+    crate::event_bus::start(gcx).await;
+    let mut probe = crate::event_bus::buddy::common::test_support::Probe::open(gcx, "diagnostics").await;
+    probe.subscribe(gcx, &[Topic::BuddyState]).await.unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let frame = probe.next_data().await;
+            if frame.data_type == refact_runtime_api::event_bus::DataType::Snapshot {
+                break frame.payload;
+            }
+        }
+    }).await.unwrap();
+    let messages: Vec<_> = snapshot["diagnostics"].as_array().unwrap().iter()
+        .map(|value| value["error_message"].as_str().unwrap()).collect();
     assert_eq!(messages, vec!["own failure"]);
     let resolved = super::actor::resolve_diagnostic(fixture.app.clone(), Some(0), None, None, None)
         .await
@@ -401,27 +335,15 @@ async fn snapshot_chat_ids(app: &AppState) -> Vec<Vec<String>> {
         ids.dedup();
         ids
     }
-    let approvals = buddy_native_approvals::handle_current_approvals(State(app.clone()))
-        .await
-        .map_err(|e| e.message)
-        .unwrap();
-    let decisions = buddy_decisions::handle_current_decisions(State(app.clone()))
-        .await
-        .map_err(|e| e.message)
-        .unwrap();
-    let work = buddy_native_work::handle_native_work(State(app.clone()), native_work_query(None))
-        .await
-        .map_err(|e| e.message)
-        .unwrap();
-    let attention = buddy_attention::handle_current_attention(State(app.clone()))
-        .await
-        .map_err(|e| e.message)
-        .unwrap();
+    let approvals = native_snapshot(app, Topic::BuddyApprovals).await;
+    let decisions = native_snapshot(app, Topic::BuddyDecisions).await;
+    let work = native_snapshot(app, Topic::BuddyWork).await;
+    let attention = native_snapshot(app, Topic::BuddyAttention).await;
     vec![
-        ids(&serde_json::to_value(&approvals.0).unwrap(), "sessions"),
-        ids(&serde_json::to_value(&decisions.0).unwrap(), "questions"),
-        ids(&serde_json::to_value(&work.0).unwrap(), "sessions"),
-        ids(&serde_json::to_value(&attention.0).unwrap(), "rows"),
+        ids(&approvals, "sessions"),
+        ids(&decisions, "questions"),
+        ids(&work, "sessions"),
+        ids(&attention, "rows"),
     ]
 }
 
@@ -433,11 +355,9 @@ async fn rootless_sessions_belong_to_buddy_only_in_a_single_root_workspace() {
     for ids in snapshot_chat_ids(&single.app).await {
         assert_eq!(ids, vec!["own", "rootless"]);
     }
-    let attention = buddy_attention::handle_current_attention(State(single.app.clone()))
-        .await
-        .unwrap();
+    let attention = native_snapshot(&single.app, Topic::BuddyAttention).await;
     assert_eq!(
-        serde_json::to_value(&attention.0).unwrap()["busy_chat_ids"],
+        attention["busy_chat_ids"],
         serde_json::json!([])
     );
 
@@ -447,11 +367,9 @@ async fn rootless_sessions_belong_to_buddy_only_in_a_single_root_workspace() {
     for ids in snapshot_chat_ids(&multi.app).await {
         assert_eq!(ids, vec!["own"]);
     }
-    let attention = buddy_attention::handle_current_attention(State(multi.app.clone()))
-        .await
-        .unwrap();
+    let attention = native_snapshot(&multi.app, Topic::BuddyAttention).await;
     assert_eq!(
-        serde_json::to_value(&attention.0).unwrap()["busy_chat_ids"],
+        attention["busy_chat_ids"],
         serde_json::json!([])
     );
 }
@@ -513,11 +431,8 @@ async fn session_inserted_while_locked_is_busy_not_foreign() {
         fixture.app.chat.sessions.1.source_root_hint("a-unknown"),
         None
     );
-    let error = buddy_native_approvals::handle_current_approvals(State(fixture.app.clone()))
-        .await
-        .err()
-        .expect("an unpublished busy session must not be presumed foreign");
-    assert_eq!(error.status_code, StatusCode::SERVICE_UNAVAILABLE);
+    let error = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
+    assert_eq!(error["status"], "busy");
 }
 
 #[tokio::test]
@@ -536,11 +451,8 @@ async fn root_change_under_lock_flips_the_hint_through_the_publish_hook() {
         sessions.1.source_root_hint("a-moving"),
         Some(Some(fixture.foreign.clone()))
     );
-    let snapshot = buddy_native_approvals::handle_current_approvals(State(fixture.app.clone()))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("a session published as foreign is skipped while busy");
-    assert!(serde_json::to_value(&snapshot.0).unwrap()["sessions"]
+    let snapshot = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
+    assert!(snapshot["sessions"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -566,49 +478,37 @@ async fn own_root_caps_report_truncation_and_more_pages() {
     for i in 0..201 {
         insert(&fixture.app, &format!("own-{i:03}"), &fixture.own).await;
     }
-    let approvals = buddy_native_approvals::handle_current_approvals(State(fixture.app.clone()))
-        .await
-        .unwrap();
-    let approvals = serde_json::to_value(&approvals.0).unwrap();
+    let approvals = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
     assert_eq!(approvals["sessions"].as_array().unwrap().len(), 200);
     assert_eq!(approvals["truncated"], true);
-    let decisions = buddy_decisions::handle_current_decisions(State(fixture.app.clone()))
-        .await
-        .unwrap();
+    let decisions = native_snapshot(&fixture.app, Topic::BuddyDecisions).await;
     assert_eq!(
-        serde_json::to_value(&decisions.0).unwrap()["truncated"],
+        decisions["truncated"],
         true
     );
 
     let fixture = multi_root(true).await;
-    for i in 0..21 {
-        insert(&fixture.app, &format!("own-{i:02}"), &fixture.own).await;
+    for i in 0..101 {
+        insert(&fixture.app, &format!("own-{i:03}"), &fixture.own).await;
     }
-    let work =
-        buddy_native_work::handle_native_work(State(fixture.app.clone()), native_work_query(None))
-            .await
-            .unwrap();
-    let work = serde_json::to_value(&work.0).unwrap();
-    assert_eq!(work["sessions"].as_array().unwrap().len(), 20);
-    assert_eq!(work["next_cursor"], "own-19");
+    let work = native_snapshot(&fixture.app, Topic::BuddyWork).await;
+    assert_eq!(work["sessions"].as_array().unwrap().len(), 100);
+    assert_eq!(work["next_cursor"], "own-099");
+    assert_eq!(work["truncated"], true);
 }
 
 #[tokio::test]
 async fn busy_own_session_past_the_cap_only_marks_more_rows() {
     let fixture = multi_root(true).await;
-    for i in 0..20 {
-        insert(&fixture.app, &format!("own-{i:02}"), &fixture.own).await;
+    for i in 0..100 {
+        insert(&fixture.app, &format!("own-{i:03}"), &fixture.own).await;
     }
-    let busy = insert(&fixture.app, "own-20", &fixture.own).await;
+    let busy = insert(&fixture.app, "own-100", &fixture.own).await;
     let _busy = busy.lock().await;
-    let work =
-        buddy_native_work::handle_native_work(State(fixture.app.clone()), native_work_query(None))
-            .await
-            .map_err(|e| e.status_code)
-            .expect("a busy row beyond the page must not 503 the page");
-    let work = serde_json::to_value(&work.0).unwrap();
-    assert_eq!(work["sessions"].as_array().unwrap().len(), 20);
-    assert_eq!(work["next_cursor"], "own-19");
+    let work = native_snapshot(&fixture.app, Topic::BuddyWork).await;
+    assert_eq!(work["sessions"].as_array().unwrap().len(), 100);
+    assert_eq!(work["next_cursor"], "own-099");
+    assert_eq!(work["truncated"], true);
 
     let fixture = multi_root(true).await;
     for i in 0..200 {
@@ -616,12 +516,9 @@ async fn busy_own_session_past_the_cap_only_marks_more_rows() {
     }
     let busy = insert(&fixture.app, "own-200", &fixture.own).await;
     let _busy = busy.lock().await;
-    let approvals = buddy_native_approvals::handle_current_approvals(State(fixture.app.clone()))
-        .await
-        .map_err(|e| e.status_code)
-        .expect("a busy row beyond the cap must not 503 the snapshot");
+    let approvals = native_snapshot(&fixture.app, Topic::BuddyApprovals).await;
     assert_eq!(
-        serde_json::to_value(&approvals.0).unwrap()["truncated"],
+        approvals["truncated"],
         true
     );
 }
@@ -678,10 +575,7 @@ async fn attention_finds_unopened_parents_through_equivalent_root_spellings() {
             now,
         )
         .unwrap();
-    let snapshot = buddy_attention::handle_current_attention(State(fixture.app.clone()))
-        .await
-        .unwrap();
-    let snapshot = serde_json::to_value(&snapshot.0).unwrap();
+    let snapshot = native_snapshot(&fixture.app, Topic::BuddyAttention).await;
     assert!(
         snapshot["rows"].as_array().unwrap().iter().any(|row| {
             row["kind"] == "child_permission" && row["parent_chat_id"] == "unopened-parent"

@@ -1,3 +1,4 @@
+import { workingIndexingStatus } from "../../services/refact/clientStateFixture";
 import { configureStore } from "@reduxjs/toolkit";
 import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -11,7 +12,7 @@ import {
   useGetProjectInformationQuery,
   useSaveProjectInformationMutation,
 } from "../../services/refact/projectInformation";
-import { useGetRagStatusQuery } from "../../services/refact/ragStatus";
+import { useIndexingStatus } from "../../services/refact/ragStatus";
 import {
   useGetSkillsSettingsQuery,
   useSaveSkillsSettingsMutation,
@@ -26,8 +27,9 @@ vi.mock("../../services/refact/projectInformation", () => ({
   useSaveProjectInformationMutation: vi.fn(),
 }));
 
-vi.mock("../../services/refact/ragStatus", () => ({
-  useGetRagStatusQuery: vi.fn(),
+vi.mock("../../services/refact/ragStatus", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../services/refact/ragStatus")>()),
+  useIndexingStatus: vi.fn(),
 }));
 
 vi.mock("../../services/refact/skillsSettings", () => ({
@@ -95,16 +97,21 @@ beforeEach(() => {
     saveSkills,
     { isLoading: false },
   ]);
-  (useGetRagStatusQuery as ReturnType<typeof vi.fn>).mockReturnValue({
-    data: {
-      codegraph_alive: "working",
-      codegraph: { state: "working" },
-    },
-    isError: false,
+  vi.mocked(useIndexingStatus).mockReturnValue({
+    status: "ready",
+    data: workingIndexingStatus,
   });
 });
 
 describe("GeneralSettingsSection", () => {
+  it("reports unavailable indexing status without treating it as a CodeGraph error", () => {
+    vi.mocked(useIndexingStatus).mockReturnValue({ status: "unavailable" });
+    renderSection();
+
+    expect(screen.getByText("CodeGraph: Unavailable")).toBeInTheDocument();
+    expect(screen.queryByText("CodeGraph: Error")).not.toBeInTheDocument();
+  });
+
   it("does not render legacy feature switches", () => {
     renderSection();
 

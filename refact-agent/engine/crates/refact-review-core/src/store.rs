@@ -1,12 +1,33 @@
 use crate::*;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
-use std::{path::Path, sync::Mutex};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+
+static CHANGE_LISTENER: OnceLock<fn()> = OnceLock::new();
 
 pub struct ReviewStore {
     pub(crate) connection: Mutex<Connection>,
     _directory: std::fs::File,
 }
 impl ReviewStore {
+    pub fn install_change_listener(listener: fn()) {
+        let _ = CHANGE_LISTENER.set(listener);
+    }
+
+    fn notify_change() {
+        if let Some(listener) = CHANGE_LISTENER.get() {
+            listener();
+        }
+    }
+
+    pub(crate) fn commit_change(tx: Transaction<'_>) -> Result<()> {
+        tx.commit()?;
+        Self::notify_change();
+        Ok(())
+    }
+
     pub fn open(trusted_root: &Path) -> Result<Self> {
         let root = std::fs::canonicalize(trusted_root)?;
         #[cfg(windows)]
@@ -123,7 +144,7 @@ impl ReviewStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fingerprint)? {
             let r = crate::privacy::retain(&tx, r, &privacy)?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(r);
         }
         if let Some(id) = tx
@@ -139,7 +160,7 @@ impl ReviewStore {
                 "INSERT INTO requests VALUES(?1,?2,?3,?4)",
                 params![scope, request_key, fingerprint, format!("review:{id}")],
             )?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(r);
         }
         if crate::stacks::stack_for_chat(&tx, owner_chat_id)?.is_some() {
@@ -182,7 +203,7 @@ impl ReviewStore {
             "INSERT INTO requests VALUES(?1,?2,?3,?4)",
             params![scope, request_key, fingerprint, document],
         )?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(r)
     }
     pub fn get_for_chat(&self, owner_chat_id: &str) -> Result<Option<Review>> {
@@ -221,7 +242,7 @@ impl ReviewStore {
             .map_err(|_| invalid("poisoned store"))?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = mutate_with_privacy(&tx, id, mutation, None, &privacy)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(result)
     }
     /// Engine-only final activation: candidate journal and execution slot commit together.
@@ -249,7 +270,7 @@ impl ReviewStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result =
             mutate_with_privacy(&tx, id, mutation, Some((owner, expected_active)), &privacy)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(result)
     }
     fn mutate_internal(
@@ -264,7 +285,7 @@ impl ReviewStore {
             .map_err(|_| invalid("poisoned store"))?;
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = mutate_in_transaction(&tx, id, mutation, activation)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(result)
     }
     /// All member journals commit or roll back together; never changes execution slots.
@@ -282,7 +303,7 @@ impl ReviewStore {
             .into_iter()
             .map(|(id, m)| mutate_in_transaction(&tx, &id, m, None))
             .collect::<Result<Vec<_>>>()?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(results)
     }
     pub fn object_history(&self, review_id: &str) -> Result<Vec<ObjectRevision>> {
@@ -312,10 +333,16 @@ impl ReviewStore {
             .lock()
             .map_err(|_| invalid("poisoned store"))?;
         if c.execute(
-            "UPDATE deliveries SET delivered=1 WHERE id=?1",
+            "UPDATE deliveries SET delivered=1 WHERE id=?1 AND delivered=0",
             [delivery_id],
-        )? == 0
+        )? != 0
         {
+            Self::notify_change();
+        } else if !c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE id=?1)",
+            [delivery_id],
+            |row| row.get::<_, bool>(0),
+        )? {
             return Err(Error::NotFound);
         }
         Ok(())

@@ -1,6 +1,12 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { RootState } from "../../app/store";
+import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import {
+  getIntegrationScope,
+  STALE_INTEGRATION_SCOPE,
+  useIntegrationCatalog,
+} from "./integrations";
 
 export type MCPToolAnnotations = {
   readOnlyHint?: boolean;
@@ -64,13 +70,66 @@ export type MCPServerInfo = {
   resources: MCPResourceInfo[];
   prompts: MCPPromptInfo[];
   capabilities: MCPServerCapabilities;
-  logs_tail: string[];
   active_progress?: MCPProgressInfo[];
 };
 
+export type MCPServerSummary = {
+  config_path: string;
+  oauth_resource_id?: string;
+  status: { status: string; attempt?: number };
+  auth_status: string;
+  tool_count: number;
+  resource_count: number;
+  prompt_count: number;
+  details_revision: number;
+  logs_revision: number;
+  active_progress?: Omit<MCPProgressInfo, "message">[];
+};
+
+type MCPOAuthSummary = {
+  auth_type: string;
+  authenticated: boolean;
+  expires_at: number;
+  needs_login: boolean;
+  oauth_available: boolean;
+};
+
+export function useMcpServerStatus(configPath: string) {
+  const projection = useBusProjection<{ servers: MCPServerSummary[] }>(
+    configPath ? { topic: "mcp.status" } : undefined,
+  );
+  return {
+    summary: projection.data?.servers.find(
+      (server) => server.config_path === configPath,
+    ),
+    isLoading: projection.isLoading,
+  };
+}
+
+export function useMcpOauthStatus(configPath: string) {
+  const { summary } = useMcpServerStatus(configPath);
+  const publishedId = summary?.oauth_resource_id;
+  const catalog = useIntegrationCatalog(Boolean(configPath) && !publishedId);
+  const id =
+    publishedId ??
+    catalog.data?.integrations.find(
+      (integration) => integration.integr_config_path === configPath,
+    )?.oauth_resource_id;
+  const projection = useBusProjection<MCPOAuthSummary>(
+    id ? { topic: "mcp.oauth", resource_id: id } : undefined,
+  );
+  return {
+    data: projection.data,
+    isError: projection.isError || catalog.isError,
+  };
+}
+
+const stale = () => ({
+  error: { status: "CUSTOM_ERROR" as const, error: STALE_INTEGRATION_SCOPE },
+});
+
 export const mcpServerInfoApi = createApi({
   reducerPath: "mcpServerInfoApi",
-  tagTypes: ["MCPServerInfo"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, api) => {
       const getState = api.getState as () => RootState;
@@ -83,28 +142,31 @@ export const mcpServerInfoApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getMCPServerInfo: builder.query<MCPServerInfo, { configPath: string }>({
-      providesTags: (_result, _error, arg) => [
-        { type: "MCPServerInfo", id: arg.configPath },
-      ],
-      async queryFn({ configPath }, api, _extraOptions, baseQuery) {
+    getMCPServerDetail: builder.mutation<
+      MCPServerInfo,
+      { configPath: string; scope: number }
+    >({
+      async queryFn({ configPath, scope }, api, _extraOptions, baseQuery) {
+        const getState = api.getState as () => RootState;
+        if (getIntegrationScope(getState) !== scope) return stale();
         const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/mcp-server-info", {
-          config_path: configPath,
+        const result = await baseQuery({
+          url: buildApiUrlFromState(state, "/v1/mcp/server/detail"),
+          method: "POST",
+          body: { config_path: configPath },
         });
-        const result = await baseQuery(url);
+        if (getIntegrationScope(getState) !== scope) return stale();
         if (result.error) return { error: result.error };
         return { data: result.data as MCPServerInfo };
       },
     }),
     reconnectMCPServer: builder.mutation<
       { reconnect_triggered: boolean },
-      { configPath: string }
+      { configPath: string; scope: number }
     >({
-      invalidatesTags: (_result, _error, arg) => [
-        { type: "MCPServerInfo", id: arg.configPath },
-      ],
-      async queryFn({ configPath }, api, _extraOptions, baseQuery) {
+      async queryFn({ configPath, scope }, api, _extraOptions, baseQuery) {
+        if (getIntegrationScope(api.getState as () => RootState) !== scope)
+          return stale();
         const state = api.getState() as RootState;
         const result = await baseQuery({
           url: buildApiUrlFromState(state, "/v1/mcp-server-reconnect"),
@@ -118,5 +180,5 @@ export const mcpServerInfoApi = createApi({
   }),
 });
 
-export const { useGetMCPServerInfoQuery, useReconnectMCPServerMutation } =
+export const { useGetMCPServerDetailMutation, useReconnectMCPServerMutation } =
   mcpServerInfoApi;

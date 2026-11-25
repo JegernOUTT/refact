@@ -1,4 +1,3 @@
-import { useEffect } from "react";
 import { Activity, RefreshCw } from "lucide-react";
 import {
   Badge,
@@ -8,10 +7,7 @@ import {
   IconButton,
   LoadingState,
 } from "../../../components/ui";
-import {
-  metricsApi,
-  useGetMetricsQuery,
-} from "../../../services/refact/metrics";
+import { useGetMetricsQuery } from "../../../services/refact/metrics";
 import {
   sampleLabel,
   seriesLabel,
@@ -22,7 +18,6 @@ import {
 } from "../../../services/refact/metricsTypes";
 import { humanizeIdentifier } from "../../../utils/displayNames";
 import { panelErrorDescription } from "../panelError";
-import { useAppDispatch } from "../../../hooks";
 import { usePanelScope } from "../usePanelScope";
 import styles from "./MetricsPanel.module.css";
 
@@ -81,34 +76,13 @@ export function MetricsPanel() {
 }
 
 function MetricsContents({ endpoint }: { endpoint: string }) {
-  const dispatch = useAppDispatch();
   const {
     currentData: page,
     isFetching,
+    isLoading,
     error,
     refetch,
   } = useGetMetricsQuery({ endpoint });
-  useEffect(
-    () => () => {
-      dispatch(
-        metricsApi.util.getRunningQueryThunk("getMetrics", { endpoint }),
-      )?.abort();
-    },
-    [dispatch, endpoint],
-  );
-  useEffect(() => {
-    if (!error) return;
-    dispatch(
-      metricsApi.util.updateQueryData("getMetrics", { endpoint }, (draft) => {
-        draft.entries = [];
-        draft.total = 0;
-        draft.returned = 0;
-        draft.series_total = 0;
-        draft.explanations_total = 0;
-        delete draft.next_cursor;
-      }),
-    );
-  }, [error, dispatch, endpoint]);
   return (
     <section className={styles.panel} aria-label="Metrics and explanations">
       <header className={styles.heading}>
@@ -118,7 +92,7 @@ function MetricsContents({ endpoint }: { endpoint: string }) {
           icon={RefreshCw}
           variant="ghost"
           size="sm"
-          onClick={() => void refetch()}
+          onClick={refetch}
           disabled={isFetching}
         />
       </header>
@@ -126,13 +100,13 @@ function MetricsContents({ endpoint }: { endpoint: string }) {
         Current bounded counters and why automated decisions fired. Values are
         read-only and redacted before they leave the engine.
       </p>
-      {error ? (
+      {error !== undefined || (!isLoading && !page) ? (
         <ErrorState
           title="Metrics unavailable"
           description={panelErrorDescription(error)}
-          retry={<Button onClick={() => void refetch()}>Refresh</Button>}
+          retry={<Button onClick={refetch}>Refresh</Button>}
         />
-      ) : !page || isFetching ? (
+      ) : !page ? (
         <LoadingState label="Loading metrics" />
       ) : (
         <>

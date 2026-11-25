@@ -36,6 +36,7 @@ pub async fn compress_trajectory(
             model_override: None,
             chat_model: None,
             abort_flag: None,
+            abort_token: None,
             hints: None,
             target_budget_symbols: None,
             preserve_goal_messages: true,

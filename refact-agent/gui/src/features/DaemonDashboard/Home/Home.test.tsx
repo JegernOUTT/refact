@@ -1,11 +1,19 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 
-import { setUpStore, type AppStore } from "../../../app/store";
-import { daemonApi, type DaemonWorker } from "../../../services/refact/daemon";
+import {
+  daemonEventBus,
+  daemonKey,
+  projectKey,
+} from "../../../__fixtures__/daemonEventBus";
+import { setUpStore } from "../../../app/store";
+import type {
+  DaemonProjectWorker,
+  DaemonWorker,
+} from "../../../services/refact/daemon";
+import type { CronTask } from "../../../services/refact/schedulerApi";
 import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../../utils/test-utils";
-import { fetchHomeFanout, homeFanoutWorkerSignature } from "./homeFanout";
 import { HomePage, WIZARD_DONE_KEY } from "./HomePage";
 
 const config = {
@@ -17,19 +25,29 @@ const config = {
   themeProps: {},
 };
 
+type WorkerRow = Omit<DaemonWorker, "state"> & {
+  state: DaemonProjectWorker["state"];
+  log_path: string;
+};
+
 function worker(
   projectId: string,
-  state: string,
-  extra: Partial<DaemonWorker> = {},
-): DaemonWorker {
+  state: WorkerRow["state"],
+  extra: Partial<WorkerRow> = {},
+): WorkerRow {
   return {
     project_id: projectId,
     slug: projectId,
     root: `/work/${projectId}`,
+    root_exists: true,
     pinned: false,
     last_active_ms: 1,
     state,
     pid: state === "ready" ? 10 : null,
+    rss_bytes: null,
+    cpu_percent: null,
+    uptime_secs: null,
+    log_path: `/logs/worker-${projectId}.log`,
     http_port: state === "ready" ? 8001 : null,
     lsp_port: state === "ready" ? 9001 : null,
     lsp_clients: 0,
@@ -44,72 +62,86 @@ function worker(
   };
 }
 
-function renderHome() {
-  return render(<HomePage />, { store: setUpStore({ config }) });
+const workersKey = daemonKey("daemon.workers");
+const liveChatsKey = daemonKey("daemon.live_chats");
+const emptyChats = { schema_version: 1, engines: [], observations: [] };
+
+function homeBus(workers: WorkerRow[]) {
+  const bus = daemonEventBus();
+  bus.snapshot(workersKey, workers);
+  return bus;
 }
 
-async function refetchWorkers(store: AppStore): Promise<void> {
-  await store
-    .dispatch(
-      daemonApi.endpoints.listProjects.initiate(undefined, {
-        forceRefetch: true,
-        subscribe: false,
-      }),
-    )
-    .unwrap();
-}
-
-function updateCheck(updateAvailable = false) {
-  return http.get("https://daemon.example.test/daemon/v1/update/check", () =>
-    HttpResponse.json({
-      current_version: "1.0.0",
-      latest_version: updateAvailable ? "1.1.0" : "1.0.0",
-      update_available: updateAvailable,
-      releases: [],
-      checked_at_ms: 1,
-    }),
-  );
+function renderHome(bus: ReturnType<typeof homeBus>) {
+  const view = render(<HomePage />, { store: setUpStore({ config }) });
+  bus.start(view.store);
+  return view;
 }
 
 function liveSnapshot(projectId: string, title: string) {
+  const engineId = `managed:${projectId}`;
   return {
     schema_version: 1,
-    observed_at_ms: 1,
     engines: [
       {
-        engine_id: `managed:${projectId}`,
+        id: engineId,
+        kind: "managed",
+        label: projectId,
+        project_id: projectId,
+        root: `/work/${projectId}`,
+        state: "ready",
+        instance_id: "worker-instance",
+        http_port: 8001,
+        observe_only: false,
+        log_stream: false,
+        logs_unavailable_reason: "explicit download only",
+        observed_at_ms: null,
+        error: null,
+      },
+    ],
+    observations: [
+      {
+        engine_id: engineId,
         status: "available",
         coverage: "loaded_sessions",
-        observed_at_ms: 1,
+        observed_at_ms: null,
         error: null,
         chats: [
           {
             id: "chat-1",
             title,
-            mode: "agent",
-            session_state: "idle",
-            paused: false,
-            project_root: `/work/${projectId}`,
             updated_at_ms: Date.now(),
-            kind: "chat",
+            session_state: "idle",
+            recovery_state: null,
+            schedule_count: 0,
+            paused_schedule_count: 0,
           },
         ],
       },
     ],
   };
 }
-function liveHandler(projectId: string, title: string) {
-  return http.get("*/daemon/v1/chats/live", () =>
-    HttpResponse.json(liveSnapshot(projectId, title)),
-  );
+
+function providerReadiness(configured: boolean) {
+  return {
+    providers: [
+      {
+        name: "openai",
+        base_provider: "openai",
+        enabled: configured,
+        has_credentials: configured,
+        status: configured ? "active" : "not_configured",
+      },
+    ],
+  };
 }
 
-function cron(id: string, failed: boolean) {
+function failedCron(id: string, description: string): CronTask {
   return {
     id,
     cron: "* * * * *",
     human_schedule: "Every minute",
-    description: "Nightly checks",
+    description,
     prompt: "Run checks",
     recurring: true,
     durable: true,
@@ -122,8 +154,8 @@ function cron(id: string, failed: boolean) {
     tz: null,
     every_ms: null,
     at_ms: null,
-    last_status: failed ? "failed" : "completed",
-    last_error: failed ? "tests failed" : null,
+    last_status: "failed",
+    last_error: "tests failed",
     recent_runs: [],
     action_kind: "agent_turn",
     delivery_kind: "chat",
@@ -136,26 +168,12 @@ function cron(id: string, failed: boolean) {
 describe("Dashboard Home", () => {
   beforeEach(() => {
     window.localStorage.clear();
-    server.use(
-      http.get("*/daemon/v1/chats/live", () =>
-        HttpResponse.json({
-          schema_version: 1,
-          observed_at_ms: 1,
-          engines: [],
-        }),
-      ),
-    );
   });
 
   it("shows the first wizard step with widgets below on a fresh daemon", async () => {
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([]),
-      ),
-      updateCheck(),
-    );
-
-    renderHome();
+    const bus = homeBus([]);
+    bus.snapshot(liveChatsKey, emptyChats);
+    renderHome(bus);
 
     expect(
       await screen.findByRole("heading", {
@@ -170,7 +188,7 @@ describe("Dashboard Home", () => {
       screen.getByRole("button", { name: "Skip setup" }),
     ).toBeInTheDocument();
     expect(await screen.findByText("No recent chats yet")).toBeInTheDocument();
-    expect(screen.getByText("No worker alerts")).toBeInTheDocument();
+    expect(await screen.findByText("All clear")).toBeInTheDocument();
     expect(
       screen.getByRole("heading", { name: "Quick actions" }),
     ).toBeInTheDocument();
@@ -178,36 +196,14 @@ describe("Dashboard Home", () => {
 
   it("shows the provider pointer for a ready worker with no configured providers", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([worker("refact", "ready")]),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({
-          providers: [
-            {
-              name: "openai",
-              base_provider: "openai",
-              display_name: "OpenAI",
-              enabled: false,
-              readonly: false,
-              has_credentials: false,
-              status: "not_configured",
-              model_count: 0,
-            },
-          ],
-        }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/trajectories", () =>
-        HttpResponse.json({ items: [] }),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/scheduler/cron", () =>
-        HttpResponse.json([]),
-      ),
-      updateCheck(),
+    const bus = homeBus([worker("refact", "ready")]);
+    bus.snapshot(liveChatsKey, emptyChats);
+    bus.snapshot(
+      projectKey("provider.readiness", "refact"),
+      providerReadiness(false),
     );
-
-    const view = renderHome();
+    bus.snapshot(projectKey("scheduler.cron", "refact"), []);
+    const view = renderHome(bus);
 
     await view.user.click(await screen.findByRole("button", { name: "Setup" }));
 
@@ -221,18 +217,13 @@ describe("Dashboard Home", () => {
   });
 
   it("auto-completes setup for established installs without a ready worker", async () => {
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([
-          worker("stopped", "stopped"),
-          worker("starting", "starting"),
-          worker("crashed", "crashed"),
-        ]),
-      ),
-      updateCheck(),
-    );
-
-    renderHome();
+    const bus = homeBus([
+      worker("stopped", "stopped"),
+      worker("starting", "starting"),
+      worker("crashed", "crashed"),
+    ]);
+    bus.snapshot(liveChatsKey, emptyChats);
+    renderHome(bus);
 
     await waitFor(() =>
       expect(window.localStorage.getItem(WIZARD_DONE_KEY)).toBe("true"),
@@ -248,34 +239,14 @@ describe("Dashboard Home", () => {
   });
 
   it("auto-completes setup when chats exist without configured providers", async () => {
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([worker("refact", "ready")]),
-      ),
-      http.get("https://daemon.example.test/p/refact/v1/providers", () =>
-        HttpResponse.json({
-          providers: [
-            {
-              name: "openai",
-              base_provider: "openai",
-              display_name: "OpenAI",
-              enabled: false,
-              readonly: false,
-              has_credentials: false,
-              status: "not_configured",
-              model_count: 0,
-            },
-          ],
-        }),
-      ),
-      liveHandler("refact", "Ship the release"),
-      http.get("https://daemon.example.test/p/refact/v1/scheduler/cron", () =>
-        HttpResponse.json([]),
-      ),
-      updateCheck(),
+    const bus = homeBus([worker("refact", "ready")]);
+    bus.snapshot(liveChatsKey, liveSnapshot("refact", "Ship the release"));
+    bus.snapshot(
+      projectKey("provider.readiness", "refact"),
+      providerReadiness(false),
     );
-
-    renderHome();
+    bus.snapshot(projectKey("scheduler.cron", "refact"), []);
+    renderHome(bus);
 
     await waitFor(() =>
       expect(window.localStorage.getItem(WIZARD_DONE_KEY)).toBe("true"),
@@ -284,232 +255,119 @@ describe("Dashboard Home", () => {
     expect(await screen.findByText("Ship the release")).toBeInTheDocument();
   });
 
-  it("renders populated steady-state widgets and navigation actions", async () => {
+  it("renders populated widgets from ready projects and keeps unobserved coverage explicit", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([
-          worker("ready", "ready", { last_active_ms: 100 }),
-          worker("crashed", "crashed", { last_error: "worker exited" }),
-        ]),
-      ),
-      liveHandler("ready", "Fix dashboard"),
-      http.get("https://daemon.example.test/p/ready/v1/scheduler/cron", () =>
-        HttpResponse.json([cron("cron-1", true)]),
-      ),
-      updateCheck(true),
-      http.get("https://daemon.example.test/p/ready/v1/providers", () =>
-        HttpResponse.json({
-          providers: [
-            {
-              name: "openai",
-              base_provider: "openai",
-              display_name: "OpenAI",
-              enabled: true,
-              readonly: false,
-              has_credentials: true,
-              status: "active",
-              model_count: 1,
-            },
-          ],
-        }),
-      ),
+    const bus = homeBus([
+      worker("ready", "ready", { last_active_ms: 100 }),
+      worker("crashed", { failed: { reason: "worker failed" } }),
+    ]);
+    bus.snapshot(liveChatsKey, liveSnapshot("ready", "Fix dashboard"));
+    bus.snapshot(projectKey("scheduler.cron", "ready"), [
+      failedCron("cron-1", "Nightly checks"),
+    ]);
+    bus.snapshot(projectKey("scheduler.cron", "crashed"), [
+      failedCron("cron-2", "Offline checks"),
+    ]);
+    bus.snapshot(
+      projectKey("provider.readiness", "ready"),
+      providerReadiness(true),
     );
-
-    const view = renderHome();
+    const view = renderHome(bus);
 
     expect(await screen.findByText("Fix dashboard")).toBeInTheDocument();
-    expect(screen.getByText("Daemon update available")).toBeInTheDocument();
-    expect(screen.getByText("crashed worker crashed")).toBeInTheDocument();
-    expect(screen.queryByText("Nightly checks failed")).toBeNull();
     expect(
-      screen.getByText(/Scheduled-run health is not observed/),
+      await screen.findByText("crashed worker crashed"),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Nightly checks failed")).toBeInTheDocument();
+    expect(screen.queryByText("Offline checks failed")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("Daemon update available"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Scheduled-run health is unavailable/),
     ).toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: "Add project" }),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Setup" })).toBeInTheDocument();
 
+    await view.user.click(
+      screen.getByRole("button", { name: /^Nightly checks failed\b/ }),
+    );
+    expect(view.store.getState().daemonDashboard.navigation.page).toBe(
+      "scheduler",
+    );
     await view.user.click(screen.getByRole("button", { name: "Setup" }));
     expect(
-      await screen.findByRole("heading", {
-        name: "Your workspace is ready",
-      }),
+      await screen.findByRole("heading", { name: "Your workspace is ready" }),
     ).toBeInTheDocument();
     expect(window.localStorage.getItem(WIZARD_DONE_KEY)).toBeNull();
   });
 
-  it("renders friendly widget empty states", async () => {
+  it("renders friendly widget empty states with no projects", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([]),
-      ),
-      updateCheck(),
-    );
-
-    renderHome();
+    const bus = homeBus([]);
+    bus.snapshot(liveChatsKey, emptyChats);
+    renderHome(bus);
 
     expect(await screen.findByText("No recent chats yet")).toBeInTheDocument();
-    expect(screen.getByText("No worker alerts")).toBeInTheDocument();
+    expect(await screen.findByText("All clear")).toBeInTheDocument();
   });
 
-  it("keeps loaded chats visible during refresh without waking project proxies", async () => {
+  it("keeps loaded chats across worker updates and replaces them on a new chat snapshot without fetching passive REST routes", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
-    let title = "Initial chat";
-    const proxyRequests: string[] = [];
+    const reads: string[] = [];
+    const recordRead = ({ request }: { request: Request }) => {
+      reads.push(new URL(request.url).pathname);
+      return new HttpResponse(null, { status: 410 });
+    };
     server.use(
-      http.get("*/daemon/v1/workers", () =>
-        HttpResponse.json([
-          worker("ready", "ready"),
-          worker("stopped", "stopped"),
-        ]),
-      ),
-      http.get("*/daemon/v1/chats/live", () =>
-        HttpResponse.json(liveSnapshot("ready", title)),
-      ),
-      http.get("*/p/:projectId/*", ({ request }) => {
-        proxyRequests.push(request.url);
-        return HttpResponse.json({});
-      }),
-      updateCheck(),
+      http.get("*/p/:projectId/*", recordRead),
+      http.get("*/daemon/v1/workers", recordRead),
+      http.get("*/daemon/v1/chats/live", recordRead),
+      http.get("*/daemon/v1/update/check", recordRead),
     );
-    const view = renderHome();
+    const ready = worker("ready", "ready");
+    const stopped = worker("stopped", "stopped");
+    const bus = homeBus([ready, stopped]);
+    bus.snapshot(projectKey("scheduler.cron", "ready"), []);
+    bus.snapshot(liveChatsKey, liveSnapshot("ready", "Initial chat"));
+    renderHome(bus);
+
     expect(await screen.findByText("Initial chat")).toBeInTheDocument();
-    await refetchWorkers(view.store);
+    bus.snapshot(workersKey, [ready, { ...stopped, last_active_ms: 2 }]);
+    bus.snapshot(projectKey("scheduler.cron", "ready"), [
+      failedCron("cron-1", "Nightly checks"),
+    ]);
+    expect(
+      await screen.findByText("Nightly checks failed"),
+    ).toBeInTheDocument();
     expect(screen.getByText("Initial chat")).toBeInTheDocument();
-    title = "Refreshed chat";
-    await view.store
-      .dispatch(
-        daemonApi.endpoints.getLiveChats.initiate(undefined, {
-          forceRefetch: true,
-          subscribe: false,
-        }),
-      )
-      .unwrap();
+
+    bus.snapshot(liveChatsKey, liveSnapshot("ready", "Refreshed chat"));
     expect(await screen.findByText("Refreshed chat")).toBeInTheDocument();
-    expect(proxyRequests).toEqual([]);
+    expect(screen.queryByText("Initial chat")).not.toBeInTheDocument();
+    expect(reads).toEqual([]);
   });
 
-  it("shows loading until the first passive snapshot resolves", async () => {
+  it("shows loading until the first passive chat snapshot arrives", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
-    let release: () => void = vi.fn();
-    const blocked = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    server.use(
-      http.get("*/daemon/v1/workers", () =>
-        HttpResponse.json([worker("ready", "ready")]),
-      ),
-      updateCheck(),
-      http.get("*/daemon/v1/chats/live", async () => {
-        await blocked;
-        return HttpResponse.json(liveSnapshot("ready", "Loaded chat"));
-      }),
-    );
-    renderHome();
+    const bus = homeBus([worker("ready", "ready")]);
+    bus.snapshot(projectKey("scheduler.cron", "ready"), []);
+    renderHome(bus);
+
     expect(
       await screen.findByText("Loading recent chats…"),
     ).toBeInTheDocument();
-    release();
+    expect(screen.queryByText("No recent chats yet")).not.toBeInTheDocument();
+    bus.snapshot(liveChatsKey, liveSnapshot("ready", "Loaded chat"));
     expect(await screen.findByText("Loaded chat")).toBeInTheDocument();
-  });
-
-  it("uses worker state and selected recency for a deterministic fan-out signature", () => {
-    const workers = [worker("beta", "ready"), worker("alpha", "stopped")];
-    const reorderedCopies = [
-      worker("alpha", "stopped", { last_status_report_ms: 2 }),
-      worker("beta", "ready", { busy_chats: 2 }),
-    ];
-
-    expect(homeFanoutWorkerSignature(workers)).toBe(
-      homeFanoutWorkerSignature(reorderedCopies),
-    );
-    expect(homeFanoutWorkerSignature(workers)).not.toBe(
-      homeFanoutWorkerSignature([
-        worker("beta", "ready"),
-        worker("alpha", "ready"),
-      ]),
-    );
-    expect(homeFanoutWorkerSignature(workers)).not.toBe(
-      homeFanoutWorkerSignature([
-        worker("beta", "ready", { last_active_ms: 2 }),
-        worker("alpha", "stopped"),
-      ]),
-    );
-  });
-
-  it("only tracks recency for the deterministic recent-worker selection", () => {
-    const workers = Array.from({ length: 6 }, (_, index) =>
-      worker(`project-${String(index)}`, "ready", {
-        last_active_ms: 10 - index,
-      }),
-    );
-    const outsideRecentSelection = workers.map((item) =>
-      item.project_id === "project-5"
-        ? { ...item, last_active_ms: 6 }
-        : { ...item },
-    );
-    const enteringRecentSelection = workers.map((item) =>
-      item.project_id === "project-5"
-        ? { ...item, last_active_ms: 11 }
-        : { ...item },
-    );
-
-    expect(homeFanoutWorkerSignature(workers)).toBe(
-      homeFanoutWorkerSignature(outsideRecentSelection.reverse()),
-    );
-    expect(homeFanoutWorkerSignature(workers)).not.toBe(
-      homeFanoutWorkerSignature(enteringRecentSelection),
-    );
-  });
-
-  it("limits combined home fan-out to three requests", async () => {
-    let activeRequests = 0;
-    let maxActiveRequests = 0;
-    let releaseRequests: (() => void) | undefined;
-    const blocked = new Promise<void>((resolve) => {
-      releaseRequests = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
-        activeRequests += 1;
-        maxActiveRequests = Math.max(maxActiveRequests, activeRequests);
-        await blocked;
-        activeRequests -= 1;
-        return new Response(
-          String(input).includes("trajectories")
-            ? JSON.stringify({ items: [] })
-            : JSON.stringify([]),
-          { headers: { "Content-Type": "application/json" } },
-        );
-      }),
-    );
-
-    const request = fetchHomeFanout(
-      "https://daemon.example.test",
-      Array.from({ length: 5 }, (_, index) =>
-        worker(`ready-${String(index)}`, "ready", {
-          last_active_ms: 10 - index,
-        }),
-      ),
-    );
-    await waitFor(() => expect(maxActiveRequests).toBe(3));
-    releaseRequests?.();
-    await request;
-
-    expect(maxActiveRequests).toBe(3);
-    vi.unstubAllGlobals();
+    expect(screen.queryByText("Loading recent chats…")).not.toBeInTheDocument();
   });
 
   it("reuses the add project dialog from Quick actions", async () => {
     window.localStorage.setItem(WIZARD_DONE_KEY, "true");
     server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([]),
-      ),
-      updateCheck(),
       http.post("https://daemon.example.test/daemon/v1/fs/browse", () =>
         HttpResponse.json({
           path: "/home",
@@ -520,8 +378,9 @@ describe("Dashboard Home", () => {
         }),
       ),
     );
-
-    const view = renderHome();
+    const bus = homeBus([]);
+    bus.snapshot(liveChatsKey, emptyChats);
+    const view = renderHome(bus);
     await view.user.click(
       await screen.findByRole("button", { name: "Add project" }),
     );

@@ -24,10 +24,9 @@ import styles from "../ProjectDetail.module.css";
 type SettingsTabProps = {
   worker: DaemonWorker;
   logsUrl: string;
-  onMutated: () => void;
 };
 
-export function SettingsTab({ worker, logsUrl, onMutated }: SettingsTabProps) {
+export function SettingsTab({ worker, logsUrl }: SettingsTabProps) {
   const dispatch = useAppDispatch();
   const [forgetOpen, setForgetOpen] = useState(false);
   const [pin, pinState] = usePinProjectMutation();
@@ -48,7 +47,6 @@ export function SettingsTab({ worker, logsUrl, onMutated }: SettingsTabProps) {
   async function mutate(action: () => Promise<unknown>) {
     try {
       await action();
-      onMutated();
     } catch {
       return;
     }

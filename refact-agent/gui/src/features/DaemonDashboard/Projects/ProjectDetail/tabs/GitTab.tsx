@@ -1,5 +1,10 @@
-import { Surface } from "../../../../../components/ui";
-import type { DaemonWorker } from "../../../../../services/refact/daemon";
+import { useState } from "react";
+import { Button, Surface } from "../../../../../components/ui";
+import {
+  projectApiUrl,
+  type DaemonWorker,
+} from "../../../../../services/refact/daemon";
+import { encodeVariant } from "../../../../../services/refact/eventBus/variant";
 import type {
   GitBranchesRoot,
   GitCommitLogEntry,
@@ -7,7 +12,7 @@ import type {
   GitRootsResponse,
   GitStatusRoot,
 } from "../../../../../services/refact/gitRead";
-import { useProjectResource } from "../projectResource";
+import { useProjectResource, type ProjectResource } from "../projectResource";
 import { WorkerGate } from "../WorkerGate";
 import { Fact, ResourceView } from "./shared";
 import styles from "../ProjectDetail.module.css";
@@ -17,7 +22,6 @@ const GIT_LOG_LIMIT = 15;
 type GitTabProps = {
   daemonBase: string;
   worker: DaemonWorker;
-  onMutated: () => void;
 };
 
 function parseRoots<T>(data: unknown): GitRootsResponse<T> | null {
@@ -74,27 +78,39 @@ function GitRootSection({
   projectId: string;
   status: GitStatusRoot;
 }) {
-  const rootQuery = encodeURIComponent(status.root);
-  const log = useProjectResource(
-    daemonBase,
-    projectId,
-    `/git/log?root=${rootQuery}&limit=${String(GIT_LOG_LIMIT)}&skip=0`,
-    parseLog,
-  );
+  const [log, setLog] = useState<ProjectResource<
+    GitRootsResponse<GitLogRoot>
+  > | null>(null);
+  const variant = encodeVariant("branches", { root: status.root });
   const branches = useProjectResource(
-    daemonBase,
-    projectId,
-    `/git/branches?root=${rootQuery}`,
+    variant
+      ? { topic: "workspace.git", project_id: projectId, variant }
+      : undefined,
     parseBranches,
   );
   const branchesRoot =
-    branches.resource.state === "ready"
-      ? branches.resource.data.roots.at(0)
-      : undefined;
-  const commits =
-    log.resource.state === "ready"
-      ? log.resource.data.roots.at(0)?.commits ?? []
-      : [];
+    branches.state === "ready" ? branches.data.roots.at(0) : undefined;
+
+  async function loadCommitHistory() {
+    setLog({ state: "loading" });
+    try {
+      const params = new URLSearchParams({
+        root: status.root,
+        limit: String(GIT_LOG_LIMIT),
+        skip: "0",
+      });
+      const response = await fetch(
+        projectApiUrl(daemonBase, projectId, `/git/log?${params.toString()}`),
+        { credentials: "same-origin" },
+      );
+      const data = response.ok
+        ? parseLog((await response.json()) as unknown)
+        : null;
+      setLog(data ? { state: "ready", data } : { state: "error" });
+    } catch {
+      setLog({ state: "error" });
+    }
+  }
 
   return (
     <Surface
@@ -118,25 +134,34 @@ function GitRootSection({
           value={branchesRoot ? branchesRoot.branches.length : "—"}
         />
       </dl>
-      <ResourceView
-        errorText="Commit history is unavailable."
-        resource={log.resource}
-      >
-        {() =>
-          commits.length === 0 ? (
-            <p className={styles.muted}>No commits yet.</p>
-          ) : (
-            <ul
-              aria-label={`Recent commits in ${status.root}`}
-              className={styles.list}
-            >
-              {commits.map((commit) => (
-                <CommitRow commit={commit} key={commit.oid} />
-              ))}
-            </ul>
-          )
-        }
-      </ResourceView>
+      {log === null || log.state === "error" ? (
+        <Button
+          onClick={() => void loadCommitHistory()}
+          size="sm"
+          variant="soft"
+        >
+          Load commit history
+        </Button>
+      ) : null}
+      {log ? (
+        <ResourceView errorText="Commit history is unavailable." resource={log}>
+          {(data) => {
+            const commits = data.roots.at(0)?.commits ?? [];
+            return commits.length === 0 ? (
+              <p className={styles.muted}>No commits yet.</p>
+            ) : (
+              <ul
+                aria-label={`Recent commits in ${status.root}`}
+                className={styles.list}
+              >
+                {commits.map((commit) => (
+                  <CommitRow commit={commit} key={commit.oid} />
+                ))}
+              </ul>
+            );
+          }}
+        </ResourceView>
+      ) : null}
     </Surface>
   );
 }
@@ -149,17 +174,12 @@ function GitContent({
   projectId: string;
 }) {
   const status = useProjectResource(
-    daemonBase,
-    projectId,
-    "/git/status",
+    { topic: "workspace.git", project_id: projectId },
     parseStatus,
   );
 
   return (
-    <ResourceView
-      errorText="Git status is unavailable."
-      resource={status.resource}
-    >
+    <ResourceView errorText="Git status is unavailable." resource={status}>
       {(data) =>
         data.roots.length === 0 ? (
           <p className={styles.muted}>No git repositories in this project.</p>
@@ -180,10 +200,10 @@ function GitContent({
   );
 }
 
-export function GitTab({ daemonBase, worker, onMutated }: GitTabProps) {
+export function GitTab({ daemonBase, worker }: GitTabProps) {
   return (
     <div className={styles.tabBody}>
-      <WorkerGate onMutated={onMutated} worker={worker}>
+      <WorkerGate worker={worker}>
         <GitContent daemonBase={daemonBase} projectId={worker.project_id} />
       </WorkerGate>
     </div>

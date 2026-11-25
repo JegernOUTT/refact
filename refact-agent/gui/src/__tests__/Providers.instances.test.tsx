@@ -1,9 +1,12 @@
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { act } from "react-dom/test-utils";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { http, HttpResponse } from "msw";
 
 import { render, screen, waitFor } from "../utils/test-utils";
 import { server } from "../utils/mockServer";
-import { setUpStore } from "../app/store";
+import { setUpStore, type AppStore } from "../app/store";
 import { getProviderName } from "../features/Providers/getProviderName";
 import { getProviderIcon } from "../features/Providers/icons/iconsMap";
 import { AddProviderInstanceModal } from "../features/Providers/ProvidersView/AddProviderInstanceModal";
@@ -112,6 +115,18 @@ const privacyResponse: PrivacyPolicyResponse = {
   has_project_overrides: false,
 };
 
+const activeStores: AppStore[] = [];
+function startBus(store: AppStore) {
+  activeStores.push(store);
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+}
+
+afterEach(() => {
+  for (const store of activeStores.splice(0)) store.dispatch(stopEventBus());
+});
+
 describe("Providers provider instances", () => {
   test("duplicating legacy Anthropic creates canonical Claude Code with an explicit Anthropic backend", async () => {
     let requestBody: unknown;
@@ -121,8 +136,8 @@ describe("Providers provider instances", () => {
       base_provider: "anthropic",
       display_name: "Legacy Work",
     };
+    catalogEventBus({ "settings.privacy-policy": privacyResponse });
     server.use(
-      http.get("*/v1/privacy/policy", () => HttpResponse.json(privacyResponse)),
       http.post("*/v1/providers/claude_code_2", async ({ request }) => {
         requestBody = await request.json();
         return HttpResponse.json({ success: true });
@@ -132,7 +147,7 @@ describe("Providers provider instances", () => {
       ),
     );
     const onCreated = vi.fn();
-    const { user } = render(
+    const { user, store } = render(
       <AddProviderInstanceModal
         isOpen
         configuredProviders={[legacy]}
@@ -140,8 +155,17 @@ describe("Providers provider instances", () => {
         onOpenChange={vi.fn()}
         onCreated={onCreated}
       />,
-      { preloadedState },
+      {
+        preloadedState: {
+          config: {
+            ...preloadedState.config,
+            host: "web",
+            lspUrl: "http://127.0.0.1:8001",
+          },
+        },
+      },
     );
+    startBus(store);
     await screen.findByRole("checkbox", { name: "normal" });
     await user.click(screen.getByRole("button", { name: "Create instance" }));
     await waitFor(() =>
@@ -311,7 +335,7 @@ describe("Providers provider instances", () => {
     }
   });
 
-  test("provider update invalidates available models cache", async () => {
+  test("provider update does not refetch model discovery", async () => {
     let availableModelsRequests = 0;
 
     server.use(
@@ -352,32 +376,15 @@ describe("Providers provider instances", () => {
         )
         .unwrap();
 
-      await waitFor(() => expect(availableModelsRequests).toBe(2));
+      expect(availableModelsRequests).toBe(1);
     } finally {
       store.dispatch(providersApi.util.resetApiState());
     }
   });
 
-  test("provider scoped routes use instance endpoints for aliases", async () => {
+  test("explicit OpenRouter model endpoint discovery keeps instance routing", async () => {
     const requests: string[] = [];
-
     server.use(
-      http.get("*/v1/providers/openrouter_work/account-info", ({ request }) => {
-        requests.push(new URL(request.url).pathname);
-        return HttpResponse.json({ data: {} });
-      }),
-      http.get("*/v1/providers/openrouter_work/health", ({ request }) => {
-        requests.push(new URL(request.url).pathname);
-        return HttpResponse.json({ ok: true });
-      }),
-      http.get("*/v1/providers/claude_code_work/usage", ({ request }) => {
-        requests.push(new URL(request.url).pathname);
-        return HttpResponse.json({ data: {} });
-      }),
-      http.get("*/v1/providers/openai_codex_work/usage", ({ request }) => {
-        requests.push(new URL(request.url).pathname);
-        return HttpResponse.json({ data: {} });
-      }),
       http.get(
         "*/v1/providers/openrouter_work/models/openai%2Fgpt-4.1/endpoints",
         ({ request }) => {
@@ -395,38 +402,6 @@ describe("Providers provider instances", () => {
     try {
       await store
         .dispatch(
-          providersApi.endpoints.getOpenRouterAccountInfo.initiate({
-            providerName: "openrouter_work",
-            useInstanceRoute: true,
-          }),
-        )
-        .unwrap();
-      await store
-        .dispatch(
-          providersApi.endpoints.getOpenRouterHealth.initiate({
-            providerName: "openrouter_work",
-            useInstanceRoute: true,
-          }),
-        )
-        .unwrap();
-      await store
-        .dispatch(
-          providersApi.endpoints.getClaudeCodeUsage.initiate({
-            providerName: "claude_code_work",
-            useInstanceRoute: true,
-          }),
-        )
-        .unwrap();
-      await store
-        .dispatch(
-          providersApi.endpoints.getOpenAICodexUsage.initiate({
-            providerName: "openai_codex_work",
-            useInstanceRoute: true,
-          }),
-        )
-        .unwrap();
-      await store
-        .dispatch(
           providersApi.endpoints.getOpenRouterModelEndpoints.initiate({
             providerName: "openrouter_work",
             modelId: "openai/gpt-4.1",
@@ -436,10 +411,6 @@ describe("Providers provider instances", () => {
         .unwrap();
 
       expect(requests).toEqual([
-        "/v1/providers/openrouter_work/account-info",
-        "/v1/providers/openrouter_work/health",
-        "/v1/providers/claude_code_work/usage",
-        "/v1/providers/openai_codex_work/usage",
         "/v1/providers/openrouter_work/models/openai%2Fgpt-4.1/endpoints",
       ]);
     } finally {
@@ -451,8 +422,8 @@ describe("Providers provider instances", () => {
     let requestBody: unknown;
     let savedPolicy: PrivacyPolicy | null = null;
 
+    catalogEventBus({ "settings.privacy-policy": privacyResponse });
     server.use(
-      http.get("*/v1/privacy/policy", () => HttpResponse.json(privacyResponse)),
       http.post("*/v1/providers/openai_2", async ({ request }) => {
         requestBody = await request.json();
         return HttpResponse.json({ success: true });
@@ -476,8 +447,17 @@ describe("Providers provider instances", () => {
         onOpenChange={onOpenChange}
         onCreated={onCreated}
       />,
-      { preloadedState },
+      {
+        preloadedState: {
+          config: {
+            ...preloadedState.config,
+            host: "web",
+            lspUrl: "http://127.0.0.1:8001",
+          },
+        },
+      },
     );
+    startBus(store);
 
     expect(screen.getByDisplayValue("openai_2")).toBeInTheDocument();
     expect(
@@ -540,10 +520,8 @@ describe("Providers provider instances", () => {
       policy: wildcardPolicy,
     };
 
+    catalogEventBus({ "settings.privacy-policy": wildcardResponse });
     server.use(
-      http.get("*/v1/privacy/policy", () =>
-        HttpResponse.json(wildcardResponse),
-      ),
       http.post("*/v1/providers/openai_2", () =>
         HttpResponse.json({ success: true }),
       ),
@@ -564,8 +542,17 @@ describe("Providers provider instances", () => {
         onOpenChange={vi.fn()}
         onCreated={vi.fn()}
       />,
-      { preloadedState },
+      {
+        preloadedState: {
+          config: {
+            ...preloadedState.config,
+            host: "web",
+            lspUrl: "http://127.0.0.1:8001",
+          },
+        },
+      },
     );
+    startBus(store);
 
     const secretsZone = await screen.findByRole("checkbox", {
       name: "secrets",

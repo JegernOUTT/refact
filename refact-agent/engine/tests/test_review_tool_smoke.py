@@ -11,9 +11,11 @@ import argparse
 import json
 import sys
 import time
-import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
+
+from event_bus_test_client import SyncBus, open_chat_sync, send_command, settings_command, worker_bus_sync
 
 ACTIVE = ("queued", "running", "cancel_requested")
 QUIET = ("context_file", "cd_instruction", "event")
@@ -24,6 +26,24 @@ def text(message):
     if isinstance(content, list):
         return " ".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
     return str(content or "")
+
+
+class ReviewBus(SyncBus):
+    def control(self, interests):
+        [(topic, resource_id, variant)] = interests
+        request = super().control([(topic, None)])
+        scope = self.interests[topic]
+        scope.update(resource_id=resource_id, variant=variant)
+        return request
+
+
+@contextmanager
+def review_bus_sync(origin):
+    with worker_bus_sync(origin) as worker:
+        bus = ReviewBus(worker.opener, worker.origin, worker.response, worker.timeout)
+        bus.identity = worker.identity
+        bus.connection_id = worker.connection_id
+        yield bus
 
 
 class Server:
@@ -38,35 +58,37 @@ class Server:
         with urllib.request.urlopen(request, timeout=120) as response:
             return json.loads(response.read() or b"null")
 
-    def optional(self, path):
-        try:
-            return self.call("GET", path)
-        except urllib.error.HTTPError:
-            return None
-
-    def command(self, kind, **kwargs):
-        body = {"client_request_id": "smoke-" + uuid.uuid4().hex, "type": kind, **kwargs}
-        return self.call("POST", f"/v1/chats/{self.chat}/commands", body)
-
     def snapshot(self):
-        with urllib.request.urlopen(f"{self.url}/v1/chats/subscribe?chat_id={self.chat}", timeout=120) as stream:
-            for line in stream:
-                if line.startswith(b"data: "):
-                    return json.loads(line[6:])
-        return {}
+        open_chat_sync(self.url, self.chat)
+        with worker_bus_sync(self.url) as bus:
+            bus.subscribe(("chat.thread", self.chat))
+            snapshot = bus.snapshot("chat.thread")
+            assert snapshot["type"] == "snapshot" and snapshot["chat_id"] == self.chat, snapshot
+            return snapshot
+
+    def review_state(self, variant):
+        with review_bus_sync(self.url) as bus:
+            bus.subscribe(("review.status", self.chat, variant))
+            return bus.snapshot("review.status")
 
     def review(self):
-        return self.optional(f"/v1/reviews/by-chat/{self.chat}") or {}
+        return self.review_state("chat") or {}
 
     def stack(self):
-        return self.optional(f"/v1/review-stacks/by-chat/{self.chat}")
+        return self.review_state("stack")
 
 
 def run(server, options):
-    boundary = len(server.snapshot().get("messages") or [])
+    initial = server.snapshot()
+    boundary = len(initial.get("messages") or [])
+    revision = initial["settings_revision"]
+    path = f"/v1/chats/{server.chat}/commands"
     if boundary == 0:
-        server.command("set_params", patch={"model": options.model, "mode": "review"})
-    server.command("user_message", content=options.prompt)
+        settings = server.call("POST", path, settings_command(revision, {"model": options.model, "mode": "review"}))
+        assert settings["status"] == "applied", settings
+        revision = settings["settings"]["current_revision"]
+    receipt = server.call("POST", path, send_command(revision, initial["admission_window"], options.prompt))
+    assert receipt["status"] == "queued" and receipt["settings_revision"] == revision, receipt
     started, settled, outcome, current = time.time(), 0, "timeout", {}
     while time.time() - started < options.limit:
         time.sleep(6)

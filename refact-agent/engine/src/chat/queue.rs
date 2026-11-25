@@ -8,20 +8,14 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::buddy::chat_reactions::{maybe_enqueue_chat_reaction, AcceptedUserMessage};
 use crate::call_validation::{ChatContent, ChatMessage};
 use crate::chat::internal_roles::{self, mode_switch_event_with_diff, EventSubkind};
-use crate::ext::hooks::HookEvent;
-use crate::ext::hooks_runner::{get_project_dir_string, run_control_hooks, ControlVerdict, HookPayload};
-#[cfg(test)]
-use crate::ext::skills_context::SKILLS_CONTEXT_MARKER;
 use crate::files_correction::get_project_dirs;
 use crate::yaml_configs::customization_registry::get_mode_config;
 use crate::yaml_configs::customization_types::ModeConfig;
-use refact_buddy_core::user_action::UserAction;
 
 use super::content::parse_content_with_attachments;
-use super::generation::{maybe_save_trajectory_with_intent, start_generation};
+use super::generation::start_generation;
 use super::goal_verifier::{
     should_verify_goal_on_done, verify_goal_before_completion, GoalCompletionGateOutcome,
 };
@@ -29,7 +23,7 @@ use super::tools::{
     acquire_session_turn_tool_pool, execute_tools_with_session,
     resolve_tool_call_aliases_with_catalog,
 };
-use super::trajectories::maybe_save_trajectory_background_with_intent;
+use super::trajectories::maybe_save_trajectory_background;
 use super::types::*;
 use crate::worktrees::service::WorktreeService;
 use crate::worktrees::types::{WorktreeMeta, WorktreeReference};
@@ -37,7 +31,7 @@ use crate::worktrees::types::{WorktreeMeta, WorktreeReference};
 #[path = "command_handlers.rs"]
 mod command_handlers;
 #[cfg(test)]
-pub(crate) use command_handlers::latch_turn_origin;
+pub(crate) use command_handlers::{latch_turn_origin, BrowserSnapshotFixture, BROWSER_SNAPSHOT_FIXTURE};
 
 pub fn worktree_activation_message(worktree: &WorktreeMeta) -> ChatMessage {
     let branch = worktree.branch.as_deref().unwrap_or("unknown");
@@ -79,15 +73,7 @@ pub fn worktree_disabled_message(worktree: Option<&WorktreeMeta>) -> ChatMessage
     }
 }
 
-async fn push_user_activity(app: AppState, action: UserAction) {
-    app.activity_sink.record_user_action(action).await;
-}
-
-fn apply_manual_context_files(
-    session: &mut super::types::ChatSession,
-    context_files: &[serde_json::Value],
-    request_id: &str,
-) {
+fn manual_context_files_message(context_files: &[serde_json::Value]) -> Option<ChatMessage> {
     const MAX_CTX_FILES: usize = 5;
     const MAX_TOTAL_CHARS: usize = 50_000;
     let mut validated: Vec<crate::call_validation::ContextFile> = Vec::new();
@@ -103,28 +89,23 @@ fn apply_manual_context_files(
             }
         }
     }
-    if !validated.is_empty() {
-        let msg = ChatMessage {
-            message_id: Uuid::new_v4().to_string(),
-            role: "context_file".to_string(),
-            content: ChatContent::ContextFiles(validated),
-            tool_call_id: "manual_memory_enrichment".to_string(),
-            ..Default::default()
-        };
-        session.add_queued_user_context(request_id, msg);
-    }
+    (!validated.is_empty()).then(|| ChatMessage {
+        message_id: Uuid::new_v4().to_string(),
+        role: "context_file".to_string(),
+        content: ChatContent::ContextFiles(validated),
+        tool_call_id: "manual_memory_enrichment".to_string(),
+        ..Default::default()
+    })
 }
 
 fn user_message_with_client_message_id(
     content: ChatContent,
-    checkpoints: Vec<crate::git::checkpoints::Checkpoint>,
     client_message_id: Option<String>,
 ) -> ChatMessage {
     let mut message = ChatMessage {
         message_id: Uuid::new_v4().to_string(),
         role: "user".to_string(),
         content,
-        checkpoints,
         ..Default::default()
     };
     if let Some(client_message_id) = client_message_id {
@@ -146,6 +127,7 @@ async fn aborted_before_start_generation(
     if !session.user_interrupt_flag.load(Ordering::SeqCst) {
         return false;
     }
+    session.drop_turn_settings();
     session.live_diagnostics.clear_accepted();
     session.abort_flag.store(false, Ordering::SeqCst);
     session.user_interrupt_flag.store(false, Ordering::SeqCst);
@@ -157,7 +139,6 @@ async fn aborted_before_start_generation(
 }
 
 pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: String) {
-    session.queued_user_merge_targets.remove(request_id);
     crate::buddy::decision_receipts::transition(session, request_id, "stale", Some(error.clone()));
     session.emit(ChatEvent::Ack {
         client_request_id: request_id.to_string(),
@@ -170,6 +151,14 @@ pub(crate) fn reject_guard(session: &mut ChatSession, request_id: &str, error: S
 
 pub(crate) fn prepare_guarded_command(
     session: &mut ChatSession,
+    request: &CommandRequest,
+) -> Result<(), String> {
+    validate_guarded_command(session, request)?;
+    apply_guarded_command_authority(session, request)
+}
+
+pub(super) fn validate_guarded_command(
+    session: &ChatSession,
     request: &CommandRequest,
 ) -> Result<(), String> {
     if session.runner_lease.is_some() {
@@ -209,6 +198,13 @@ pub(crate) fn prepare_guarded_command(
     {
         return Err("native approval guard is not valid for this command".into());
     }
+    Ok(())
+}
+
+pub(super) fn apply_guarded_command_authority(
+    session: &ChatSession,
+    request: &CommandRequest,
+) -> Result<(), String> {
     if request.supervision_guard.is_none()
         && matches!(
             request.command,
@@ -441,152 +437,6 @@ fn drain_redundant_regenerates(
     removed
 }
 
-pub async fn inject_priority_messages_if_any(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
-) -> bool {
-    let priority_requests = {
-        let mut session = session_arc.lock().await;
-        let requests = drain_priority_user_messages(&mut session.command_queue);
-        if !requests.is_empty() {
-            for request in &requests {
-                session.record_command_queue_wait(&request.client_request_id);
-            }
-            session.emit_queue_update();
-        }
-        requests
-    };
-
-    if priority_requests.is_empty() {
-        return false;
-    }
-
-    for request in priority_requests {
-        if let ChatCommand::UserMessage {
-            content,
-            attachments,
-            context_files,
-            suppress_auto_enrichment,
-            client_message_id,
-            app_context_ids,
-        } = request.command
-        {
-            let (session_id, project_dir) = {
-                let session = session_arc.lock().await;
-                let sid = session.chat_id.clone();
-                drop(session);
-                let pd = get_project_dir_string(app.clone()).await;
-                (sid, pd)
-            };
-            let prompt_text = match &content {
-                serde_json::Value::String(s) => s.clone(),
-                other => serde_json::to_string(other).unwrap_or_default(),
-            };
-            let hook_verdict = run_control_hooks(
-                app.clone(),
-                HookEvent::UserPromptSubmit,
-                HookPayload::new(&HookEvent::UserPromptSubmit, session_id, project_dir)
-                    .with_user_prompt(prompt_text),
-            )
-            .await;
-            if matches!(hook_verdict, ControlVerdict::Deny(_)) {
-                let chat_id = session_arc.lock().await.chat_id.clone();
-                super::app_context::release(&chat_id, &request.client_request_id);
-                continue;
-            }
-            let chat_id_for_context = session_arc.lock().await.chat_id.clone();
-            let context_msgs = super::app_context::messages_for(
-                &chat_id_for_context,
-                &request.client_request_id,
-                &app_context_ids,
-            );
-            let context_msgs = match context_msgs {
-                Ok(messages) => messages,
-                Err(error) => {
-                    super::app_context::release(&chat_id_for_context, &request.client_request_id);
-                    reject_guard(
-                        &mut *session_arc.lock().await,
-                        &request.client_request_id,
-                        error,
-                    );
-                    continue;
-                }
-            };
-
-            let (checkpoints_enabled, chat_id, latest_checkpoint, worktree) = {
-                let session = session_arc.lock().await;
-                (
-                    session.thread.checkpoints_enabled,
-                    session.chat_id.clone(),
-                    find_latest_checkpoint(&session),
-                    session.thread.worktree.clone(),
-                )
-            };
-
-            let checkpoints = if checkpoints_enabled {
-                create_checkpoint_async(
-                    app.clone(),
-                    latest_checkpoint.as_ref(),
-                    &chat_id,
-                    worktree.as_ref(),
-                )
-                .await
-            } else {
-                Vec::new()
-            };
-
-            let accepted_user_message = {
-                let mut session = session_arc.lock().await;
-                if !context_files.is_empty() {
-                    apply_manual_context_files(
-                        &mut session,
-                        &context_files,
-                        &request.client_request_id,
-                    );
-                }
-                if suppress_auto_enrichment && context_files.is_empty() {
-                    session.suppress_auto_enrichment_for_next_turn = true;
-                }
-                let parsed_content = parse_content_with_attachments(&content, &attachments);
-                let accepted = AcceptedUserMessage {
-                    chat_id: session.chat_id.clone(),
-                    thread: session.thread.clone(),
-                    content: parsed_content.clone(),
-                };
-                let mut user_message = user_message_with_client_message_id(
-                    parsed_content,
-                    checkpoints,
-                    client_message_id,
-                );
-                for message in context_msgs {
-                    if let Ok(records) =
-                        refact_privacy::records_from_messages(std::slice::from_ref(&message))
-                    {
-                        crate::privacy::records::merge_records(
-                            &mut user_message,
-                            records.into_iter().map(|(_, record)| record),
-                        );
-                    }
-                    session.add_message(message);
-                }
-                session.add_message(user_message);
-                super::app_context::commit(&session.chat_id, &request.client_request_id);
-                session.live_diagnostics.accept(std::time::Instant::now());
-                note_user_turn_resets_goal_pursuit(&mut session);
-                accepted
-            };
-            let _ = maybe_enqueue_chat_reaction(app.clone(), accepted_user_message).await;
-        }
-    }
-
-    maybe_save_trajectory_background_with_intent(
-        app.clone(),
-        session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
-    );
-    true
-}
-
 pub fn find_allowed_command_while_paused(queue: &VecDeque<CommandRequest>) -> Option<usize> {
     for (i, req) in queue.iter().enumerate() {
         match &req.command {
@@ -626,36 +476,24 @@ pub fn find_allowed_command_while_waiting_ide(queue: &VecDeque<CommandRequest>) 
     None
 }
 
-pub fn drain_priority_user_messages(queue: &mut VecDeque<CommandRequest>) -> Vec<CommandRequest> {
-    let mut priority_messages = Vec::new();
-    let mut i = 0;
-    while i < queue.len() {
-        if queue[i].priority && matches!(queue[i].command, ChatCommand::UserMessage { .. }) {
-            if let Some(req) = queue.remove(i) {
-                priority_messages.push(req);
-            }
-        } else {
-            i += 1;
-        }
+fn explicit_auto_compression_cap(patch: &serde_json::Value) -> Option<Option<usize>> {
+    let cap = patch.get("auto_compression_cap")?;
+    if cap.is_null() {
+        Some(None)
+    } else {
+        cap.as_u64().map(|value| Some(value as usize))
     }
-    priority_messages
 }
 
-pub fn drain_non_priority_user_messages(
-    queue: &mut VecDeque<CommandRequest>,
-) -> Vec<CommandRequest> {
-    let mut messages = Vec::new();
-    let mut i = 0;
-    while i < queue.len() {
-        if !queue[i].priority && matches!(queue[i].command, ChatCommand::UserMessage { .. }) {
-            if let Some(req) = queue.remove(i) {
-                messages.push(req);
-            }
-        } else {
-            i += 1;
-        }
+pub(crate) fn apply_live_setparams_patch(
+    session: &mut ChatSession,
+    patch: &serde_json::Value,
+) -> (bool, serde_json::Value) {
+    let result = apply_setparams_patch(&mut session.thread, patch);
+    if explicit_auto_compression_cap(patch).is_some() {
+        session.record_explicit_compression_cap_intent();
     }
-    messages
+    result
 }
 
 pub fn apply_setparams_patch(
@@ -830,43 +668,23 @@ pub fn apply_setparams_patch(
         }
         // Invalid type (not null, not number) - ignore, keep current value
     }
-    if let Some(cap) = patch.get("auto_compression_cap") {
-        // A user-supplied value (including null/zero) settles initialization.
-        if (cap.is_null() || cap.as_u64().is_some()) && thread.auto_compression_cap_pending {
+    if let Some(cap) = explicit_auto_compression_cap(patch) {
+        if thread.auto_compression_cap_pending {
             thread.auto_compression_cap_pending = false;
             changed = true;
         }
-        // Null is an explicit reset; defer recomputation until the model is known.
-        // Invalid patches must not change initialization provenance.
-        if cap.is_null() || cap.as_u64().is_some() {
-            let pending = cap.is_null();
-            if thread.auto_compression_cap_pending != pending {
-                thread.auto_compression_cap_pending = pending;
-                changed = true;
-            }
+        if cap.is_none() {
+            thread.auto_compression_cap_pending = true;
+            changed = true;
         }
-        if cap.is_null() {
-            if thread.auto_compression_cap.is_some() {
-                thread.auto_compression_cap = None;
-                changed = true;
-            }
-        } else if let Some(n) = cap.as_u64() {
-            let new_cap = Some(n as usize);
-            if thread.auto_compression_cap != new_cap {
-                thread.auto_compression_cap = new_cap;
-                changed = true;
-            }
+        if thread.auto_compression_cap != cap {
+            thread.auto_compression_cap = cap;
+            changed = true;
         }
     }
     if let Some(include) = patch.get("include_project_info").and_then(|v| v.as_bool()) {
         if thread.include_project_info != include {
             thread.include_project_info = include;
-            changed = true;
-        }
-    }
-    if let Some(enabled) = patch.get("checkpoints_enabled").and_then(|v| v.as_bool()) {
-        if thread.checkpoints_enabled != enabled {
-            thread.checkpoints_enabled = enabled;
             changed = true;
         }
     }
@@ -1007,6 +825,7 @@ pub fn apply_setparams_patch(
         obj.remove("chat_id");
         obj.remove("seq");
         obj.remove("worktree_id");
+        obj.remove("checkpoints_enabled");
         if let Some(value) = patch.get("code_mode_enabled") {
             if value.is_null() || value.is_boolean() {
                 obj.insert(
@@ -1973,7 +1792,12 @@ async fn select_next_command(session_arc: &Arc<AMutex<ChatSession>>) -> Option<S
         (cmd, None)
     };
 
-    if command.is_some() {
+    if let Some(request) = &command {
+        session
+            .settings
+            .get_mut()
+            .unwrap()
+            .claim_queued(&request.client_request_id);
         session.commands_taken += 1;
     }
     Some(SelectedCommand {
@@ -2011,6 +1835,7 @@ async fn process_command_queue_inner(
         app: AppState,
         processor_running: Arc<AtomicBool>,
         session_arc: &'a Arc<AMutex<ChatSession>>,
+        active_request_id: Option<String>,
     }
 
     impl Drop for ProcessorGuard<'_> {
@@ -2018,15 +1843,21 @@ async fn process_command_queue_inner(
             let app = self.app.clone();
             let processor_running = self.processor_running.clone();
             let session_arc = Arc::clone(self.session_arc);
+            let active_request_id = self.active_request_id.take();
             tokio::spawn(async move {
                 let restart = {
                     let mut session = session_arc.lock().await;
+                    if let Some(request_id) = active_request_id {
+                        release_settings_preparation(&mut session, &request_id);
+                    }
                     session.commands_taken = 0;
+                    session.queue_notify.notify_waiters();
                     session
                         .queue_processor_counters
                         .processor_exits
                         .fetch_add(1, Ordering::Relaxed);
                     processor_running.store(false, Ordering::SeqCst);
+                    session.state_changed.notify_waiters();
                     !session.closed && !session.command_queue.is_empty()
                 };
                 if restart {
@@ -2037,10 +1868,11 @@ async fn process_command_queue_inner(
             });
         }
     }
-    let _guard = ProcessorGuard {
+    let mut guard = ProcessorGuard {
         app: app.clone(),
         processor_running,
         session_arc: &session_arc,
+        active_request_id: None,
     };
 
     {
@@ -2052,7 +1884,7 @@ async fn process_command_queue_inner(
     }
 
     loop {
-        super::refusal_followup::drain_pending(app.clone(), session_arc.clone()).await;
+        super::refusal_followup::schedule(app.clone(), session_arc.clone());
         // Internal readiness resumes are not Regenerate commands: retain the
         // original command restrictions and consume the parked nonce exactly once.
         if super::goal_verifier::resume_ready_verifier(&app, &session_arc).await {
@@ -2083,45 +1915,87 @@ async fn process_command_queue_inner(
         let Some(request) = command else {
             continue;
         };
+        guard.active_request_id = Some(request.client_request_id.clone());
         #[cfg(test)]
         command_taken_gate(&session_arc).await;
 
-        {
+        let (turn_id, timing) = {
             let mut session = session_arc.lock().await;
+            let timing = session.settings.get_mut().unwrap().preparing_pin(&request.client_request_id)
+                .and_then(|pin| pin.timing.clone());
             if let Err(error) = prepare_guarded_command(&mut session, &request) {
                 session.commands_taken = session.commands_taken.saturating_sub(1);
+                session.queue_notify.notify_waiters();
+                release_settings_preparation(&mut session, &request.client_request_id);
+                guard.active_request_id = None;
                 reject_guard(&mut session, &request.client_request_id, error);
+                drop(session);
+                if let Some(timing) = timing { timing.finish(); }
                 continue;
             }
+            let turn_id = if command_triggers_generation(&request.command) {
+                session.begin_turn_progress().inspect(|id| {
+                    session
+                        .advance_turn_progress(*id, refact_chat_api::TurnProgressStage::Preparing);
+                })
+            } else {
+                None
+            };
+            (turn_id, timing)
+        };
+        if turn_id.is_some() {
+            let mut session = session_arc.lock().await;
+            session.settings.get_mut().unwrap().sends.note_turn(&request.client_request_id, turn_id);
         }
+        let request_id = request.client_request_id.clone();
         let error_artifacts = session_arc.lock().await.error_artifact_fingerprint();
-        let outcome = Box::pin(command_handlers::handle_queue_command(
+        let outcome = super::request_timing::ACTIVE.scope(timing.clone(), Box::pin(command_handlers::handle_queue_command(
             app.clone(),
             session_arc.clone(),
             request,
-        ))
-        .await;
+        ))).await;
         checkpoint_changed_error_artifacts(&app, &session_arc, error_artifacts).await;
-        {
+        let parked = {
             let mut session = session_arc.lock().await;
             session.commands_taken = session.commands_taken.saturating_sub(1);
-            let mut queued_ids: std::collections::HashSet<_> = session
-                .command_queue
-                .iter()
-                .map(|request| request.client_request_id.clone())
-                .collect();
-            if let Some(pending) = &session.pending_browser_message {
-                queued_ids.insert(pending.pending_message_id.clone());
+            session.queue_notify.notify_waiters();
+            release_settings_preparation(&mut session, &request_id);
+            guard.active_request_id = None;
+            let settings = session.settings.get_mut().unwrap();
+            let parked = settings.browser.as_ref().is_some_and(|(_, pin)| pin.request_id == request_id);
+            let pinned = parked || settings.awaiting_dispatch.as_ref().is_some_and(|pin| pin.request_id == request_id);
+            let disposition = if outcome == command_handlers::QueueCommandOutcome::Continue {
+                refact_chat_history::trajectory_snapshot::SendReceiptDisposition::Rejected
+            } else {
+                refact_chat_history::trajectory_snapshot::SendReceiptDisposition::Completed
+            };
+            if !pinned && settings.sends.finish(&request_id, disposition) {
+                session.increment_version();
             }
-            session
-                .queued_user_merge_targets
-                .retain(|id, _| queued_ids.contains(id));
-        }
-        let has_receipts = !session_arc.lock().await.native_decision_receipts.is_empty();
-        if has_receipts {
-            let _ =
-                super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-                    .await;
+            if let Some(turn_id) = turn_id {
+                use refact_chat_api::TurnProgressStage;
+                let stage = if session.user_interrupt_flag.load(Ordering::Acquire) {
+                    TurnProgressStage::Cancelled
+                } else if session.runtime.error.is_some()
+                    || session.runtime.state == SessionState::Error
+                {
+                    TurnProgressStage::Failed
+                } else if outcome == command_handlers::QueueCommandOutcome::Continue
+                    || matches!(
+                        session.runtime.state,
+                        SessionState::Paused | SessionState::Interrupted
+                    )
+                {
+                    TurnProgressStage::Blocked
+                } else {
+                    TurnProgressStage::Completed
+                };
+                session.advance_turn_progress(turn_id, stage);
+            }
+            parked
+        };
+        if !parked {
+            if let Some(timing) = timing { timing.finish(); }
         }
         if outcome == command_handlers::QueueCommandOutcome::Continue {
             continue;
@@ -2129,6 +2003,17 @@ async fn process_command_queue_inner(
 
         // A command finished: land any delivery whose boundary just opened.
         super::delivery::drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
+    }
+}
+
+fn release_settings_preparation(session: &mut ChatSession, request_id: &str) {
+    if let Some(pin) = session
+        .settings
+        .get_mut()
+        .unwrap()
+        .take_preparing(request_id)
+    {
+        super::app_context::release(&session.chat_id, &pin.request_id);
     }
 }
 
@@ -2142,10 +2027,9 @@ async fn checkpoint_changed_error_artifacts(
         session.trajectory_dirty && session.error_artifact_fingerprint() != before
     };
     if changed {
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
     }
     changed
@@ -2271,7 +2155,6 @@ fn sanitize_message_for_branch(msg: &ChatMessage) -> ChatMessage {
         tool_call_id: msg.tool_call_id.clone(),
         tool_failed: msg.tool_failed,
         preserve: msg.preserve,
-        checkpoints: msg.checkpoints.clone(),
         reasoning_content: msg.reasoning_content.clone(),
         citations: msg.citations.clone(),
         server_content_blocks: msg.server_content_blocks.clone(),
@@ -2475,15 +2358,8 @@ async fn handle_shell_privacy_tool_decisions(
         }
     };
     drop(operation);
-    if native_guard.is_some()
-        && super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-            .await
-            .is_err()
-    {
-        return;
-    }
     if decisions.iter().any(|d| !d.accepted) {
-        super::refusal_followup::after_refusal(app.clone(), session_arc.clone(), request_id).await;
+        super::refusal_followup::schedule(app.clone(), session_arc.clone());
         return;
     }
     if should_continue && !aborted_before_start_generation(&session_arc).await {
@@ -2540,27 +2416,18 @@ async fn handle_cache_guard_tool_decisions(
     }
 
     drop(operation);
-    if native_guard.is_some()
-        && super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-            .await
-            .is_err()
-    {
-        return;
-    }
     if !accepted_any {
-        super::refusal_followup::after_refusal(app.clone(), session_arc.clone(), request_id).await;
+        super::refusal_followup::schedule(app.clone(), session_arc.clone());
     }
     if accepted_any {
         if !aborted_before_start_generation(&session_arc).await {
             start_generation(app.clone(), session_arc.clone()).await;
         }
     } else {
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     }
 }
 
@@ -2800,13 +2667,6 @@ async fn handle_regular_tool_decisions(
         )
     };
 
-    if native_guard.is_some()
-        && super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-            .await
-            .is_err()
-    {
-        return; // No tool execution or generation before the receipt and decision are durable.
-    }
     if has_remaining_pauses {
         return;
     }
@@ -3027,12 +2887,10 @@ async fn execute_regular_tool_calls(
                 }
                 GoalCompletionGateOutcome::Finalized => {}
                 GoalCompletionGateOutcome::Rearmed | GoalCompletionGateOutcome::Waiting => {
-                    maybe_save_trajectory_with_intent(
+                    maybe_save_trajectory_background(
                         app.clone(),
                         session_arc.clone(),
-                        TrajectoryCommitIntent::Required,
-                    )
-                    .await;
+                    );
                     return;
                 }
                 GoalCompletionGateOutcome::BudgetExhausted(_) => {}
@@ -3042,29 +2900,24 @@ async fn execute_regular_tool_calls(
                     session.set_runtime_state(SessionState::Completed, None);
                 }
                 GoalCompletionGateOutcome::Aborted => {
-                    maybe_save_trajectory_with_intent(
+                    maybe_save_trajectory_background(
                         app.clone(),
                         session_arc.clone(),
-                        TrajectoryCommitIntent::Required,
-                    )
-                    .await;
+                    );
                     return;
                 }
             }
         }
 
         if was_aborted || tool_initiated_stop {
-            maybe_save_trajectory_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         } else {
-            maybe_save_trajectory_background_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Checkpoint,
             );
         }
 
@@ -3081,13 +2934,11 @@ async fn execute_regular_tool_calls(
             session.set_runtime_state(SessionState::Idle, None);
             session.release_turn_only_state();
         }
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
-        super::refusal_followup::drain_pending(app, session_arc).await;
+        );
+        super::refusal_followup::schedule(app, session_arc);
     } else if had_tool_calls {
         if !aborted_before_start_generation(&session_arc).await {
             start_generation(app, session_arc).await;
@@ -3098,49 +2949,7 @@ async fn execute_regular_tool_calls(
             session.set_runtime_state(SessionState::Idle, None);
             session.release_turn_only_state();
         }
-        maybe_save_trajectory_with_intent(app, session_arc, TrajectoryCommitIntent::Required).await;
-    }
-}
-
-/// Extract the latest checkpoint from session messages (call while holding lock)
-fn find_latest_checkpoint(session: &ChatSession) -> Option<crate::git::checkpoints::Checkpoint> {
-    session
-        .messages
-        .iter()
-        .rev()
-        .find(|msg| msg.role == "user" && !msg.checkpoints.is_empty())
-        .and_then(|msg| msg.checkpoints.first().cloned())
-}
-
-async fn create_checkpoint_async(
-    app: AppState,
-    latest_checkpoint: Option<&crate::git::checkpoints::Checkpoint>,
-    chat_id: &str,
-    worktree: Option<&crate::worktrees::types::WorktreeMeta>,
-) -> Vec<crate::git::checkpoints::Checkpoint> {
-    use crate::git::checkpoints::{create_workspace_checkpoint, create_workspace_checkpoint_for_root};
-
-    let result = if let Some(worktree) = worktree {
-        create_workspace_checkpoint_for_root(
-            app.gcx.clone(),
-            &worktree.root,
-            latest_checkpoint,
-            chat_id,
-        )
-        .await
-    } else {
-        create_workspace_checkpoint(app.gcx.clone(), latest_checkpoint, chat_id).await
-    };
-
-    match result {
-        Ok((checkpoint, _)) => {
-            tracing::info!("Checkpoint created for chat {}: {:?}", chat_id, checkpoint);
-            vec![checkpoint]
-        }
-        Err(e) => {
-            warn!("Failed to create checkpoint for chat {}: {}", chat_id, e);
-            Vec::new()
-        }
+        maybe_save_trajectory_background(app, session_arc);
     }
 }
 
@@ -3312,7 +3121,7 @@ mod tests {
         assert_eq!(board.owner_chat_id.as_deref(), Some(planner.as_str()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (model_calls, server) = super::super::generation_pressure_retry_tests::serve_statuses(listener, vec![(200, None,
+        let (model_calls, server) = super::super::generation_retry_tests::serve_statuses(listener, vec![(200, None,
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
         )]).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
@@ -3335,13 +3144,15 @@ mod tests {
         );
         caps.defaults.chat_default_model = "test/restore-gate".into();
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(Some(source.clone()));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         *app.gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3402,17 +3213,14 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
-    async fn recovery_deadline_expires_while_initial_board_admission_waits_for_lock() {
+    async fn expired_recovery_does_not_dispatch_without_a_board_projection() {
         use refact_core::recovery::{
             RecoveryBudget, RecoveryError, RecoveryPolicy, RecoveryPolicySource, RecoveryRecord,
             RecoveryState,
         };
-        use std::future::Future;
         use std::sync::atomic::Ordering;
-        use std::task::Poll;
         use std::time::Duration;
 
-        tokio::time::resume();
         let (_temp, app, session, calls, model_calls, server) = restore_gate_fixture().await;
         let (chat_id, task_id) = {
             let session = session.lock().await;
@@ -3428,9 +3236,10 @@ mod tests {
             .await
             .unwrap();
         assert!(app.agent_executions.get(&chat_id).is_some());
-        let (_, board_guard) = crate::tasks::storage::locked_task_dir(app.gcx.clone(), &task_id)
-            .await
-            .unwrap();
+        let source = session.lock().await.work_project_root.clone().unwrap();
+        let task_dir = source.join(".refact/tasks").join(&task_id);
+        app.gcx.task_card_states.invalidate_execution(&task_dir);
+        assert!(app.gcx.task_card_states.execution_board(&app.gcx.config_dir, Some(&source), &task_id).is_none());
         let policy = RecoveryPolicy {
             total_timeout_ms: 60_000,
             ..Default::default()
@@ -3457,33 +3266,14 @@ mod tests {
                     raw_error: "connection interrupted".into(),
                 },
                 next_retry_at_ms: None,
-                retry_not_before_ms: None,
                 deadline_at_ms: None,
                 terminal_reason: None,
                 attempts: vec![],
             });
         }
-        let contended = Arc::new(tokio::sync::Notify::new());
-        let generation = crate::tasks::board_lock::BOARD_LOCK_CONTENDED.scope(
-            contended.clone(),
-            start_generation(app.clone(), session.clone()),
-        );
-        tokio::pin!(generation);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::select! {
-                _ = contended.notified() => {},
-                _ = &mut generation => panic!("generation returned before contending for the board lock"),
-            }
-        }).await.expect("generation must reach the held board lock");
-        tokio::time::pause();
-        assert!(
-            std::future::poll_fn(|cx| Poll::Ready(generation.as_mut().poll(cx).is_pending())).await
-        );
         tokio::time::advance(Duration::from_millis(60_001)).await;
-        tokio::time::resume();
-        tokio::time::timeout(Duration::from_secs(10), &mut generation)
-            .await
-            .expect("generation must finish while the board lock remains held");
+        tokio::time::timeout(Duration::from_secs(10), start_generation(app.clone(), session.clone()))
+            .await.expect("expired recovery must settle without board I/O");
         let session = session.lock().await;
         let record = session.runtime.recovery.as_ref().unwrap();
         assert_eq!(record.state, RecoveryState::Exhausted);
@@ -3495,7 +3285,6 @@ mod tests {
         assert_eq!(model_calls.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         drop(session);
-        drop(board_guard);
         server.abort();
     }
 
@@ -3520,13 +3309,7 @@ mod tests {
             .starts_with("http://127.0.0.1:"));
         assert!(!crate::tasks::admission::is_tracked(&chat_id).await);
         assert!(app.agent_executions.get(&chat_id).is_none());
-        super::super::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            original.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &original).await;
         let board_before = serde_json::to_value(
             crate::tasks::storage::load_board(app.gcx.clone(), &meta.task_id)
                 .await
@@ -3610,7 +3393,7 @@ mod tests {
             thread.model.clone(),
             chat_id.clone(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(tokio::sync::Notify::new()),
+            tokio_util::sync::CancellationToken::new(),
             None,
         )
         .await
@@ -3940,11 +3723,9 @@ mod tests {
             .write()
             .await
             .insert("receipt-consumer".into(), session_arc.clone());
-        super::super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-            .await
-            .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         handle_tool_decisions_guarded(
-            app,
+            app.clone(),
             session_arc.clone(),
             &[ToolDecisionItem {
                 tool_call_id: "pending".into(),
@@ -3970,6 +3751,7 @@ mod tests {
             1
         );
         drop(session);
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let loaded = super::super::trajectories::load_trajectory_for_chat(gcx, "receipt-consumer")
             .await
             .unwrap();
@@ -4091,7 +3873,6 @@ mod tests {
             content: json!("pending message"),
             attachments: vec![],
             client_message_id: None,
-            checkpoints: vec![],
             context_files: vec![],
             suppress_auto_enrichment: false,
             skill_activation_name: None,
@@ -4249,12 +4030,20 @@ mod tests {
         assert!(locked.live_diagnostics.phase.is_none());
     }
 
+    fn enqueue_for_test(
+        session: &mut ChatSession,
+        request: CommandRequest,
+    ) -> EnqueueCommandOutcome {
+        if matches!(request.command, ChatCommand::UserMessage { .. }) {
+            crate::chat::enqueue_test_send(session, request);
+            return EnqueueCommandOutcome::Accepted;
+        }
+        session.enqueue_command(request)
+    }
+
     fn generation_requests() -> Vec<CommandRequest> {
         vec![
-            serde_json::from_value(json!({
-                "client_request_id": "new-user", "type": "user_message", "content": "next turn"
-            }))
-            .unwrap(),
+            crate::chat::queued_user_message("new-user", json!({"content": "next turn"})),
             make_request(ChatCommand::RetryFromIndex {
                 index: 0,
                 content: json!("retry turn"),
@@ -4274,7 +4063,7 @@ mod tests {
             assert!(session.user_interrupt_flag.load(Ordering::SeqCst));
             let request_id = request.client_request_id.clone();
             assert_eq!(
-                session.enqueue_command(request),
+                enqueue_for_test(&mut session, request),
                 EnqueueCommandOutcome::Accepted
             );
             let session = Arc::new(AMutex::new(session));
@@ -4302,7 +4091,7 @@ mod tests {
         for request in generation_requests() {
             let mut session = ChatSession::new("abort-after-dequeue".into());
             assert_eq!(
-                session.enqueue_command(request),
+                enqueue_for_test(&mut session, request),
                 EnqueueCommandOutcome::Accepted
             );
             let session = Arc::new(AMutex::new(session));
@@ -4402,7 +4191,6 @@ mod tests {
             content: json!("held"),
             attachments: vec![],
             client_message_id: None,
-            checkpoints: vec![],
             context_files: vec![],
             suppress_auto_enrichment: false,
             skill_activation_name: None,
@@ -4588,7 +4376,6 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let chat_id = format!("command-error-checkpoint-{}", Uuid::new_v4());
         let mut session = ChatSession::new(chat_id.clone());
-        session.thread.checkpoints_enabled = false;
         session.add_message(ChatMessage::new("user".into(), "hello".into()));
         session.command_queue.push_back(CommandRequest {
             native_approval_guard: None,
@@ -4797,6 +4584,21 @@ mod tests {
         let (changed, _) = apply_setparams_patch(&mut thread, &patch);
         assert!(changed);
         assert!(!thread.include_project_info);
+    }
+
+    #[test]
+    fn setparams_ignores_the_retired_workspace_checkpoint_flag() {
+        let mut thread = ThreadParams::default();
+        let legacy = json!({"checkpoints_enabled": false});
+        let (changed, sanitized) = apply_setparams_patch(&mut thread, &legacy);
+        assert!(!changed);
+        assert_eq!(sanitized, json!({}));
+
+        let mixed = json!({"checkpoints_enabled": false, "include_project_info": false});
+        let (changed, sanitized) = apply_setparams_patch(&mut thread, &mixed);
+        assert!(changed);
+        assert!(!thread.include_project_info);
+        assert_eq!(sanitized, json!({"include_project_info": false}));
     }
 
     #[test]
@@ -5494,7 +5296,7 @@ mod tests {
         let mut changed_meta = thread.task_meta.clone().unwrap();
         changed_meta.role = "planner".into();
         for (queued, patch) in [
-            (false, json!({"worktree": null, "temperature": 0.7})),
+            (false, json!({"worktree": null})),
             (
                 true,
                 json!({"worktree_id": created.worktree.meta.id, "temperature": 0.7}),
@@ -5604,7 +5406,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_restart_waits_for_old_turn_and_handler_preserves_context() {
+    async fn queued_send_waits_for_the_running_turn_without_cancelling_or_merging() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         async fn request_body(socket: &mut tokio::net::TcpStream) -> serde_json::Value {
             let mut bytes = Vec::new();
@@ -5629,6 +5431,11 @@ mod tests {
                 }
             }
         }
+        async fn respond(socket: &mut tokio::net::TcpStream, text: &str) {
+            let body = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{text}\"}},\"finish_reason\":null}}]}}\n\ndata: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n");
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
         struct OwnedTasks(Vec<tokio::task::AbortHandle>);
         impl Drop for OwnedTasks {
             fn drop(&mut self) {
@@ -5640,37 +5447,31 @@ mod tests {
         let mut tasks = OwnedTasks(Vec::new());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-        let (replacement_tx, replacement_rx) = tokio::sync::oneshot::channel();
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let (second_tx, second_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (mut first, _) = listener.accept().await.unwrap();
-            let first_body = request_body(&mut first).await;
-            ready_tx.send(first_body).unwrap();
-            let mut byte = [0u8; 1];
-            assert_eq!(
-                first.read(&mut byte).await.unwrap(),
-                0,
-                "old provider request was not cancelled"
-            );
+            first_tx.send(request_body(&mut first).await).unwrap();
+            release_rx.await.unwrap();
+            respond(&mut first, "done").await;
             let (mut second, _) = listener.accept().await.unwrap();
-            let replacement = request_body(&mut second).await;
-            let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            second.write_all(response.as_bytes()).await.unwrap();
-            replacement_tx.send(replacement).unwrap();
+            let body = request_body(&mut second).await;
+            respond(&mut second, "second done").await;
+            second_tx.send(body).unwrap();
         });
         tasks.0.push(server.abort_handle());
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx.clone()).await;
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
-        let model_id = "test/queued-restart";
+        let model_id = "test/queued-turn";
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             model_id.into(),
             Arc::new(crate::caps::ChatModelRecord {
                 base: crate::caps::BaseModelRecord {
                     id: model_id.into(),
-                    name: "queued-restart".into(),
+                    name: "queued-turn".into(),
                     endpoint: format!("http://{address}/v1/chat/completions"),
                     wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
                     tokenizer: "fake".into(),
@@ -5684,18 +5485,20 @@ mod tests {
         );
         caps.defaults.chat_default_model = model_id.into();
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
-        let mut session = ChatSession::new("queued-restart-handler".into());
+        let mut session = ChatSession::new("queued-turn-handler".into());
         session.thread.model = model_id.into();
         session.thread.mode = "ask".into();
         session.thread.include_project_info = false;
-        session.thread.checkpoints_enabled = false;
         session.add_message(ChatMessage::new("system".into(), "system".into()));
         session.add_message(ChatMessage {
             message_id: "original".into(),
@@ -5708,62 +5511,62 @@ mod tests {
             .sessions
             .write()
             .await
-            .insert("queued-restart-handler".into(), session_arc.clone());
+            .insert("queued-turn-handler".into(), session_arc.clone());
         let generation = tokio::spawn(start_generation(app.clone(), session_arc.clone()));
         tasks.0.push(generation.abort_handle());
-        let initial = tokio::time::timeout(QUEUE_TEST_TIMEOUT, ready_rx)
+        let initial = tokio::time::timeout(QUEUE_TEST_TIMEOUT, first_rx)
             .await
             .expect("initial request not received")
             .unwrap();
-        assert!(initial["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| message["content"] == "first"));
+        assert!(initial["messages"].to_string().contains("first"));
+        crate::chat::enqueue_live_test_send(
+            &app,
+            &session_arc,
+            crate::chat::queued_user_message(
+                "queued",
+                json!({"content": "second", "context_files": [
+                    {"file_name":"context.rs","file_content":"retained context","line1":1,"line2":1}
+                ]}),
+            ),
+        )
+        .await;
         {
-            let mut session = session_arc.lock().await;
+            let session = session_arc.lock().await;
             assert!(session.turn_depth > 0);
-            assert!(session.draft_message.is_some());
-            let request: CommandRequest = serde_json::from_value(json!({
-                "client_request_id":"queued", "type":"user_message", "content":"second", "priority":false,
-                "context_files":[{"file_name":"context.rs","file_content":"retained context","line1":1,"line2":1}]
-            })).unwrap();
-            assert_eq!(
-                session.enqueue_command(request),
-                EnqueueCommandOutcome::Accepted
+            assert!(
+                !session.abort_flag.load(Ordering::SeqCst),
+                "a queued Send must not cancel the running turn"
             );
+            assert_eq!(session.command_queue.len(), 1);
         }
         let running = session_arc.lock().await.queue_processor_running.clone();
+        let mut events = session_arc.lock().await.subscribe();
         running.store(true, Ordering::SeqCst);
         let processor = tokio::spawn(process_command_queue(app, session_arc.clone(), running));
         tasks.0.push(processor.abort_handle());
-        let replacement = tokio::time::timeout(QUEUE_TEST_TIMEOUT, replacement_rx)
+        release_tx.send(()).unwrap();
+        let second = tokio::time::timeout(QUEUE_TEST_TIMEOUT, second_rx)
             .await
-            .expect("merged replacement request not received")
+            .expect("queued Send never reached the provider")
             .unwrap();
-        let messages = replacement["messages"].as_array().unwrap();
-        let users: Vec<_> = messages
+        let users: Vec<_> = second["messages"]
+            .as_array()
+            .unwrap()
             .iter()
             .filter(|message| message["role"] == "user")
             .collect();
+        let send_acks: Vec<_> = drain_events(&mut events)
+            .into_iter()
+            .filter(|event| matches!(event, ChatEvent::Ack { client_request_id, .. } if client_request_id == "queued"))
+            .collect();
         assert_eq!(
             users.len(),
-            1,
-            "replacement split conversational user: {replacement}"
-        );
-        let parts = users[0]["content"]
-            .as_array()
-            .expect("context and user text must be provider multimodal parts");
-        assert_eq!(
-            parts.len(),
             2,
-            "replacement lost context/user adjacency: {replacement}"
+            "queued Send did not reach the provider: {second}; Send acknowledgements: {send_acks:?}"
         );
-        assert_eq!(parts[0]["text"], "📄 context.rs:1-1\nretained context");
-        assert_eq!(
-            parts[1]["text"], "first\nsecond",
-            "replacement request lost merged user: {replacement}"
-        );
+        assert!(users[0]["content"].to_string().contains("first"));
+        assert!(users[1]["content"].to_string().contains("second"));
+        assert!(second.to_string().contains("retained context"));
         tokio::time::timeout(QUEUE_TEST_TIMEOUT, generation)
             .await
             .unwrap()
@@ -5774,42 +5577,21 @@ mod tests {
             .unwrap();
         {
             let session = session_arc.lock().await;
-            let users: Vec<_> = session
-                .messages
-                .iter()
-                .filter(|message| message.role == "user")
-                .collect();
-            assert_eq!(users.len(), 1);
-            assert_eq!(users[0].message_id, "original");
-            assert_eq!(users[0].content.content_text_only(), "first\nsecond");
-            let context = session
-                .messages
-                .iter()
-                .find(|message| {
-                    message.role == "context_file"
-                        && message.tool_call_id == "manual_memory_enrichment"
-                })
-                .expect("manual context preserved");
-            let ChatContent::ContextFiles(files) = &context.content else {
-                panic!("context files lost")
-            };
-            assert_eq!(files[0].file_content, "retained context");
+            let roles: Vec<_> = session.messages.iter().map(|m| m.role.as_str()).collect();
+            let first_user = roles.iter().position(|role| *role == "user").unwrap();
+            let assistant = roles.iter().position(|role| *role == "assistant").unwrap();
+            let second_user = roles.iter().rposition(|role| *role == "user").unwrap();
+            assert!(first_user < assistant && assistant < second_user);
             let context_index = session
                 .messages
                 .iter()
-                .position(|message| message.message_id == context.message_id)
-                .unwrap();
-            let user_index = session
-                .messages
-                .iter()
-                .position(|message| message.message_id == "original")
-                .unwrap();
+                .position(|message| message.tool_call_id == "manual_memory_enrichment")
+                .expect("manual context preserved");
             assert_eq!(
                 context_index + 1,
-                user_index,
-                "context must precede the tail user for enrichment"
+                second_user,
+                "context must precede its own user message"
             );
-            assert!(session.queued_user_merge_targets.is_empty());
         }
         close_processor(&session_arc, processor).await;
     }
@@ -5822,13 +5604,17 @@ mod tests {
             content: json!("second"),
             attachments: vec![],
             client_message_id: None,
-            checkpoints: vec![],
             context_files: vec![],
             suppress_auto_enrichment: false,
             skill_activation_name: None,
             skill_context_msg: None,
         });
-        session.command_queue.push_back(serde_json::from_value(json!({"client_request_id":"third", "type":"user_message", "content":"third", "priority":false})).unwrap());
+        session
+            .command_queue
+            .push_back(crate::chat::queued_user_message(
+                "third",
+                json!({"content":"third"}),
+            ));
         let session_arc = Arc::new(AMutex::new(session));
         let selected = select_next_command(&session_arc).await.unwrap();
         assert!(
@@ -5837,15 +5623,17 @@ mod tests {
         );
         assert!(selected.waiter.is_some());
         for command in [
-            json!({"client_request_id":"abort", "type":"abort", "priority":false}),
-            json!({"client_request_id":"priority", "type":"user_message", "content":"priority", "priority":true}),
+            serde_json::from_value(
+                json!({"client_request_id":"abort", "type":"abort", "priority":false}),
+            )
+            .unwrap(),
+            crate::chat::queued_user_message(
+                "priority",
+                json!({"content":"priority", "priority":true}),
+            ),
         ] {
-            let expected = command["client_request_id"].as_str().unwrap().to_string();
-            session_arc
-                .lock()
-                .await
-                .command_queue
-                .push_back(serde_json::from_value(command).unwrap());
+            let expected = command.client_request_id.clone();
+            session_arc.lock().await.command_queue.push_back(command);
             assert_eq!(
                 select_next_command(&session_arc)
                     .await
@@ -5873,129 +5661,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_cancelled_merge_recovers_only_after_holds_clear_and_abort_suppresses_wake() {
+    async fn cancelling_a_queued_send_drops_its_pin_and_reports_cancellation() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
-        let mut session = ChatSession::new("queued-cancel-recovery".into());
-        session.add_message(ChatMessage {
-            message_id: "original".into(),
-            role: "user".into(),
-            content: ChatContent::SimpleText("first".into()),
-            ..Default::default()
-        });
+        let mut session = ChatSession::new("queued-cancel".into());
+        session.add_message(ChatMessage::new("user".into(), "first".into()));
         session.start_stream().unwrap();
-        let request: CommandRequest = serde_json::from_value(json!({"client_request_id":"cancelled", "type":"user_message", "content":"second", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            EnqueueCommandOutcome::Accepted
+        crate::chat::enqueue_test_send(
+            &mut session,
+            crate::chat::queued_user_message("cancelled", json!({"content": "second"})),
         );
-        session.pending_browser_message = Some(PendingBrowserMessage {
-            pending_message_id: "browser".into(),
-            content: json!("pending"),
-            attachments: vec![],
-            client_message_id: None,
-            checkpoints: vec![],
-            context_files: vec![],
-            suppress_auto_enrichment: false,
-            skill_activation_name: None,
-            skill_context_msg: None,
-        });
+        let mut events = session.subscribe();
         let session_arc = Arc::new(AMutex::new(session));
         app.chat
             .sessions
             .write()
             .await
-            .insert("queued-cancel-recovery".into(), session_arc.clone());
-        let notify = session_arc.lock().await.queue_notify.clone();
-        let _ = futures::FutureExt::now_or_never(notify.notified());
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        assert!(
-            futures::FutureExt::now_or_never(notified.as_mut()).is_none(),
-            "cancel waiter already notified before handler"
-        );
+            .insert("queued-cancel".into(), session_arc.clone());
         let response = super::super::handlers::handle_v1_chat_cancel_queued(
             axum::extract::State(app),
-            axum::extract::Path(("queued-cancel-recovery".into(), "cancelled".into())),
+            axum::extract::Path(("queued-cancel".into(), "cancelled".into())),
         )
         .await
         .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
-        tokio::time::timeout(QUEUE_TEST_TIMEOUT, notified)
-            .await
-            .expect("cancel handler failed to notify recovery");
-        assert!(session_arc
-            .lock()
-            .await
-            .queued_user_merge_targets
-            .is_empty());
+        let session = session_arc.lock().await;
+        assert!(session.command_queue.is_empty());
+        assert!(!session.has_queued_settings_pin("cancelled"));
         assert!(
-            select_next_command(&session_arc)
-                .await
-                .unwrap()
-                .command
-                .is_none(),
-            "pending browser decision bypassed"
+            !session.abort_flag.load(Ordering::SeqCst),
+            "cancelling a queued Send does not stop the running turn"
         );
-        {
-            let mut session = session_arc.lock().await;
-            session.pending_browser_message = None;
-            session.set_planner_pause("now".into(), None);
-        }
-        assert!(
-            select_next_command(&session_arc)
-                .await
-                .unwrap()
-                .command
-                .is_none(),
-            "planner pause bypassed"
-        );
-        {
-            let mut session = session_arc.lock().await;
-            session.clear_planner_pause();
-            session.set_runtime_state(SessionState::Paused, None);
-        }
-        assert!(
-            select_next_command(&session_arc)
-                .await
-                .unwrap()
-                .command
-                .is_none(),
-            "confirmation pause bypassed"
-        );
-        session_arc
-            .lock()
-            .await
-            .set_runtime_state(SessionState::Idle, None);
-        let recovery = select_next_command(&session_arc)
-            .await
-            .unwrap()
-            .command
-            .expect("cancelled merge stranded original user");
-        assert!(matches!(recovery.command, ChatCommand::Regenerate {}));
-        assert!(recovery.client_request_id.starts_with("delivery-wake-"));
-        let mut session = session_arc.lock().await;
         assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].content.content_text_only(), "first");
-        session
-            .delivery_wake_sources
-            .insert("queue-boundary".into());
-        session.apply_priority_abort();
-        drop(session);
-        assert!(
-            select_next_command(&session_arc)
-                .await
-                .unwrap()
-                .command
-                .is_none(),
-            "explicit abort restarted generation"
+        let projection = session.submission_projections();
+        assert_eq!(projection.len(), 1);
+        assert_eq!(
+            projection[0].state,
+            refact_chat_api::SubmissionState::Cancelled
         );
+        let mut cancelled = false;
+        while let Ok(raw) = events.try_recv() {
+            let event: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            cancelled |=
+                event["type"] == "send_event" && event["event"]["kind"] == "submission_cancelled";
+        }
+        assert!(cancelled);
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn queued_hook_denied_merge_recovers_original_without_denied_content() {
+    async fn hook_denied_send_appends_no_user_message_and_rejects_its_submission() {
         let dir = tempfile::tempdir().unwrap();
         let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             dir.path().join("cache"),
@@ -6006,21 +5721,24 @@ mod tests {
         let marker = dir.path().join("hook-ran");
         std::fs::write(gcx.config_dir.join("hooks.yaml"), format!("hooks:\n  UserPromptSubmit:\n    - hooks:\n        - type: command\n          command: \"touch {}; echo denied >&2; exit 2\"\n", marker.display())).unwrap();
         let app = AppState::from_gcx(gcx).await;
-        let mut session = ChatSession::new("queued-denied-recovery".into());
-        session.thread.checkpoints_enabled = false;
-        session.add_message(ChatMessage {
+        let session_arc = Arc::new(AMutex::new(ChatSession::new("hook-denied-send".into())));
+        session_arc.lock().await.add_message(ChatMessage {
             message_id: "original".into(),
             role: "user".into(),
             content: ChatContent::SimpleText("first".into()),
             ..Default::default()
         });
-        session.start_stream().unwrap();
-        let request: CommandRequest = serde_json::from_value(json!({"client_request_id":"denied", "type":"user_message", "content":"denied text", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            EnqueueCommandOutcome::Accepted
-        );
-        let session_arc = Arc::new(AMutex::new(session));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("hook-denied-send".into(), session_arc.clone());
+        crate::chat::enqueue_live_test_send(
+            &app,
+            &session_arc,
+            crate::chat::queued_user_message("denied", json!({"content": "denied text"})),
+        )
+        .await;
         let request = select_next_command(&session_arc)
             .await
             .unwrap()
@@ -6028,36 +5746,99 @@ mod tests {
             .unwrap();
         command_handlers::handle_queue_command(app, session_arc.clone(), request).await;
         assert!(marker.is_file(), "hook did not run");
-        {
-            let session = session_arc.lock().await;
-            assert_eq!(session.messages.len(), 2);
-            assert_eq!(session.messages[0].content.content_text_only(), "first");
-            assert_eq!(session.messages[1].role, "error");
-            assert!(session.messages[1]
-                .content
-                .content_text_only()
-                .contains("Message blocked by hook"));
-            assert!(session.runtime.recovery.is_none());
-            assert!(session.queued_user_merge_targets.is_empty());
-        }
-        let recovery = select_next_command(&session_arc)
-            .await
+        let session = session_arc.lock().await;
+        assert!(session
+            .messages
+            .iter()
+            .all(|m| m.content.content_text_only() != "denied text"));
+        assert_eq!(
+            session.messages.iter().filter(|m| m.role == "user").count(),
+            1
+        );
+        assert!(session
+            .messages
+            .last()
             .unwrap()
-            .command
-            .expect("denied merge stranded original user");
-        assert!(matches!(recovery.command, ChatCommand::Regenerate {}));
+            .content
+            .content_text_only()
+            .contains("Message blocked by hook"));
+        let projection = session.submission_projections();
+        assert_eq!(projection.last().unwrap().request_id, "denied");
+        assert_eq!(
+            projection.last().unwrap().state,
+            refact_chat_api::SubmissionState::Rejected
+        );
+        assert_eq!(
+            projection.last().unwrap().reason.as_deref(),
+            Some("hook_denied")
+        );
+        assert!(session.draft_message.is_none());
     }
 
     #[tokio::test]
-    async fn ordinary_batched_user_messages_preserve_distinct_client_message_ids() {
+    async fn sequential_sends_append_distinct_user_messages_with_their_client_message_ids() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        let app = AppState::from_gcx(gcx).await;
-        let session_arc = Arc::new(AMutex::new(ChatSession::new(
-            "ordinary-client-message-ids".to_string(),
-        )));
+        let app = AppState::from_gcx(gcx.clone()).await;
+        *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = provider.local_addr().unwrap();
+        let _provider = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = provider.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 65536];
+                    let _ = socket.read(&mut buffer).await;
+                    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        }));
+        let model_id = "test/sequential-sends";
+        let mut caps = crate::caps::CodeAssistantCaps::default();
+        caps.chat_models.insert(
+            model_id.into(),
+            Arc::new(crate::caps::ChatModelRecord {
+                base: crate::caps::BaseModelRecord {
+                    id: model_id.into(),
+                    name: "sequential-sends".into(),
+                    endpoint: format!("http://{address}/v1/chat/completions"),
+                    wire_format: crate::llm::WireFormat::OpenaiChatCompletions,
+                    tokenizer: "fake".into(),
+                    n_ctx: 8192,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+        );
+        caps.defaults.chat_default_model = model_id.into();
+        {
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
+        }
+        let mut initial = ChatSession::new("ordinary-client-message-ids".to_string());
+        initial.thread.model = model_id.into();
+        initial.thread.mode = "ask".into();
+        initial.thread.include_project_info = false;
+        initial.add_message(ChatMessage::new("system".into(), "system".into()));
+        let session_arc = Arc::new(AMutex::new(initial));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("ordinary-client-message-ids".into(), session_arc.clone());
         {
             let mut session = session_arc.lock().await;
-            session.thread.checkpoints_enabled = false;
             session.runtime.recovery = Some(
                 serde_json::from_value(json!({
                     "operation_id": "prior-operation", "run_id": "prior-run", "revision": 1,
@@ -6071,22 +5852,26 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            session.command_queue.push_back(CommandRequest {
-                native_approval_guard: None,
-                supervision_guard: None,
-                client_request_id: "ordinary-first".to_string(),
-                priority: false,
-                command: user_message_command("same content", Some("optimistic-1")),
-            });
-            session.command_queue.push_back(CommandRequest {
-                native_approval_guard: None,
-                supervision_guard: None,
-                client_request_id: "ordinary-second".to_string(),
-                priority: false,
-                command: user_message_command("same content", Some("optimistic-2")),
-            });
+        }
+        for (id, client_id) in [
+            ("ordinary-first", "optimistic-1"),
+            ("ordinary-second", "optimistic-2"),
+        ] {
+            crate::chat::enqueue_live_test_send(
+                &app,
+                &session_arc,
+                CommandRequest {
+                    native_approval_guard: None,
+                    supervision_guard: None,
+                    client_request_id: id.to_string(),
+                    priority: false,
+                    command: user_message_command("same content", Some(client_id)),
+                },
+            )
+            .await;
         }
         let processor_running = session_arc.lock().await.queue_processor_running.clone();
+        let mut events = session_arc.lock().await.subscribe();
         processor_running.store(true, Ordering::SeqCst);
         let handle = tokio::spawn(process_command_queue(
             app,
@@ -6096,44 +5881,49 @@ mod tests {
 
         tokio::time::timeout(QUEUE_TEST_TIMEOUT, async {
             loop {
-                if session_arc
-                    .lock()
-                    .await
-                    .messages
-                    .iter()
-                    .filter(|message| message.role == "user")
-                    .count()
-                    == 2
                 {
-                    return;
+                    let session = session_arc.lock().await;
+                    if session
+                        .messages
+                        .iter()
+                        .filter(|m| m.role == "assistant")
+                        .count()
+                        == 2
+                        && session.command_queue.is_empty()
+                    {
+                        return;
+                    }
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("ordinary user messages were not added");
+        .expect("both Sends were not answered");
 
         {
             let session = session_arc.lock().await;
-            assert_eq!(session.messages[0].role, "error");
+            let archived = session.messages.iter().find(|m| m.role == "error").unwrap();
+            assert_eq!(archived.content.content_text_only(), "previous timeout");
+            assert_eq!(archived.extra["recovery_record"]["state"], "cancelled");
             assert_eq!(
-                session.messages[0].content.content_text_only(),
-                "previous timeout"
-            );
-            assert_eq!(
-                session.messages[0].extra["recovery_record"]["state"],
-                "cancelled"
-            );
-            assert_eq!(
-                session.messages[0].extra["recovery_record"]["terminal_reason"],
+                archived.extra["recovery_record"]["terminal_reason"],
                 "superseded"
+            );
+            assert_eq!(
+                session
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == "assistant")
+                    .count(),
+                2,
+                "each admitted Send gets its own model request"
             );
             let messages = session
                 .messages
                 .iter()
                 .filter(|message| message.role == "user")
                 .collect::<Vec<_>>();
-            assert_eq!(messages.len(), 2);
+            assert_eq!(messages.len(), 2, "Send events: {:?}", drain_events(&mut events));
             assert_eq!(
                 messages[0].extra.get(CLIENT_MESSAGE_ID_EXTRA_KEY),
                 Some(&json!("optimistic-1"))
@@ -6150,38 +5940,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn promoted_multimodal_message_reaches_priority_injection_unchanged() {
+    async fn promoted_multimodal_send_is_selected_first_and_appended_unchanged() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
         let app = AppState::from_gcx(gcx).await;
         let session_arc = Arc::new(AMutex::new(ChatSession::new(
             "priority-multimodal".to_string(),
         )));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert("priority-multimodal".into(), session_arc.clone());
         let image_data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2Nk+M/wHwAF/gL+3MxZ5wAAAABJRU5ErkJggg==";
-        {
-            let mut session = session_arc.lock().await;
-            session.thread.checkpoints_enabled = false;
-            session.command_queue.push_back(CommandRequest {
-            native_approval_guard: None,
-            supervision_guard: None,
-                client_request_id: "multimodal-user".to_string(),
-                priority: false,
-                command: ChatCommand::UserMessage {
-                    content: json!([
-                        {"type": "text", "text": "describe this"},
-                        {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{image_data}")}}
-                    ]),
-                    attachments: vec![],
-                    context_files: vec![],
-                    suppress_auto_enrichment: false,
-                    client_message_id: None,
-                    app_context_ids: Vec::new(),
-                },
-            });
-            assert!(session.reprioritize_queued_command("multimodal-user", true));
+        for (id, content) in [
+            ("ordinary", json!("ordinary")),
+            (
+                "multimodal-user",
+                json!([
+                    {"type": "text", "text": "describe this"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{image_data}")}}
+                ]),
+            ),
+        ] {
+            crate::chat::enqueue_live_test_send(
+                &app,
+                &session_arc,
+                crate::chat::queued_user_message(id, json!({"content": content})),
+            )
+            .await;
         }
-
-        assert!(inject_priority_messages_if_any(app, session_arc.clone()).await);
-
+        assert!(session_arc
+            .lock()
+            .await
+            .reprioritize_queued_command("multimodal-user", true));
+        let request = select_next_command(&session_arc)
+            .await
+            .unwrap()
+            .command
+            .unwrap();
+        assert_eq!(request.client_request_id, "multimodal-user");
+        assert!(session_arc
+            .lock()
+            .await
+            .settings
+            .lock()
+            .unwrap()
+            .preparing_pin("multimodal-user")
+            .is_some());
+        let ChatCommand::UserMessage {
+            content, ..
+        } = request.command
+        else {
+            panic!("expected the queued Send");
+        };
+        let context = command_handlers::QueueCommandContext::for_test(
+            app,
+            session_arc.clone(),
+            "multimodal-user",
+            true,
+        );
+        let prepared = command_handlers::prepare_user_message_for_test(&context, content).await;
+        assert!(command_handlers::add_user_messages_for_test(&context, prepared).await);
         let session = session_arc.lock().await;
         let user_message = session
             .messages
@@ -6195,6 +6014,8 @@ mod tests {
         assert_eq!(elements[0].m_content, "describe this");
         assert_eq!(elements[1].m_type, "image/png");
         assert_eq!(elements[1].m_content, image_data);
+        assert_eq!(session.command_queue.len(), 1);
+        assert_eq!(session.command_queue[0].client_request_id, "ordinary");
     }
 
     #[test]
@@ -6387,7 +6208,6 @@ mod tests {
             .unwrap();
         let staged = user_message_with_client_message_id(
             ChatContent::SimpleText("answer".into()),
-            Vec::new(),
             Some("req-save".to_string()),
         );
         let staged_id = staged.message_id.clone();
@@ -6528,7 +6348,6 @@ mod tests {
                 content: json!("message waiting for browser context"),
                 attachments: vec![],
                 client_message_id: None,
-                checkpoints: vec![],
                 context_files: vec![],
                 suppress_auto_enrichment: false,
                 skill_activation_name: None,
@@ -6575,7 +6394,6 @@ mod tests {
             .unwrap();
         let staged = user_message_with_client_message_id(
             ChatContent::SimpleText(answer_questions_content("ask-retry", &answers)),
-            Vec::new(),
             Some("req-1".to_string()),
         );
         let staged_id = staged.message_id.clone();
@@ -6587,7 +6405,6 @@ mod tests {
             .unwrap());
         session.add_message(user_message_with_client_message_id(
             ChatContent::SimpleText(answer_questions_content("ask-retry", &answers)),
-            Vec::new(),
             Some("req-2".to_string()),
         ));
 

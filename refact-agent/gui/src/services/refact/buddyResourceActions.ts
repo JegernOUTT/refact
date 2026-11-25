@@ -3,8 +3,11 @@ import type {
   FetchArgs,
   FetchBaseQueryError,
 } from "@reduxjs/toolkit/query";
-import { buddyApi } from "./buddy";
-import { buddyOperatorIdentity } from "./buddyOperator";
+import {
+  buddyOperatorApi,
+  buddyOperatorIdentity,
+  buddyOperatorWorkTag,
+} from "./buddyOperator";
 import { buildApiUrlFromState, type EngineApiConfig } from "./apiUrl";
 import {
   parseActionSpec,
@@ -294,7 +297,7 @@ async function request<T>(
     };
   }
 }
-export const buddyResourceActionsApi = buddyApi.injectEndpoints({
+export const buddyResourceActionsApi = buddyOperatorApi.injectEndpoints({
   endpoints: (builder) => ({
     previewBuddyResource: builder.mutation<ResourcePreview, ResourceContext>({
       queryFn: (args, api, _options, query) =>
@@ -393,6 +396,7 @@ export const buddyResourceActionsApi = buddyApi.injectEndpoints({
             return parseExecution(row.value, args);
           },
         ),
+      providesTags: [buddyOperatorWorkTag("LIST")],
     }),
   }),
 });

@@ -153,8 +153,8 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       <Button
         variant="soft"
         onClick={() => {
-          void refetch();
-          void automationQuery.refetch();
+          refetch();
+          automationQuery.refetch();
         }}
         leftIcon={RefreshCw}
       >

@@ -1,12 +1,26 @@
 import { parseAppCaptureResult } from "./appCapture";
-import { listenAppEvents } from "./appStream";
+import {
+  AppEventCursor,
+  parseAppViews,
+  type AppViewEvent,
+} from "./appViewsBus";
+import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
+import {
+  useBusProjection,
+  useBusTopic,
+} from "../../services/refact/eventBus/store";
+import { encodeVariant } from "../../services/refact/eventBus/variant";
+import { selectSnapshotReceivedById } from "../Chat/Thread/selectors";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../app/store";
 import { useAppearance } from "../../hooks/useAppearance";
 import { Button, Flex, Text } from "@radix-ui/themes";
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import {
   isAppRecord,
   useAppCommandMutation,
+  useAppsCatalog,
   useGetAppDocumentQuery,
 } from "../../services/refact/apps";
 import type {
@@ -24,6 +38,8 @@ import {
 import { v4 as uuidv4 } from "uuid";
 import styles from "./AppSurface.module.css";
 import { closeTab, setActiveTab } from "../Workspace/workspaceSlice";
+
+const useAppStore = useStore.withTypes<AppStore>();
 
 type Props = {
   appId: string;
@@ -43,13 +59,58 @@ function isViewIdentity(value: unknown): value is AppViewIdentity {
   );
 }
 export function AppSurface(props: Props) {
-  const key = [
-    props.appId,
-    props.bindingId ?? "",
-    props.chatId ?? "",
-    props.scopeChatId ?? "",
-  ].join("\u0000");
-  return <AppSurfaceView key={key} {...props} />;
+  const [retry, setRetry] = useState(0);
+  const reconnect = () => setRetry((n) => n + 1);
+  const ready = useAppSelector((state) =>
+    hasUsableEngineEndpoint(state.config),
+  );
+  const { appId, bindingId, chatId, scopeChatId } = props;
+  const hostChatId = scopeChatId ?? chatId;
+  const hostReady = useAppSelector(
+    (state) => !hostChatId || selectSnapshotReceivedById(state, hostChatId),
+  );
+  const pending = useAppSelector((state) =>
+    bindingId ? state.apps.pendingBindings?.[bindingId] === true : false,
+  );
+  const worker = useAppSelector((state) => state.eventBus.identity);
+  const catalog = useAppsCatalog(ready);
+  const revision = catalog.data?.apps.find(
+    (app) => app.manifest.app_id === props.appId,
+  )?.active_revision;
+  const key = JSON.stringify([
+    appId,
+    bindingId,
+    chatId,
+    scopeChatId,
+    revision,
+    retry,
+    worker?.project_id,
+    worker?.instance_id,
+  ]);
+  if (!revision || !hostReady || pending) {
+    return (
+      <div className={styles.root} data-app-surface={props.appId}>
+        {!ready || (!revision && (catalog.isError || catalog.data)) ? (
+          <div role="alert" className={styles.feedback}>
+            <Text>This app is unavailable. Its binding is preserved.</Text>
+            <Button onClick={catalog.refetch}>Retry</Button>
+          </div>
+        ) : (
+          <div role="status" className={styles.feedback}>
+            Loading app…
+          </div>
+        )}
+      </div>
+    );
+  }
+  return (
+    <AppSurfaceView
+      key={key}
+      {...props}
+      revision={revision}
+      retry={reconnect}
+    />
+  );
 }
 function AppSurfaceView({
   appId,
@@ -58,7 +119,9 @@ function AppSurfaceView({
   scopeChatId,
   onFocus,
   onClose,
-}: Props) {
+  revision,
+  retry,
+}: Props & { revision: string; retry: () => void }) {
   const dispatch = useAppDispatch();
   const { appearance } = useAppearance();
   const theme = useRef(appearance);
@@ -66,38 +129,141 @@ function AppSurfaceView({
   const root = useRef<HTMLDivElement>(null);
   const tokens = useRef<AppThemeTokens | null>(null);
   const readTokens = () => readAppThemeTokens(root.current);
-  const pending = useAppSelector((state) =>
-    bindingId ? state.apps.pendingBindings?.[bindingId] === true : false,
-  );
   const contexts = useAppSelector((state) =>
     chatId ? state.apps.stagedByChat[chatId] : undefined,
   );
   const staged = useRef(contexts);
   staged.current = contexts;
+  const hostChatId = scopeChatId ?? chatId;
+  const [viewId] = useState(uuidv4);
+  const [channel] = useState(createAppChannel);
+  const variant = encodeVariant("view", {
+    view_id: viewId,
+    app_id: appId,
+    ...(bindingId !== undefined && { binding_id: bindingId }),
+  });
+  const interest = variant
+    ? { topic: "apps.views", chat_id: hostChatId, variant }
+    : undefined;
+  const projection = useBusProjection<unknown>(interest);
+  const store = useAppStore();
+  const status = useAppSelector((state) => state.eventBus.status);
+  const denied = projection.isError && status !== "reconnecting";
+  const [admission, setAdmission] = useState(0);
+  const [hasRegistered, setHasRegistered] = useState(false);
+  const admissionSequence = useRef(0);
   const {
-    data: document,
+    currentData: document,
     error,
     isLoading,
-    refetch,
   } = useGetAppDocumentQuery(
-    { appId, bindingId, chatId: scopeChatId ?? chatId },
-    { skip: pending },
+    { appId, bindingId, chatId: hostChatId, revision, viewId },
+    { skip: !hasRegistered },
   );
   const [command] = useAppCommandMutation();
   const iframe = useRef<HTMLIFrameElement>(null);
-  const [identity, setIdentity] = useState<AppViewIdentity | null>(null);
+  const identity = useRef<AppViewIdentity | null>(null);
+  const lease = useRef({
+    epoch: "",
+    rowGeneration: undefined as string | undefined,
+    suspended: false,
+    fresh: false,
+  });
+  const refreshPresence = useRef<(() => void) | null>(null);
+  const lastRegisteredGeneration = useRef<string>();
+  const replacementNeedsState = useRef(false);
+  const refreshReplacementState = useRef<(() => void) | null>(null);
+  useEffect(
+    () =>
+      store.subscribe(() => {
+        const next = store.getState().eventBus.status;
+        if (next === "reconnecting") {
+          lease.current.suspended = true;
+          lease.current.fresh = false;
+        }
+      }),
+    [store],
+  );
   const [failure, setFailure] = useState<string | null>(null);
-  const apiKey = useAppSelector((state) => state.config.apiKey);
   const [notice, setNotice] = useState<{
     text: string;
     reconnect?: boolean;
   } | null>(null);
-  const [registrationEpoch, setRegistrationEpoch] = useState(0);
-  const channel = useMemo(createAppChannel, [registrationEpoch]);
+  const receive = useRef<
+    ((projection: NonNullable<ReturnType<typeof parseAppViews>>) => void) | null
+  >(null);
+  const eventCursor = useRef(new AppEventCursor());
+  const latestProjection = useRef<ReturnType<typeof parseAppViews>>();
+  const restoreLease = useRef<(() => void) | null>(null);
+  restoreLease.current = () => {
+    const current = lease.current;
+    if (
+      !identity.current ||
+      store.getState().eventBus.status !== "connected" ||
+      !current.fresh ||
+      (current.suspended &&
+        current.rowGeneration !== identity.current.generation)
+    )
+      return;
+    current.suspended = false;
+    if (lastRegisteredGeneration.current !== identity.current.generation) {
+      replacementNeedsState.current =
+        lastRegisteredGeneration.current !== undefined;
+      lastRegisteredGeneration.current = identity.current.generation;
+    }
+    setHasRegistered(true);
+    refreshPresence.current?.();
+    const snapshot = latestProjection.current;
+    if (snapshot) receive.current?.(snapshot);
+    refreshReplacementState.current?.();
+  };
+  useBusTopic(interest, (frame) => {
+    if (frame.type === "unavailable") {
+      lease.current.suspended = true;
+      lease.current.fresh = false;
+      identity.current = null;
+      latestProjection.current = undefined;
+      admissionSequence.current++;
+      return;
+    }
+    if (frame.type !== "snapshot") return;
+    const snapshot = parseAppViews(frame.payload);
+    if (!snapshot) return;
+    const row = snapshot.views.find(
+      (view) =>
+        view.view_id === viewId &&
+        view.app_id === appId &&
+        view.revision === revision,
+    );
+    const previous = lease.current;
+    latestProjection.current = snapshot;
+    if (
+      !row &&
+      (previous.epoch !== frame.epoch ||
+        previous.rowGeneration !== undefined ||
+        previous.suspended)
+    ) {
+      lease.current = {
+        epoch: frame.epoch,
+        rowGeneration: undefined,
+        suspended: false,
+        fresh: true,
+      };
+      identity.current = null;
+      eventCursor.current.take(snapshot.events);
+      setAdmission(++admissionSequence.current);
+      return;
+    }
+    lease.current = {
+      ...previous,
+      epoch: frame.epoch,
+      rowGeneration: row?.generation,
+      fresh: true,
+    };
+    restoreLease.current?.();
+  });
   const stateRecord = useRef(document?.state);
   if (document && !stateRecord.current) stateRecord.current = document.state;
-  const documentRef = useRef(document);
-  documentRef.current = document;
   const publishedHtml = document?.html;
   const documentReady = document !== undefined;
   const bridgeRef = useRef<AppBridgeHost | null>(null);
@@ -125,7 +291,7 @@ function AppSurfaceView({
     return () => observer.disconnect();
   }, [appearance]);
   const source = useMemo(() => {
-    if (publishedHtml === undefined || !identity) return undefined;
+    if (publishedHtml === undefined || !hasRegistered) return undefined;
     tokens.current = readTokens();
     return buildAppDocument({
       html: publishedHtml,
@@ -136,76 +302,76 @@ function AppSurfaceView({
       initialState: stateRecord.current?.value,
       title: appId,
     });
-  }, [publishedHtml, identity, channel, appId]);
+  }, [publishedHtml, hasRegistered, channel, appId]);
   useEffect(() => {
-    if (pending) return;
+    if (!admission || !variant) return;
     let disposed = false;
-    let registered: AppViewIdentity | null = null;
-    setIdentity(null);
     setFailure(null);
     setNotice(null);
     void command({
       action: "view_register",
+      view_id: viewId,
       app_id: appId,
-      chat_id: chatId,
+      chat_id: bindingId ? chatId : undefined,
       binding_id: bindingId,
-      hostChatId: scopeChatId ?? chatId ?? null,
+      hostChatId: hostChatId ?? null,
     })
       .unwrap()
       .then((response) => {
-        if (!isViewIdentity(response))
+        if (
+          !isViewIdentity(response) ||
+          response.view_id !== viewId ||
+          response.revision !== revision
+        )
           throw new Error("Invalid app view registration");
-        registered = response;
-        if (disposed)
-          void command({
-            action: "view_unregister",
-            view_id: response.view_id,
-            view_token: response.view_token,
-            hostChatId: scopeChatId ?? chatId ?? null,
-          });
-        else setIdentity(response);
+        if (!disposed && admissionSequence.current === admission) {
+          identity.current = response;
+          restoreLease.current?.();
+        }
       })
       .catch(() => {
-        if (!disposed) {
-          setFailure("App view registration failed.");
-        }
+        if (!disposed) setFailure("App view registration failed.");
       });
     return () => {
       disposed = true;
-      if (registered)
-        void command({
-          action: "view_unregister",
-          view_id: registered.view_id,
-          view_token: registered.view_token,
-          hostChatId: scopeChatId ?? chatId ?? null,
-        });
     };
   }, [
+    admission,
     appId,
     bindingId,
     chatId,
-    scopeChatId,
     command,
-    registrationEpoch,
-    pending,
-    apiKey,
+    hostChatId,
+    revision,
+    variant,
+    viewId,
   ]);
   useEffect(() => {
-    if (!identity || !documentReady) return;
+    if (!hasRegistered || !documentReady || denied) return;
     let active = true;
-    const credentials = {
-      view_id: identity.view_id,
-      view_token: identity.view_token,
-      hostChatId: scopeChatId ?? chatId ?? null,
+    const activeIdentity = () =>
+      active &&
+      store.getState().eventBus.status === "connected" &&
+      !lease.current.suspended
+        ? identity.current
+        : null;
+    const viewCredentials = (current = activeIdentity()) => {
+      if (!current) throw new Error("App view connection is not ready");
+      return {
+        view_id: current.view_id,
+        view_token: current.view_token,
+        hostChatId: hostChatId ?? null,
+      };
     };
     const scope: AppStateScope = bindingId
       ? { type: "binding", binding_id: bindingId }
       : { type: "standalone" };
     let stateRevision = stateRecord.current?.revision ?? 0;
-    let appReady = false;
+    let requestedStateRevision = stateRevision;
     let lastPresence = "";
-    const beat = (force: boolean) => {
-      if (!active) return;
+    const syncPresence = () => {
+      const current = activeIdentity();
+      if (!current) return;
       const frame = iframe.current;
       let visible = window.document.visibilityState !== "hidden";
       for (
@@ -223,26 +389,32 @@ function AppSurfaceView({
           visible = false;
       }
       const presence = {
-        ready: appReady,
+        ready: bridge.isReady,
         visible,
         focused:
           visible && frame !== null && window.document.activeElement === frame,
       };
-      const key = JSON.stringify(presence);
-      if (!force && key === lastPresence) return;
+      const key = JSON.stringify([current.generation, presence]);
+      if (key === lastPresence) return;
       lastPresence = key;
-      void command({ action: "view_heartbeat", ...credentials, ...presence })
+      void command({
+        action: "view_presence",
+        ...viewCredentials(current),
+        ...presence,
+      })
         .unwrap()
         .then(() => {
-          if (active) setNotice(null);
+          if (activeIdentity() === current)
+            setNotice((notice) => (notice?.reconnect ? null : notice));
         })
         .catch(() => {
-          lastPresence = "";
-          if (active)
+          if (activeIdentity() === current) {
+            lastPresence = "";
             setNotice({
               text: "App view connection lost. Reconnect to restore live features.",
               reconnect: true,
             });
+          }
         });
     };
     const sourceVersions = new Map<
@@ -271,25 +443,14 @@ function AppSurfaceView({
       });
       bridge.notify("data", { name: value.channel, payload: value });
     };
-    const refreshSources = () =>
-      command({
-        action: "source_list",
-        app_id: appId,
-        ...{ hostChatId: scopeChatId ?? chatId ?? null },
-      })
-        .unwrap()
-        .then((result) => {
-          if (Array.isArray(result)) result.forEach(deliverSource);
-        })
-        .catch(() => undefined);
-    const acceptState = (result: unknown) => {
+    const acceptState = (result: unknown, current: AppViewIdentity | null) => {
       if (
         !isAppRecord(result) ||
         !Number.isSafeInteger(result.revision) ||
         !("value" in result)
       )
         throw new Error("Invalid app state response");
-      if (!active) throw new Error("App view changed");
+      if (activeIdentity() !== current) throw new Error("App view changed");
       if (Number(result.revision) >= stateRevision) {
         const changed = Number(result.revision) > stateRevision;
         stateRevision = Number(result.revision);
@@ -302,51 +463,57 @@ function AppSurfaceView({
       }
       return { state: stateRecord.current?.value, revision: stateRevision };
     };
+    const readScopedState = (current = activeIdentity()) =>
+      command({
+        action: "state_get",
+        app_id: appId,
+        scope,
+        chat_id: bindingId ? chatId : undefined,
+        ...viewCredentials(current),
+      })
+        .unwrap()
+        .then((result) => acceptState(result, current));
+    const refreshScopedState = (current: AppViewIdentity) => {
+      void readScopedState(current).catch(() => {
+        if (activeIdentity() === current)
+          setNotice({ text: "App state refresh failed." });
+      });
+    };
     const bridge = new AppBridgeHost({
       getFrame: () => iframe.current,
       channel,
       generation: 1,
+      onReady: () => {
+        syncPresence();
+        const snapshot = latestProjection.current;
+        if (snapshot) receive.current?.(snapshot);
+      },
       handlers: {
-        ready: () => {
-          setTimeout(() => {
-            if (!active) return;
-            appReady = true;
-            beat(true);
-            void refreshSources();
-          }, 0);
-          return Promise.resolve({
-            app_id: appId,
-            binding_id: bindingId,
-            chat_id: chatId,
-            appearance: theme.current,
-            tokens: tokens.current ?? readTokens(),
-            state: stateRecord.current?.value,
-            revision: stateRevision,
-          });
-        },
-        "state.get": async () =>
-          acceptState(
-            await command({
-              action: "state_get",
-              app_id: appId,
-              scope,
-              chat_id: chatId,
-              ...credentials,
-            }).unwrap(),
-          ),
+        ready: () => ({
+          app_id: appId,
+          binding_id: bindingId,
+          chat_id: chatId,
+          appearance: theme.current,
+          tokens: tokens.current ?? readTokens(),
+          state: stateRecord.current?.value,
+          revision: stateRevision,
+        }),
+        "state.get": async () => readScopedState(),
         "state.set": async (params: unknown) => {
           if (!isAppRecord(params) || !("state" in params))
             throw new Error("Invalid state");
+          const current = activeIdentity();
           return acceptState(
             await command({
               action: "state_set",
               app_id: appId,
               scope,
-              chat_id: chatId,
-              ...credentials,
+              chat_id: bindingId ? chatId : undefined,
+              ...viewCredentials(current),
               expected_revision: stateRevision,
               value: params.state,
             }).unwrap(),
+            current,
           );
         },
         "event.emit": async (params: unknown) => {
@@ -354,7 +521,7 @@ function AppSurfaceView({
             throw new Error("Invalid event");
           return command({
             action: "event_emit",
-            ...credentials,
+            ...viewCredentials(),
             channel: params.name,
             data: params.payload,
           }).unwrap();
@@ -364,7 +531,7 @@ function AppSurfaceView({
             throw new Error("Invalid action");
           return command({
             action: "action_request",
-            ...credentials,
+            ...viewCredentials(),
             request_id: uuidv4(),
             action_id: params.name,
             payload: params.payload,
@@ -381,7 +548,7 @@ function AppSurfaceView({
             throw new Error("Invalid selected context");
           const result = await command({
             action: "context_stage",
-            ...credentials,
+            ...viewCredentials(),
             text: params.text,
             label:
               typeof params.label === "string"
@@ -404,7 +571,7 @@ function AppSurfaceView({
             app_id: appId,
             binding_id: bindingId,
             revision: result.revision,
-            view_id: identity.view_id,
+            view_id: viewId,
             captured_at: result.captured_at,
             title: result.label,
             text: result.text,
@@ -423,12 +590,9 @@ function AppSurfaceView({
     });
     bridgeRef.current = bridge;
     bridge.attach(window);
-    beat(true);
-    const heartbeat = setInterval(() => beat(true), 20000);
-    const presenceChanged = () => setTimeout(() => beat(false), 0);
-    // Retained workspace tabs toggle ancestors' hidden attribute, not document
-    // visibility. Observe only this surface's ancestor chain, never its draft DOM.
-    const presenceObserver = new MutationObserver(() => beat(false));
+    refreshPresence.current = syncPresence;
+    syncPresence();
+    const presenceObserver = new MutationObserver(syncPresence);
     for (
       let node: HTMLElement | null = root.current;
       node;
@@ -439,33 +603,21 @@ function AppSurfaceView({
         attributeFilter: ["hidden", "style", "class"],
       });
     }
-    window.document.addEventListener("visibilitychange", presenceChanged);
-    window.addEventListener("focus", presenceChanged);
-    window.addEventListener("blur", presenceChanged);
-    const unlisten = listenAppEvents((event) => {
-      if ((event.hostChatId ?? undefined) !== (scopeChatId ?? chatId)) return;
-      if (event.kind === "snapshot" || event.kind === "reset") {
-        void refreshSources();
-        return;
-      }
-      if (event.kind === "catalog_changed") {
-        const previousRevision = documentRef.current?.revision;
-        void refetch().then((result) => {
-          if (result.data && result.data.revision !== previousRevision)
-            setRegistrationEpoch((epoch) => epoch + 1);
-        });
-        return;
-      }
-      if (!isAppRecord(event.data)) return;
+    window.document.addEventListener("visibilitychange", syncPresence);
+    window.addEventListener("focus", syncPresence, true);
+    window.addEventListener("blur", syncPresence, true);
+    const handleEvent = (event: AppViewEvent) => {
+      const current = activeIdentity();
+      if (!current || !isAppRecord(event.data)) return;
       if (
         event.kind === "view_request" &&
-        event.data.view_id === identity.view_id &&
-        event.data.generation === identity.generation
+        event.data.view_id === current.view_id &&
+        event.data.generation === current.generation
       ) {
         if (event.data.method === "focus") {
           controls.current.onFocus?.();
           iframe.current?.focus();
-          presenceChanged();
+          syncPresence();
         } else if (event.data.method === "close") controls.current.onClose?.();
       }
       if (event.kind === "source") deliverSource(event.data);
@@ -474,35 +626,31 @@ function AppSurfaceView({
         event.data.app_id === appId &&
         isAppRecord(event.data.scope) &&
         ((bindingId !== undefined &&
+          event.data.scope.type === "binding" &&
           event.data.scope.binding_id === bindingId) ||
-          (!bindingId && event.data.scope.type === "standalone"))
+          (!bindingId && event.data.scope.type === "standalone")) &&
+        typeof event.data.revision === "number" &&
+        Number.isSafeInteger(event.data.revision) &&
+        event.data.revision > Math.max(requestedStateRevision, stateRevision)
       ) {
-        void command({
-          action: "state_get",
-          app_id: appId,
-          scope,
-          chat_id: chatId,
-          ...credentials,
-        })
-          .unwrap()
-          .then(acceptState)
-          .catch(() => {
-            if (active) setNotice({ text: "App state refresh failed." });
-          });
+        requestedStateRevision = event.data.revision;
+        replacementNeedsState.current = false;
+        refreshScopedState(current);
       }
       if (
         event.kind === "view_request" &&
-        event.data.view_id === identity.view_id &&
-        event.data.generation === identity.generation &&
+        event.data.view_id === current.view_id &&
+        event.data.generation === current.generation &&
         event.data.method === "capture" &&
         typeof event.data.request_id === "string"
       ) {
         const requestId = event.data.request_id;
         const reject = (message: string) => {
-          if (active) setNotice({ text: `Screenshot failed: ${message}` });
+          if (activeIdentity() !== current) return;
+          setNotice({ text: `Screenshot failed: ${message}` });
           void command({
             action: "capture_response",
-            ...credentials,
+            ...viewCredentials(current),
             request_id: requestId,
             data_url: null,
             error: message.slice(0, 200),
@@ -510,29 +658,24 @@ function AppSurfaceView({
             .unwrap()
             .catch(() => undefined);
         };
-        if (!bridge.isReady) {
-          reject("app is not ready");
-          return;
-        }
         void bridge
           .request("capture", {}, 15000)
           .then(async (result: unknown) => {
-            if (!active) return;
+            if (activeIdentity() !== current) return;
             const capture = parseAppCaptureResult(result);
             if (!capture) throw new Error("invalid app capture");
             const { dataUrl, ...metadata } = capture;
             try {
               await command({
                 action: "capture_response",
-                ...credentials,
+                ...viewCredentials(current),
                 request_id: requestId,
                 data_url: dataUrl ?? null,
                 metadata,
               }).unwrap();
             } catch {
-              // Cleanup can change active while the upload is awaiting.
-              // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-              if (active) setNotice({ text: "Screenshot upload failed." });
+              if (activeIdentity() === current)
+                setNotice({ text: "Screenshot upload failed." });
             }
           })
           .catch((cause: unknown) =>
@@ -546,52 +689,60 @@ function AppSurfaceView({
       if (
         event.kind === "app_event" &&
         event.data.app_id === appId &&
-        event.data.binding_id === bindingId
+        (event.data.binding_id ?? undefined) === bindingId
       )
         bridge.notify("data", { name: "event", payload: event.data });
-    });
+    };
+    receive.current = (snapshot) => {
+      if (!bridge.isReady || !activeIdentity()) return;
+      for (const event of eventCursor.current.take(snapshot.events))
+        handleEvent(event);
+      for (const value of snapshot.sources) deliverSource(value);
+    };
+    refreshReplacementState.current = () => {
+      const current = activeIdentity();
+      if (!current || !replacementNeedsState.current) return;
+      replacementNeedsState.current = false;
+      refreshScopedState(current);
+    };
+    refreshReplacementState.current();
     return () => {
       active = false;
-      clearInterval(heartbeat);
       presenceObserver.disconnect();
-      window.document.removeEventListener("visibilitychange", presenceChanged);
-      window.removeEventListener("focus", presenceChanged);
-      window.removeEventListener("blur", presenceChanged);
-      unlisten();
+      window.document.removeEventListener("visibilitychange", syncPresence);
+      window.removeEventListener("focus", syncPresence, true);
+      window.removeEventListener("blur", syncPresence, true);
+      receive.current = null;
+      refreshPresence.current = null;
+      refreshReplacementState.current = null;
       bridgeRef.current = null;
       bridge.detach();
     };
   }, [
-    identity,
+    hasRegistered,
     documentReady,
     channel,
     appId,
     bindingId,
     chatId,
-    scopeChatId,
+    hostChatId,
     command,
     dispatch,
-    refetch,
+    denied,
+    store,
+    viewId,
   ]);
   let content;
-  if (error !== undefined || failure !== null)
+  if (error !== undefined || failure !== null || denied || !variant)
     content = (
       <div role="alert" className={styles.feedback}>
         <Text>
           {failure ?? "This app is unavailable. Its binding is preserved."}
         </Text>
-        <Button
-          onClick={() => {
-            setFailure(null);
-            setRegistrationEpoch((epoch) => epoch + 1);
-            void refetch();
-          }}
-        >
-          Retry
-        </Button>
+        <Button onClick={retry}>Retry</Button>
       </div>
     );
-  else if (pending || isLoading || !source)
+  else if (isLoading || !source)
     content = (
       <div role="status" className={styles.feedback}>
         Loading app…
@@ -604,11 +755,7 @@ function AppSurfaceView({
           <Flex role="status" align="center" gap="2" p="2" flexShrink="0">
             <Text size="1">{notice.text}</Text>
             {notice.reconnect && (
-              <Button
-                size="1"
-                variant="soft"
-                onClick={() => setRegistrationEpoch((epoch) => epoch + 1)}
-              >
+              <Button size="1" variant="soft" onClick={retry}>
                 Reconnect
               </Button>
             )}

@@ -8,7 +8,6 @@ function paste(text: string, runtimeId = "runtime") {
   render(
     <BrowserTabFrame
       frame={{
-        type: "frame",
         mime: "image/jpeg",
         image: new Image(),
         runtime_id: runtimeId,
@@ -18,8 +17,11 @@ function paste(text: string, runtimeId = "runtime") {
         viewport: { width: 800, height: 400, device_scale_factor: 1 },
         url: "about:blank",
         title: "",
+        spatial_input: false,
+        spatial_revision: "",
       }}
       disabled={false}
+      readSpatialEpoch={() => undefined}
       onInput={input}
     />,
   );

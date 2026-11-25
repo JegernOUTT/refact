@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 
-import { selectConfig } from "../../Config/configSlice";
-import { useAppDispatch, useAppSelector } from "../../../hooks";
+import { useAppDispatch } from "../../../hooks";
 import {
-  resolveDaemonBaseUrl,
-  useCheckDaemonUpdateQuery,
   useListProjectsQuery,
   useGetLiveChatsQuery,
   type DaemonProjectOpenResponse,
@@ -12,14 +9,17 @@ import {
 } from "../../../services/refact/daemon";
 import { navigateDashboard, type DashboardPage } from "../dashboardSlice";
 import { AddProjectDialog } from "../Projects/AddProjectDialog";
-import { workerStateName } from "../Projects/projectRagStatus";
+import { isReadyWorker, workerStateName } from "../Projects/projectRagStatus";
 import { ContinueWidget } from "./ContinueWidget";
 import { FirstRunWizard } from "./FirstRunWizard";
-import type { HomeFanoutResult } from "./homeFanout";
-import { useObservationPolling } from "../useObservationPolling";
+import { failedProjectCrons } from "./homeFanout";
+import type { CronTask } from "../../../services/refact/schedulerApi";
+import { useDaemonWorkerProjections } from "../Scheduler/useDaemonWorkerProjections";
 import { NeedsAttentionWidget } from "./NeedsAttentionWidget";
 import { QuickActions } from "./QuickActions";
 import styles from "./Home.module.css";
+
+const emptyWorkers: DaemonWorker[] = [];
 
 export const WIZARD_DONE_KEY = "dashboard:v1:wizard_done";
 
@@ -56,25 +56,19 @@ function readWizardDone(): boolean {
 
 export function HomePage() {
   const dispatch = useAppDispatch();
-  const config = useAppSelector(selectConfig);
-  const daemonBase = resolveDaemonBaseUrl(config);
   const [wizardDone, setWizardDone] = useState(readWizardDone);
   const [setupRequested, setSetupRequested] = useState(false);
   const [addProjectOpen, setAddProjectOpen] = useState(false);
   const [optimisticWorker, setOptimisticWorker] = useState<DaemonWorker | null>(
     null,
   );
-  const polling = useObservationPolling();
-  const liveChats = useGetLiveChatsQuery(undefined, polling);
+  const liveChats = useGetLiveChatsQuery();
   const fanoutLoading = liveChats.isLoading;
   const {
-    data: workersData = [],
+    data: workersData = emptyWorkers,
     isLoading,
-    isError: workersUnavailable,
-    refetch,
-  } = useListProjectsQuery(undefined, polling);
-  const { data: updateCheck, isLoading: updateLoading } =
-    useCheckDaemonUpdateQuery(undefined);
+    error: workersError,
+  } = useListProjectsQuery();
 
   useEffect(() => {
     if (
@@ -102,27 +96,40 @@ export function HomePage() {
     }
     return [optimisticWorker, ...workersData];
   }, [optimisticWorker, workersData]);
-  const fanout: HomeFanoutResult = {
-    failedCrons: [],
-    hadErrors:
-      liveChats.isError ||
-      !liveChats.data ||
-      liveChats.data.engines.some((engine) => engine.status !== "available"),
-    chats:
-      liveChats.data?.engines.flatMap((engine) => {
-        const project = workers.find(
-          (worker) => engine.engine_id === `managed:${worker.project_id}`,
-        );
-        if (!project || engine.status !== "available") return [];
-        return engine.chats.map((chat) => ({
-          id: chat.id,
-          projectId: project.project_id,
-          projectSlug: project.slug,
-          title: chat.title,
-          updatedAt: new Date(chat.updated_at_ms).toISOString(),
-        }));
-      }) ?? [],
-  };
+  const readyWorkers = workers.filter(isReadyWorker);
+  const cron = useDaemonWorkerProjections<CronTask[]>(
+    "scheduler.cron",
+    readyWorkers.map((worker) => worker.project_id),
+  );
+  const cronLoading = [...cron.values()].some(
+    (projection) => projection.isLoading,
+  );
+  const failedCrons = readyWorkers.flatMap((worker) =>
+    failedProjectCrons(worker, cron.get(worker.project_id)?.data ?? []),
+  );
+  const coverageUnknown =
+    workers.some((worker) => !isReadyWorker(worker)) ||
+    [...cron.values()].some(
+      (projection) => !projection.isLoading && !projection.data,
+    );
+  const chatsHadErrors =
+    Boolean(liveChats.error) ||
+    !liveChats.data ||
+    liveChats.data.engines.some((engine) => engine.status !== "available");
+  const chats =
+    liveChats.data?.engines.flatMap((engine) => {
+      const project = workers.find(
+        (worker) => engine.engine_id === `managed:${worker.project_id}`,
+      );
+      if (!project || engine.status !== "available") return [];
+      return engine.chats.map((chat) => ({
+        id: chat.id,
+        projectId: project.project_id,
+        projectSlug: project.slug,
+        title: chat.title,
+        updatedAt: new Date(chat.updated_at_ms).toISOString(),
+      }));
+    }) ?? [];
 
   function persistWizardDone(done: boolean) {
     setWizardDone(done);
@@ -146,7 +153,6 @@ export function HomePage() {
 
   function handleProjectOpened(response: DaemonProjectOpenResponse) {
     setOptimisticWorker(pendingWorker(response));
-    void refetch();
   }
 
   const crashedWorkers = workers.filter((worker) => {
@@ -165,8 +171,7 @@ export function HomePage() {
 
       {!isLoading && !wizardDone ? (
         <FirstRunWizard
-          daemonBase={daemonBase}
-          hasChats={fanout.chats.length > 0}
+          hasChats={chats.length > 0}
           onDone={() => persistWizardDone(true)}
           onProjectOpened={handleProjectOpened}
           userRequested={setupRequested}
@@ -176,8 +181,8 @@ export function HomePage() {
 
       <div className={styles.widgets}>
         <ContinueWidget
-          chats={fanout.chats}
-          hadErrors={fanout.hadErrors}
+          chats={chats}
+          hadErrors={chatsHadErrors}
           loading={fanoutLoading}
         />
         <div
@@ -185,13 +190,12 @@ export function HomePage() {
           data-testid="home-secondary-column"
         >
           <NeedsAttentionWidget
-            coverageUnknown
-            workersUnavailable={workersUnavailable}
+            coverageUnknown={coverageUnknown}
+            workersUnavailable={Boolean(workersError)}
             crashedWorkers={crashedWorkers}
-            failedCrons={fanout.failedCrons}
-            loading={fanoutLoading || updateLoading}
+            failedCrons={failedCrons}
+            loading={isLoading || cronLoading}
             onNavigate={navigate}
-            updateAvailable={updateCheck?.update_available === true}
           />
           <QuickActions
             onAddProject={() => setAddProjectOpen(true)}

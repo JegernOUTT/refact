@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import { afterEach, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 import type { CoordinationSettingsResponse } from "../../services/refact/performance";
 import { server } from "../../utils/mockServer";
@@ -14,6 +19,7 @@ const preloadedState = {
     apiKey: null,
     host: "web" as const,
     lspPort: 8001,
+    lspUrl: "http://127.0.0.1:8001",
     themeProps: { appearance: "dark" as const },
   },
 };
@@ -88,19 +94,29 @@ function response(
   };
 }
 
+let stopBus: (() => void) | undefined;
+afterEach(() => stopBus?.());
+
 describe("CoordinationSettingsPanel", () => {
   it("exposes and saves each launch context bound without dropping other settings", async () => {
     let saved: unknown;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json(response()),
-      ),
       http.post("*/v1/coordination-settings", async ({ request }) => {
         saved = await request.json();
         return HttpResponse.json(response());
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     const tokenInput = await screen.findByRole("spinbutton", {
       name: "Launch context tokens",
     });
@@ -133,16 +149,23 @@ describe("CoordinationSettingsPanel", () => {
 
   it("edits named root weights with bounded validated controls", async () => {
     let saved: unknown;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json(response()),
-      ),
       http.post("*/v1/coordination-settings", async ({ request }) => {
         saved = await request.json();
         return HttpResponse.json(response());
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     await user.type(
       await screen.findByRole("textbox", {
         name: "Root chat ID for scheduling weight",
@@ -172,16 +195,23 @@ describe("CoordinationSettingsPanel", () => {
 
   it("exposes live fairness controls without replacing effort budgets", async () => {
     let saved: unknown;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json(response()),
-      ),
       http.post("*/v1/coordination-settings", async ({ request }) => {
         saved = await request.json();
         return HttpResponse.json(response());
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     const quantum = await screen.findByRole("spinbutton", {
       name: "Root fairness quantum",
     });
@@ -210,16 +240,23 @@ describe("CoordinationSettingsPanel", () => {
 
   it("saves a changed cap while preserving unrendered fields", async () => {
     let saved: unknown;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json(response()),
-      ),
       http.post("*/v1/coordination-settings", async ({ request }) => {
         saved = await request.json();
         return HttpResponse.json(response());
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     const input = await screen.findByRole("spinbutton", {
       name: "Max active engine",
     });
@@ -239,16 +276,23 @@ describe("CoordinationSettingsPanel", () => {
 
   it("rejects invalid cap input without making a request", async () => {
     let calls = 0;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json(response()),
-      ),
       http.post("*/v1/coordination-settings", () => {
         calls++;
         return HttpResponse.json(response());
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     const input = await screen.findByRole("spinbutton", {
       name: "Max active engine",
     });
@@ -262,22 +306,23 @@ describe("CoordinationSettingsPanel", () => {
 
   it("resets project overrides to a sparse inherited configuration", async () => {
     let saved: unknown;
+    catalogEventBus({
+      "settings.coordination": {
+        global: response(),
+        project: response("project"),
+      },
+    });
     server.use(
-      http.get("*/v1/coordination-settings", ({ request }) =>
-        HttpResponse.json(
-          response(
-            new URL(request.url).searchParams.get("scope") === "project"
-              ? "project"
-              : "global",
-          ),
-        ),
-      ),
       http.post("*/v1/coordination-settings", async ({ request }) => {
         saved = await request.json();
         return HttpResponse.json({ ...response("project"), config: {} });
       }),
     );
-    const { user } = render(<CoordinationSettingsPanel />, { preloadedState });
+    const { user, store } = render(<CoordinationSettingsPanel />, {
+      preloadedState,
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     await screen.findByRole("spinbutton", { name: "Max active engine" });
     await user.click(
       screen.getByRole("combobox", { name: "Coordination settings scope" }),

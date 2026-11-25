@@ -391,7 +391,14 @@ mod tests {
             automation: Some("a delivery from scheduler.cron".into()),
             at_ms: 3,
         };
-        let user = command(json!({"type": "user_message", "content": "hi"}));
+        let user = ChatCommand::UserMessage {
+            content: json!("hi"),
+            attachments: vec![],
+            context_files: vec![],
+            suppress_auto_enrichment: false,
+            client_message_id: None,
+            app_context_ids: vec![],
+        };
         let retry = command(json!({"type": "retry_from_index", "index": 1, "content": "hi"}));
         let edit = command(
             json!({"type": "update_message", "message_id": "m", "content": "hi", "regenerate": true}),

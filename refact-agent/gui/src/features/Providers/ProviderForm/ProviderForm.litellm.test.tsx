@@ -86,7 +86,21 @@ describe("LiteLLM ProviderForm contract", () => {
       ),
       http.post("*/v1/providers/litellm_team", async ({ request }) => {
         updates.push(await request.json());
-        return HttpResponse.json({ success: true });
+        return HttpResponse.json({
+          success: true,
+          provider: {
+            ...provider,
+            settings: {
+              endpoint: "https://gateway.example.com/v1",
+              api_key: "***",
+              credential: { command: "token-helper", args: ["team"] },
+              supports_cache_control: true,
+              enabled: false,
+              extra_headers: { "X-Team": "platform" },
+            },
+            runtime: null,
+          },
+        });
       }),
     );
 

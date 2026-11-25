@@ -1,25 +1,37 @@
-import { useEffect, useMemo, useRef, useState, useCallback } from "react";
-import { useAppDispatch } from "./useAppDispatch";
 import {
-  taskSnapshotRevalidationRequested,
-  taskSnapshotRevalidationCancelled,
-} from "../app/middleware";
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { useStore } from "react-redux";
+import type { RootState } from "../app/store";
+import { useAppDispatch } from "./useAppDispatch";
+import { useAppSelector } from "./useAppSelector";
 import { useConfig } from "./useConfig";
 import { usePostMessage } from "./usePostMessage";
 import {
-  subscribeToSidebarEvents,
-  type SidebarDispatchedEventEnvelope,
-  type BuddySnapshotPayload,
+  historyInterest,
+  workspaceInterest,
+  tasksInterest,
+  notificationsInterest,
+  parseHistoryList,
+  parseWorkspaceRoots,
+  parseTrajectoryEvent,
+  parseTaskEvent,
+  parseNotificationEvent,
   type NotificationEvent,
-  type SidebarSection,
-  type SidebarSectionSnapshot,
-  type SidebarSectionUpdate,
-  type TaskEvent,
 } from "../services/refact/sidebarSubscription";
-import type { BuddySSEEvent } from "../features/Buddy/types";
-import type {
-  TrajectoryMeta,
-  TrajectoryEvent,
+import {
+  useBusProjection,
+  useBusTopic,
+} from "../services/refact/eventBus/store";
+import { isRecord } from "../utils/isRecord";
+import {
+  type TrajectoryEvent,
+  trajectoriesApi,
+  chatThreadToTrajectoryData,
 } from "../services/refact/trajectories";
 import {
   hydrateHistoryFromMeta,
@@ -28,8 +40,8 @@ import {
   updateChatMetaById,
   setHistoryLoading,
   setHistoryLoadError,
+  type ChatHistoryItem,
 } from "../features/History/historySlice";
-import type { ChatHistoryItem } from "../features/History/historySlice";
 import {
   updateOpenThread,
   closeThread,
@@ -39,53 +51,25 @@ import {
   resolveProjectRoot,
   setCurrentProjectInfo,
 } from "../features/Chat/currentProject";
-import { tasksApi, type TaskMeta } from "../services/refact/tasks";
-import { taskSseEventReceived } from "../features/Tasks/tasksSlice";
 import {
-  setBuddySnapshot,
-  setBuddyUnavailable,
-  updateBuddyState,
-  addBuddyActivity,
-  addBuddySuggestion,
-  dismissBuddySuggestion,
-  updateBuddySettings,
-  addBuddyDiagnostic,
-  enqueueRuntimeEvent,
-  setActiveSpeech,
-  addOpportunity,
-  resolveOpportunity,
-  setPulse,
-  addDraft,
-  consumeDraft,
-  removeDraft,
-  resetBuddyForWorkspaceChange,
-} from "../features/Buddy/buddySlice";
-import { executeBuddyNavigation } from "../features/Buddy/executeBuddyAction";
-
-import {
-  trajectoriesApi,
-  chatThreadToTrajectoryData,
-} from "../services/refact/trajectories";
-import { useAppSelector } from "./useAppSelector";
-import {
-  ideAskQuestions,
-  ideDecisionResolved,
-  ideTaskDone,
-} from "./useEventBusForIDE";
+  clearTaskList,
+  taskSseEventReceived,
+} from "../features/Tasks/tasksSlice";
+import { resetBuddyForWorkspaceChange } from "../features/Buddy/buddySlice";
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
+import { useHostDecisionResolution } from "../features/Buddy/bus/useHostDecisionResolution";
+import { ideAskQuestions, ideTaskDone } from "./useEventBusForIDE";
 import type { DecisionScope } from "../events/hostDecisions";
 import {
   announceHostDecision,
   hostDecisionOutstanding,
-  observeHostQuestionStatuses,
   scopeHostDecisions,
   subscribeHostDecisions,
 } from "../events/hostDecisionTracker";
-import { buddyOperatorIdentity } from "../services/refact/buddyOperator";
-import { useGetBuddyNativeDecisionsQuery } from "../services/refact/buddyDecisions";
 import {
   resetSidebarState,
   sidebarSectionSnapshotReceived,
-  sidebarSubscriptionStarted,
+  sidebarTaskSnapshotAnchored,
   sidebarWorkspaceChanged,
 } from "../features/Sidebar/sidebarSlice";
 import {
@@ -93,8 +77,6 @@ import {
   hasUsableEngineEndpoint,
 } from "../services/refact/apiUrl";
 
-const RECONNECT_DELAY_MS = 500;
-const NATIVE_DECISION_POLL_MS = 4000;
 const MIGRATION_KEY = "refact-trajectories-migrated";
 
 function getWorkspaceDisplayName(root: string): string {
@@ -192,123 +174,55 @@ function markMigrationDone() {
   }
 }
 
-function trajectoryItemsFromMeta(
-  trajectories: TrajectoryMeta[],
-): TrajectoryMeta[] {
-  return trajectories.map((t) => ({
-    id: t.id,
-    title: t.title,
-    created_at: t.created_at,
-    updated_at: t.updated_at,
-    model: t.model,
-    mode: t.mode,
-    message_count: t.message_count,
-    session_state: t.session_state,
-    parent_id: t.parent_id,
-    link_type: t.link_type,
-    root_chat_id: t.root_chat_id,
-    worktree: t.worktree,
-    total_lines_added: t.total_lines_added,
-    total_lines_removed: t.total_lines_removed,
-    tasks_total: t.tasks_total,
-    tasks_done: t.tasks_done,
-    tasks_failed: t.tasks_failed,
-    task_id: t.task_id,
-    task_role: t.task_role,
-    agent_id: t.agent_id,
-    card_id: t.card_id,
-    total_prompt_tokens: t.total_prompt_tokens,
-    total_completion_tokens: t.total_completion_tokens,
-    total_tokens: t.total_tokens,
-    total_cache_read_tokens: t.total_cache_read_tokens,
-    total_cache_creation_tokens: t.total_cache_creation_tokens,
-    total_cost_usd: t.total_cost_usd,
-  }));
-}
-
-function hasSnapshotKey<K extends string>(
-  snapshot: SidebarSectionSnapshot,
-  key: K,
-): snapshot is Extract<SidebarSectionSnapshot, Record<K, unknown>> {
-  return key in snapshot;
-}
-
-function isTrajectoryUpdate(
-  update: SidebarSectionUpdate,
-): update is TrajectoryEvent {
-  return "type" in update && "id" in update;
-}
-
-function isTaskUpdate(update: SidebarSectionUpdate): update is TaskEvent {
-  return "type" in update && !("id" in update);
-}
-
-function isBuddyUpdate(update: SidebarSectionUpdate): update is BuddySSEEvent {
-  return "event_type" in update;
-}
-
-type SidebarSnapshotEvent = Extract<
-  SidebarDispatchedEventEnvelope["event"],
-  { type: "section_snapshot" }
->;
 export function useSidebarSubscription() {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const config = useConfig();
   const endpointIdentity = getEngineEndpointIdentity(config);
   const hasEndpoint = hasUsableEngineEndpoint(config);
-  const subscriptionConfig = useMemo(
-    () => ({
-      host: config.host,
-      lspPort: config.lspPort,
-      lspUrl: config.lspUrl,
-      dev: config.dev,
-      engineServed: config.engineServed,
-    }),
-    [
-      config.host,
-      config.lspPort,
-      config.lspUrl,
-      config.dev,
-      config.engineServed,
-    ],
-  );
+  const apiKey = config.apiKey;
   const postMessage = usePostMessage();
-  const nativeDecisionQueryIdentity = useAppSelector(buddyOperatorIdentity);
-  const projectRoots = useAppSelector(
-    (state) => state.current_project.workspaceRoots,
-  );
-  const projectRoot = useAppSelector(
-    (state) => state.current_project.projectRoot,
-  );
-  const projectRootsRef = useRef(projectRoots);
-  projectRootsRef.current = projectRoots;
-  const projectRootRef = useRef(projectRoot);
-  projectRootRef.current = projectRoot;
-  const historyChats = useAppSelector((state) => state.history.chats);
-  const sidebarSections = useAppSelector((state) => state.sidebar.sections);
-  const historyRef = useRef(historyChats);
-  historyRef.current = historyChats;
-  const sidebarSectionsRef = useRef(sidebarSections);
-  sidebarSectionsRef.current = sidebarSections;
-  const serverWorkspaceRootsRef = useRef<string[] | undefined>(undefined);
-  const serverProjectRootRef = useRef<string | null | undefined>(undefined);
-  // Number of native decisions this host is still showing. Mirrors the shared
-  // tracker so the resolution observer below can run only while something is
-  // actually waiting.
+  const busIdentity = useAppSelector((state) => state.eventBus.identity);
+  const busProjectId = busIdentity?.project_id;
+  const busStatus = useAppSelector((state) => state.eventBus.status);
   const [outstandingDecisions, setOutstandingDecisions] = useState(
     hostDecisionOutstanding,
   );
   useEffect(() => subscribeHostDecisions(setOutstandingDecisions), []);
-  const disconnectRef = useRef<(() => void) | null>(null);
-  const activeEndpointRef = useRef<string | null>(null);
-  const reconnectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
+  const projectScope = useRef<string | undefined>(undefined);
+  const workspace = useRef<{ projectId: string; root: string } | undefined>(
+    undefined,
   );
-  const generationRef = useRef(0);
-  const taskListRef = useRef<TaskMeta[]>([]);
-  const taskListFlushRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // eslint-disable-next-line @typescript-eslint/no-empty-function
-  const connectRef = useRef<() => void>(() => {});
+  const taskAnchor = useRef<{ id: string; projectId: string } | undefined>(
+    undefined,
+  );
+  const [readyWorkspace, setReadyWorkspace] = useState<{
+    projectId: string;
+    root: string;
+  }>();
+  const seenCompletions = useRef(new Set<string>());
+  const visibleProject = useRef<string | undefined>(undefined);
+  const pendingNotifications = useRef<
+    { projectId: string; event: NotificationEvent }[]
+  >([]);
+
+  const isCurrentEndpoint = useCallback(() => {
+    const current = store.getState().config;
+    return (
+      getEngineEndpointIdentity(current) === endpointIdentity &&
+      current.apiKey === apiKey
+    );
+  }, [store, endpointIdentity, apiKey]);
+
+  const decisionScope = useCallback((): DecisionScope => {
+    const current = store.getState().current_project;
+    return {
+      projectRoot:
+        workspace.current?.root ??
+        resolveProjectRoot(current.projectRoot, current.workspaceRoots),
+      endpointIdentity,
+    };
+  }, [store, endpointIdentity]);
 
   const processTrajectoryEvent = useCallback(
     (event: TrajectoryEvent) => {
@@ -318,8 +232,9 @@ export function useSidebarSubscription() {
         return;
       }
 
-      const existsInHistory = event.id in historyRef.current;
+      const existsInHistory = event.id in store.getState().history.chats;
       const hasMetaUpdate =
+        event.persistence_pending !== undefined ||
         event.title !== undefined ||
         event.updated_at !== undefined ||
         event.session_state !== undefined ||
@@ -351,6 +266,8 @@ export function useSidebarSubscription() {
       if (existsInHistory && hasMetaUpdate) {
         const metaPatch: Record<string, unknown> = { id: event.id };
         if (event.title !== undefined) metaPatch.title = event.title;
+        if (event.persistence_pending !== undefined)
+          metaPatch.persistence_pending = event.persistence_pending;
         if (event.is_title_generated !== undefined)
           metaPatch.isTitleGenerated = event.is_title_generated;
         if (event.updated_at !== undefined)
@@ -446,6 +363,7 @@ export function useSidebarSubscription() {
               model: event.model ?? "",
               mode: event.mode ?? "AGENT",
               message_count: event.message_count ?? 0,
+              persistence_pending: event.persistence_pending,
               session_state: event.session_state,
               parent_id: event.parent_id,
               link_type: event.link_type,
@@ -495,291 +413,19 @@ export function useSidebarSubscription() {
         }
       }
     },
-    [dispatch],
+    [dispatch, store],
   );
-
-  const flushTaskList = useCallback(() => {
-    if (taskListFlushRef.current) {
-      clearTimeout(taskListFlushRef.current);
-      taskListFlushRef.current = null;
-    }
-    void dispatch(
-      tasksApi.util.upsertQueryData(
-        "listTasks",
-        undefined,
-        taskListRef.current,
-      ),
-    );
-  }, [dispatch]);
-
-  const scheduleTaskListFlush = useCallback(() => {
-    if (taskListFlushRef.current) return;
-    taskListFlushRef.current = setTimeout(() => {
-      flushTaskList();
-    }, 0);
-  }, [flushTaskList]);
-
-  const replaceTaskList = useCallback((tasks: TaskMeta[]) => {
-    taskListRef.current = tasks;
-  }, []);
-
-  const upsertTaskInList = useCallback(
-    (task: TaskMeta) => {
-      const filtered = taskListRef.current.filter(
-        (item) => item.id !== task.id,
-      );
-      taskListRef.current = [task, ...filtered].sort((a, b) =>
-        b.updated_at.localeCompare(a.updated_at),
-      );
-      scheduleTaskListFlush();
-    },
-    [scheduleTaskListFlush],
-  );
-
-  const deleteTaskFromList = useCallback(
-    (taskId: string) => {
-      taskListRef.current = taskListRef.current.filter(
-        (item) => item.id !== taskId,
-      );
-      scheduleTaskListFlush();
-    },
-    [scheduleTaskListFlush],
-  );
-
-  const processTaskEvent = useCallback(
-    (event: Extract<SidebarSectionUpdate, { type: string }>) => {
-      if (event.type === "snapshot") {
-        replaceTaskList(event.tasks);
-      } else if (
-        event.type === "task_created" ||
-        event.type === "task_updated"
-      ) {
-        upsertTaskInList(event.meta);
-      } else if (event.type === "task_deleted") {
-        deleteTaskFromList(event.task_id);
-      }
-      dispatch(
-        taskSseEventReceived(
-          event as Parameters<typeof taskSseEventReceived>[0],
-        ),
-      );
-    },
-    [deleteTaskFromList, dispatch, replaceTaskList, upsertTaskInList],
-  );
-
-  const processWorkspaceSnapshot = useCallback(
-    (workspaceRoots: string[], projectRoot?: string | null) => {
-      dispatch(
-        setCurrentProjectInfo({
-          name: getWorkspaceDisplayName(
-            resolveProjectRoot(projectRoot, workspaceRoots),
-          ),
-          workspaceRoots,
-          projectRoot,
-        }),
-      );
-    },
-    [dispatch],
-  );
-
-  const processTrajectoriesSnapshot = useCallback(
-    (
-      trajectories: TrajectoryMeta[],
-      error?: string,
-      pagination?: {
-        next_cursor: string | null;
-        has_more: boolean;
-        total_count: number;
-      },
-    ) => {
-      if (trajectories.length > 0 || !error) {
-        dispatch(
-          replaceSnapshotHistory({
-            items: trajectoryItemsFromMeta(trajectories),
-            append: false,
-            pagination: pagination
-              ? {
-                  cursor: pagination.next_cursor,
-                  hasMore: pagination.has_more,
-                  totalCount: pagination.total_count,
-                }
-              : undefined,
-          }),
-        );
-      }
-      dispatch(setHistoryLoadError(error ?? null));
-      dispatch(setHistoryLoading(false));
-    },
-    [dispatch],
-  );
-
-  const processTasksSnapshot = useCallback(
-    (tasks: TaskMeta[]) => {
-      processTaskEvent({ type: "snapshot", tasks });
-    },
-    [processTaskEvent],
-  );
-
-  const processBuddySnapshot = useCallback(
-    (buddy: BuddySnapshotPayload | undefined) => {
-      if (!buddy) {
-        dispatch(setBuddyUnavailable());
-      } else {
-        dispatch(setBuddySnapshot(buddy));
-      }
-    },
-    [dispatch],
-  );
-
-  const processSectionSnapshotData = useCallback(
-    (
-      section: SidebarSection,
-      snapshot: SidebarSectionSnapshot,
-      status: SidebarSnapshotEvent["status"],
-      error?: string,
-    ) => {
-      if (
-        section === "workspace" &&
-        status === "ready" &&
-        hasSnapshotKey(snapshot, "workspace_roots")
-      ) {
-        const workspaceRoots = canonicalWorkspaceRoots(
-          snapshot.workspace_roots,
-        );
-        const projectRoot =
-          snapshot.project_root == null
-            ? snapshot.project_root
-            : normalizeWorkspaceRoot(snapshot.project_root);
-        processWorkspaceSnapshot(workspaceRoots, projectRoot);
-        serverWorkspaceRootsRef.current = workspaceRoots;
-        serverProjectRootRef.current = projectRoot;
-      } else if (
-        section === "chats" &&
-        hasSnapshotKey(snapshot, "trajectories")
-      ) {
-        processTrajectoriesSnapshot(
-          snapshot.trajectories,
-          status === "error" ? error ?? "Failed to load chats" : undefined,
-          snapshot.pagination,
-        );
-      } else if (
-        section === "tasks" &&
-        status === "ready" &&
-        hasSnapshotKey(snapshot, "tasks")
-      ) {
-        processTasksSnapshot(snapshot.tasks);
-      } else if (section === "buddy" && hasSnapshotKey(snapshot, "buddy")) {
-        processBuddySnapshot(snapshot.buddy);
-      }
-    },
-    [
-      processBuddySnapshot,
-      processTasksSnapshot,
-      processTrajectoriesSnapshot,
-      processWorkspaceSnapshot,
-    ],
-  );
-
-  const markSectionSnapshotReceived = useCallback(
-    (event: SidebarSnapshotEvent) => {
-      dispatch(
-        sidebarSectionSnapshotReceived({
-          section: event.section,
-          status: event.status,
-          error: event.status === "error" ? event.error : null,
-        }),
-      );
-    },
-    [dispatch],
-  );
-
-  const processSectionSnapshot = useCallback(
-    (
-      event: Extract<
-        SidebarDispatchedEventEnvelope["event"],
-        { type: "section_snapshot" }
-      >,
-      subscriptionId: string,
-    ) => {
-      const { section, snapshot, status, error } = event;
-
-      if (
-        section === "workspace" &&
-        hasSnapshotKey(snapshot, "workspace_roots")
-      ) {
-        const workspaceRoots = canonicalWorkspaceRoots(
-          snapshot.workspace_roots,
-        );
-        const projectRoot =
-          snapshot.project_root == null
-            ? snapshot.project_root
-            : normalizeWorkspaceRoot(snapshot.project_root);
-        const workspaceChanged =
-          status === "ready" &&
-          serverWorkspaceRootsRef.current !== undefined &&
-          (serverProjectRootRef.current != null && projectRoot != null
-            ? serverProjectRootRef.current !== projectRoot
-            : !workspaceRootsEqual(
-                serverWorkspaceRootsRef.current,
-                workspaceRoots,
-              ));
-        if (workspaceChanged) {
-          dispatch(sidebarWorkspaceChanged({ subscriptionId }));
-          dispatch(resetBuddyForWorkspaceChange());
-          dispatch(replaceSnapshotHistory({ items: [] }));
-          taskListRef.current = [];
-          flushTaskList();
-          dispatch(setHistoryLoading(true));
-        }
-        if (status === "ready") {
-          processWorkspaceSnapshot(workspaceRoots, projectRoot);
-          serverWorkspaceRootsRef.current = workspaceRoots;
-          serverProjectRootRef.current = projectRoot;
-          // A decision identity only means something inside one project, so a
-          // different root drops the previous project's announcements instead
-          // of leaving foreign notifications on screen.
-          scopeHostDecisions({
-            projectRoot: resolveProjectRoot(projectRoot, workspaceRoots),
-            endpointIdentity,
-          });
-        }
-        markSectionSnapshotReceived(event);
-        return;
-      }
-
-      processSectionSnapshotData(section, snapshot, status, error);
-      markSectionSnapshotReceived(event);
-    },
-    [
-      dispatch,
-      endpointIdentity,
-      flushTaskList,
-      markSectionSnapshotReceived,
-      processSectionSnapshotData,
-      processWorkspaceSnapshot,
-    ],
-  );
-
-  /**
-   * Current project + engine endpoint the decision bridge is bound to.
-   *
-   * A decision identity is only meaningful inside one project on one engine, so
-   * switching either drops the previous scope's announcements instead of
-   * carrying foreign-root entries across.
-   */
-  const decisionScope = useCallback((): DecisionScope => {
-    return {
-      projectRoot: resolveProjectRoot(
-        serverProjectRootRef.current ?? projectRootRef.current,
-        serverWorkspaceRootsRef.current ?? projectRootsRef.current,
-      ),
-      endpointIdentity,
-    };
-  }, [endpointIdentity]);
 
   const processNotification = useCallback(
     (event: NotificationEvent) => {
       if (event.type === "task_done") {
+        const key = JSON.stringify([event.chat_id, event.tool_call_id]);
+        if (seenCompletions.current.has(key)) return;
+        seenCompletions.current.add(key);
+        if (seenCompletions.current.size > 512) {
+          const oldest = seenCompletions.current.values().next().value;
+          if (oldest !== undefined) seenCompletions.current.delete(oldest);
+        }
         // task_done is a completion notice, never a decision: it must not
         // create, resolve or acknowledge a pending native question.
         postMessage(
@@ -798,8 +444,7 @@ export function useSidebarSubscription() {
       // notified two or more times for one native decision.
       const scope = decisionScope();
       scopeHostDecisions(scope);
-      const askedAtMs = (event as NotificationEvent & { asked_at_ms?: number })
-        .asked_at_ms;
+      const askedAtMs = event.asked_at_ms;
       const announce = announceHostDecision(
         {
           chatId: event.chat_id,
@@ -827,120 +472,12 @@ export function useSidebarSubscription() {
     [postMessage, decisionScope],
   );
 
-  /**
-   * Authoritative native listing, polled only while this host is still showing
-   * a decision. It is what lets an answer given in the Desk, a browser
-   * tab or another IDE window clear the notification here.
-   */
-  const nativeDecisions = useGetBuddyNativeDecisionsQuery(
-    { endpoint_identity: nativeDecisionQueryIdentity },
-    {
-      skip: !hasEndpoint || outstandingDecisions === 0,
-      pollingInterval: NATIVE_DECISION_POLL_MS,
-      refetchOnMountOrArgChange: true,
-    },
-  );
-
-  useEffect(() => {
-    // currentData (not data) prevents a previous endpoint's cached response
-    // from being interpreted under the new endpoint identity.
-    const snapshot = nativeDecisions.currentData;
-    if (
-      !nativeDecisions.isSuccess ||
-      nativeDecisions.isFetching ||
-      snapshot === undefined ||
-      snapshot.truncated
-    )
-      return;
-    const scope = decisionScope();
-    if (scope.projectRoot !== snapshot.project_root) return;
-    for (const entry of snapshot.questions) {
-      if (entry.project_root !== scope.projectRoot) continue;
-      for (const payload of observeHostQuestionStatuses(scope, entry.chat_id, [
-        entry.question,
-      ])) {
-        postMessage(ideDecisionResolved(payload));
-      }
-    }
-  }, [
-    nativeDecisions.isSuccess,
-    nativeDecisions.isFetching,
-    nativeDecisions.currentData,
-    nativeDecisions.fulfilledTimeStamp,
+  useHostDecisionResolution({
+    enabled: hasEndpoint && outstandingDecisions > 0,
     decisionScope,
     postMessage,
-  ]);
+  });
 
-  const processBuddyEvent = useCallback(
-    (event: Extract<SidebarSectionUpdate, { event_type: string }>) => {
-      switch (event.event_type) {
-        case "StateUpdated":
-          dispatch(updateBuddyState(event.state));
-          break;
-        case "ActivityAdded":
-          dispatch(addBuddyActivity(event.activity));
-          break;
-        case "SuggestionAdded":
-          dispatch(addBuddySuggestion(event.suggestion));
-          break;
-        case "SuggestionDismissed":
-          dispatch(dismissBuddySuggestion(event.suggestion_id));
-          break;
-        case "SettingsChanged":
-          dispatch(updateBuddySettings(event.settings));
-          break;
-        case "DiagnosticAdded":
-          dispatch(addBuddyDiagnostic(event.diagnostic));
-          break;
-        case "RuntimeEvent":
-          dispatch(enqueueRuntimeEvent(event.event));
-          break;
-        case "SpeechUpdated":
-          dispatch(setActiveSpeech(event.speech));
-          break;
-        case "NavigationRequest":
-          executeBuddyNavigation(event.page, dispatch);
-          break;
-        case "OpportunityProduced":
-          dispatch(addOpportunity(event.opportunity));
-          break;
-        case "OpportunityResolved":
-          dispatch(
-            resolveOpportunity({
-              id: event.opportunity_id,
-              status: event.status,
-            }),
-          );
-          break;
-        case "PulseUpdated":
-          dispatch(setPulse(event.pulse));
-          break;
-        case "DraftCreated":
-          dispatch(addDraft(event.draft));
-          break;
-        case "DraftConsumed":
-          dispatch(consumeDraft(event.draft_id));
-          break;
-        case "DraftRemoved":
-          dispatch(removeDraft(event.draft_id));
-          break;
-      }
-    },
-    [dispatch],
-  );
-
-  const processSectionUpdate = useCallback(
-    (section: SidebarSection, update: SidebarSectionUpdate) => {
-      if (section === "chats" && isTrajectoryUpdate(update)) {
-        processTrajectoryEvent(update);
-      } else if (section === "tasks" && isTaskUpdate(update)) {
-        processTaskEvent(update);
-      } else if (section === "buddy" && isBuddyUpdate(update)) {
-        processBuddyEvent(update);
-      }
-    },
-    [processBuddyEvent, processTaskEvent, processTrajectoryEvent],
-  );
   const migrateFromLocalStorage = useCallback(async () => {
     if (isMigrationDone()) return;
 
@@ -989,181 +526,282 @@ export function useSidebarSubscription() {
     }
   }, [dispatch]);
 
-  const prepareInitialHistory = useCallback(
-    async (generation: number) => {
-      if (generation !== generationRef.current) return;
-      dispatch(setHistoryLoading(true));
-      try {
-        await migrateFromLocalStorage();
-        if (generation !== generationRef.current) return;
-      } catch (err) {
-        if (generation !== generationRef.current) return;
-        const message =
-          err instanceof Error
-            ? err.message
-            : "Failed to migrate local history";
-        dispatch(setHistoryLoadError(message));
-      }
-    },
-    [dispatch, migrateFromLocalStorage],
-  );
-
-  const scheduleReconnect = useCallback(() => {
-    if (reconnectTimeoutRef.current) return;
-    reconnectTimeoutRef.current = setTimeout(() => {
-      reconnectTimeoutRef.current = null;
-      connectRef.current();
-    }, RECONNECT_DELAY_MS);
-  }, []);
-
-  const connect = useCallback(() => {
-    if (disconnectRef.current) {
-      disconnectRef.current();
-      disconnectRef.current = null;
-    }
-    if (reconnectTimeoutRef.current) {
-      clearTimeout(reconnectTimeoutRef.current);
-      reconnectTimeoutRef.current = null;
-    }
-
-    const apiKey = config.apiKey ?? null;
-
-    if (!hasEndpoint) {
-      activeEndpointRef.current = null;
-      scheduleReconnect();
-      return;
-    }
-
-    const generation = ++generationRef.current;
-    const reconnectingSameEndpoint =
-      activeEndpointRef.current === endpointIdentity;
-    activeEndpointRef.current = endpointIdentity;
-
-    if (!reconnectingSameEndpoint) {
-      dispatch(resetSidebarState({ lspPort: config.lspPort }));
-      serverWorkspaceRootsRef.current = undefined;
-      serverProjectRootRef.current = undefined;
-      // Retain tombstones on same-endpoint reconnects, including React effect
-      // restarts caused by credential/config refresh.
-      scopeHostDecisions({
-        projectRoot: resolveProjectRoot(
-          projectRootRef.current,
-          projectRootsRef.current,
-        ),
-        endpointIdentity,
-      });
-      void prepareInitialHistory(generation);
-    }
-
-    let freshWorkspaceSnapshot = false;
-    let pendingTaskRevalidation = false;
-
-    const onEvent = (envelope: SidebarDispatchedEventEnvelope) => {
-      if (generation !== generationRef.current) return;
-
-      if (envelope.seq === 0) {
-        dispatch(
-          sidebarSubscriptionStarted({
-            subscriptionId: envelope.subscription_id,
-            lspPort: config.lspPort,
-          }),
-        );
-      }
-
-      if (envelope.event.type === "section_snapshot") {
-        processSectionSnapshot(envelope.event, envelope.subscription_id);
-        if (envelope.event.section === "workspace") {
-          freshWorkspaceSnapshot = envelope.event.status === "ready";
-        } else if (envelope.event.section === "tasks") {
-          pendingTaskRevalidation = envelope.event.status === "ready";
-        }
-        if (freshWorkspaceSnapshot && pendingTaskRevalidation) {
-          pendingTaskRevalidation = false;
-          dispatch(
-            taskSnapshotRevalidationRequested({
-              endpointIdentity,
-              projectRoot: resolveProjectRoot(
-                serverProjectRootRef.current,
-                serverWorkspaceRootsRef.current,
-              ),
-              subscriptionId: envelope.subscription_id,
-            }),
-          );
-        }
-      } else if (envelope.event.type === "section_update") {
-        processSectionUpdate(envelope.event.section, envelope.event.update);
-      } else {
-        processNotification(envelope.event.notification);
-      }
-    };
-
-    const onError = (error: Error) => {
-      if (generation !== generationRef.current) return;
-      dispatch(taskSnapshotRevalidationCancelled());
-      for (const section of ["workspace", "chats", "tasks", "buddy"] as const) {
-        if (sidebarSectionsRef.current[section].status !== "ready") {
-          dispatch(
-            sidebarSectionSnapshotReceived({
-              section,
-              status: "error",
-              error: error.message,
-            }),
-          );
-        }
-      }
-      dispatch(setHistoryLoadError(error.message));
-      dispatch(setHistoryLoading(false));
-      scheduleReconnect();
-    };
-
-    const onDisconnected = () => {
-      if (generation !== generationRef.current) return;
-      dispatch(taskSnapshotRevalidationCancelled());
-      scheduleReconnect();
-    };
-
-    disconnectRef.current = subscribeToSidebarEvents(
-      subscriptionConfig,
-      apiKey,
-      {
-        onEvent,
-        onError,
-        onDisconnected,
-      },
-    );
-  }, [
-    config.apiKey,
-    config.lspPort,
-    hasEndpoint,
-    dispatch,
-    endpointIdentity,
-    prepareInitialHistory,
-    processNotification,
-    processSectionSnapshot,
-    processSectionUpdate,
-    scheduleReconnect,
-    subscriptionConfig,
-  ]);
-
-  connectRef.current = connect;
+  useLayoutEffect(() => {
+    projectScope.current = undefined;
+    workspace.current = undefined;
+    taskAnchor.current = undefined;
+    pendingNotifications.current = [];
+    seenCompletions.current.clear();
+    setReadyWorkspace(undefined);
+    dispatch(resetSidebarState({ lspPort: config.lspPort }));
+    dispatch(replaceSnapshotHistory({ items: [] }));
+    dispatch(setHistoryLoadError(null));
+    dispatch(setHistoryLoading(true));
+    scopeHostDecisions(decisionScope());
+  }, [dispatch, endpointIdentity, apiKey, config.lspPort, decisionScope]);
 
   useEffect(() => {
-    connect();
+    if (!hasEndpoint) return;
+    let active = true;
+    void migrateFromLocalStorage().catch((error: unknown) => {
+      if (!active || !isCurrentEndpoint()) return;
+      dispatch(
+        setHistoryLoadError(
+          error instanceof Error
+            ? error.message
+            : "Failed to migrate local history",
+        ),
+      );
+    });
     return () => {
-      generationRef.current += 1;
-      dispatch(taskSnapshotRevalidationCancelled());
-      if (disconnectRef.current) {
-        disconnectRef.current();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-      if (taskListFlushRef.current) {
-        clearTimeout(taskListFlushRef.current);
-        taskListFlushRef.current = null;
-      }
-      reconnectTimeoutRef.current = null;
-      disconnectRef.current = null;
+      active = false;
     };
-  }, [connect, dispatch]);
+  }, [dispatch, hasEndpoint, isCurrentEndpoint, migrateFromLocalStorage]);
+
+  const rootsState = useBusProjection(
+    hasEndpoint ? workspaceInterest : undefined,
+  );
+  const chatsState = useBusProjection(
+    hasEndpoint ? historyInterest : undefined,
+  );
+  const tasksState = useBusProjection(hasEndpoint ? tasksInterest : undefined);
+
+  const resetProjectProjection = useCallback(() => {
+    dispatch(sidebarWorkspaceChanged({ subscriptionId: null }));
+    dispatch(resetBuddyForWorkspaceChange());
+    dispatch(replaceSnapshotHistory({ items: [] }));
+    dispatch(setHistoryLoadError(null));
+    dispatch(setHistoryLoading(true));
+    taskAnchor.current = undefined;
+    seenCompletions.current.clear();
+  }, [dispatch]);
+
+  useLayoutEffect(() => {
+    const previous = visibleProject.current;
+    visibleProject.current = busProjectId;
+    if (previous === undefined || previous === busProjectId) return;
+    if (projectScope.current === busProjectId && busProjectId !== undefined)
+      return;
+    resetProjectProjection();
+    projectScope.current = undefined;
+    workspace.current = undefined;
+    setReadyWorkspace(undefined);
+    pendingNotifications.current = [];
+  }, [busProjectId, resetProjectProjection]);
+
+  const enterProject = (projectId: string) => {
+    if (projectScope.current === projectId) return;
+    if (projectScope.current !== undefined) {
+      resetProjectProjection();
+      workspace.current = undefined;
+      setReadyWorkspace(undefined);
+      pendingNotifications.current = [];
+    }
+    projectScope.current = projectId;
+  };
+
+  useBusTopic(hasEndpoint ? workspaceInterest : undefined, (frame) => {
+    if (!isCurrentEndpoint() || frame.scope.kind !== "project") return;
+    const roots =
+      frame.type === "unavailable"
+        ? undefined
+        : parseWorkspaceRoots(frame.payload);
+    if (!roots) {
+      dispatch(
+        sidebarSectionSnapshotReceived({
+          section: "workspace",
+          status: "error",
+          error: "Invalid workspace roots",
+        }),
+      );
+      return;
+    }
+    const projectId = frame.scope.project_id;
+    enterProject(projectId);
+    const workspaceRoots = canonicalWorkspaceRoots(roots.workspace_roots);
+    const projectRoot = roots.project_root
+      ? normalizeWorkspaceRoot(roots.project_root)
+      : null;
+    const root = resolveProjectRoot(projectRoot, workspaceRoots);
+    const previous = workspace.current;
+    const changed = previous !== undefined && previous.root !== root;
+    if (changed) {
+      resetProjectProjection();
+      chatsState.refetch();
+      tasksState.refetch();
+    }
+    if (!previous || changed) {
+      workspace.current = { root, projectId };
+      setReadyWorkspace(workspace.current);
+    }
+    if (
+      !previous ||
+      changed ||
+      !workspaceRootsEqual(
+        store.getState().current_project.workspaceRoots,
+        workspaceRoots,
+      )
+    ) {
+      dispatch(
+        setCurrentProjectInfo({
+          name: getWorkspaceDisplayName(root),
+          workspaceRoots,
+          projectRoot,
+        }),
+      );
+    }
+    scopeHostDecisions(decisionScope());
+    dispatch(
+      sidebarSectionSnapshotReceived({ section: "workspace", status: "ready" }),
+    );
+
+    const queued = pendingNotifications.current;
+    pendingNotifications.current = [];
+    for (const item of queued)
+      if (item.projectId === projectId) processNotification(item.event);
+  });
+
+  useBusTopic(hasEndpoint ? historyInterest : undefined, (frame) => {
+    if (!isCurrentEndpoint() || frame.scope.kind !== "project") return;
+    enterProject(frame.scope.project_id);
+    if (frame.type === "delta") {
+      const event = parseTrajectoryEvent(frame.payload);
+      if (event) processTrajectoryEvent(event);
+      return;
+    }
+    const snapshot =
+      frame.type === "unavailable"
+        ? undefined
+        : parseHistoryList(frame.payload);
+    if (snapshot) {
+      dispatch(
+        replaceSnapshotHistory({
+          items: snapshot.trajectories,
+          pagination: {
+            cursor: snapshot.pagination.next_cursor,
+            hasMore: snapshot.pagination.has_more,
+            totalCount: snapshot.pagination.total_count,
+          },
+        }),
+      );
+    }
+    const error = snapshot ? null : "Invalid history snapshot";
+    dispatch(setHistoryLoadError(error));
+    dispatch(setHistoryLoading(false));
+    dispatch(
+      sidebarSectionSnapshotReceived({
+        section: "chats",
+        status: error ? "error" : "ready",
+        error,
+      }),
+    );
+  });
+
+  useBusTopic(hasEndpoint ? tasksInterest : undefined, (frame) => {
+    if (!isCurrentEndpoint() || frame.scope.kind !== "project") return;
+    enterProject(frame.scope.project_id);
+    const event = parseTaskEvent(frame.payload);
+    if (frame.type !== "delta" && event?.type !== "snapshot") {
+      dispatch(
+        sidebarSectionSnapshotReceived({
+          section: "tasks",
+          status: "error",
+          error: "Invalid tasks snapshot",
+        }),
+      );
+      return;
+    }
+    if (!event || (frame.type === "delta" && event.type === "snapshot")) return;
+    dispatch(taskSseEventReceived(event));
+    if (event.type === "snapshot") {
+      const projectId = frame.scope.project_id;
+      taskAnchor.current = {
+        id: JSON.stringify([projectId, frame.epoch, frame.seq]),
+        projectId,
+      };
+      dispatch(sidebarTaskSnapshotAnchored(taskAnchor.current.id));
+      dispatch(
+        sidebarSectionSnapshotReceived({ section: "tasks", status: "ready" }),
+      );
+    }
+  });
+
+  useBusTopic(hasEndpoint ? notificationsInterest : undefined, (frame) => {
+    if (!isCurrentEndpoint() || frame.scope.kind !== "project") return;
+    const projectId = frame.scope.project_id;
+    enterProject(projectId);
+    const messages =
+      frame.type === "delta"
+        ? [frame.payload]
+        : isRecord(frame.payload) && Array.isArray(frame.payload.notifications)
+          ? frame.payload.notifications
+          : [];
+    if (frame.type === "snapshot") {
+      pendingNotifications.current = pendingNotifications.current.filter(
+        (item) => item.projectId !== projectId,
+      );
+    }
+    for (const message of messages) {
+      const event = parseNotificationEvent(message);
+      if (!event) continue;
+      if (workspace.current?.projectId !== projectId) {
+        pendingNotifications.current.push({ projectId, event });
+        if (pendingNotifications.current.length > 512)
+          pendingNotifications.current.shift();
+      } else processNotification(event);
+    }
+  });
+
+  useEffect(() => {
+    if (!rootsState.isError || !hasEndpoint || busStatus === "reconnecting")
+      return;
+    dispatch(
+      sidebarSectionSnapshotReceived({
+        section: "workspace",
+        status: "error",
+        error: "Workspace unavailable",
+      }),
+    );
+  }, [dispatch, hasEndpoint, rootsState.isError, busStatus]);
+  useEffect(() => {
+    if (!chatsState.isError || !hasEndpoint || busStatus === "reconnecting")
+      return;
+    if (
+      chatsState.error?.code === "unauthorized" ||
+      chatsState.error?.code === "revoked"
+    )
+      dispatch(replaceSnapshotHistory({ items: [] }));
+    dispatch(setHistoryLoadError("Chat history unavailable"));
+    dispatch(setHistoryLoading(false));
+    dispatch(
+      sidebarSectionSnapshotReceived({
+        section: "chats",
+        status: "error",
+        error: "Chat history unavailable",
+      }),
+    );
+  }, [dispatch, hasEndpoint, chatsState.isError, chatsState.error, busStatus]);
+  useEffect(() => {
+    if (!tasksState.isError || !hasEndpoint || busStatus === "reconnecting")
+      return;
+    if (
+      tasksState.error?.code === "unauthorized" ||
+      tasksState.error?.code === "revoked"
+    )
+      dispatch(clearTaskList());
+
+    dispatch(
+      sidebarSectionSnapshotReceived({
+        section: "tasks",
+        status: "error",
+        error: "Tasks unavailable",
+      }),
+    );
+  }, [dispatch, hasEndpoint, tasksState.isError, tasksState.error, busStatus]);
+
+  useBuddyStateBridge(
+    Boolean(
+      readyWorkspace && readyWorkspace === workspace.current && hasEndpoint,
+    ),
+  );
 }

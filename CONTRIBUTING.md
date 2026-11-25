@@ -72,7 +72,7 @@ Useful current engine flags are defined in `refact-agent/engine/src/global_conte
 - `--http-port 8001` starts the local HTTP API used by the GUI and IDE integrations.
 - `--lsp-port 8002` starts a TCP LSP server; use `--lsp-stdin-stdout 1` for stdio LSP mode instead.
 - `--logs-stderr` prints logs in the terminal; otherwise logs go under `~/.cache/refact/logs/`.
-- CodeGraph source indexing starts with the engine and stores project databases under `~/.cache/refact/codegraph/`; check `/v1/codegraph-status` or `/v1/rag-status` for readiness.
+- CodeGraph source indexing starts with the engine and stores project databases under `~/.cache/refact/codegraph/`. Use the Indexing indicator or the `indexing` section of `/v1/client-state/subscribe` for initial status and updates. Do not poll the legacy status endpoints.
 - `--workspace-folder <path>` seeds the workspace files for CodeGraph.
 
 ### Setting Up the React Frontend (GUI)
@@ -265,8 +265,7 @@ npm run build
 ```bash
 # Test local engine endpoints
 curl http://127.0.0.1:8001/v1/caps
-curl http://127.0.0.1:8001/v1/rag-status
-curl http://127.0.0.1:8001/v1/codegraph-status
+curl -N --max-time 5 http://127.0.0.1:8001/v1/client-state/subscribe
 
 # Validate engine code
 cd refact-agent/engine

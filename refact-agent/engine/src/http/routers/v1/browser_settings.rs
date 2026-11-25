@@ -1,12 +1,21 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tokio::sync::Mutex;
+use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
@@ -287,6 +296,8 @@ impl BrowserSettings {
 }
 
 static CURRENT: OnceLock<RwLock<Arc<BrowserSettings>>> = OnceLock::new();
+static DISK_STATE: Mutex<BTreeMap<PathBuf, ProtectedLaunchRevision>> =
+    Mutex::const_new(BTreeMap::new());
 
 fn cell() -> &'static RwLock<Arc<BrowserSettings>> {
     CURRENT.get_or_init(|| RwLock::new(Arc::new(BrowserSettings::default())))
@@ -321,11 +332,10 @@ pub async fn load_from_disk(config_dir: &Path) -> BrowserSettings {
                 );
                 BrowserSettings::default()
             }
-            Err(error) => {
+            Err(_) => {
                 tracing::warn!(
-                    "invalid browser settings YAML in {}: {}, using defaults",
-                    path.display(),
-                    error
+                    "invalid browser settings YAML in {}, using defaults",
+                    path.display()
                 );
                 BrowserSettings::default()
             }
@@ -335,6 +345,7 @@ pub async fn load_from_disk(config_dir: &Path) -> BrowserSettings {
 }
 
 pub async fn refresh_from_disk(config_dir: &Path) -> Arc<BrowserSettings> {
+    let _guard = DISK_STATE.lock().await;
     publish(load_from_disk(config_dir).await);
     current()
 }
@@ -362,58 +373,237 @@ fn server_error(message: impl Into<String>) -> ScratchError {
     ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, message.into())
 }
 
-async fn atomic_write(path: &Path, content: &str) -> Result<(), ScratchError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| server_error(format!("{} has no parent directory", path.display())))?;
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(|e| server_error(format!("cannot create {}: {}", parent.display(), e)))?;
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    let tmp = parent.join(format!(".{BROWSER_SETTINGS_FILE}.{nonce}.tmp"));
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .map_err(|e| server_error(format!("cannot create {}: {}", tmp.display(), e)))?;
-    file.write_all(content.as_bytes())
-        .await
-        .map_err(|e| server_error(format!("cannot write {}: {}", tmp.display(), e)))?;
-    file.flush()
-        .await
-        .map_err(|e| server_error(format!("cannot flush {}: {}", tmp.display(), e)))?;
-    drop(file);
-    tokio::fs::rename(&tmp, path).await.map_err(|e| {
-        server_error(format!(
-            "cannot move {} to {}: {}",
-            tmp.display(),
-            path.display(),
-            e
-        ))
+async fn lock_browser_settings(config_dir: &Path) -> Result<fs::File, ScratchError> {
+    let config_dir = config_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        fs::create_dir_all(&config_dir)?;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(config_dir.join(".browser.yaml.lock"))?;
+        file.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            fs::TryLockError::Error(error) => error,
+        })?;
+        Ok::<_, std::io::Error>(file)
+    })
+    .await
+    .map_err(|_| server_error("Browser settings lock task failed."))?
+    .map_err(|error| match error.kind() {
+        std::io::ErrorKind::WouldBlock => ScratchError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Another save is in progress. Try again.".into(),
+        ),
+        _ => server_error("Cannot lock saved browser settings."),
     })
 }
 
-pub async fn handle_v1_browser_settings_get(
+#[derive(Serialize)]
+struct ProtectedLaunch<'a> {
+    extra_args: &'a [String],
+    proxy_server: &'a str,
+    proxy_bypass: &'a str,
+}
+
+impl<'a> From<&'a BrowserLaunchSettings> for ProtectedLaunch<'a> {
+    fn from(launch: &'a BrowserLaunchSettings) -> Self {
+        Self {
+            extra_args: &launch.extra_args,
+            proxy_server: &launch.proxy_server,
+            proxy_bypass: &launch.proxy_bypass,
+        }
+    }
+}
+
+struct ProtectedLaunchRevision {
+    fingerprint: [u8; 32],
+    revision: Uuid,
+}
+
+fn observe_protected_launch(
+    state: &mut BTreeMap<PathBuf, ProtectedLaunchRevision>,
+    config_dir: &Path,
+    launch: &BrowserLaunchSettings,
+) -> Uuid {
+    let encoded = serde_json::to_vec(&ProtectedLaunch::from(launch))
+        .expect("strings always serialize to JSON");
+    let fingerprint: [u8; 32] = Sha256::digest(encoded).into();
+    let entry = state
+        .entry(config_dir.to_path_buf())
+        .or_insert_with(|| ProtectedLaunchRevision {
+            fingerprint,
+            revision: Uuid::new_v4(),
+        });
+    if entry.fingerprint != fingerprint {
+        entry.fingerprint = fingerprint;
+        entry.revision = Uuid::new_v4();
+    }
+    entry.revision
+}
+
+#[derive(Serialize)]
+pub(crate) struct BrowserSettingsProjection {
+    #[serde(flatten)]
+    settings: BrowserSettings,
+    protected_launch_revision: Uuid,
+}
+
+fn project_redacted(
+    mut settings: BrowserSettings,
+    protected_launch_revision: Uuid,
+) -> BrowserSettingsProjection {
+    settings.launch.extra_args.clear();
+    settings.launch.proxy_server.clear();
+    settings.launch.proxy_bypass.clear();
+    BrowserSettingsProjection {
+        settings,
+        protected_launch_revision,
+    }
+}
+
+pub(crate) async fn load_projection(config_dir: &Path) -> BrowserSettingsProjection {
+    let mut state = DISK_STATE.lock().await;
+    let settings = load_from_disk(config_dir).await;
+    let revision = observe_protected_launch(&mut state, config_dir, &settings.launch);
+    publish(settings.clone());
+    project_redacted(settings, revision)
+}
+
+fn authorize(
+    app: &AppState,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: &HeaderMap,
+) -> Result<(), ScratchError> {
+    if !headers.contains_key(header::ORIGIN) || !super::work::protected_origin_allowed(headers) {
+        return Err(ScratchError::new(
+            StatusCode::FORBIDDEN,
+            "Trusted browser origin required".into(),
+        ));
+    }
+    super::work::authorize(app, headers, peer.map(|peer| peer.0)).map_err(|_| {
+        ScratchError::new(
+            StatusCode::UNAUTHORIZED,
+            "Browser settings authorization required".into(),
+        )
+    })
+}
+
+async fn saved_settings(config_dir: &Path) -> Result<BrowserSettings, ScratchError> {
+    match tokio::fs::read_to_string(settings_path(config_dir)).await {
+        Ok(raw) => serde_yaml::from_str::<BrowserSettings>(&raw)
+            .ok()
+            .filter(|settings| settings.validate().is_ok())
+            .ok_or_else(|| {
+                bad_request("Saved browser.yaml is invalid; correct it before editing.")
+            }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(BrowserSettings::default())
+        }
+        Err(_) => Err(server_error("Cannot read saved browser settings.")),
+    }
+}
+
+pub async fn handle_v1_browser_settings_reveal_launch(
     State(app): State<AppState>,
-) -> Result<Json<BrowserSettings>, ScratchError> {
-    let config_dir = app.gcx.config_dir.clone();
-    let settings = refresh_from_disk(&config_dir).await;
-    Ok(Json((*settings).clone()))
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ScratchError> {
+    authorize(&app, peer, &headers)?;
+    let config_dir = &app.gcx.config_dir;
+    let mut state = DISK_STATE.lock().await;
+    let settings = saved_settings(config_dir).await?;
+    let revision = observe_protected_launch(&mut state, config_dir, &settings.launch);
+    let launch = ProtectedLaunch::from(&settings.launch);
+    Ok((
+        [(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        )],
+        Json(serde_json::json!({ "revision": revision, "launch": launch })),
+    )
+        .into_response())
+}
+
+fn merge_patch(current: &mut Value, patch: Value) {
+    match (current, patch) {
+        (Value::Object(current), Value::Object(patch)) => {
+            for (key, value) in patch {
+                merge_patch(current.entry(key).or_insert(Value::Null), value);
+            }
+        }
+        (current, patch) => *current = patch,
+    }
+}
+
+fn patch_settings(
+    settings: &BrowserSettings,
+    current_revision: Uuid,
+    mut patch: Value,
+) -> Result<BrowserSettings, ScratchError> {
+    let invalid = || {
+        ScratchError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid browser settings payload.".into(),
+        )
+    };
+    let fields = patch.as_object_mut().ok_or_else(invalid)?;
+    let revision = fields.remove("protected_launch_revision");
+    if fields.values().any(|section| !section.is_object())
+        || fields
+            .get("viewport")
+            .and_then(Value::as_object)
+            .is_some_and(|devices| devices.values().any(|device| !device.is_object()))
+    {
+        return Err(invalid());
+    }
+    if fields
+        .get("launch")
+        .and_then(Value::as_object)
+        .is_some_and(|launch| {
+            ["extra_args", "proxy_server", "proxy_bypass"]
+                .into_iter()
+                .any(|key| launch.contains_key(key))
+        })
+    {
+        let expected = current_revision.to_string();
+        if revision.as_ref().and_then(Value::as_str) != Some(expected.as_str()) {
+            return Err(ScratchError::new(
+                StatusCode::CONFLICT,
+                "Private launch settings changed or were not revealed. Reveal them again before saving.".into(),
+            ));
+        }
+    }
+    let mut updated = serde_json::to_value(settings)
+        .map_err(|_| server_error("Cannot serialize browser settings."))?;
+    merge_patch(&mut updated, patch);
+    serde_json::from_value(updated).map_err(|_| invalid())
 }
 
 pub async fn handle_v1_browser_settings_post(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body: hyper::body::Bytes,
-) -> Result<Json<BrowserSettings>, ScratchError> {
-    let settings = serde_json::from_slice::<BrowserSettings>(&body).map_err(|e| {
+) -> Result<StatusCode, ScratchError> {
+    authorize(&app, peer, &headers)?;
+    let patch = serde_json::from_slice::<Value>(&body).map_err(|_| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            format!("invalid browser settings payload: {}", e),
+            "Invalid browser settings payload.".into(),
         )
     })?;
-    save_browser_settings(&app.gcx.config_dir, &settings).await?;
-    Ok(Json(settings))
+    let config_dir = &app.gcx.config_dir;
+    let mut state = DISK_STATE.lock().await;
+    let lock = lock_browser_settings(config_dir).await?;
+    let settings = saved_settings(config_dir).await?;
+    let revision = observe_protected_launch(&mut state, config_dir, &settings.launch);
+    let updated = patch_settings(&settings, revision, patch)?;
+    write_browser_settings(config_dir, &updated, lock).await?;
+    observe_protected_launch(&mut state, config_dir, &updated.launch);
+    crate::event_bus::metadata::changed(&app.gcx);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Validates, writes and publishes browser settings for the next browser launch.
@@ -421,11 +611,33 @@ pub(crate) async fn save_browser_settings(
     config_dir: &Path,
     settings: &BrowserSettings,
 ) -> Result<(), ScratchError> {
+    let mut state = DISK_STATE.lock().await;
+    let lock = lock_browser_settings(config_dir).await?;
+    write_browser_settings(config_dir, settings, lock).await?;
+    observe_protected_launch(&mut state, config_dir, &settings.launch);
+    Ok(())
+}
+
+async fn write_browser_settings(
+    config_dir: &Path,
+    settings: &BrowserSettings,
+    lock: fs::File,
+) -> Result<(), ScratchError> {
     settings.validate().map_err(bad_request)?;
-    let path = settings_path(config_dir);
+    let config_dir = config_dir.to_path_buf();
     let yaml = serde_yaml::to_string(settings)
-        .map_err(|e| server_error(format!("cannot serialize browser settings: {}", e)))?;
-    atomic_write(&path, &yaml).await?;
+        .map_err(|_| server_error("Cannot serialize browser settings."))?;
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let mut temp = tempfile::NamedTempFile::new_in(&config_dir)?;
+        temp.write_all(yaml.as_bytes())?;
+        temp.flush()?;
+        temp.persist(settings_path(&config_dir))?;
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|_| server_error("Browser settings write task failed."))?
+    .map_err(|_| server_error("Cannot write browser settings."))?;
     publish(settings.clone());
     Ok(())
 }
@@ -433,6 +645,167 @@ pub(crate) async fn save_browser_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::routing::post;
+    use axum::Router;
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn settings_file_lock_prevents_overlapping_worker_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path();
+        let guard = lock_browser_settings(config_dir).await.unwrap();
+        assert_eq!(
+            lock_browser_settings(config_dir)
+                .await
+                .unwrap_err()
+                .status_code,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(guard);
+        assert!(lock_browser_settings(config_dir).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn explicit_launch_read_and_save_scope_private_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            config_dir.clone(),
+        )
+        .await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some("browser-token".into());
+        let app = AppState::from_gcx(gcx).await;
+        let router = Router::new()
+            .route("/settings", post(handle_v1_browser_settings_post))
+            .route("/reveal", post(handle_v1_browser_settings_reveal_launch))
+            .with_state(app);
+        let send = |path: &str, origin: Option<&str>, token: Option<&str>, payload: Value| {
+            let mut request = Request::post(path).header(header::HOST, "127.0.0.1:8001");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            if let Some(token) = token {
+                request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            router
+                .clone()
+                .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+        };
+        let origin = Some("http://127.0.0.1:8001");
+        let token = Some("browser-token");
+        let mut settings = BrowserSettings::default();
+        settings.launch.extra_args = vec!["--lang=en".into()];
+        settings.launch.proxy_server = "http://test:fixture@proxy.test:80".into();
+        settings.launch.proxy_bypass = "example.test".into();
+        tokio::fs::write(
+            settings_path(&config_dir),
+            serde_yaml::to_string(&settings).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        for path in ["/reveal", "/settings"] {
+            for (origin, token, status) in [
+                (None, token, StatusCode::FORBIDDEN),
+                (Some("null"), token, StatusCode::FORBIDDEN),
+                (Some("http://other.test"), token, StatusCode::FORBIDDEN),
+                (origin, None, StatusCode::UNAUTHORIZED),
+                (origin, Some("wrong"), StatusCode::UNAUTHORIZED),
+            ] {
+                let response = send(path, origin, token, json!({})).await.unwrap();
+                assert_eq!(response.status(), status);
+                let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+                assert!(!String::from_utf8_lossy(&body).contains("fixture@"));
+            }
+        }
+
+        let initial = load_projection(&config_dir).await;
+        let redacted = serde_json::to_value(&initial).unwrap();
+        assert_eq!(redacted["launch"]["extra_args"], json!([]));
+        assert_eq!(redacted["launch"]["proxy_server"], "");
+        assert_eq!(redacted["launch"]["proxy_bypass"], "");
+        assert!(!redacted.to_string().contains("fixture@"));
+
+        let response = send("/reveal", origin, token, json!({})).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CACHE_CONTROL],
+            "private, no-store"
+        );
+        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let revealed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(revealed["revision"], redacted["protected_launch_revision"]);
+        assert_eq!(
+            revealed["launch"],
+            json!(ProtectedLaunch::from(&settings.launch))
+        );
+        assert_eq!(revealed.as_object().unwrap().len(), 2);
+
+        let response = send(
+            "/settings",
+            origin,
+            token,
+            json!({"lifecycle":{"idle_timeout_secs":900}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(hyper::body::to_bytes(response.into_body())
+            .await
+            .unwrap()
+            .is_empty());
+        let public_edit = load_projection(&config_dir).await;
+        assert_eq!(
+            public_edit.protected_launch_revision,
+            initial.protected_launch_revision
+        );
+        settings.lifecycle.idle_timeout_secs = 900;
+        assert_eq!(saved_settings(&config_dir).await.unwrap(), settings);
+
+        let response = send(
+            "/settings",
+            origin,
+            token,
+            json!({"launch":{"proxy_bypass":""}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(saved_settings(&config_dir).await.unwrap(), settings);
+
+        let patch = json!({"launch":{"proxy_bypass":""}, "protected_launch_revision": revealed["revision"]});
+        let response = send("/settings", origin, token, patch.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        settings.launch.proxy_bypass.clear();
+        assert_eq!(saved_settings(&config_dir).await.unwrap(), settings);
+        let private_edit = load_projection(&config_dir).await;
+        assert_ne!(
+            private_edit.protected_launch_revision,
+            initial.protected_launch_revision
+        );
+        let response = send("/settings", origin, token, patch).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+
+        settings.launch.extra_args.push("--lang=de".into());
+        tokio::fs::write(
+            settings_path(&config_dir),
+            serde_yaml::to_string(&settings).unwrap(),
+        )
+        .await
+        .unwrap();
+        let disk_edit = load_projection(&config_dir).await;
+        assert_ne!(
+            disk_edit.protected_launch_revision,
+            private_edit.protected_launch_revision
+        );
+        assert!(disk_edit.settings.launch.extra_args.is_empty());
+    }
 
     #[test]
     fn defaults_mirror_the_launch_option_defaults() {

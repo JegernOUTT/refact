@@ -31,6 +31,7 @@ async fn fixture() -> Fixture {
         vec![],
     )
     .await;
+    agent.lock().await.work_project_root = Some(_temp.path().to_path_buf());
     Fixture {
         _temp,
         app,

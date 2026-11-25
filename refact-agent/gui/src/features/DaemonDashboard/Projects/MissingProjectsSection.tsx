@@ -10,12 +10,10 @@ import styles from "./Projects.module.css";
 
 type MissingProjectsSectionProps = {
   workers: DaemonWorker[];
-  onMutated: () => void;
 };
 
 export function MissingProjectsSection({
   workers,
-  onMutated,
 }: MissingProjectsSectionProps) {
   const [expanded, setExpanded] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -30,7 +28,6 @@ export function MissingProjectsSection({
     setForgettingId(projectId);
     try {
       await forget(projectId).unwrap();
-      onMutated();
     } catch {
       setError("Failed to forget the project.");
     } finally {
@@ -47,7 +44,6 @@ export function MissingProjectsSection({
         await forget(worker.project_id).unwrap();
       }
       setConfirmOpen(false);
-      onMutated();
     } catch {
       setError("Failed to forget some projects; the rest were left in place.");
     } finally {

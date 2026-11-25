@@ -3,7 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { CommentComposer } from "./CommentComposer";
 import { makeReview } from "./reviewFixtures";
 

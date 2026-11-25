@@ -3,7 +3,6 @@ import { useAppSelector } from "./useAppSelector";
 import { useGetToolGroupsQuery } from "./useGetToolGroupsQuery";
 import { useGetCapsQuery } from "./useGetCapsQuery";
 import { selectModel } from "../features/Chat/Thread/selectors";
-import { CodeChatModel } from "../services/refact/models";
 
 export const useCanUseTools = () => {
   const capsRequest = useGetCapsQuery();
@@ -22,7 +21,7 @@ export const useCanUseTools = () => {
     const modelName = chatModel || capsRequest.data.chat_default_model;
 
     if (!(modelName in capsRequest.data.chat_models)) return false;
-    const model: CodeChatModel = capsRequest.data.chat_models[modelName];
+    const model = capsRequest.data.chat_models[modelName];
     if ("supports_tools" in model && model.supports_tools) return true;
     return false;
   }, [capsRequest.data, toolsRequest.data, chatModel]);

@@ -47,6 +47,7 @@ export const EVENT_SUBKINDS: EventSubkind[] = [
   "plan_delta",
   "goal_delta",
   "goal_pursuit",
+  "background_result",
   "system_notice",
 ];
 
@@ -63,6 +64,7 @@ const EVENT_SUBKIND_ICONS: Record<EventSubkind, LucideIcon> = {
   plan_delta: ClipboardList,
   goal_delta: Target,
   goal_pursuit: Compass,
+  background_result: Microscope,
   system_notice: Info,
 };
 
@@ -79,6 +81,7 @@ const EVENT_SUBKIND_TONES: Record<EventSubkind, EventTone> = {
   plan_delta: "accent",
   goal_delta: "accent",
   goal_pursuit: "accent",
+  background_result: "default",
   system_notice: "default",
 };
 
@@ -95,6 +98,7 @@ const EVENT_SUBKIND_LABELS: Record<EventSubkind, string> = {
   plan_delta: "Plan update",
   goal_delta: "Goal update",
   goal_pursuit: "Goal pursuit",
+  background_result: "Background result",
   system_notice: "System notice",
 };
 

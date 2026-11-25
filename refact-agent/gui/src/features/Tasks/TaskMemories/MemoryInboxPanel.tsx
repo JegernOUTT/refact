@@ -19,20 +19,30 @@ import {
   Text,
 } from "../../../components/ui";
 import {
-  taskMemoriesApi,
+  type TaskMemoriesQuery,
   type TaskMemoryEntry,
   useArchiveTaskMemoryMutation,
-  useGetTaskMemoryFacetsQuery,
-  useListTaskMemoriesQuery,
+  useLazyGetTaskMemoryFacetsQuery,
+  useLazyListTaskMemoriesQuery,
   usePinTaskMemoryMutation,
   useTriageTaskMemoriesMutation,
 } from "../../../services/refact/taskMemoriesApi";
-import { useAppDispatch, useAppSelector } from "../../../hooks";
+import { useStore } from "react-redux";
+import type { AppStore } from "../../../app/store";
+import { useAppSelector } from "../../../hooks";
 import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
+import {
+  selectBusProjection,
+  useBusProjection,
+} from "../../../services/refact/eventBus/store";
+import { resolveProjectRoot } from "../../Chat/currentProject";
 import { MemoryCard } from "./MemoryCard";
 import styles from "./MemoryInboxPanel.module.css";
 
 const ALL_VALUE = "all";
+const useAppStore = useStore.withTypes<AppStore>();
+
+type TaskMemoriesRevision = { revision: number };
 
 const MEMORY_KINDS = [
   "decision",
@@ -94,21 +104,24 @@ function useDebouncedValue(value: string, delayMs: number): string {
 export const MemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
   taskId,
 }) => {
-  const endpoint = useAppSelector((state) =>
-    getEngineEndpointIdentity(state.config),
+  const scope = useAppSelector(({ config, current_project }) =>
+    JSON.stringify([
+      getEngineEndpointIdentity(config),
+      config.apiKey,
+      resolveProjectRoot(
+        current_project.projectRoot,
+        current_project.workspaceRoots,
+      ),
+      taskId,
+    ]),
   );
-  return (
-    <ScopedMemoryInboxPanel
-      key={JSON.stringify([endpoint, taskId])}
-      taskId={taskId}
-    />
-  );
+  return <ScopedMemoryInboxPanel key={scope} taskId={taskId} />;
 };
 
 const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
   taskId,
 }) => {
-  const dispatch = useAppDispatch();
+  const store = useAppStore();
   const [kind, setKind] = useState(ALL_VALUE);
   const [namespace, setNamespace] = useState(ALL_VALUE);
   const [selectedTags, setSelectedTags] = useState<ReadonlySet<string>>(
@@ -124,6 +137,7 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
     ReadonlyMap<string, MemoryAction>
   >(() => new Map());
   const [triageStatus, setTriageStatus] = useState<ActionStatus | null>(null);
+  const [triageCursor, setTriageCursor] = useState<string>();
   const pendingMemories = useRef(new Set<string>());
   const triagePending = useRef(false);
   const active = useRef(true);
@@ -146,8 +160,73 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
     }),
     [kind, namespace, serverSearch, taskId],
   );
-  const { data, isFetching, error, refetch } = useListTaskMemoriesQuery(query);
-  const { data: facets } = useGetTaskMemoryFacetsQuery({ taskId });
+  const [loadMemories, { data, isFetching, isUninitialized, error }] =
+    useLazyListTaskMemoriesQuery();
+  const [loadFacets, facetsQuery] = useLazyGetTaskMemoryFacetsQuery();
+  const { data: facets } = facetsQuery;
+  const interest = useMemo(
+    () => ({ topic: "task.memories" as const, resource_id: taskId }),
+    [taskId],
+  );
+  const { data: projection, error: busError } =
+    useBusProjection<TaskMemoriesRevision>(interest);
+  const revision = projection?.revision;
+  const firstRevision = useRef<number>();
+  const latestRevision = useRef<number>();
+  const listRequest = useRef<string>();
+  const facetRequest = useRef<string>();
+  const [listRevision, setListRevision] = useState<number>();
+  const [facetRevision, setFacetRevision] = useState<number>();
+
+  useEffect(() => {
+    if (typeof revision === "number") {
+      firstRevision.current ??= revision;
+      latestRevision.current = revision;
+    }
+  }, [revision]);
+
+  const currentRevision = useCallback(
+    () =>
+      selectBusProjection<TaskMemoriesRevision>(store.getState(), interest)
+        ?.revision ?? latestRevision.current,
+    [interest, store],
+  );
+  const readMemories = useCallback(
+    async (args: TaskMemoriesQuery) => {
+      const baseline = currentRevision();
+      const request = loadMemories(args);
+      listRequest.current = request.requestId;
+      await request.unwrap();
+      if (active.current && listRequest.current === request.requestId) {
+        setListRevision(baseline);
+      }
+    },
+    [currentRevision, loadMemories],
+  );
+  const readFacets = useCallback(async () => {
+    const baseline = currentRevision();
+    const request = loadFacets({ taskId });
+    facetRequest.current = request.requestId;
+    await request.unwrap();
+    if (active.current && facetRequest.current === request.requestId) {
+      setFacetRevision(baseline);
+    }
+  }, [currentRevision, loadFacets, taskId]);
+
+  useEffect(() => {
+    void readMemories(query).catch(() => undefined);
+  }, [query, readMemories]);
+  useEffect(() => {
+    void readFacets().catch(() => undefined);
+  }, [readFacets]);
+
+  const latest = revision ?? latestRevision.current;
+  const isStale =
+    latest !== undefined &&
+    ((data !== undefined &&
+      latest !== (listRevision ?? firstRevision.current ?? latest)) ||
+      (facets !== undefined &&
+        latest !== (facetRevision ?? firstRevision.current ?? latest)));
   const [pinMemory] = usePinTaskMemoryMutation();
   const [archiveMemory] = useArchiveTaskMemoryMutation();
   const [triageDone] = useTriageTaskMemoriesMutation();
@@ -173,24 +252,17 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
 
   const visibleMemories = useMemo(() => {
     const memories = [...(data?.memories ?? [])];
-    for (const action of memoryActions.values()) {
-      if (
-        action.kind === "archive" &&
-        action.status !== "success" &&
-        !memories.some((memory) => memory.filename === action.memory.filename)
-      ) {
-        memories.push(action.memory);
-      }
-    }
-    return memories.filter((memory) => {
-      if (kind !== ALL_VALUE && memory.kind !== kind) return false;
-      if (namespace !== ALL_VALUE && memory.namespace !== namespace)
-        return false;
-      if (!clientMatches(memory, search)) return false;
+    return memories.flatMap((memory) => {
+      if (kind !== ALL_VALUE && memory.kind !== kind) return [];
+      if (namespace !== ALL_VALUE && memory.namespace !== namespace) return [];
+      if (!clientMatches(memory, search)) return [];
       for (const tag of selectedTags) {
-        if (!memory.tags.includes(tag)) return false;
+        if (!memory.tags.includes(tag)) return [];
       }
-      return true;
+      const action = memoryActions.get(memory.filename);
+      return action?.status === "pending" && action.kind !== "archive"
+        ? [{ ...memory, pinned: action.kind === "pin" }]
+        : [memory];
     });
   }, [data?.memories, kind, memoryActions, namespace, search, selectedTags]);
 
@@ -232,28 +304,13 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
       );
       try {
         if (kind === "archive") {
-          const response = await archiveMemory({ taskId, filename }).unwrap();
-          if (
-            (response.ok as unknown) !== true ||
-            response.filename !== filename ||
-            !response.archived_filename
-          ) {
-            throw new Error("Archive response was not confirmed");
-          }
+          await archiveMemory({ taskId, filename }).unwrap();
         } else {
-          const pinned = kind === "pin";
-          const response = await pinMemory({
+          await pinMemory({
             taskId,
             filename,
-            pinned,
+            pinned: kind === "pin",
           }).unwrap();
-          if (
-            (response.ok as unknown) !== true ||
-            response.filename !== filename ||
-            response.pinned !== pinned
-          ) {
-            throw new Error("Pin response was not confirmed");
-          }
         }
         if (!active.current) return;
         setMemoryActions((previous) =>
@@ -289,7 +346,7 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
 
   const handleRefresh = useCallback(async () => {
     try {
-      await refetch().unwrap();
+      await Promise.all([readMemories(query), readFacets()]);
       if (!active.current) return;
       setMemoryActions(
         (previous) =>
@@ -304,52 +361,46 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
     } catch {
       return;
     }
-  }, [memoryActions, refetch]);
+  }, [memoryActions, query, readFacets, readMemories]);
 
   const handleTriageDone = useCallback(async () => {
     if (triagePending.current) return;
     triagePending.current = true;
     setTriageStatus("pending");
     const cursor = new Date().toISOString();
-    const patch = dispatch(
-      taskMemoriesApi.util.updateQueryData(
-        "listTaskMemories",
-        query,
-        (draft) => {
-          draft.since = cursor;
-          draft.new_count = 0;
-        },
-      ),
-    );
+    setTriageCursor(cursor);
     try {
-      const response = await triageDone({ taskId, cursor }).unwrap();
-      if (
-        (response.ok as unknown) !== true ||
-        typeof response.cursor !== "string"
-      ) {
-        throw new Error("Triage response was not confirmed");
-      }
-      if (!active.current) return;
-      setTriageStatus("success");
-      dispatch(
-        taskMemoriesApi.util.invalidateTags([
-          { type: "TaskMemories", id: taskId },
-        ]),
-      );
+      await triageDone({ taskId, cursor }).unwrap();
+      if (active.current) setTriageStatus("success");
     } catch {
-      patch.undo();
       if (active.current) setTriageStatus("error");
     } finally {
       triagePending.current = false;
     }
-  }, [dispatch, query, taskId, triageDone]);
+  }, [taskId, triageDone]);
+
+  if (
+    busError?.code === "unauthorized" ||
+    busError?.code === "revoked" ||
+    busError?.code === "not_found"
+  ) {
+    return (
+      <ErrorState
+        title="Task memories are no longer available"
+        description="Access to this task changed."
+      />
+    );
+  }
 
   return (
     <div className={`${styles.root} rf-enter`}>
       <Flex justify="between" align="start" gap="3" className={styles.header}>
         <div className={styles.headerCopy}>
           <Text weight="bold" size="3" as="div">
-            {data?.new_count ?? 0} new since {formatSince(data?.since)}
+            {triageStatus === "pending" ? 0 : data?.new_count ?? 0} new since{" "}
+            {formatSince(
+              triageStatus === "pending" ? triageCursor : data?.since,
+            )}
           </Text>
           <Text size="1" as="div" className={styles.mutedText}>
             {visibleMemories.length} memories shown
@@ -359,16 +410,31 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
             Mark all triaged updates the cursor for this entire task, including
             memories hidden by filters. It does not archive memories.
           </Text>
+          {isStale && (
+            <Text size="1" as="div" role="status" className={styles.mutedText}>
+              Memories or filters may be out of date. Refresh to see the latest.
+            </Text>
+          )}
         </div>
-        <Button
-          size="md"
-          variant="soft"
-          onClick={() => void handleTriageDone()}
-          disabled={triageStatus === "pending"}
-          loading={triageStatus === "pending"}
-        >
-          Mark all triaged
-        </Button>
+        <Flex gap="2" wrap="wrap" justify="end">
+          <Button
+            size="md"
+            variant="soft"
+            onClick={() => void handleRefresh()}
+            disabled={isFetching || facetsQuery.isFetching}
+          >
+            Refresh memories
+          </Button>
+          <Button
+            size="md"
+            variant="soft"
+            onClick={() => void handleTriageDone()}
+            disabled={triageStatus === "pending"}
+            loading={triageStatus === "pending"}
+          >
+            Mark all triaged
+          </Button>
+        </Flex>
       </Flex>
 
       <Surface
@@ -528,9 +594,13 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
         </Flex>
       </Surface>
 
-      {error && (
+      {(error ?? facetsQuery.error) && (
         <ErrorState
-          title="Failed to load task memories."
+          title={
+            error
+              ? "Failed to load task memories."
+              : "Failed to load memory filters."
+          }
           variant="compact"
           className={styles.errorState}
         />
@@ -542,15 +612,6 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
             title="Could not confirm task-wide triage."
             className={styles.errorState}
             description="The previous cursor view was restored. Check your connection and permissions, refresh memories, then use Mark all triaged to retry."
-            retry={
-              <Button
-                size="sm"
-                variant="soft"
-                onClick={() => void handleRefresh()}
-              >
-                Refresh memories
-              </Button>
-            }
           />
         ) : triageStatus ? (
           <Text size="1" role="status" className={styles.actionFeedback}>
@@ -572,15 +633,6 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
                   ? "Use Archive and Confirm archive to retry."
                   : `Use ${action.kind === "pin" ? "Pin" : "Unpin"} to retry.`
               }`}
-              retry={
-                <Button
-                  size="sm"
-                  variant="soft"
-                  onClick={() => void handleRefresh()}
-                >
-                  Refresh memories
-                </Button>
-              }
             />
           ) : (
             <Text
@@ -599,7 +651,7 @@ const ScopedMemoryInboxPanel: React.FC<MemoryInboxPanelProps> = ({
             </Text>
           ),
         )}
-        {isFetching && !data ? (
+        {(isFetching || isUninitialized) && !data ? (
           <div className={styles.loadingState}>
             <Spinner />
           </div>

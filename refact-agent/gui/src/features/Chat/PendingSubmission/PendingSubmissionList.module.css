@@ -1,0 +1,35 @@
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--rf-space-1);
+  list-style: none;
+  margin: 0;
+  max-height: 12rem;
+  min-width: 0;
+  overflow: auto;
+  padding: 0;
+}
+
+.item {
+  border-radius: var(--rf-radius-ctl);
+  background: var(--rf-surface-2);
+  overflow-wrap: anywhere;
+  padding: var(--rf-space-2);
+}
+
+.status {
+  color: var(--rf-color-muted);
+  font-size: var(--rf-text-1);
+}
+
+.text {
+  max-height: 5rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.actions {
+  display: flex;
+  gap: var(--rf-space-2);
+  margin-top: var(--rf-space-1);
+}

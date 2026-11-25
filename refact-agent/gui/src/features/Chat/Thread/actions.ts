@@ -1,3 +1,7 @@
+import {
+  captureChatOpenReset,
+  selectBusProjection,
+} from "../../../services/refact/eventBus/store";
 import { createAction, createAsyncThunk } from "@reduxjs/toolkit";
 import { v4 as uuidv4 } from "uuid";
 import {
@@ -16,7 +20,7 @@ import type { ToolConfirmationPauseReason } from "../../../services/refact";
 import { type ChatMessages } from "../../../services/refact/types";
 import type { ChatEventEnvelope } from "../../../services/refact/chatSubscription";
 import type { WorktreeMeta } from "../../../services/refact/worktrees";
-import type { AppDispatch, RootState } from "../../../app/store";
+import type { AppDispatch, AppStore, RootState } from "../../../app/store";
 import { type SystemPrompts } from "../../../services/refact/prompts";
 import { ChatHistoryItem } from "../../History/historySlice";
 import { ideToolCallResponse } from "../../../hooks/useEventBusForIDE";
@@ -26,14 +30,37 @@ import {
   isUserMessage,
 } from "../../../services/refact";
 import {
-  sendUserMessage,
-  sendChatCommand,
+  applyValidatedChatSettings,
+  ChatCommandHttpError,
+  ChatSettingsConflictError,
+  openChatSession,
+  sendVersionedUserMessage,
   type MessageContent,
-  updateChatParams,
+  type OrdinarySettingsPatch,
 } from "../../../services/refact/chatCommands";
+import {
+  beginPendingSubmission,
+  pendingSubmissionStore,
+} from "../PendingSubmission/state";
+import {
+  confirmSettingsFromSend,
+  rejectSettingsFromSend,
+  reserveSettingsForSend,
+  sameSettingsConnection,
+  settingsForSend,
+} from "./versionedSettings";
 import { selectConfig, selectApiKey } from "../../Config/configSlice";
 import { hasUsableEngineEndpoint } from "../../../services/refact/apiUrl";
-import { selectCurrentThreadId, selectMessagesById } from "./selectors";
+import { capsInterest, readCapsSnapshot } from "../../../services/refact/caps";
+import { readMetadataSection } from "../../../services/refact/clientState";
+import { resolveNewChatModel } from "./composerModel";
+import {
+  selectContextRebuildRequiredById,
+  selectCurrentThreadId,
+  selectIsBuddyChat,
+  selectMessagesById,
+  selectRuntimeById,
+} from "./selectors";
 import { push } from "../../Pages/pagesSlice";
 import type {
   DiagnosticContext,
@@ -59,7 +86,7 @@ function buildThreadParamsPatch(
   if (thread.tool_use) patch.tool_use = thread.tool_use;
   if (thread.mode) patch.mode = thread.mode;
   if (thread.model.trim()) patch.model = thread.model;
-  if ("boost_reasoning" in thread)
+  if (typeof thread.boost_reasoning === "boolean")
     patch.boost_reasoning = thread.boost_reasoning;
   if ("include_project_info" in thread)
     patch.include_project_info = thread.include_project_info;
@@ -137,6 +164,334 @@ export interface TaskMeta {
   planner_chat_id?: string;
 }
 
+type SubmitChatMessage = {
+  chatId: string;
+  content: MessageContent;
+  onRequestId?: (requestId: string) => void;
+  priority?: boolean;
+  contextFiles?: unknown[];
+  attachments?: unknown[];
+  suppressAutoEnrichment?: boolean;
+  appContextIds?: string[];
+  initialSettings?: OrdinarySettingsPatch;
+  validatedScope?: Record<string, unknown>;
+};
+
+const openingChats = new WeakMap<
+  AppStore,
+  Map<
+    string,
+    {
+      state: RootState;
+      isCurrent?: () => boolean;
+      result: ReturnType<typeof openChatSession>;
+    }
+  >
+>();
+
+export function openChatForSubscription(store: AppStore, chatId: string) {
+  const state = store.getState();
+  let requests = openingChats.get(store);
+  if (!requests) {
+    requests = new Map();
+    openingChats.set(store, requests);
+  }
+  const tracked = requests;
+  const current = requests.get(chatId);
+  const resetOpenedTopics = store.dispatch(captureChatOpenReset(chatId));
+  if (
+    current &&
+    sameSettingsConnection(current.state, state) &&
+    (current.isCurrent?.() ?? !resetOpenedTopics)
+  )
+    return current.result;
+  const request = openChatSession(
+    chatId,
+    selectConfig(state),
+    selectApiKey(state) ?? undefined,
+  )
+    .then((opened) => {
+      if (!sameSettingsConnection(state, store.getState()))
+        throw new Error(
+          "The engine connection changed while opening the chat.",
+        );
+      resetOpenedTopics?.reset();
+      return opened;
+    })
+    .finally(() => {
+      if (tracked.get(chatId)?.result === request) tracked.delete(chatId);
+    });
+  requests.set(chatId, {
+    state,
+    isCurrent: resetOpenedTopics?.isCurrent,
+    result: request,
+  });
+  return request;
+}
+
+function isUnknownSendOutcome(error: unknown): boolean {
+  if (!(error instanceof ChatCommandHttpError) || error.status !== 409)
+    return false;
+  try {
+    const body: unknown = JSON.parse(error.body);
+    return (
+      body !== null &&
+      typeof body === "object" &&
+      "code" in body &&
+      body.code === "outcome_unknown"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isDefiniteCommandRejection(error: unknown): boolean {
+  if (!(error instanceof ChatCommandHttpError)) return false;
+  if (error.status >= 400 && error.status < 500) return error.status !== 408;
+  if (error.status !== 503) return false;
+  try {
+    const body: unknown = JSON.parse(error.body);
+    return (
+      body !== null &&
+      typeof body === "object" &&
+      "code" in body &&
+      body.code === "engine_stopping"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function submitChatMessage(
+  store: AppStore,
+  input: SubmitChatMessage,
+) {
+  const { chatId, content } = input;
+  const state = store.getState();
+  const initial = selectRuntimeById(state, chatId);
+  if (
+    initial?.locally_created &&
+    !initial.thread.messages.length &&
+    !selectIsBuddyChat(state, chatId)
+  ) {
+    const caps = readCapsSnapshot(
+      readMetadataSection(selectBusProjection(state, capsInterest), "caps"),
+    );
+    const selected = input.initialSettings?.model ?? initial.thread.model;
+    if (caps) {
+      const { model, preselect } = resolveNewChatModel(caps, selected);
+      if (!model) throw new Error("Choose a model to send.");
+      if (preselect)
+        store.dispatch(
+          setChatModel({
+            chatId,
+            model: preselect,
+            modelMaxContextTokens: caps.chat_models[preselect].n_ctx,
+          }),
+        );
+    }
+  }
+  const config = selectConfig(state);
+  const apiKey = selectApiKey(state) ?? undefined;
+  const pending = beginPendingSubmission(store, chatId, {
+    text:
+      typeof content === "string"
+        ? content
+        : content
+            .flatMap((part) => (part.type === "text" ? [part.text] : []))
+            .join("\n"),
+    imageCount:
+      typeof content === "string"
+        ? 0
+        : content.filter((part) => part.type === "image_url").length,
+  });
+  const stillCurrent = () =>
+    pending.isCurrentConnection() &&
+    sameSettingsConnection(state, store.getState());
+  const runtime = () => selectRuntimeById(store.getState(), chatId);
+  let attemptedPost = false;
+  let ownMutation: string | undefined;
+  try {
+    if (selectContextRebuildRequiredById(state, chatId))
+      throw new Error("Rebuild context before sending.");
+    let revision = runtime()?.settings_revision;
+    let admissionWindow = runtime()?.admission_window;
+    if (!revision && runtime()?.settings_last_observed_revision) {
+      throw new Error(
+        "Chat settings are still loading. Try sending again when they are ready.",
+      );
+    }
+    if (!revision || !admissionWindow) {
+      const opened = await openChatForSubscription(store, chatId);
+      revision = opened.revision;
+      admissionWindow = opened.admissionWindow;
+      if (!pending.bindIncarnation(revision.split(".")[0])) {
+        throw new Error(
+          "The chat changed before sending. Review current settings and try again.",
+        );
+      }
+      if (!stillCurrent())
+        throw new Error("The engine connection changed before sending.");
+      store.dispatch(
+        bindSubmissionIncarnation({
+          chatId,
+          incarnation: revision.split(".")[0],
+        }),
+      );
+    }
+    if (input.validatedScope && Object.keys(input.validatedScope).length) {
+      const linkedRevision = await applyValidatedChatSettings(
+        chatId,
+        input.validatedScope,
+        config,
+        apiKey,
+      );
+      if (!linkedRevision)
+        throw new Error("The engine did not confirm the chat scope.");
+      revision = linkedRevision;
+    }
+    if (!stillCurrent())
+      throw new Error("The engine connection changed before sending.");
+    const settings = settingsForSend(
+      runtime(),
+      revision,
+      input.initialSettings,
+    );
+    if (settings.pending_patch && !runtime()?.settings_intent?.active) {
+      ownMutation = settings.pending_patch.mutation_id;
+      reserveSettingsForSend(store, chatId, settings);
+    }
+    const requestId = `${admissionWindow}.${uuidv4()}`;
+    pending.sending(requestId);
+    input.onRequestId?.(requestId);
+    attemptedPost = true;
+    const receipt = await sendVersionedUserMessage(
+      chatId,
+      content,
+      config,
+      settings,
+      {
+        apiKey,
+        clientMessageId: pending.id,
+        requestId,
+        priority: input.priority,
+        contextFiles: input.contextFiles,
+        attachments: input.attachments,
+        suppressAutoEnrichment: input.suppressAutoEnrichment,
+        appContextIds: input.appContextIds,
+      },
+    );
+    if (stillCurrent()) {
+      if (receipt.settings)
+        confirmSettingsFromSend(store, chatId, receipt.settings);
+      if (receipt.disposition === "outcome_unknown") {
+        pending.fail(
+          "The previous Send outcome is unknown. Resend explicitly to try again.",
+          true,
+        );
+      } else {
+        pending.accepted();
+      }
+      if (receipt.status === "duplicate")
+        store.dispatch(requestSseRefresh({ chatId }));
+    }
+    return stillCurrent();
+  } catch (error) {
+    const conflict = error instanceof ChatSettingsConflictError;
+    const definiteRejection = isDefiniteCommandRejection(error);
+    if (stillCurrent() && (conflict || ownMutation)) {
+      if (ownMutation)
+        rejectSettingsFromSend(
+          store,
+          chatId,
+          ownMutation,
+          conflict || definiteRejection,
+        );
+      store.dispatch(requestSseRefresh({ chatId }));
+    }
+    pending.fail(
+      error instanceof Error ? error.message : "Could not send message.",
+      attemptedPost && (!definiteRejection || isUnknownSendOutcome(error)),
+    );
+    throw error;
+  } finally {
+    pending.release();
+  }
+}
+
+export const sendChatSubmission =
+  (input: SubmitChatMessage) =>
+  (_dispatch: AppDispatch, getState: () => RootState) =>
+    submitChatMessage(pendingSubmissionStore(getState), input);
+
+export const bindSubmissionIncarnation = createAction<{
+  chatId: string;
+  incarnation: string;
+}>("chatThread/bindSubmissionIncarnation");
+export const observeSubmissionSnapshot = createAction<{
+  chatId: string;
+  receipts: import("./types").SubmissionReceipt[];
+}>("chatThread/observeSubmissionSnapshot");
+
+export const observeSubmissionReceipt = createAction<{
+  chatId: string;
+  incarnation: string;
+  sequence: number;
+  receipt: import("./types").SubmissionReceipt;
+}>("chatThread/observeSubmissionReceipt");
+
+export function decodeSubmissionReceipt(
+  value: unknown,
+): import("./types").SubmissionReceipt | undefined {
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !("request_id" in value) ||
+    typeof value.request_id !== "string" ||
+    !value.request_id
+  )
+    return;
+  const state =
+    "state" in value
+      ? value.state
+      : "kind" in value
+        ? (
+            {
+              submission_accepted: "queued",
+              submission_preparing: "preparing",
+              submission_saved: "saved",
+              submission_dispatched: "dispatched",
+              submission_rejected: "rejected",
+              submission_cancelled: "cancelled",
+            } as Record<string, string>
+          )[String(value.kind)]
+        : undefined;
+  if (
+    state !== "queued" &&
+    state !== "preparing" &&
+    state !== "saved" &&
+    state !== "dispatched" &&
+    state !== "rejected" &&
+    state !== "cancelled"
+  )
+    return;
+  if (
+    (state === "saved" || state === "dispatched") &&
+    (!("message_id" in value) ||
+      typeof value.message_id !== "string" ||
+      !value.message_id)
+  )
+    return;
+  return {
+    requestId: value.request_id,
+    state,
+    ...("message_id" in value &&
+      typeof value.message_id === "string" && { messageId: value.message_id }),
+    ...("reason" in value &&
+      typeof value.reason === "string" && { reason: value.reason }),
+  };
+}
+
 export const sendIdeMessagesToCurrentChat = createAsyncThunk(
   "chatThread/sendIdeMessagesToCurrentChat",
   async (
@@ -145,24 +500,12 @@ export const sendIdeMessagesToCurrentChat = createAsyncThunk(
   ) => {
     const state = api.getState() as RootState;
     const chatId = arg.chatId ?? selectCurrentThreadId(state);
-    const connection = selectConfig(state);
-    const apiKey = selectApiKey(state) ?? undefined;
     if (!chatId) return;
+    const store = pendingSubmissionStore(api.getState as () => RootState);
 
-    const runtime = state.chat.threads[chatId];
-    if (!runtime) return;
-
-    const isNewChat = runtime.thread.messages.length === 0;
-
-    const patch = buildThreadParamsPatch(runtime.thread, isNewChat);
-    if (Object.keys(patch).length > 0) {
-      await sendChatCommand(chatId, connection, apiKey, {
-        type: "set_params",
-        patch,
-      });
-    }
-
+    const failures: unknown[] = [];
     for (const m of arg.messages) {
+      if (!sameSettingsConnection(state, store.getState())) break;
       if (!isUserMessage(m)) continue;
       const content = toMessageContent(m.content);
       const empty =
@@ -170,8 +513,18 @@ export const sendIdeMessagesToCurrentChat = createAsyncThunk(
           ? content.trim().length === 0
           : content.length === 0;
       if (empty) continue;
-      await sendUserMessage(chatId, content, connection, apiKey, arg.priority);
+      try {
+        const current = await submitChatMessage(store, {
+          chatId,
+          content,
+          priority: arg.priority,
+        });
+        if (!current) break;
+      } catch (error) {
+        failures.push(error);
+      }
     }
+    if (failures.length) throw failures[0];
   },
 );
 
@@ -181,6 +534,7 @@ export const createChatWithId = createAction<{
   title?: string;
   isTaskChat?: boolean;
   openTab?: boolean;
+  locallyCreated?: boolean;
   activate?: boolean;
   mode?: string;
   taskMeta?: TaskMeta;
@@ -211,19 +565,27 @@ export const openChatInModeAndStart = createAsyncThunk<
   "chatThread/openChatInModeAndStart",
   async ({ mode, initialMessage }, api) => {
     const chatId = uuidv4();
-    api.dispatch(createChatWithId({ id: chatId, mode, isNewChat: true }));
+    api.dispatch(
+      createChatWithId({
+        id: chatId,
+        mode,
+        locallyCreated: true,
+        isNewChat: true,
+      }),
+    );
     api.dispatch(push({ name: "chat" }));
 
     const state = api.getState();
     const connection = selectConfig(state);
     if (!hasUsableEngineEndpoint(connection)) return undefined;
 
-    const apiKey = selectApiKey(state) ?? undefined;
     const startMessage =
       initialMessage ?? (SETUP_START_MESSAGES[mode] || "Start setup.");
-
-    await updateChatParams(chatId, { mode }, connection, apiKey);
-    await sendUserMessage(chatId, startMessage, connection, apiKey);
+    await submitChatMessage(pendingSubmissionStore(api.getState), {
+      chatId,
+      content: startMessage,
+      initialSettings: { mode },
+    });
   },
 );
 
@@ -236,22 +598,12 @@ export const newChatWithInitialMessages = createAsyncThunk(
     api.dispatch(newChatAction({ title: arg.title }));
     const state = api.getState() as RootState;
     const chatId = state.chat.current_thread_id;
-    const connection = selectConfig(state);
-    const apiKey = selectApiKey(state) ?? undefined;
     if (!chatId) return;
+    const store = pendingSubmissionStore(api.getState as () => RootState);
 
-    const runtime = state.chat.threads[chatId];
-    if (runtime && runtime.thread.messages.length === 0) {
-      const patch = buildThreadParamsPatch(runtime.thread, true);
-      if (Object.keys(patch).length > 0) {
-        await sendChatCommand(chatId, connection, apiKey, {
-          type: "set_params",
-          patch,
-        });
-      }
-    }
-
+    const failures: unknown[] = [];
     for (const m of arg.messages) {
+      if (!sameSettingsConnection(state, store.getState())) break;
       if (!isUserMessage(m)) continue;
       const content = toMessageContent(m.content);
       const empty =
@@ -259,8 +611,18 @@ export const newChatWithInitialMessages = createAsyncThunk(
           ? content.trim().length === 0
           : content.length === 0;
       if (empty) continue;
-      await sendUserMessage(chatId, content, connection, apiKey, arg.priority);
+      try {
+        const current = await submitChatMessage(store, {
+          chatId,
+          content,
+          priority: arg.priority,
+        });
+        if (!current) break;
+      } catch (error) {
+        failures.push(error);
+      }
     }
+    if (failures.length) throw failures[0];
   },
 );
 
@@ -412,7 +774,6 @@ export const setThreadMode = createAction<{
   mode: string;
   threadDefaults?: {
     include_project_info?: boolean;
-    checkpoints_enabled?: boolean;
     auto_approve_editing_tools?: boolean;
     auto_approve_dangerous_commands?: boolean;
   };
@@ -422,10 +783,6 @@ export const setThreadWorktree = createAction<{
   chatId: string;
   worktree: WorktreeMeta | null;
 }>("chatThread/setThreadWorktree");
-
-export const setEnabledCheckpoints = createAction<
-  boolean | PayloadWithChatAndBoolean
->("chat/setEnabledCheckpoints");
 
 export const setBoostReasoning = createAction<PayloadWithChatAndBoolean>(
   "chatThread/setBoostReasoning",
@@ -542,37 +899,6 @@ export const setParallelToolCalls = createAction<{
   value: boolean | null;
 }>("chatThread/setParallelToolCalls");
 
-export const restoreChatFromBackend = createAsyncThunk<
-  undefined,
-  { id: string; fallback: ChatHistoryItem },
-  { dispatch: AppDispatch; state: RootState }
->("chatThread/restoreChatFromBackend", async ({ id, fallback }, thunkApi) => {
-  try {
-    const result = await thunkApi
-      .dispatch(
-        trajectoriesApi.endpoints.getTrajectory.initiate(id, {
-          forceRefetch: true,
-          subscribe: false,
-        }),
-      )
-      .unwrap();
-
-    const thread = trajectoryDataToChatThread(result);
-    const historyItem: ChatHistoryItem = {
-      ...thread,
-      createdAt: result.created_at,
-      updatedAt: result.updated_at,
-      title: result.title,
-      isTitleGenerated: result.isTitleGenerated,
-    };
-
-    thunkApi.dispatch(restoreChat(historyItem));
-  } catch {
-    thunkApi.dispatch(restoreChat(fallback));
-  }
-  return undefined;
-});
-
 export const clearPythonLiveState = createAction<{ id: string }>(
   "chatThread/clearPythonLiveState",
 );
@@ -581,6 +907,28 @@ export const removePythonApproval = createAction<{
   id: string;
   requestId: string;
 }>("chatThread/removePythonApproval");
+
+export const beginChatSettingsStream = createAction<{
+  chatId: string;
+  streamId: string;
+}>("chatThread/beginChatSettingsStream");
+
+export const clearChatSettingsConnection = createAction<{
+  keepProfile: boolean;
+}>("chatThread/clearChatSettingsConnection");
+
+export const observeChatSettingsHeader = createAction<{
+  chatId: string;
+  revision?: string;
+  admissionWindow?: string;
+  supported?: boolean;
+  thread?: import("../../../services/refact/chatSubscription").ThreadParams;
+}>("chatThread/observeChatSettingsHeader");
+
+export const replaceChatSettingsIntent = createAction<{
+  chatId: string;
+  intent: import("./versionedSettings").SettingsIntent | undefined;
+}>("chatThread/replaceChatSettingsIntent");
 
 export const applyChatEvent = createAction<ChatEventEnvelope>(
   "chatThread/applyChatEvent",
@@ -699,7 +1047,6 @@ export const openExistingBuddyChat = createAsyncThunk<
     mode: "buddy",
     tool_use: "agent",
     messages: [],
-    boost_reasoning: false,
     context_tokens_cap: undefined,
     include_project_info: true,
     increase_max_tokens: false,
@@ -810,22 +1157,6 @@ export const startBuddyInvestigation = createAsyncThunk<
     api.dispatch(push({ name: "chat" }));
 
     try {
-      await updateChatParams(
-        meta.chat_id,
-        {
-          title: meta.title,
-          mode: "buddy",
-          buddy_meta: {
-            is_buddy_chat: true,
-            buddy_chat_kind: "investigation",
-            workflow_id: null,
-          },
-          include_project_info: true,
-        },
-        connection,
-        apiKey,
-      );
-
       const prompt = buildBuddyInvestigationPrompt({
         triggerSource,
         triggerText,
@@ -838,15 +1169,20 @@ export const startBuddyInvestigation = createAsyncThunk<
         repoName: context.repo_name,
       });
 
-      await sendUserMessage(
-        meta.chat_id,
-        prompt,
-        connection,
-        apiKey,
-        undefined,
-        undefined,
-        true,
-      );
+      await submitChatMessage(pendingSubmissionStore(api.getState), {
+        chatId: meta.chat_id,
+        content: prompt,
+        suppressAutoEnrichment: true,
+        initialSettings: { mode: "buddy", include_project_info: true },
+        validatedScope: {
+          title: meta.title,
+          buddy_meta: {
+            is_buddy_chat: true,
+            buddy_chat_kind: "investigation",
+            workflow_id: null,
+          },
+        },
+      });
     } catch (error) {
       api.dispatch(
         updateChatRuntimeFromSessionState({

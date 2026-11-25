@@ -4,9 +4,8 @@ use crate::settings::{CoordinationSettings, SettingsError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -394,13 +393,13 @@ impl State {
 
 struct Inner {
     state: Mutex<State>,
-    revision: AtomicU64,
+    revision: watch::Sender<u64>,
 }
 
 impl Inner {
     // Call only after a visible transition and before releasing the state lock.
     fn publish(&self) {
-        self.revision.fetch_add(1, Ordering::Release);
+        self.revision.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -530,7 +529,7 @@ impl AdmissionScheduler {
     pub fn new(settings: CoordinationSettings) -> Self {
         AdmissionScheduler {
             inner: Arc::new(Inner {
-                revision: AtomicU64::new(0),
+                revision: watch::channel(0).0,
                 state: Mutex::new(State {
                     settings,
                     next_id: 1,
@@ -559,7 +558,11 @@ impl AdmissionScheduler {
 
     /// Cheap per-instance cache hint, not an admission or execution token.
     pub fn revision(&self) -> u64 {
-        self.inner.revision.load(Ordering::Acquire)
+        *self.inner.revision.borrow()
+    }
+
+    pub fn subscribe_revisions(&self) -> watch::Receiver<u64> {
+        self.inner.revision.subscribe()
     }
 
     pub fn settings(&self) -> CoordinationSettings {
@@ -723,7 +726,7 @@ pub struct AdmissionSchedulerHandle {
 
 impl AdmissionSchedulerHandle {
     pub fn revision(&self) -> u64 {
-        self.inner.revision.load(Ordering::Acquire)
+        *self.inner.revision.borrow()
     }
 
     pub fn cancel(&self, run: &RunKey) -> bool {

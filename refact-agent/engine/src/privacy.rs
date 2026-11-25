@@ -48,7 +48,14 @@ pub fn record_observation_status(gcx: &GlobalContext, status: &refact_exec::Obse
             last_error: None,
         },
     };
-    *gcx.privacy_observation_runtime.write().unwrap() = state;
+    {
+        let mut current = gcx.privacy_observation_runtime.write().unwrap();
+        if *current == state {
+            return;
+        }
+        *current = state;
+    }
+    crate::event_bus::metadata::changed(gcx);
 }
 
 pub async fn warn_observation_degraded_once(gcx: Arc<GlobalContext>, reason: &str) {
@@ -95,12 +102,16 @@ pub async fn global_only_policy(gcx: Arc<GlobalContext>) -> Option<refact_privac
 }
 
 pub async fn load_privacy_if_needed(gcx: Arc<GlobalContext>) -> Arc<PrivacySettings> {
+    reload_privacy(gcx, false).await
+}
+
+pub(crate) async fn reload_privacy(gcx: Arc<GlobalContext>, force: bool) -> Arc<PrivacySettings> {
     let current_time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let previous = gcx.privacy_settings.read().unwrap().clone();
-    if previous.loaded_ts + PRIVACY_TOO_OLD.as_secs() > current_time {
+    if !force && previous.loaded_ts + PRIVACY_TOO_OLD.as_secs() > current_time {
         return previous;
     }
     let _policy_io = gcx.privacy_policy_io.lock().await;
@@ -109,7 +120,7 @@ pub async fn load_privacy_if_needed(gcx: Arc<GlobalContext>) -> Arc<PrivacySetti
     let (config_dir, privacy_yaml, previous_load) = {
         let previous_settings = gcx.privacy_settings.read().unwrap().clone();
         let should_reload = previous_settings.loaded_ts + PRIVACY_TOO_OLD.as_secs() <= current_time;
-        if !should_reload {
+        if !force && !should_reload {
             return previous_settings;
         }
         (
@@ -157,19 +168,82 @@ fn install_policy_load(
         return gcx.privacy_settings.read().unwrap().clone();
     }
     let policy_changed = current.policy != loaded.policy;
+    let recovered = current.error.is_some();
     if !policy_changed {
         loaded.policy = current.policy.clone();
     }
     let new_privacy_settings = Arc::new(legacy_settings(&loaded.policy, current_time));
     *current = loaded;
     *gcx.privacy_settings.write().unwrap() = new_privacy_settings.clone();
+    drop(current);
     if policy_changed {
         gcx.tool_catalog_generations.advance_privacy();
+    }
+    if policy_changed || recovered {
+        classification_cache::request_warm(gcx);
     }
     new_privacy_settings
 }
 
 type WriteRevocation = refact_python_kernel::write_revocation::WriteRevocation;
+
+pub(crate) async fn watch_python_write_privacy(
+    gcx: &Arc<GlobalContext>,
+) -> Result<tokio_util::task::AbortOnDropHandle<()>, String> {
+    let mut paths = project_privacy_paths(get_project_dirs(gcx.clone()).await);
+    paths.push(global_privacy_path(gcx));
+    let (mut watcher, changed) = tokio::task::spawn_blocking(move || {
+        use notify::{Event, EventKind, RecursiveMode, Watcher};
+        let mut sources: Vec<_> = paths.into_iter().flat_map(|path| {
+            let canonical = canonical_path(path.to_string_lossy().into_owned());
+            [path, canonical]
+        }).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        let watched_paths = sources.clone();
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let wake = changed.clone();
+        let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if event.map_or(true, |event| {
+                event.need_rescan() || (!matches!(event.kind, EventKind::Access(_))
+                    && event.paths.iter().any(|path| {
+                        watched_paths.iter().any(|source| source.starts_with(path))
+                    }))
+            }) {
+                wake.notify_one();
+            }
+        }).map_err(|error| error.to_string())?;
+        let mut dirs: Vec<_> = sources.iter().flat_map(|path| {
+            path.ancestors().skip(1).filter(|parent| parent.is_dir()).take(2)
+        }).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+        for dir in dirs {
+            watcher.watch(dir, RecursiveMode::NonRecursive).map_err(|error| error.to_string())?;
+        }
+        Ok::<_, String>(((watcher, sources), changed))
+    }).await.map_err(|error| error.to_string())??;
+    reload_privacy(gcx.clone(), true).await;
+    let gcx = gcx.clone();
+    Ok(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = gcx.shutdown.cancelled() => break,
+                _ = changed.notified() => {
+                    use notify::{RecursiveMode, Watcher};
+                    for source in &watcher.1 {
+                        if let Some(dir) = source.parent().filter(|dir| dir.is_dir()) {
+                            if let Err(error) = watcher.0.watch(dir, RecursiveMode::NonRecursive) {
+                                tracing::warn!(%error, "Could not reattach the Python privacy watcher");
+                            }
+                        }
+                    }
+                    reload_privacy(gcx.clone(), true).await;
+                }
+            }
+        }
+    })))
+}
 
 #[cfg(test)]
 tokio::task_local! { pub(crate) static PYTHON_REVOCATION_MARKER_FACTORY: fn(&Path) -> std::io::Result<WriteRevocation>; }
@@ -238,6 +312,7 @@ pub async fn save_privacy_policy(
     let loaded = refact_privacy::load_policy(&path, &project_paths, Some(&previous_load)).await;
     if loaded.error.is_some() {
         install_policy_load(&gcx, loaded, 0);
+        crate::event_bus::metadata::changed(&gcx);
         return Ok(());
     }
     let current_time = SystemTime::now()
@@ -245,6 +320,7 @@ pub async fn save_privacy_policy(
         .map_err(|error| format!("system clock error: {error}"))?
         .as_secs();
     install_policy_load(&gcx, loaded, current_time);
+    crate::event_bus::metadata::changed(&gcx);
     Ok(())
 }
 

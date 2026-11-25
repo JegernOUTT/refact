@@ -1,13 +1,11 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { Activity, RefreshCw, Users } from "lucide-react";
 import { Button, IconButton, Text } from "../../components/ui";
 import { useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
-import {
-  useGetBuddyNativeWorkQuery,
-  type NativeWorkView,
-} from "../../services/refact/buddyNativeWork";
+import type { NativeWorkView } from "../../services/refact/buddyNativeWork";
+import { useBusConnection } from "../../services/refact/eventBus/store";
+import { useBuddyNativeWork } from "./bus/native";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import {
   BUDDY_TERMS,
@@ -164,29 +162,25 @@ function SessionCard({ row }: { row: NativeWorkView }) {
   );
 }
 
-function NativeWork({ identity }: { identity: string }) {
+function NativeWork() {
   const [open, setOpen] = useBuddyPersistentState(
     BUDDY_BACKGROUND_WORK_KEY,
     false,
   );
-  const [after, setAfter] = useState<string>();
-  const refetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchRef.current());
-  const query = useGetBuddyNativeWorkQuery(
-    { endpoint_identity: identity, after },
-    {
-      skip: !open,
-      pollingInterval: visible ? 5000 : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-    },
-  );
-  refetchRef.current = () => {
-    if (open) void query.refetch();
-  };
-  const data = query.currentData;
-  const sessions = data?.sessions;
-  const nextCursor = data?.next_cursor ?? null;
+  const [page, setPage] = useState(0);
+  const query = useBuddyNativeWork(!open);
+  const connection = useBusConnection();
+  const connectionFailed = connection.status === "failed";
+  const error =
+    query.error ?? (connectionFailed ? connection.error : undefined);
+  const data = query.currentData?.body;
+  const start =
+    Math.min(
+      page,
+      Math.max(0, Math.ceil((data?.sessions.length ?? 0) / 20) - 1),
+    ) * 20;
+  const sessions = data?.sessions.slice(start, start + 20);
+  const showMore = start + 20 < (data?.sessions.length ?? 0);
   return (
     <BuddySection
       title={BUDDY_TERMS.backgroundWork}
@@ -201,30 +195,26 @@ function NativeWork({ identity }: { identity: string }) {
             variant="ghost"
             icon={RefreshCw}
             aria-label="Refresh background work"
-            disabled={query.isFetching}
-            onClick={() => void query.refetch()}
+            disabled={connectionFailed || query.isFetching}
+            onClick={query.refetch}
           />
         ) : undefined
       }
       description="Live chats, goals and workers in the chats open right now. Read-only."
       footer={
-        nextCursor !== null || after !== undefined ? (
+        showMore || start > 0 ? (
           <>
-            {after !== undefined && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={() => setAfter(undefined)}
-              >
+            {start > 0 && (
+              <Button size="sm" variant="ghost" onClick={() => setPage(0)}>
                 First page
               </Button>
             )}
-            {nextCursor !== null && (
+            {showMore && (
               <Button
                 size="sm"
                 variant="ghost"
                 disabled={query.isFetching}
-                onClick={() => setAfter(nextCursor)}
+                onClick={() => setPage(start / 20 + 1)}
               >
                 Show more
               </Button>
@@ -233,13 +223,13 @@ function NativeWork({ identity }: { identity: string }) {
         ) : undefined
       }
     >
-      {query.error ? (
+      {connectionFailed || error ? (
         <BuddyErrorCallout
           compact
           thing="background work"
-          error={query.error}
-          retrying={query.isFetching}
-          onRetry={() => void query.refetch()}
+          error={error}
+          retrying={!connectionFailed && query.isFetching}
+          onRetry={connectionFailed ? undefined : query.refetch}
         />
       ) : !sessions ? (
         <BuddyLoading
@@ -254,11 +244,19 @@ function NativeWork({ identity }: { identity: string }) {
           title="No background work in open chats."
         />
       ) : (
-        <ul className={styles.workList}>
-          {sessions.map((row) => (
-            <SessionCard key={row.chat_id} row={row} />
-          ))}
-        </ul>
+        <>
+          {data?.truncated && (
+            <Text as="p" size="1" className={styles.note}>
+              Some chats weren&apos;t checked. Open the remaining chats to see
+              their work.
+            </Text>
+          )}
+          <ul className={styles.workList}>
+            {sessions.map((row) => (
+              <SessionCard key={row.chat_id} row={row} />
+            ))}
+          </ul>
+        </>
       )}
     </BuddySection>
   );
@@ -266,5 +264,5 @@ function NativeWork({ identity }: { identity: string }) {
 
 export function BuddyNativeWork() {
   const identity = useAppSelector(buddyOperatorIdentity);
-  return <NativeWork key={identity} identity={identity} />;
+  return <NativeWork key={identity} />;
 }

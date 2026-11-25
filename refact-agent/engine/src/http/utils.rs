@@ -7,6 +7,14 @@ use crate::custom_error::ScratchError;
 
 const SPAM_HANDLERS: &[&str] = &["rag-status", "ping"];
 
+fn is_private_submission_status(path: &str) -> bool {
+    let path = path.strip_prefix("/v1").unwrap_or(path);
+    let Some(path) = path.strip_prefix("/chats/") else { return false };
+    let mut parts = path.split('/');
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(chat), Some("submissions"), Some(request), None) if !chat.is_empty() && !request.is_empty())
+}
+
 fn is_spam_request(path: &Uri, method: &Method) -> bool {
     let handler_name = path.path().trim_start_matches('/');
     SPAM_HANDLERS.contains(&handler_name)
@@ -22,7 +30,8 @@ pub async fn request_logging_middleware<B>(
     next: Next<B>,
 ) -> Result<Response, ScratchError> {
     let handler_name = path.path().trim_start_matches('/');
-    let spam = is_spam_request(&path, &method);
+    let private = is_private_submission_status(path.path());
+    let spam = private || is_spam_request(&path, &method);
 
     if !spam {
         info!("\n--- HTTP {} starts ---\n", handler_name);
@@ -34,7 +43,9 @@ pub async fn request_logging_middleware<B>(
     // ScratchError::into_response creates an extension that is used to let us
     // preserve structured errors through Axum middleware.
     if let Some(e) = response.extensions_mut().remove::<ScratchError>() {
-        if e.status_code.is_server_error() {
+        if private {
+            return Err(e);
+        } else if e.status_code.is_server_error() {
             error!("{} returning, client will see \"{}\"", path, e);
         } else if e.status_code == StatusCode::NOT_FOUND {
             if !spam {

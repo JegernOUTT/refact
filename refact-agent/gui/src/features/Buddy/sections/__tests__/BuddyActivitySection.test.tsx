@@ -1,4 +1,11 @@
 import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../../__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+
+import {
   fireEvent,
   render,
   screen,
@@ -6,14 +13,10 @@ import {
   within,
 } from "../../../../utils/test-utils";
 import { http, HttpResponse } from "msw";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { server } from "../../../../utils/mockServer";
 import { setUpStore } from "../../../../app/store";
-import {
-  setBuddySnapshot,
-  clearNowPlaying,
-  dequeueRuntimeEvent,
-} from "../../buddySlice";
+import { clearNowPlaying, dequeueRuntimeEvent } from "../../buddySlice";
 import { BuddyHome } from "../../BuddyHome";
 import { BuddyActivityPanel } from "../../BuddyActivityPanel";
 import { BuddyRecentErrorsPanel } from "../../BuddyRecentErrorsPanel";
@@ -31,16 +34,13 @@ import {
   makeSnapshot,
 } from "../../__tests__/buddyHomeFixtures";
 
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
+
 // Existing legacy tests explicitly exercise the disabled compatibility contract.
 afterEach(() => resetBuddyPersistentState());
-
-beforeEach(() => {
-  server.use(
-    http.get("*/v1/buddy/operator/status", () =>
-      HttpResponse.json(operatorStatus("disabled")),
-    ),
-  );
-});
 
 vi.mock("../../BuddyCharacter", async () => {
   const { mockBuddyCharacterModule } = await import(
@@ -180,10 +180,6 @@ describe("BuddyHome_renders_all_sections", () => {
     } satisfies BuddyRuntimeEvent;
 
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -220,16 +216,19 @@ describe("BuddyHome_renders_all_sections", () => {
         HttpResponse.json({ ok: true }),
       ),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot(makePulse(), {
           runtime_queue: [runtimeA, runtimeB, runtimeC],
         }),
       ),
-    );
+    ]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
+    await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Activity" }));
     const errorsPanel = await screen.findByTestId("buddy-recent-errors-panel");
     expect(within(errorsPanel).getByText("×3")).toBeInTheDocument();
@@ -291,10 +290,6 @@ describe("BuddyHome_renders_all_sections", () => {
     } satisfies BuddyRuntimeEvent;
 
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -304,16 +299,19 @@ describe("BuddyHome_renders_all_sections", () => {
         HttpResponse.json({ configured: true, reasons: [], detail: {} }),
       ),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot(makePulse(), {
           runtime_queue: [modelFailure, contextFailure],
         }),
       ),
-    );
+    ]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
+    await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Activity" }));
     const errorsPanel = await screen.findByTestId("buddy-recent-errors-panel");
     for (const trigger of within(errorsPanel).getAllByRole("button", {
@@ -346,10 +344,6 @@ describe("BuddyHome_renders_all_sections", () => {
       } satisfies BuddyRuntimeEvent;
 
       server.use(
-        http.get("*/v1/buddy/opportunities", () =>
-          HttpResponse.json({ opportunities: [] }),
-        ),
-        http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
         http.get("*/v1/stats/llm/summary", () =>
           HttpResponse.json({
             totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -359,14 +353,17 @@ describe("BuddyHome_renders_all_sections", () => {
           HttpResponse.json({ configured: true, reasons: [], detail: {} }),
         ),
       );
-      const store = setUpStore({ ...CONFIG_STATE });
-      store.dispatch(
-        setBuddySnapshot(
+      const store = setUpStore({
+        config: withBuddyWebConfig(CONFIG_STATE.config),
+      });
+      attachBuddyTestBus(store, [
+        buddyStateFrame(
           makeSnapshot(makePulse(), { runtime_queue: [oldDismissedError] }),
         ),
-      );
+      ]);
 
-      render(<BuddyHome />, { store });
+      render(<BuddyHomeWithBridge />, { store });
+      await screen.findByTestId("buddy-home-content");
       fireEvent.mouseDown(screen.getByRole("tab", { name: "Activity" }));
       const errorsPanel = await screen.findByTestId(
         "buddy-recent-errors-panel",
@@ -399,10 +396,6 @@ describe("BuddyHome_renders_all_sections", () => {
       } satisfies BuddyRuntimeEvent;
 
       server.use(
-        http.get("*/v1/buddy/opportunities", () =>
-          HttpResponse.json({ opportunities: [] }),
-        ),
-        http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
         http.get("*/v1/stats/llm/summary", () =>
           HttpResponse.json({
             totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -412,14 +405,17 @@ describe("BuddyHome_renders_all_sections", () => {
           HttpResponse.json({ configured: true, reasons: [], detail: {} }),
         ),
       );
-      const store = setUpStore({ ...CONFIG_STATE });
-      store.dispatch(
-        setBuddySnapshot(
+      const store = setUpStore({
+        config: withBuddyWebConfig(CONFIG_STATE.config),
+      });
+      attachBuddyTestBus(store, [
+        buddyStateFrame(
           makeSnapshot(makePulse(), { runtime_queue: [oldStreamingError] }),
         ),
-      );
+      ]);
 
-      render(<BuddyHome />, { store });
+      render(<BuddyHomeWithBridge />, { store });
+      await screen.findByTestId("buddy-home-content");
       fireEvent.mouseDown(screen.getByRole("tab", { name: "Activity" }));
       const errorsPanel = await screen.findByTestId(
         "buddy-recent-errors-panel",
@@ -443,10 +439,6 @@ describe("BuddyHome_operator_surface", () => {
     next_cursor: null,
   });
   const surfaceHandlers = [
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
-    http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 50, successful_calls: 48, total_tokens: 900 },
@@ -482,20 +474,23 @@ describe("BuddyHome_operator_surface", () => {
     })) satisfies DiagnosticContext[];
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
-        makeSnapshot(makePulse(), {
-          recent_diagnostics: diagnostics,
-          runtime_queue: runtimeEvents,
-          now_playing: runtimeEvents[0],
-        }),
-      ),
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [
+        buddyStateFrame(
+          makeSnapshot(makePulse(), {
+            recent_diagnostics: diagnostics,
+            runtime_queue: runtimeEvents,
+            now_playing: runtimeEvents[0],
+          }),
+        ),
+      ],
+      operatorStatus("enabled"),
     );
 
     const actEnvironment = globalThis as typeof globalThis & {
@@ -504,7 +499,8 @@ describe("BuddyHome_operator_surface", () => {
     const previousActEnvironment = actEnvironment.IS_REACT_ACT_ENVIRONMENT;
     actEnvironment.IS_REACT_ACT_ENVIRONMENT = true;
     try {
-      const { user } = render(<BuddyHome />, { store });
+      const { user } = render(<BuddyHomeWithBridge />, { store });
+      await screen.findByTestId("buddy-home-content");
       await user.click(screen.getByRole("tab", { name: "Activity" }));
       const list = await screen.findByRole("list", {
         name: "Recent warnings",
@@ -542,13 +538,6 @@ describe("BuddyHome_operator_surface", () => {
     })) satisfies BuddyRuntimeEvent[];
     const dismissedIds: string[] = [];
     server.use(
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("disabled")),
-      ),
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -562,28 +551,35 @@ describe("BuddyHome_operator_surface", () => {
         return HttpResponse.json({ detail: "dismissed" });
       }),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
-        makeSnapshot(makePulse(), {
-          runtime_queue: runtimeEvents,
-          recent_diagnostics: [
-            {
-              error_type: "provider_error",
-              error_message: "Diagnostic-only warning",
-              source_file: null,
-              tool_name: null,
-              chat_id: "diagnostic-only-chat",
-              diagnostic_id: "legacy-diagnostic-only",
-              collected_at: createdAt,
-              severity: "high",
-            },
-          ],
-        }),
-      ),
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [
+        buddyStateFrame(
+          makeSnapshot(makePulse(), {
+            runtime_queue: runtimeEvents,
+            recent_diagnostics: [
+              {
+                error_type: "provider_error",
+                error_message: "Diagnostic-only warning",
+                source_file: null,
+                tool_name: null,
+                chat_id: "diagnostic-only-chat",
+                diagnostic_id: "legacy-diagnostic-only",
+                collected_at: createdAt,
+                severity: "high",
+              },
+            ],
+          }),
+        ),
+      ],
+      operatorStatus("disabled"),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
+    await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Activity" }));
     const panel = await screen.findByTestId("buddy-recent-errors-panel");
     expect(panel.querySelectorAll("[data-priority]")).toHaveLength(2);
@@ -643,31 +639,35 @@ describe("BuddyHome_operator_surface", () => {
     });
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
-        makeSnapshot(makePulse(), {
-          runtime_queue: [runtimeEvent],
-          recent_diagnostics: [
-            diagnostic("matched-diagnostic"),
-            diagnostic("old-diagnostic", {
-              error_type: "old_provider_error",
-              error_message: "Old diagnostic is outside the window",
-              collected_at: new Date(
-                Date.now() - 7 * 60 * 60 * 1000,
-              ).toISOString(),
-            }),
-          ],
-        }),
-      ),
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [
+        buddyStateFrame(
+          makeSnapshot(makePulse(), {
+            runtime_queue: [runtimeEvent],
+            recent_diagnostics: [
+              diagnostic("matched-diagnostic"),
+              diagnostic("old-diagnostic", {
+                error_type: "old_provider_error",
+                error_message: "Old diagnostic is outside the window",
+                collected_at: new Date(
+                  Date.now() - 7 * 60 * 60 * 1000,
+                ).toISOString(),
+              }),
+            ],
+          }),
+        ),
+      ],
+      operatorStatus("enabled"),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
+    await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Activity" }));
     const list = await screen.findByRole("list", { name: "Recent warnings" });
     expect(within(list).getAllByRole("listitem")).toHaveLength(1);

@@ -1,10 +1,20 @@
 import type { FitAddon } from "@xterm/addon-fit";
 import type { Terminal } from "@xterm/xterm";
-import { render, waitFor } from "@testing-library/react";
 import { act } from "react-dom/test-utils";
+import { render, waitFor } from "../../../utils/test-utils";
 import { http, HttpResponse } from "msw";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
+import {
+  execEventBus,
+  execRow,
+  execSnapshot,
+} from "../../../__fixtures__/execEventBus";
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import type { Config } from "../../Config/configSlice";
 import type { ExecStatus } from "../../../services/refact/exec";
 import { server } from "../../../utils/mockServer";
@@ -13,42 +23,14 @@ import { useExecSession } from "./useExecSession";
 const CONFIG: Config = {
   host: "web",
   lspPort: 8001,
+  engineServed: true,
   apiKey: null,
   themeProps: {},
 };
 
-class FakeEventSource {
-  static instances: FakeEventSource[] = [];
-
-  readonly url: string;
-  onopen: ((event: Event) => void) | null = null;
-  onerror: ((event: Event) => void) | null = null;
-  close = vi.fn();
-  private readonly listeners = new Map<string, EventListener[]>();
-
-  constructor(url: string | URL) {
-    this.url = String(url);
-    FakeEventSource.instances.push(this);
-  }
-
-  addEventListener(type: string, listener: EventListener) {
-    const listeners = this.listeners.get(type) ?? [];
-    listeners.push(listener);
-    this.listeners.set(type, listeners);
-  }
-
-  emit(type: string, data: unknown) {
-    const event = new MessageEvent(type, { data: JSON.stringify(data) });
-    for (const listener of this.listeners.get(type) ?? []) listener(event);
-  }
-
-  fail() {
-    this.onerror?.(new Event("error"));
-  }
-}
-
 class FakeResizeObserver {
   static disconnect = vi.fn();
+  static notify: () => void = () => undefined;
   private readonly callback: ResizeObserverCallback;
 
   constructor(callback: ResizeObserverCallback) {
@@ -56,8 +38,8 @@ class FakeResizeObserver {
   }
 
   observe(target: Element) {
+    FakeResizeObserver.notify = () => this.callback([], this);
     void target;
-    void this.callback;
   }
   unobserve(target: Element) {
     void target;
@@ -131,353 +113,281 @@ function Harness({
   return <div data-reconnecting={state.reconnecting}>{state.error}</div>;
 }
 
+const row = execRow("proc-1");
+const header = `\u001b[2m$ /bin/zsh\u001b[22m\r\n`;
+const raw = (text: string, seq = 0) => ({
+  seq,
+  offset: seq + new TextEncoder().encode(text).length,
+  stream: "combined" as const,
+  text,
+});
+const stores = new Set<AppStore>();
+let bus: ReturnType<typeof execEventBus>;
+function installBus(initial?: Parameters<typeof execEventBus>[0]) {
+  bus = execEventBus(initial);
+  server.use(...bus.handlers);
+}
+function setup(
+  fixture = makeRuntime(),
+  interactive = true,
+  existingStore?: AppStore,
+) {
+  const onStatusChange = vi.fn();
+  const onResize = vi.fn();
+  const view = render(
+    <Harness
+      runtime={fixture.runtime}
+      onStatusChange={onStatusChange}
+      onResize={onResize}
+      interactive={interactive}
+    />,
+    { preloadedState: { config: CONFIG }, store: existingStore },
+  );
+  if (!existingStore) {
+    stores.add(view.store);
+    view.store.dispatch(startEventBus());
+  }
+  return { ...view, ...fixture, onResize, onStatusChange };
+}
+function processKey() {
+  const key = bus.keys().find(({ topic }) => topic === "exec.process");
+  if (!key) throw new Error("Missing process interest");
+  return key;
+}
+
+beforeEach(() => {
+  FakeResizeObserver.disconnect.mockClear();
+  vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+});
+afterEach(() => {
+  for (const store of stores) store.dispatch(stopEventBus());
+  stores.clear();
+  bus.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 describe("useExecSession", () => {
-  beforeEach(() => {
-    FakeEventSource.instances = [];
-    FakeResizeObserver.disconnect.mockClear();
-    vi.stubGlobal("EventSource", FakeEventSource);
-    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-  });
-
-  test("backfills, streams, batches stdin, resizes, and renders exit", async () => {
-    const stdinBodies: unknown[] = [];
-    const resizeBodies: unknown[] = [];
-    server.use(
-      http.get("*/v1/exec/proc-1/read", () =>
-        HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "backfill" }],
-          next_seq: 1,
-          status: "running",
-        }),
-      ),
-      http.post("*/v1/exec/proc-1/stdin", async ({ request }) => {
-        stdinBodies.push(await request.json());
-        return HttpResponse.json({
-          process_id: "proc-1",
-          status: "running",
-          bytes_written: 2,
-          since_seq: 0,
-          next_seq: 1,
-          latest_seq: 1,
-        });
+  test("renders snapshot and status, batches stdin, and syncs the PTY size only on changes", async () => {
+    const stdin = vi.fn();
+    const resize = vi.fn();
+    const history = raw("history");
+    installBus(() => ({
+      type: "snapshot",
+      payload: execSnapshot(row, "raw", {
+        chunks: [history],
+        next: history.offset,
       }),
+    }));
+    server.use(
       http.post("*/v1/exec/proc-1/resize", async ({ request }) => {
-        resizeBodies.push(await request.json());
+        resize(await request.json());
+        return HttpResponse.json({});
+      }),
+      http.post("*/v1/exec/proc-1/stdin", async ({ request }) => {
+        stdin(await request.json());
         return HttpResponse.json({});
       }),
     );
-    const fixture = makeRuntime();
-    const onStatusChange = vi.fn();
-    const view = render(
-      <Harness runtime={fixture.runtime} onStatusChange={onStatusChange} />,
+    const view = setup();
+    await waitFor(() =>
+      expect(view.write.mock.calls).toEqual([[header], ["history"]]),
     );
-
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    expect(fixture.write).toHaveBeenCalledWith("backfill");
-    const source = FakeEventSource.instances[0];
-    expect(source.url).toContain("since_seq=1");
-    expect(source.url).toContain("chat_id=chat-a");
-
+    await waitFor(() =>
+      expect(resize).toHaveBeenCalledExactlyOnceWith({
+        rows: 40,
+        cols: 120,
+        chat_id: "chat-a",
+      }),
+    );
+    expect(view.onResize).toHaveBeenCalledWith(40, 120);
     act(() => {
-      source.emit("snapshot", {
-        status: "running",
-        chunks: [{ seq: 0, stream: "combined", text: "duplicate" }],
-        next_seq: 1,
-      });
-      source.emit("output", { seq: 1, stream: "combined", text: "live" });
-      fixture.emitData("a");
-      fixture.emitData("b");
+      view.emitData("h");
+      view.emitData("i");
+      FakeResizeObserver.notify();
     });
-
     await waitFor(() =>
-      expect(stdinBodies).toEqual([{ chars: "ab", chat_id: "chat-a" }]),
+      expect(stdin).toHaveBeenCalledExactlyOnceWith({
+        chars: "hi",
+        chat_id: "chat-a",
+      }),
     );
+    expect(resize).toHaveBeenCalledTimes(1);
+    Object.assign(view.runtime.terminal, { rows: 45 });
+    FakeResizeObserver.notify();
     await waitFor(() =>
-      expect(resizeBodies).toEqual([
-        { rows: 40, cols: 120, chat_id: "chat-a" },
+      expect(resize).toHaveBeenLastCalledWith({
+        rows: 45,
+        cols: 120,
+        chat_id: "chat-a",
+      }),
+    );
+    bus.publish(processKey(), {
+      type: "delta",
+      payload: {
+        type: "status",
+        process: { ...row, status: "exited", exit_code: 2, ended_at_ms: 10 },
+      },
+    });
+    await waitFor(() =>
+      expect(view.onStatusChange).toHaveBeenLastCalledWith("exited", 2, 10),
+    );
+    expect(view.write).toHaveBeenLastCalledWith(
+      "\r\n\u001b[2m[process exited with code 2]\u001b[22m\r\n",
+    );
+    act(() => view.emitData("ignored"));
+    expect(stdin).toHaveBeenCalledTimes(1);
+    view.unmount();
+    expect(view.disposeInput).toHaveBeenCalledOnce();
+    expect(FakeResizeObserver.disconnect).toHaveBeenCalledOnce();
+  });
+
+  test("deduplicates overlapping raw snapshots by UTF-8 byte offset and escapes command metadata", async () => {
+    const initial = raw("πé");
+    const command =
+      "echo one\r\necho two\recho three\n\u001b[2J\u009d52;c;bad\u0007\t\b";
+    installBus(() => ({
+      type: "snapshot",
+      payload: execSnapshot(
+        row,
+        "raw",
+        { chunks: [initial], next: initial.offset },
+        command,
+      ),
+    }));
+    server.use(
+      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
+    );
+    const view = setup();
+    await waitFor(() => expect(view.write).toHaveBeenCalledTimes(2));
+    const next = raw("é🙂\u001b[31m", 2);
+    const snapshot = execSnapshot(
+      row,
+      "raw",
+      { start: 2, chunks: [next], next: next.offset, truncated: true },
+      command,
+    );
+    bus.publish(processKey(), { type: "snapshot", payload: snapshot });
+    bus.publish(processKey(), { type: "snapshot", payload: snapshot });
+    const live = raw("end", next.offset);
+    bus.publish(processKey(), {
+      type: "delta",
+      payload: { type: "output", chunks: [live], next: live.offset },
+    });
+    await waitFor(() =>
+      expect(view.write.mock.calls).toEqual([
+        [
+          "\u001b[2m$ echo one\r\necho two\r\necho three\r\n\\x1b[2J\\x9d52;c;bad\\x07\\x09\\x08\u001b[22m\r\n",
+        ],
+        ["πé"],
+        ["🙂\u001b[31m"],
+        ["end"],
       ]),
     );
-    expect(fixture.write).not.toHaveBeenCalledWith("duplicate");
-    expect(fixture.write).toHaveBeenCalledWith("live");
-    expect(fixture.fit).toHaveBeenCalled();
-
-    act(() => {
-      source.emit("exit", {
-        process_id: "proc-1",
-        status: "exited",
-        exit_code: 0,
-        ended_at_ms: 1_700_000_000_000,
-      });
-    });
-    expect(fixture.write).toHaveBeenCalledWith(
-      "\r\n\u001b[2m[process exited with code 0]\u001b[22m\r\n",
-    );
-    expect(onStatusChange).toHaveBeenLastCalledWith(
-      "exited",
-      0,
-      1_700_000_000_000,
-    );
-    expect(source.close).toHaveBeenCalled();
-
-    view.unmount();
-    expect(fixture.disposeInput).toHaveBeenCalled();
-    expect(FakeResizeObserver.disconnect).toHaveBeenCalled();
   });
 
-  test("renders a finished process from backfill without opening a stream", async () => {
-    server.use(
-      http.get("*/v1/exec/proc-1/read", () =>
-        HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "done" }],
-          next_seq: 1,
-          status: "exited",
-          exit_code: 2,
-        }),
-      ),
-    );
-    const fixture = makeRuntime();
-    const onStatusChange = vi.fn();
-    render(
-      <Harness
-        runtime={fixture.runtime}
-        interactive={false}
-        onStatusChange={onStatusChange}
-      />,
-    );
-
+  test("a second live consumer checkpoints an idle process without new output", async () => {
+    const first = { seq: 5, stream: "stdout" as const, text: "first" };
+    const pipe = execRow("proc-1", { tty: false });
+    installBus(() => ({
+      type: "snapshot",
+      payload: execSnapshot(pipe, "transcript", {
+        start: 5,
+        chunks: [first],
+        next: 6,
+        truncated: true,
+      }),
+    }));
+    const a = setup(makeRuntime(), false);
+    await waitFor(() => expect(a.write).toHaveBeenCalledWith("first"));
+    const b = setup(makeRuntime(), false, a.store);
+    expect(b.write).not.toHaveBeenCalled();
     await waitFor(() =>
-      expect(fixture.write).toHaveBeenCalledWith(
-        "\r\n\u001b[2m[process exited with code 2]\u001b[22m\r\n",
-      ),
+      expect(b.write.mock.calls).toEqual([[header], ["first"]]),
     );
-    expect(fixture.write).toHaveBeenCalledWith("done");
-    expect(onStatusChange).toHaveBeenLastCalledWith(
-      "exited",
-      2,
-      expect.any(Number),
-    );
-    expect(FakeEventSource.instances).toHaveLength(0);
-  });
-
-  test("labels killed and timed out processes in the exit notice", async () => {
-    server.use(
-      http.get("*/v1/exec/proc-1/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
-    );
-    const fixture = makeRuntime();
-    render(<Harness runtime={fixture.runtime} onStatusChange={vi.fn()} />);
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-
-    act(() => {
-      FakeEventSource.instances[0].emit("exit", {
-        process_id: "proc-1",
-        status: "timed_out",
-      });
+    expect(a.write.mock.calls).toEqual(b.write.mock.calls);
+    expect(bus.controls.flatMap(({ reset }) => reset ?? [])).toEqual([
+      processKey(),
+    ]);
+    expect(processKey().scope).toMatchObject({
+      chat_id: "chat-a",
+      resource_id: "proc-1",
+      variant: "transcript",
     });
-    expect(fixture.write).toHaveBeenCalledWith(
-      "\r\n\u001b[2m[process timed out]\u001b[22m\r\n",
-    );
+    expect(a.runtime.terminal.onData).not.toHaveBeenCalled();
   });
 
-  test("syncs the fitted PTY size before painting backfill on attach", async () => {
-    const calls: string[] = [];
+  test("a process topic denial does not invent an exit or allow queued input afterward", async () => {
+    installBus();
+    const stdin = vi.fn();
     server.use(
-      http.get("*/v1/exec/proc-1/read", () => {
-        calls.push("read");
-        return HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "backfill" }],
-          next_seq: 1,
-          status: "running",
-        });
-      }),
-      http.post("*/v1/exec/proc-1/resize", () => {
-        calls.push("resize");
+      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
+      http.post("*/v1/exec/proc-1/stdin", () => {
+        stdin();
         return HttpResponse.json({});
       }),
     );
-    const fixture = makeRuntime();
-    const onResize = vi.fn();
-    render(
-      <Harness
-        runtime={fixture.runtime}
-        onStatusChange={vi.fn()}
-        onResize={onResize}
-      />,
-    );
-
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    expect(calls).toEqual(["resize", "read"]);
-    expect(fixture.fit).toHaveBeenCalled();
-    expect(onResize).toHaveBeenCalledWith(40, 120);
-    expect(fixture.write).toHaveBeenCalledWith("backfill");
+    const view = setup();
+    await waitFor(() => expect(processKey()).toBeDefined());
+    bus.fail(processKey(), "unauthorized");
+    expect(
+      await view.findByText("Process output unavailable (unauthorized)"),
+    ).toBeVisible();
+    await act(async () => {
+      view.emitData("blocked");
+      await Promise.resolve();
+    });
+    expect(stdin).not.toHaveBeenCalled();
+    expect(view.onStatusChange).not.toHaveBeenCalled();
+    expect(view.write).not.toHaveBeenCalled();
+    expect(bus.opens).toHaveLength(1);
   });
 
-  test("streams non-TTY output and fits locally without stdin or PTY resize", async () => {
-    const stdinBodies: unknown[] = [];
-    const resizeBodies: unknown[] = [];
+  test("five idle minutes after attachment generate no HTTP requests beyond the original bus and resize", async () => {
+    const rowSnapshot = execSnapshot(row, "raw");
+    installBus(() => ({ type: "snapshot", payload: rowSnapshot }));
+    const requests = vi.fn();
+    const listener = ({ request }: { request: Request }) => {
+      requests(request.method, new URL(request.url).pathname);
+    };
+    server.events.on("request:start", listener);
     server.use(
-      http.get("*/v1/exec/proc-1/read", () =>
-        HttpResponse.json({
-          chunks: [{ seq: 0, stream: "combined", text: "readonly" }],
-          next_seq: 1,
-          status: "running",
-        }),
-      ),
-      http.post("*/v1/exec/proc-1/stdin", async ({ request }) => {
-        stdinBodies.push(await request.json());
-        return HttpResponse.json({});
-      }),
-      http.post("*/v1/exec/proc-1/resize", async ({ request }) => {
-        resizeBodies.push(await request.json());
-        return HttpResponse.json({});
-      }),
-    );
-    const fixture = makeRuntime();
-    render(
-      <Harness
-        runtime={fixture.runtime}
-        interactive={false}
-        onStatusChange={vi.fn()}
-      />,
-    );
-
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    expect(fixture.write).toHaveBeenCalledWith("readonly");
-    expect(fixture.fit).toHaveBeenCalled();
-    expect(fixture.runtime.terminal.onData).not.toHaveBeenCalled();
-    fixture.emitData("ignored");
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(stdinBodies).toEqual([]);
-    expect(resizeBodies).toEqual([]);
-  });
-
-  test("raw tty backfill preserves CRLF and advances the byte-offset cursor", async () => {
-    const readUrls: string[] = [];
-    server.use(
-      http.get("*/v1/exec/proc-1/read", ({ request }) => {
-        readUrls.push(request.url);
-        return HttpResponse.json({
-          chunks:
-            readUrls.length === 1
-              ? [{ seq: 0, stream: "combined", text: "tail\r\n", offset: 6 }]
-              : [],
-          next_seq: readUrls.length === 1 ? 6 : 11,
-          status: "running",
-        });
-      }),
       http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
     );
-    const fixture = makeRuntime();
-    const view = render(
-      <Harness runtime={fixture.runtime} onStatusChange={vi.fn()} />,
-    );
-
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-    expect(readUrls[0]).toContain("raw=true");
-    expect(readUrls[0]).toContain("since_seq=0");
-    expect(readUrls[0]).toContain("chat_id=chat-a");
-    expect(fixture.write).toHaveBeenCalledWith("tail\r\n");
-    const source = FakeEventSource.instances[0];
-    expect(source.url).toContain("since_seq=6");
-
-    act(() => {
-      source.emit("output", {
-        seq: 6,
-        stream: "combined",
-        text: "α\r\n",
-        offset: 11,
+    try {
+      const view = setup();
+      await waitFor(() => expect(view.write).toHaveBeenCalledWith(header));
+      await waitFor(() =>
+        expect(requests.mock.calls).toEqual(
+          expect.arrayContaining([
+            ["GET", "/v1/event-bus"],
+            ["POST", "/v1/event-bus/control"],
+            ["POST", "/v1/exec/proc-1/resize"],
+          ]),
+        ),
+      );
+      expect(
+        requests.mock.calls.every(
+          ([method, path]) =>
+            (method === "GET" && path === "/v1/event-bus") ||
+            (method === "POST" &&
+              ["/v1/event-bus/control", "/v1/exec/proc-1/resize"].includes(
+                String(path),
+              )),
+        ),
+      ).toBe(true);
+      const count = requests.mock.calls.length;
+      vi.useFakeTimers();
+      await act(async () => {
+        for (let beat = 0; beat < 20; beat++) {
+          bus.heartbeat();
+          await vi.advanceTimersByTimeAsync(15_000);
+        }
       });
-      source.emit("output", {
-        seq: 6,
-        stream: "combined",
-        text: "stale-replay",
-        offset: 9,
-      });
-    });
-    expect(fixture.write).toHaveBeenCalledWith("α\r\n");
-    expect(fixture.write).not.toHaveBeenCalledWith("stale-replay");
-
-    act(() => {
-      source.fail();
-    });
-    await waitFor(() => expect(readUrls.length).toBeGreaterThan(1), {
-      timeout: 2_000,
-    });
-    expect(readUrls[1]).toContain("raw=true");
-    expect(readUrls[1]).toContain("since_seq=11");
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2));
-    expect(FakeEventSource.instances[1].url).toContain("since_seq=11");
-
-    view.unmount();
-  });
-
-  test("reconnects with sequence resume after an SSE error", async () => {
-    let readCount = 0;
-    server.use(
-      http.get("*/v1/exec/proc-1/read", () => {
-        readCount += 1;
-        return HttpResponse.json({
-          chunks:
-            readCount === 1
-              ? [{ seq: 0, stream: "combined", text: "first" }]
-              : [{ seq: 2, stream: "combined", text: "recovered" }],
-          next_seq: readCount === 1 ? 1 : 3,
-          status: "running",
-        });
-      }),
-      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
-    );
-    const fixture = makeRuntime();
-    const view = render(
-      <Harness runtime={fixture.runtime} onStatusChange={vi.fn()} />,
-    );
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-
-    FakeEventSource.instances[0].emit("output", {
-      seq: 1,
-      stream: "combined",
-      text: "second",
-    });
-    FakeEventSource.instances[0].fail();
-
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(2), {
-      timeout: 2_000,
-    });
-    expect(readCount).toBe(2);
-    expect(fixture.write).toHaveBeenCalledWith("recovered");
-    expect(FakeEventSource.instances[1].url).toContain("since_seq=3");
-
-    view.unmount();
-  });
-
-  test("clears pending timers and closes the stream on unmount", async () => {
-    server.use(
-      http.get("*/v1/exec/proc-1/read", () =>
-        HttpResponse.json({ chunks: [], next_seq: 0, status: "running" }),
-      ),
-      http.post("*/v1/exec/proc-1/resize", () => HttpResponse.json({})),
-    );
-    const fixture = makeRuntime();
-    const view = render(
-      <Harness runtime={fixture.runtime} onStatusChange={vi.fn()} />,
-    );
-    await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1));
-
-    vi.useFakeTimers();
-    act(() => {
-      fixture.emitData("pending");
-      FakeEventSource.instances[0].fail();
-    });
-    expect(vi.getTimerCount()).toBeGreaterThan(0);
-    view.unmount();
-    expect(vi.getTimerCount()).toBe(0);
-    expect(FakeEventSource.instances[0].close).toHaveBeenCalled();
+      expect(requests).toHaveBeenCalledTimes(count);
+      expect(bus.opens).toHaveLength(1);
+    } finally {
+      server.events.removeListener("request:start", listener);
+    }
   });
 });

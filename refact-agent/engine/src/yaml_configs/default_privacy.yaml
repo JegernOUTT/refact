@@ -10,15 +10,8 @@
 # Destinations are provider ids, MCP server names, and subagent model providers.
 
 privacy_rules:
-  # Legacy lists remain supported and migrate into zones at load time.
   blocked:
     - "secrets.yaml"                  # This is the real ~/.config/refact/secrets.yaml; models must not read its passwords.
-    - "*/secret_project1/*"
-    - "*/secret_project2/*.txt"
-    - "*.pem"
-
-  only_send_to_servers_I_control:       # Configure controlled providers in ~/.config/refact/providers.d/*.yaml.
-    - "secret_passwords.txt"
 
   # Zones are the current per-destination policy. Project `.refact/privacy.yaml` files may add
   # patterns, but can only remove destinations or make shell handling stricter.

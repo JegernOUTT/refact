@@ -1,9 +1,13 @@
-import { http, HttpResponse } from "msw";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../../__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+
 import { afterEach, describe, expect, it } from "vitest";
 import { render, screen, within } from "../../../../utils/test-utils";
-import { server } from "../../../../utils/mockServer";
 import { setUpStore } from "../../../../app/store";
-import { setBuddySnapshot } from "../../buddySlice";
 import { BuddyHome } from "../../BuddyHome";
 import { resetBuddyPersistentState } from "../../ui";
 import {
@@ -13,32 +17,16 @@ import {
   installBuddyHomeHandlers,
 } from "../../__tests__/buddyHomeFixtures";
 
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
+
 afterEach(() => resetBuddyPersistentState());
 
 describe("BuddyHome", () => {
   it("renders enabled recent errors as a deduplicated, expandable list", async () => {
     installBuddyHomeHandlers();
-    server.use(
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json({
-          schema_version: 1,
-          mode: "enabled",
-          features: {
-            storage: true,
-            actions: true,
-            supervision: false,
-            improvement: false,
-            editorial: false,
-          },
-          project: { project_id: "project", canonical_root: "/workspace" },
-          worker: {
-            worker_id: "worker",
-            engine_instance_id: "engine",
-            epoch: 1,
-          },
-        }),
-      ),
-    );
     const currentTime = Date.now();
     const duplicateSignature = {
       title: "Repeated failure",
@@ -72,10 +60,32 @@ describe("BuddyHome", () => {
         }),
       ),
     ];
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot({ runtime_queue: events })));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot({ runtime_queue: events }))],
+      {
+        schema_version: 1,
+        mode: "enabled",
+        features: {
+          storage: true,
+          actions: true,
+          supervision: false,
+          improvement: false,
+          editorial: false,
+        },
+        project: { project_id: "project", canonical_root: "/workspace" },
+        worker: {
+          worker_id: "worker",
+          engine_instance_id: "engine",
+          epoch: 1,
+        },
+      },
+    );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
     await screen.findByTestId("buddy-home-content");
     await user.click(screen.getByRole("tab", { name: "Activity" }));
 

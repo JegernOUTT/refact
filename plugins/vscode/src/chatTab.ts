@@ -978,12 +978,6 @@ export async function chat_model_get(): Promise<[string, string]>
 
     console.log(`[DEBUG]: context.globalState: `, context.globalState);
 
-    try {
-        await global.rust_binary_blob?.read_caps();
-    } catch {
-        return ["", ""];
-    }
-
     let chat_model_ = await context.globalState.get("chat_model");
     let chat_model_function_ = await context.globalState.get("chat_model_function");
     let chat_model: string = "";

@@ -58,10 +58,29 @@ fn list_cache_generation() -> u64 {
     LIST_CACHE_GENERATION.load(Ordering::SeqCst)
 }
 
+#[derive(Debug, Default)]
+struct RegistryGeneration {
+    value: AtomicU64,
+    publication: tokio::sync::RwLock<()>,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct RegistryRevision {
-    generation: Arc<AtomicU64>,
+    generation: Arc<RegistryGeneration>,
     value: u64,
+}
+
+impl RegistryRevision {
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation.changes.subscribe()
+    }
+
+    /// Check an already-resolved revision without waiting or touching disk.
+    pub fn try_read_current(&self) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        let guard = self.generation.publication.try_read().ok()?;
+        (self.generation.value.load(Ordering::SeqCst) == self.value).then_some(guard)
+    }
 }
 
 impl PartialEq for RegistryRevision {
@@ -72,8 +91,8 @@ impl PartialEq for RegistryRevision {
 
 impl Eq for RegistryRevision {}
 
-fn registry_generation(cache_dir: &Path) -> Arc<AtomicU64> {
-    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<AtomicU64>>>> = OnceLock::new();
+fn registry_generation(cache_dir: &Path) -> Arc<RegistryGeneration> {
+    static GENERATIONS: OnceLock<Mutex<HashMap<PathBuf, Weak<RegistryGeneration>>>> = OnceLock::new();
     let mut generations = GENERATIONS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -87,7 +106,7 @@ fn registry_generation(cache_dir: &Path) -> Arc<AtomicU64> {
         return generation;
     }
     generations.retain(|_, generation| generation.strong_count() > 0);
-    let generation = Arc::new(AtomicU64::new(0));
+    let generation = Arc::new(RegistryGeneration::default());
     generations.insert(key, Arc::downgrade(&generation));
     generations.insert(cache_dir.to_path_buf(), Arc::downgrade(&generation));
     generation
@@ -95,7 +114,7 @@ fn registry_generation(cache_dir: &Path) -> Arc<AtomicU64> {
 
 pub fn registry_revision(cache_dir: &Path) -> RegistryRevision {
     let generation = registry_generation(cache_dir);
-    let value = generation.load(Ordering::SeqCst);
+    let value = generation.value.load(Ordering::SeqCst);
     RegistryRevision {
         generation,
         value,
@@ -106,12 +125,21 @@ fn invalidate_list_cache() {
     LIST_CACHE_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-struct RegistryPublicationInvalidation(Arc<AtomicU64>);
+struct RegistryPublicationInvalidation<'a>(&'a RegistryGeneration);
 
-impl Drop for RegistryPublicationInvalidation {
+impl Drop for RegistryPublicationInvalidation<'_> {
     fn drop(&mut self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let value = self.0.value.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         invalidate_list_cache();
+        self.0.changes.send_replace(value);
+    }
+}
+
+struct RegistryCacheInvalidation<'a>(&'a WorktreeService);
+
+impl Drop for RegistryCacheInvalidation<'_> {
+    fn drop(&mut self) {
+        self.0.invalidate_registry_cache_blocking();
     }
 }
 
@@ -689,9 +717,10 @@ impl WorktreeService {
         Ok(())
     }
 
-    fn invalidate_registry_cache(&self) {
-        registry_generation(&self.cache_dir).fetch_add(1, Ordering::SeqCst);
-        invalidate_list_cache();
+    fn invalidate_registry_cache_blocking(&self) {
+        let generation = registry_generation(&self.cache_dir);
+        let _publication = generation.publication.blocking_write();
+        let _invalidate = RegistryPublicationInvalidation(&generation);
     }
 
     pub fn source_workspace_root(&self) -> &Path {
@@ -1082,13 +1111,14 @@ impl WorktreeService {
         include_branches: bool,
     ) -> Result<WorktreeListResponse, String> {
         let slot = list_cache_slot(&self.registry_path());
-        let mut response = {
+        let response = {
             let mut cached = slot.lock().await;
             match cached.as_ref() {
                 Some(entry) if entry.is_fresh() => entry.response.clone(),
                 _ => {
                     let generation = list_cache_generation();
-                    let response = self.compute_worktree_list().await?;
+                    let registry = self.load_registry_for_listing().await?;
+                    let response = self.compute_worktree_list(registry).await?;
                     *cached = Some(CachedList {
                         response: response.clone(),
                         generation,
@@ -1098,6 +1128,23 @@ impl WorktreeService {
                 }
             }
         };
+        self.include_source_branches(response, include_branches).await
+    }
+
+    pub async fn list_worktrees_fresh(
+        &self,
+        include_branches: bool,
+    ) -> Result<WorktreeListResponse, String> {
+        let registry = self.load_registry_unlocked().await?;
+        let response = self.compute_worktree_list(registry).await?;
+        self.include_source_branches(response, include_branches).await
+    }
+
+    async fn include_source_branches(
+        &self,
+        mut response: WorktreeListResponse,
+        include_branches: bool,
+    ) -> Result<WorktreeListResponse, String> {
         if include_branches {
             let source_root = self.source_workspace_root.clone();
             response.source_branches =
@@ -1111,8 +1158,7 @@ impl WorktreeService {
         Ok(response)
     }
 
-    async fn compute_worktree_list(&self) -> Result<WorktreeListResponse, String> {
-        let registry = self.load_registry_for_listing().await?;
+    async fn compute_worktree_list(&self, registry: WorktreeRegistry) -> Result<WorktreeListResponse, String> {
         let records = Arc::new(registry.records);
         let mut source_common_dirs: HashMap<PathBuf, PathBuf> = HashMap::new();
         for record in records.iter() {
@@ -1474,6 +1520,7 @@ impl WorktreeService {
         let cache_service = self.clone();
         let cache_meta = record.meta.clone();
         let cache_report = tokio::task::spawn_blocking(move || {
+            let _invalidation = RegistryCacheInvalidation(&cache_service);
             cache_service
                 .cache_execution_context_blocking(&cache_meta)
                 .map(|context| context.prepare(cancelled))
@@ -1482,7 +1529,6 @@ impl WorktreeService {
         .await
         .unwrap_or_else(|_| crate::cache::degraded(crate::types::CacheReason::IoFailure));
         drop(cancellation);
-        self.invalidate_registry_cache();
 
         let mut warnings = Vec::new();
         if created.dirty_source {
@@ -1863,6 +1909,7 @@ impl WorktreeService {
             let registry_guard = _registry_guard.clone();
             let merged = tokio::task::spawn_blocking(move || {
                 let _registry_guard = registry_guard;
+                let _invalidation = RegistryCacheInvalidation(&blocking_service);
                 blocking_service.validate_effect_token_blocking()?;
                 let mut registry = registry;
                 let mut registry_changed = false;
@@ -1876,7 +1923,6 @@ impl WorktreeService {
                 Ok::<_, String>((response, registry_changed.then_some(registry)))
             })
             .await;
-            service.invalidate_registry_cache();
             let (mut response, updated_registry) =
                 merged.map_err(|e| format!("Worktree merge blocking task failed: {}", e))??;
             let applied = response.merged;
@@ -2691,6 +2737,7 @@ impl WorktreeService {
             let registry_guard = _guard.clone();
             tokio::task::spawn_blocking(move || {
                 let _registry_guard = registry_guard;
+                let _invalidation = RegistryCacheInvalidation(&phase_service);
                 phase_service.validate_effect_token_blocking()?;
                 if phase_service.merge_permit.is_some() {
                     phase_service.validate_merge_phase()?;
@@ -2712,7 +2759,6 @@ impl WorktreeService {
             })
         }
         .await;
-        self.invalidate_registry_cache();
         let (stale_path, mut warnings, branch_result, still_present) = removed
             .map_err(|e| format!("Worktree '{}' removal task failed: {}", record.meta.id, e))??;
         if still_present {
@@ -2816,6 +2862,7 @@ impl WorktreeService {
             let registry_guard = _guard.clone();
             let cleaned = tokio::task::spawn_blocking(move || {
                 let _registry_guard = registry_guard;
+                let _invalidation = RegistryCacheInvalidation(&blocking_service);
                 blocking_service.validate_effect_token_blocking()?;
                 let mut registry = registry;
                 let mut registry_changed = false;
@@ -2827,7 +2874,6 @@ impl WorktreeService {
                 Ok::<_, String>((result, registry_changed.then_some(registry)))
             })
             .await;
-            service.invalidate_registry_cache();
             let (result, updated_registry) =
                 cleaned.map_err(|e| format!("Worktree cleanup blocking task failed: {}", e))??;
             if let Some(registry) = updated_registry {
@@ -3515,7 +3561,8 @@ impl WorktreeService {
         let pause = REGISTRY_PUBLICATION_PAUSE.try_with(Arc::clone).ok();
         let published = tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let _invalidation = RegistryPublicationInvalidation(generation);
+            let _publication = generation.publication.blocking_write();
+            let _invalidation = RegistryPublicationInvalidation(&generation);
             #[cfg(test)]
             if let Some(pause) = pause {
                 pause.entered.lock().unwrap().take().unwrap().send(()).unwrap();
@@ -4573,6 +4620,7 @@ mod worktree_registry_tests {
         let registry = service.load_registry().await.unwrap();
         assert!(!service.registry_path().exists());
         let before = registry_revision(&service.cache_dir);
+        assert!(before.try_read_current().is_some());
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let pause = Arc::new(RegistryPublicationPause {
@@ -4593,6 +4641,7 @@ mod worktree_registry_tests {
         publication.abort();
         assert!(publication.await.unwrap_err().is_cancelled());
         assert_eq!(before, registry_revision(&service.cache_dir));
+        assert!(before.try_read_current().is_none(), "publisher owns the latch before rename");
         release_tx.send(()).unwrap();
         let _published =
             tokio::time::timeout(Duration::from_secs(10), service.registry_write_lock())
@@ -4602,6 +4651,8 @@ mod worktree_registry_tests {
         assert!(service.registry_path().is_file());
         assert_eq!(service.load_registry().await.unwrap(), expected);
         assert_ne!(before, registry_revision(&service.cache_dir));
+        assert!(before.try_read_current().is_none(), "publication invalidates the old token");
+        assert!(registry_revision(&service.cache_dir).try_read_current().is_some());
     }
 
     #[tokio::test]

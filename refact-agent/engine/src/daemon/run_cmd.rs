@@ -458,21 +458,24 @@ async fn drive_chat(
     deadline: tokio::time::Instant,
     io: &mut dyn RunIo,
 ) -> Result<RunJsonSummary, RunFailure> {
+    let (settings_revision, admission_window) =
+        with_setup_deadline(deadline, options.timeout_secs, "open chat", async {
+            client.open_chat(&chat_id).await.map_err(map_client_error)
+        })
+        .await?;
     let mut stream = with_setup_deadline(deadline, options.timeout_secs, "subscribe", async {
         client.subscribe(&chat_id).await.map_err(map_client_error)
     })
     .await?;
-    let patch = set_params_patch(options);
-    with_setup_deadline(deadline, options.timeout_secs, "send set_params", async {
-        client
-            .send_set_params(&chat_id, request_id("set-params"), patch)
-            .await
-            .map_err(map_client_error)
-    })
-    .await?;
     with_setup_deadline(deadline, options.timeout_secs, "send user message", async {
         client
-            .send_user_message(&chat_id, request_id("user-message"), &options.prompt)
+            .send_user_message(
+                &chat_id,
+                format!("{admission_window}.{}", request_id("user-message")),
+                &options.prompt,
+                settings_revision,
+                Some(settings_patch(options)),
+            )
             .await
             .map_err(map_client_error)
     })
@@ -855,7 +858,7 @@ fn resolve_project_root(options: &RunOptions) -> Result<PathBuf, RunFailure> {
     Ok(root)
 }
 
-fn set_params_patch(options: &RunOptions) -> Value {
+fn settings_patch(options: &RunOptions) -> Value {
     let mut patch = serde_json::Map::new();
     patch.insert("mode".to_string(), json!(options.mode.as_str()));
     patch.insert("tool_use".to_string(), json!(options.mode.as_str()));

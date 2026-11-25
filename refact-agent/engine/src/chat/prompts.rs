@@ -12,7 +12,7 @@ use crate::files_correction::{
 };
 use crate::scratchpads::scratchpad_utils::HasRagResults;
 use super::system_context::{
-    self, create_instruction_files_message, create_memories_message, gather_system_context,
+    self, create_instruction_files_message, create_memories_message,
     generate_git_info_prompt, gather_git_info, PROJECT_CONTEXT_MARKER,
 };
 use crate::ext::skills_context::{
@@ -1282,7 +1282,12 @@ mod tests {
         caps.defaults.chat_buddy_model = light.to_string();
         caps.defaults.chat_model_2 = default.to_string();
         caps.defaults.task_planner_agent_model = light.to_string();
-        app.gcx.caps_state.write().await.caps = Some(Arc::new(caps));
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
     }
 
     fn install_models_info_policy(app: &AppState) {
@@ -1679,6 +1684,19 @@ pub(crate) async fn refresh_code_mode_prompt(
 
 pub async fn prepend_the_right_system_prompt_and_maybe_more_initial_messages(
     app: AppState,
+    messages: Vec<call_validation::ChatMessage>,
+    chat_meta: &call_validation::ChatMeta,
+    task_meta: &Option<crate::chat::types::TaskMeta>,
+    stream_back_to_user: &mut HasRagResults,
+    tool_names: HashSet<String>,
+    mode_id: &str,
+    model_id: &str,
+) -> (Vec<call_validation::ChatMessage>, SkillsTrackingInfo) {
+    prepend_with_workspace_discovery(app, messages, chat_meta, task_meta, stream_back_to_user, tool_names, mode_id, model_id, None).await
+}
+
+pub(super) async fn prepend_with_workspace_discovery(
+    app: AppState,
     mut messages: Vec<call_validation::ChatMessage>,
     chat_meta: &call_validation::ChatMeta,
     task_meta: &Option<crate::chat::types::TaskMeta>,
@@ -1686,6 +1704,7 @@ pub async fn prepend_the_right_system_prompt_and_maybe_more_initial_messages(
     tool_names: HashSet<String>,
     mode_id: &str,
     model_id: &str,
+    discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
 ) -> (Vec<call_validation::ChatMessage>, SkillsTrackingInfo) {
     if messages.is_empty() {
         tracing::error!("What's that? Messages list is empty");
@@ -1763,7 +1782,7 @@ pub async fn prepend_the_right_system_prompt_and_maybe_more_initial_messages(
 
     let mut skills_tracking = SkillsTrackingInfo::default();
     if chat_meta.include_project_info && !have_project_context {
-        match gather_and_inject_system_context(&app, &mut messages, stream_back_to_user).await {
+        match gather_and_inject_system_context(&app, &mut messages, stream_back_to_user, discovery).await {
             Ok(info) => {
                 skills_tracking = info;
             }
@@ -2481,6 +2500,7 @@ async fn run_task_briefing_subchat(
                     parent_tool_call_id: None,
                     parent_subchat_tx: None,
                     abort_flag: None,
+                    abort_token: None,
                     soft_abort: false,
                     activity_stamp: None,
                     background_agent_id: None,
@@ -2573,11 +2593,12 @@ async fn gather_and_inject_system_context(
     app: &AppState,
     messages: &mut Vec<ChatMessage>,
     stream_back_to_user: &mut HasRagResults,
+    discovery: Option<&system_context::WorkspaceInstructionDiscovery>,
 ) -> Result<SkillsTrackingInfo, String> {
-    let context = gather_system_context(app.gcx.clone(), false, 4).await?;
+    let (instruction_files, memories) = system_context::gather_preamble_context(app.gcx.clone(), discovery).await;
 
-    if !context.instruction_files.is_empty() {
-        match create_instruction_files_message(&context.instruction_files).await {
+    if !instruction_files.is_empty() {
+        match create_instruction_files_message(&instruction_files).await {
             Ok(instr_msg) => {
                 let insert_pos = messages
                     .iter()
@@ -2593,10 +2614,9 @@ async fn gather_and_inject_system_context(
 
                 tracing::info!(
                     "Injected {} instruction files at position {}: {:?}",
-                    context.instruction_files.len(),
+                    instruction_files.len(),
                     insert_pos,
-                    context
-                        .instruction_files
+                    instruction_files
                         .iter()
                         .map(|f| &f.file_name)
                         .collect::<Vec<_>>()
@@ -2608,8 +2628,8 @@ async fn gather_and_inject_system_context(
         }
     }
 
-    if !context.memories.is_empty() {
-        if let Some(memories_msg) = create_memories_message(&context.memories) {
+    if !memories.is_empty() {
+        if let Some(memories_msg) = create_memories_message(&memories) {
             let insert_pos = messages
                 .iter()
                 .position(|m| {
@@ -2624,7 +2644,7 @@ async fn gather_and_inject_system_context(
 
             tracing::info!(
                 "Injected {} memories at position {}",
-                context.memories.len(),
+                memories.len(),
                 insert_pos
             );
         }
@@ -2647,18 +2667,6 @@ async fn gather_and_inject_system_context(
             messages.insert(insert_pos, pulse_msg);
             tracing::info!("Injected Buddy pulse at position {}", insert_pos);
         }
-    }
-
-    if !context.detected_environments.is_empty() {
-        tracing::info!(
-            "Detected {} environments: {:?}",
-            context.detected_environments.len(),
-            context
-                .detected_environments
-                .iter()
-                .map(|e| &e.env_type)
-                .collect::<Vec<_>>()
-        );
     }
 
     let have_skills_context = messages

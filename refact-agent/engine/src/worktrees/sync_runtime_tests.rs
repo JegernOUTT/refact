@@ -51,15 +51,16 @@ async fn fixture() -> Fixture {
             ..Default::default()
         }),
     );
-    let (project_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
     {
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     let service = WorktreeService::new(cache, source.clone()).unwrap();

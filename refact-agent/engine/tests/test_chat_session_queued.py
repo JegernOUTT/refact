@@ -12,7 +12,7 @@ Requires:
 
 import asyncio
 import aiohttp
-import json
+from event_bus_test_client import chat_events, fixture_command, worker_ready
 import uuid
 import sys
 from typing import List, Dict, Any
@@ -31,56 +31,56 @@ async def test_queued_messages_order():
     events = []
     user_messages_content = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=60)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=60) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "message_added":
-                                msg = event.get("message", {})
-                                if msg.get("role") == "user":
-                                    content = msg.get("content", "")
-                                    if isinstance(content, str):
-                                        user_messages_content.append(content)
-                                    print(f"    User message added: {content[:30]}...")
+                        if event["type"] == "message_added":
+                            msg = event.get("message", {})
+                            if msg.get("role") == "user":
+                                content = msg.get("content", "")
+                                if isinstance(content, str):
+                                    user_messages_content.append(content)
+                                print(f"    User message added: {content[:30]}...")
 
-                            if event["type"] == "stream_finished":
-                                print(f"    Stream finished")
+                        if event["type"] == "stream_finished":
+                            print(f"    Stream finished")
 
-                            # Wait for all 3 user messages and their responses
-                            user_count = len(user_messages_content)
-                            asst_count = sum(1 for e in events
-                                           if e["type"] == "stream_finished")
-                            if user_count >= 3 and asst_count >= 3:
-                                await asyncio.sleep(0.5)
-                                return
+                        # Wait for all 3 user messages and their responses
+                        user_count = len(user_messages_content)
+                        asst_count = sum(1 for e in events
+                                       if e["type"] == "stream_finished")
+                        if user_count >= 3 and asst_count >= 3:
+                            await asyncio.sleep(0.5)
+                            return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
         # Set model first
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
         # Send 3 messages rapidly - they should queue
         messages = ["First message", "Second message", "Third message"]
         for msg in messages:
-            await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+            await fixture_command(session, LSP_URL, chat_id, {
                 "client_request_id": str(uuid.uuid4()),
-                "type": "user_message",
+                "type": "user_message_versioned",
                 "content": msg
             })
             await asyncio.sleep(0.1)  # Tiny delay to ensure ordering
@@ -108,50 +108,49 @@ async def test_queue_size_updates():
     chat_id = f"test-queue-size-{uuid.uuid4().hex[:8]}"
     queue_sizes = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
+                async with chat_events(session, LSP_URL, chat_id, timeout=30) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        if event["type"] == "runtime_updated":
+                            qs = event.get("queue_size", 0)
+                            queue_sizes.append(qs)
+                            print(f"    Runtime: state={event.get('state')}, queue_size={qs}")
 
-                            if event["type"] == "runtime_updated":
-                                qs = event.get("queue_size", 0)
-                                queue_sizes.append(qs)
-                                print(f"    Runtime: state={event.get('state')}, queue_size={qs}")
-
-                            if event["type"] == "stream_finished":
-                                if len(queue_sizes) >= 3:
-                                    return
+                        if event["type"] == "stream_finished":
+                            if len(queue_sizes) >= 3:
+                                return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
         # Send first message
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "First"
         })
 
         # Wait a bit then send more during generation
         await asyncio.sleep(0.5)
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "Second"
         })
 
@@ -173,38 +172,38 @@ async def test_two_subscribers():
     events_1 = []
     events_2 = []
 
+    ready = {name: asyncio.Event() for name in ("Sub1", "Sub2")}
+
     async def subscriber(events_list, name):
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=20)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events_list.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=20) as feed:
+                    async for event in feed:
+                        events_list.append(event)
+                        if event["type"] == "snapshot":
+                            ready[name].set()
 
-                            if event["type"] == "stream_finished":
-                                print(f"    {name}: stream_finished (total: {len(events_list)} events)")
-                                return
+                        if event["type"] == "stream_finished":
+                            print(f"    {name}: stream_finished (total: {len(events_list)} events)")
+                            return
             except Exception as e:
                 print(f"    {name} exception: {e}")
 
     # Start both subscribers
     task1 = asyncio.create_task(subscriber(events_1, "Sub1"))
     task2 = asyncio.create_task(subscriber(events_2, "Sub2"))
-    await asyncio.sleep(0.5)
+    async with asyncio.timeout(5):
+        await asyncio.gather(*(event.wait() for event in ready.values()))
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "Hello from both subscribers"
         })
 
@@ -239,38 +238,38 @@ async def test_concurrent_writers():
     events = []
     user_messages = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=40)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=40) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "message_added":
-                                msg = event.get("message", {})
-                                if msg.get("role") == "user":
-                                    content = msg.get("content", "")
-                                    user_messages.append(content)
-                                    print(f"    User: {content[:30]}...")
+                        if event["type"] == "message_added":
+                            msg = event.get("message", {})
+                            if msg.get("role") == "user":
+                                content = msg.get("content", "")
+                                user_messages.append(content)
+                                print(f"    User: {content[:30]}...")
 
-                            if len(user_messages) >= 4:
-                                await asyncio.sleep(1)
-                                return
+                        if len(user_messages) >= 4:
+                            await asyncio.sleep(1)
+                            return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
@@ -278,9 +277,9 @@ async def test_concurrent_writers():
     async def client_a():
         async with aiohttp.ClientSession() as session:
             for i in range(2):
-                await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+                await fixture_command(session, LSP_URL, chat_id, {
                     "client_request_id": str(uuid.uuid4()),
-                    "type": "user_message",
+                    "type": "user_message_versioned",
                     "content": f"Client A message {i+1}"
                 })
                 await asyncio.sleep(0.3)
@@ -288,9 +287,9 @@ async def test_concurrent_writers():
     async def client_b():
         async with aiohttp.ClientSession() as session:
             for i in range(2):
-                await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+                await fixture_command(session, LSP_URL, chat_id, {
                     "client_request_id": str(uuid.uuid4()),
-                    "type": "user_message",
+                    "type": "user_message_versioned",
                     "content": f"Client B message {i+1}"
                 })
                 await asyncio.sleep(0.3)
@@ -321,39 +320,39 @@ async def test_abort_clears_draft():
     chat_id = f"test-abort-{uuid.uuid4().hex[:8]}"
     events = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=15)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
-                            print(f"    Event: {event['type']}")
+                async with chat_events(session, LSP_URL, chat_id, timeout=15) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
+                        print(f"    Event: {event['type']}")
 
-                            if event["type"] == "message_removed":
-                                print(f"    Draft removed: {event.get('message_id', '')[:20]}...")
-                                return
+                        if event["type"] == "message_removed":
+                            print(f"    Draft removed: {event.get('message_id', '')[:20]}...")
+                            return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
         # Start generation
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "Write a very long essay about programming"
         })
 
@@ -361,7 +360,7 @@ async def test_abort_clears_draft():
         await asyncio.sleep(1)
 
         # Abort
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
             "type": "abort"
         })
@@ -393,43 +392,43 @@ async def test_empty_message():
     chat_id = f"test-empty-{uuid.uuid4().hex[:8]}"
     events = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=10) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "message_added":
-                                msg = event.get("message", {})
-                                print(f"    Message: {msg.get('role')} - '{msg.get('content', '')}'")
+                        if event["type"] == "message_added":
+                            msg = event.get("message", {})
+                            print(f"    Message: {msg.get('role')} - '{msg.get('content', '')}'")
 
-                            if event["type"] in ("stream_finished", "runtime_updated"):
-                                if event.get("state") in ("idle", "error"):
-                                    await asyncio.sleep(0.5)
-                                    return
+                        if event["type"] in ("stream_finished", "runtime_updated"):
+                            if event.get("state") in ("idle", "error"):
+                                await asyncio.sleep(0.5)
+                                return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
         # Send empty message
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": ""
         })
 
@@ -453,51 +452,51 @@ async def test_setparams_during_generation():
     events = []
     thread_updates = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=20)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=20) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "thread_updated":
-                                thread_updates.append(event.get("params", {}))
-                                print(f"    Thread updated: {event.get('params', {})}")
+                        if event["type"] == "thread_updated":
+                            thread_updates.append(event.get("params", {}))
+                            print(f"    Thread updated: {event.get('params', {})}")
 
-                            if event["type"] == "stream_finished":
-                                await asyncio.sleep(0.5)
-                                return
+                        if event["type"] == "stream_finished":
+                            await asyncio.sleep(0.5)
+                            return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
         # Initial params
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
 
         # Start generation
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "Hello"
         })
 
         # Send params update during generation
         await asyncio.sleep(0.3)
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"boost_reasoning": True}
         })
 
@@ -525,14 +524,14 @@ async def test_snapshot_after_messages():
 
     # First connection - send a message
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {"model": DEFAULT_MODEL, "mode": "NO_TOOLS"}
         })
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "First message for snapshot test"
         })
 
@@ -541,9 +540,9 @@ async def test_snapshot_after_messages():
 
     # Send another message
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "Second message for snapshot test"
         })
 
@@ -551,28 +550,23 @@ async def test_snapshot_after_messages():
 
     # Reconnect and check snapshot
     async with aiohttp.ClientSession() as session:
-        async with session.get(
-            f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-            timeout=aiohttp.ClientTimeout(total=5)
-        ) as resp:
-            line = await resp.content.readline()
-            if line.startswith(b"data: "):
-                event = json.loads(line[6:])
-                if event["type"] == "snapshot":
-                    messages = event.get("messages", [])
-                    print(f"  Snapshot has {len(messages)} messages:")
-                    for m in messages:
-                        role = m.get("role", "?")
-                        content = str(m.get("content", ""))[:40]
-                        print(f"    {role}: {content}...")
+        async with chat_events(session, LSP_URL, chat_id, timeout=5) as feed:
+            event = await anext(feed)
+            if event["type"] == "snapshot":
+                messages = event.get("messages", [])
+                print(f"  Snapshot has {len(messages)} messages:")
+                for m in messages:
+                    role = m.get("role", "?")
+                    content = str(m.get("content", ""))[:40]
+                    print(f"    {role}: {content}...")
 
-                    # Should have at least 4 messages (2 user + 2 assistant)
-                    if len(messages) >= 4:
-                        print("  ✓ Snapshot contains all expected messages")
-                        return True
-                    else:
-                        print(f"  ⚠ Expected at least 4 messages, got {len(messages)}")
-                        return True  # Still valid, model might have failed
+                # Should have at least 4 messages (2 user + 2 assistant)
+                if len(messages) >= 4:
+                    print("  ✓ Snapshot contains all expected messages")
+                    return True
+                else:
+                    print(f"  ⚠ Expected at least 4 messages, got {len(messages)}")
+                    return True  # Still valid, model might have failed
 
     return True
 
@@ -587,33 +581,32 @@ async def test_ack_events():
     request_id = str(uuid.uuid4())
     ack_events = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=10)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-
-                            if event["type"] == "ack":
-                                ack_events.append(event)
-                                print(f"    ACK: request_id={event.get('client_request_id', '')[:20]}...")
-                                if event.get("client_request_id") == request_id:
-                                    return
+                async with chat_events(session, LSP_URL, chat_id, timeout=10) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        if event["type"] == "ack":
+                            ack_events.append(event)
+                            print(f"    ACK: request_id={event.get('client_request_id', '')[:20]}...")
+                            if event.get("client_request_id") == request_id:
+                                return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": request_id,
-            "type": "set_params",
-            "patch": {"model": "test-model"}
+            "type": "set_params_versioned",
+            "patch": {"model": DEFAULT_MODEL}
         })
 
     await asyncio.sleep(2)
@@ -671,33 +664,32 @@ async def test_multiple_threads_simultaneously():
             'success': False
         })
 
+    ready = {thread["chat_id"]: asyncio.Event() for thread in threads}
+
     async def subscriber(thread):
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f'{LSP_URL}/v1/chats/subscribe?chat_id={thread["chat_id"]}',
-                    timeout=aiohttp.ClientTimeout(total=45)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b'data: '):
-                            event = json.loads(line[6:])
-                            thread['events'].append(event)
+                async with chat_events(session, LSP_URL, thread["chat_id"], timeout=45) as feed:
+                    async for event in feed:
+                        thread['events'].append(event)
+                        if event['type'] == 'snapshot':
+                            ready[thread['chat_id']].set()
 
-                            if event['type'] == 'stream_finished':
+                        if event['type'] == 'stream_finished':
+                            thread['finished'] = True
+                            thread['success'] = True
+                            return
+
+                        if event['type'] == 'message_removed':
+                            thread['finished'] = True
+                            thread['success'] = True
+                            return
+
+                        if event['type'] == 'runtime_updated':
+                            if event.get('state') == 'idle' and len(thread['events']) > 5:
                                 thread['finished'] = True
                                 thread['success'] = True
                                 return
-
-                            if event['type'] == 'message_removed':
-                                thread['finished'] = True
-                                thread['success'] = True
-                                return
-
-                            if event['type'] == 'runtime_updated':
-                                if event.get('state') == 'idle' and len(thread['events']) > 5:
-                                    thread['finished'] = True
-                                    thread['success'] = True
-                                    return
             except Exception as e:
                 thread['error'] = str(e)
 
@@ -705,25 +697,26 @@ async def test_multiple_threads_simultaneously():
         await asyncio.sleep(0.3)
         mode = 'AGENT' if thread['type'] == 'agent' else 'NO_TOOLS'
         async with aiohttp.ClientSession() as session:
-            await session.post(f'{LSP_URL}/v1/chats/{thread["chat_id"]}/commands', json={
+            await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'set_params',
+                'type': 'set_params_versioned',
                 'patch': {'model': DEFAULT_MODEL, 'mode': mode}
             })
-            await session.post(f'{LSP_URL}/v1/chats/{thread["chat_id"]}/commands', json={
+            await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'user_message',
+                'type': 'user_message_versioned',
                 'content': thread['prompt']
             })
             if thread['type'] == 'abort':
                 await asyncio.sleep(0.8)
-                await session.post(f'{LSP_URL}/v1/chats/{thread["chat_id"]}/commands', json={
+                await fixture_command(session, LSP_URL, thread["chat_id"], {
                     'client_request_id': str(uuid.uuid4()),
                     'type': 'abort'
                 })
 
     subscriber_tasks = [asyncio.create_task(subscriber(t)) for t in threads]
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(5):
+        await asyncio.gather(*(event.wait() for event in ready.values()))
 
     send_tasks = [asyncio.create_task(send_and_maybe_abort(t)) for t in threads]
     await asyncio.gather(*send_tasks)
@@ -769,43 +762,43 @@ async def test_thread_isolation():
             'finished': False,
         })
 
+    ready = {thread["chat_id"]: asyncio.Event() for thread in threads}
+
     async def subscriber(thread):
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f'{LSP_URL}/v1/chats/subscribe?chat_id={thread["chat_id"]}',
-                    timeout=aiohttp.ClientTimeout(total=30)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b'data: '):
-                            event = json.loads(line[6:])
-                            thread['events'].append(event)
-                            if event['type'] == 'stream_delta':
-                                for op in event.get('ops', []):
-                                    if op.get('op') == 'append_content':
-                                        thread['content'].append(op.get('text', ''))
-                            if event['type'] == 'stream_finished':
-                                thread['finished'] = True
-                                return
+                async with chat_events(session, LSP_URL, thread["chat_id"], timeout=30) as feed:
+                    async for event in feed:
+                        thread['events'].append(event)
+                        if event['type'] == 'snapshot':
+                            ready[thread['chat_id']].set()
+                        if event['type'] == 'stream_delta':
+                            for op in event.get('ops', []):
+                                if op.get('op') == 'append_content':
+                                    thread['content'].append(op.get('text', ''))
+                        if event['type'] == 'stream_finished':
+                            thread['finished'] = True
+                            return
             except Exception as e:
                 pass
 
     async def send_message(thread):
         await asyncio.sleep(0.2)
         async with aiohttp.ClientSession() as session:
-            await session.post(f'{LSP_URL}/v1/chats/{thread["chat_id"]}/commands', json={
+            await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'set_params',
+                'type': 'set_params_versioned',
                 'patch': {'model': DEFAULT_MODEL, 'mode': 'NO_TOOLS'}
             })
-            await session.post(f'{LSP_URL}/v1/chats/{thread["chat_id"]}/commands', json={
+            await fixture_command(session, LSP_URL, thread["chat_id"], {
                 'client_request_id': str(uuid.uuid4()),
-                'type': 'user_message',
+                'type': 'user_message_versioned',
                 'content': thread['prompt']
             })
 
     subscriber_tasks = [asyncio.create_task(subscriber(t)) for t in threads]
-    await asyncio.sleep(0.2)
+    async with asyncio.timeout(5):
+        await asyncio.gather(*(event.wait() for event in ready.values()))
     send_tasks = [asyncio.create_task(send_message(t)) for t in threads]
     await asyncio.gather(*send_tasks)
 
@@ -849,40 +842,40 @@ async def test_thinking_mode():
     reasoning_chunks = []
     content_chunks = []
 
+    ready = asyncio.Event()
+
     async def subscriber():
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=60)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=60) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "stream_delta":
-                                for op in event.get("ops", []):
-                                    if op.get("op") == "append_reasoning":
-                                        reasoning_chunks.append(op.get("text", ""))
-                                    elif op.get("op") == "append_content":
-                                        content_chunks.append(op.get("text", ""))
-                                    elif op.get("op") == "set_thinking_blocks":
-                                        print(f"    Thinking blocks: {len(op.get('blocks', []))} blocks")
+                        if event["type"] == "stream_delta":
+                            for op in event.get("ops", []):
+                                if op.get("op") == "append_reasoning":
+                                    reasoning_chunks.append(op.get("text", ""))
+                                elif op.get("op") == "append_content":
+                                    content_chunks.append(op.get("text", ""))
+                                elif op.get("op") == "set_thinking_blocks":
+                                    print(f"    Thinking blocks: {len(op.get('blocks', []))} blocks")
 
-                            if event["type"] == "stream_finished":
-                                return
+                        if event["type"] == "stream_finished":
+                            return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
         # Enable thinking mode
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {
                 "model": DEFAULT_MODEL,
                 "mode": "NO_TOOLS",
@@ -890,9 +883,9 @@ async def test_thinking_mode():
             }
         })
 
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "What is 17 * 23? Think step by step."
         })
 
@@ -931,56 +924,56 @@ async def test_thinking_mode_with_tools():
     tool_calls_received = False
     reasoning_received = False
 
+    ready = asyncio.Event()
+
     async def subscriber():
         nonlocal tool_calls_received, reasoning_received
         async with aiohttp.ClientSession() as session:
             try:
-                async with session.get(
-                    f"{LSP_URL}/v1/chats/subscribe?chat_id={chat_id}",
-                    timeout=aiohttp.ClientTimeout(total=60)
-                ) as resp:
-                    async for line in resp.content:
-                        if line.startswith(b"data: "):
-                            event = json.loads(line[6:])
-                            events.append(event)
+                async with chat_events(session, LSP_URL, chat_id, timeout=60) as feed:
+                    async for event in feed:
+                        if event["type"] == "snapshot":
+                            ready.set()
+                        events.append(event)
 
-                            if event["type"] == "stream_delta":
-                                for op in event.get("ops", []):
-                                    if op.get("op") == "append_reasoning":
-                                        reasoning_received = True
-                                    elif op.get("op") == "set_tool_calls":
-                                        tool_calls = op.get("tool_calls", [])
-                                        if tool_calls:
-                                            tool_calls_received = True
-                                            for tc in tool_calls:
-                                                name = tc.get("function", {}).get("name", "")
-                                                if name:
-                                                    print(f"    Tool call: {name}")
+                        if event["type"] == "stream_delta":
+                            for op in event.get("ops", []):
+                                if op.get("op") == "append_reasoning":
+                                    reasoning_received = True
+                                elif op.get("op") == "set_tool_calls":
+                                    tool_calls = op.get("tool_calls", [])
+                                    if tool_calls:
+                                        tool_calls_received = True
+                                        for tc in tool_calls:
+                                            name = tc.get("function", {}).get("name", "")
+                                            if name:
+                                                print(f"    Tool call: {name}")
 
-                            if event["type"] == "message_added":
-                                msg = event.get("message", {})
-                                if msg.get("role") == "tool":
-                                    print(f"    Tool result added")
+                        if event["type"] == "message_added":
+                            msg = event.get("message", {})
+                            if msg.get("role") == "tool":
+                                print(f"    Tool result added")
 
-                            if event["type"] == "runtime_updated":
-                                state = event.get("state")
-                                if state == "idle" and tool_calls_received:
-                                    await asyncio.sleep(1)
-                                    return
-                                elif state == "error":
-                                    print(f"    Error: {event.get('error', '')[:50]}")
-                                    return
+                        if event["type"] == "runtime_updated":
+                            state = event.get("state")
+                            if state == "idle" and tool_calls_received:
+                                await asyncio.sleep(1)
+                                return
+                            elif state == "error":
+                                print(f"    Error: {event.get('error', '')[:50]}")
+                                return
             except Exception as e:
                 print(f"    Exception: {e}")
 
     task = asyncio.create_task(subscriber())
-    await asyncio.sleep(0.3)
+    async with asyncio.timeout(5):
+        await ready.wait()
 
     async with aiohttp.ClientSession() as session:
         # Enable thinking mode with AGENT
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "set_params",
+            "type": "set_params_versioned",
             "patch": {
                 "model": DEFAULT_MODEL,
                 "mode": "AGENT",
@@ -988,9 +981,9 @@ async def test_thinking_mode_with_tools():
             }
         })
 
-        await session.post(f"{LSP_URL}/v1/chats/{chat_id}/commands", json={
+        await fixture_command(session, LSP_URL, chat_id, {
             "client_request_id": str(uuid.uuid4()),
-            "type": "user_message",
+            "type": "user_message_versioned",
             "content": "List the files in the current directory using tree tool."
         })
 
@@ -1016,10 +1009,7 @@ async def main():
     # Check if server is running
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(f"{LSP_URL}/v1/ping", timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                if resp.status != 200:
-                    print(f"\n✗ Server not responding at {LSP_URL}")
-                    sys.exit(1)
+            await worker_ready(session, LSP_URL, timeout=2)
     except Exception as e:
         print(f"\n✗ Cannot connect to server: {e}")
         sys.exit(1)

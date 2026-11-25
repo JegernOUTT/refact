@@ -451,6 +451,7 @@ pub async fn handle_v1_git_branch_create(
     let root = resolve_root(&app, request.root).await?;
     let lock = repo_mutation_lock(&root);
     let _guard = lock.lock().await;
+    let _changed = crate::event_bus::workspace_topics::GitMutation;
     let name = request.name;
     let start_point = request.start_point.filter(|start| !start.trim().is_empty());
     let checkout = request.checkout;

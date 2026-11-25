@@ -7,6 +7,15 @@ pub use refact_tasks::events::{TaskEvent, TaskEventEnvelope};
 use refact_tasks::types::TaskMeta;
 
 pub async fn emit_task_event(gcx: Arc<GlobalContext>, event: TaskEvent) {
+    if matches!(
+        &event,
+        TaskEvent::TaskCreated { .. }
+            | TaskEvent::TaskUpdated { .. }
+            | TaskEvent::TaskDeleted { .. }
+            | TaskEvent::BoardChanged { .. }
+    ) {
+        crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
+    }
     if let (Some(tx), Some(seq_counter)) = (&gcx.task_events_tx, &gcx.task_events_seq) {
         let seq = seq_counter.fetch_add(1, Ordering::SeqCst);
         let envelope = TaskEventEnvelope {

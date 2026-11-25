@@ -794,7 +794,6 @@ fn inherited_thread(
     thread.context_tokens_cap = parent.context_tokens_cap.clone();
     thread.recovery_policy = parent.recovery_policy.clone();
     thread.include_project_info = parent.include_project_info.clone();
-    thread.checkpoints_enabled = parent.checkpoints_enabled.clone();
     thread.auto_enrichment_enabled = parent.auto_enrichment_enabled.clone();
     thread.code_mode_enabled = parent.code_mode_enabled;
     thread.auto_compact_enabled = parent.auto_compact_enabled.clone();
@@ -2003,7 +2002,6 @@ mod tests {
             parallel_tool_calls: Some(true),
             context_tokens_cap: Some(98765),
             include_project_info: false,
-            checkpoints_enabled: false,
             auto_enrichment_enabled: Some(false),
             code_mode_enabled: Some(false),
             auto_compact_enabled: Some(false),
@@ -2033,7 +2031,6 @@ mod tests {
             "parallel_tool_calls",
             "context_tokens_cap",
             "include_project_info",
-            "checkpoints_enabled",
             "auto_enrichment_enabled",
             "code_mode_enabled",
             "auto_compact_enabled",
@@ -2199,12 +2196,15 @@ mod tests {
         caps.defaults.chat_buddy_model = "test/buddy".to_string();
         caps.defaults.chat_model_2 = "test/model_2".to_string();
         caps.defaults.task_planner_agent_model = "test/task_planner".to_string();
-        let mut caps_state = gcx.caps_state.write().await;
-        caps_state.caps = Some(Arc::new(caps));
-        caps_state.last_attempted_ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
 
     async fn test_context(

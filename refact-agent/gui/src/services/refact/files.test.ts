@@ -24,7 +24,7 @@ describe("filesApi", () => {
     vi.unstubAllGlobals();
   });
 
-  it("times out a workspace tree request that never settles", async () => {
+  it("times out a manual folder browse that never settles", async () => {
     vi.useFakeTimers();
     const fetchMock = vi.fn<typeof fetch>((input, init) => {
       const request =
@@ -45,7 +45,7 @@ describe("filesApi", () => {
     });
 
     const request = store.dispatch(
-      filesApi.endpoints.getFilesTree.initiate("/workspace"),
+      filesApi.endpoints.browseFiles.initiate("/workspace"),
     );
     await vi.advanceTimersByTimeAsync(FILES_TREE_REQUEST_TIMEOUT_MS);
     const result = await request;
@@ -54,7 +54,7 @@ describe("filesApi", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.error).toMatchObject({ status: "TIMEOUT_ERROR" });
     expect(
-      filesApi.endpoints.getFilesTree.select("/workspace")(store.getState()),
+      filesApi.endpoints.browseFiles.select("/workspace")(store.getState()),
     ).toMatchObject({ isError: true, isLoading: false, status: "rejected" });
   });
 

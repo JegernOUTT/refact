@@ -8,7 +8,13 @@ use crate::chat::types::SessionState;
 use crate::exec::{ExecProcessFilter, ExecStatusKind};
 use crate::global_context::GlobalContext;
 
-pub const DAEMON_LINK_INTERVAL: Duration = Duration::from_secs(10);
+const BROKER_LEASE_TIMEOUT: Duration = Duration::from_secs(60);
+static WORKER_ACTIVITY: std::sync::OnceLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::OnceLock::new();
+static LSP_BOUND: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::OnceLock::new();
+static BROKER_LEASE: std::sync::OnceLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::OnceLock::new();
 const DAEMON_LINK_POST_TIMEOUT: Duration = Duration::from_secs(2);
 pub const DAEMON_LINK_FAILURE_LIMIT: u32 = 6;
 
@@ -94,77 +100,175 @@ async fn collect_chat_status(gcx: Arc<GlobalContext>) -> (usize, u64) {
             .unwrap_or_else(current_timestamp_ms);
         newest_activity = Some(newest_activity.map_or(activity, |current| current.max(activity)));
     }
-    (
-        busy_chats,
-        newest_activity.unwrap_or_else(current_timestamp_ms),
-    )
+    (busy_chats, newest_activity.unwrap_or(0))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WorkerReadyReport {
+    pub project_id: String,
+    pub pid: u32,
+    pub instance_token: String,
+}
+
+fn worker_activity() -> &'static tokio::sync::watch::Sender<u64> {
+    WORKER_ACTIVITY.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+pub(crate) fn worker_activity_changed() {
+    worker_activity().send_modify(|revision| *revision = revision.wrapping_add(1));
+}
+
+fn lsp_ready() -> &'static tokio::sync::watch::Sender<bool> {
+    LSP_BOUND.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
+pub(crate) fn lsp_bound(gcx: &Arc<GlobalContext>) {
+    if !gcx.cmdline.daemon_endpoint.is_empty() {
+        lsp_ready().send_replace(true);
+    }
+}
+
+fn broker_leases() -> &'static tokio::sync::watch::Sender<usize> {
+    BROKER_LEASE.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+pub(crate) struct BrokerLease;
+
+pub(crate) fn broker_lease(_: &Arc<GlobalContext>) -> BrokerLease {
+    broker_leases().send_modify(|count| *count = count.saturating_add(1));
+    BrokerLease
+}
+
+impl Drop for BrokerLease {
+    fn drop(&mut self) {
+        broker_leases().send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+async fn watch_broker_lease(gcx: &GlobalContext) {
+    let mut lease = broker_leases().subscribe();
+    loop {
+        let vacant = *lease.borrow_and_update() == 0;
+        if vacant {
+            tokio::select! {
+                _ = tokio::time::sleep(BROKER_LEASE_TIMEOUT) => {
+                    if *lease.borrow() == 0 { request_worker_shutdown(gcx, "daemon-lease-expired"); return; }
+                }
+                _ = lease.changed() => {}
+            }
+        } else if lease.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+async fn invalidation<T: Clone>(receiver: &mut Option<tokio::sync::broadcast::Receiver<T>>) {
+    if let Some(rx) = receiver {
+        if !matches!(
+            rx.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ) {
+            return;
+        }
+        *receiver = None;
+    }
+    std::future::pending::<()>().await;
 }
 
 pub async fn daemon_link_task(gcx: Arc<GlobalContext>) {
-    let daemon_endpoint = gcx
-        .cmdline
-        .daemon_endpoint
-        .trim_end_matches('/')
-        .to_string();
-    if daemon_endpoint.is_empty() {
+    let endpoint = gcx.cmdline.daemon_endpoint.trim_end_matches('/');
+    if endpoint.is_empty() {
         return;
     }
-    let url = format!("{daemon_endpoint}/daemon/v1/worker-status");
-    let mut interval = tokio::time::interval(DAEMON_LINK_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    interval.tick().await;
-    let mut consecutive_failures = 0;
-    let mut supervision_cursor = 0u64;
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                let report = collect_status_snapshot(gcx.clone()).await;
-                match post_worker_status(gcx.clone(), &url, &report).await {
-                    Ok(()) => {
-                        consecutive_failures = 0;
-                        supervision_cursor = supervision_cursor.saturating_add(1);
-                        // Best-effort observation cannot alter daemon-link shutdown semantics.
-                        let _ = publish_supervision_projection(gcx.clone(), &daemon_endpoint, supervision_cursor).await;
-                    },
-                    Err(DaemonLinkError::PlannedShutdown) => {
-                        tracing::info!("daemon requested planned worker shutdown");
-                        request_worker_shutdown(&gcx, "daemon-planned-shutdown");
-                        return;
-                    }
-                    Err(DaemonLinkError::Auth(error)) => {
-                        tracing::error!("daemon link authorization failed: {error}");
-                        request_worker_shutdown(&gcx, "daemon-auth-failed");
-                        return;
-                    }
-                    Err(DaemonLinkError::Transient(error)) => {
-                        consecutive_failures += 1;
-                        tracing::warn!(
-                            "daemon link status push failed ({consecutive_failures}/{}): {error}",
-                            DAEMON_LINK_FAILURE_LIMIT
-                        );
-                        if should_self_terminate(consecutive_failures) {
-                            tracing::error!("daemon lost, self-terminating");
-                            request_worker_shutdown(&gcx, "daemon-lost");
-                            return;
-                        }
-                        let backoff = daemon_link_retry_backoff(consecutive_failures);
-                        tokio::select! {
-                            _ = tokio::time::sleep(backoff) => {}
-                            _ = wait_for_shutdown(gcx.clone()) => return,
-                        }
-                    }
-                    Err(DaemonLinkError::Fatal(error)) => {
-                        tracing::error!("daemon link fatal status push failure: {error}");
-                        request_worker_shutdown(&gcx, "daemon-link-fatal");
+    let mut activity = worker_activity().subscribe();
+    let mut lsp = lsp_ready().subscribe();
+    let mut trajectories = gcx.trajectory_events_tx.as_ref().map(|tx| tx.subscribe());
+    let mut workspace = gcx.workspace_changed_tx.as_ref().map(|tx| tx.subscribe());
+    let mut buddy = gcx.buddy_events_tx.as_ref().map(|tx| tx.subscribe());
+    let mut exec_spawn = gcx.exec_registry.subscribe_spawn();
+    let mut exec_complete = gcx.exec_registry.subscribe_completion();
+    let mut failures = 0;
+    let mut last_report: Option<WorkerStatusReport> = None;
+    let mut buddy_cursor = 0u64;
+    let mut buddy_changed = true;
+    let status_url = format!("{endpoint}/daemon/v1/worker-status");
+    let run = async {
+        while !*lsp.borrow_and_update() {
+            if lsp.changed().await.is_err() {
+                return;
+            }
+        }
+        let identity = WorkerReadyReport {
+            project_id: gcx.cmdline.project_id.clone(),
+            pid: std::process::id(),
+            instance_token: gcx.cmdline.ping_message.clone(),
+        };
+        let ready_url = format!("{endpoint}/daemon/v1/internal/worker-ready");
+        loop {
+            match post_status(gcx.clone(), &ready_url, &identity).await {
+                Ok(()) => break,
+                Err(error) => {
+                    if !wait_after_failure(&gcx, &mut failures, error).await {
                         return;
                     }
                 }
             }
-            _ = wait_for_shutdown(gcx.clone()) => {
-                return;
+        }
+        failures = 0;
+        loop {
+            let report = collect_status_snapshot(gcx.clone()).await;
+            if last_report.as_ref() != Some(&report) {
+                match post_worker_status(gcx.clone(), &status_url, &report).await {
+                    Ok(()) => {
+                        last_report = Some(report);
+                        failures = 0;
+                    }
+                    Err(error) => {
+                        if !wait_after_failure(&gcx, &mut failures, error).await {
+                            return;
+                        }
+                        continue;
+                    }
+                }
             }
+            if buddy_changed {
+                buddy_changed = false;
+                buddy_cursor = buddy_cursor.saturating_add(1);
+                let _ = publish_supervision_projection(gcx.clone(), endpoint, buddy_cursor).await;
+            }
+            tokio::select! {
+                _ = activity.changed() => {},
+                _ = invalidation(&mut trajectories) => { buddy_changed = true; },
+                _ = invalidation(&mut workspace) => { buddy_changed = true; },
+                _ = invalidation(&mut buddy) => { buddy_changed = true; },
+                _ = exec_spawn.recv() => {},
+                _ = exec_complete.recv() => {},
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::select! { _ = run => {}, _ = watch_broker_lease(&gcx) => {} }
+}
+
+async fn wait_after_failure(
+    gcx: &GlobalContext,
+    failures: &mut u32,
+    error: DaemonLinkError,
+) -> bool {
+    match error {
+        DaemonLinkError::PlannedShutdown => request_worker_shutdown(gcx, "daemon-planned-shutdown"),
+        DaemonLinkError::Auth(_) => request_worker_shutdown(gcx, "daemon-auth-failed"),
+        DaemonLinkError::Fatal(_) => request_worker_shutdown(gcx, "daemon-link-fatal"),
+        DaemonLinkError::Transient(_) => {
+            *failures = failures.saturating_add(1);
+            if !should_self_terminate(*failures) {
+                tokio::time::sleep(daemon_link_retry_backoff(*failures)).await;
+                return true;
+            }
+            request_worker_shutdown(gcx, "daemon-lost");
         }
     }
+    false
 }
 
 async fn publish_supervision_projection(
@@ -223,16 +327,18 @@ fn daemon_link_retry_backoff(consecutive_failures: u32) -> Duration {
     Duration::from_secs(1u64 << exponent)
 }
 
-async fn wait_for_shutdown(gcx: Arc<GlobalContext>) {
-    while !gcx.shutdown_flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
 async fn post_worker_status(
     gcx: Arc<GlobalContext>,
     url: &str,
     report: &WorkerStatusReport,
+) -> Result<(), DaemonLinkError> {
+    post_status(gcx, url, report).await
+}
+
+async fn post_status(
+    gcx: Arc<GlobalContext>,
+    url: &str,
+    report: &impl Serialize,
 ) -> Result<(), DaemonLinkError> {
     let mut request = gcx.http_client.post(url).json(report);
     if let Some(token) = &gcx.cmdline.daemon_auth_token {

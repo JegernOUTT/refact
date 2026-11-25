@@ -1,10 +1,11 @@
+import { serveReviewBus, stopReviewBus } from "./reviewTestBus";
 import { http, HttpResponse } from "msw";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { Contribution, Review } from "../../services/refact/review";
 import { server } from "../../utils/mockServer";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { AnnotationCard, ReviewObjects, ThreadCard } from "./ReviewObjects";
 import { BlockQuestion, ReviewDocumentState } from "./ReviewRichBlocks";
 import { anchor, makeReview } from "./reviewFixtures";
@@ -177,20 +178,20 @@ describe("ReviewObjects reply density", () => {
   });
 
   it("leaves small user comments open and preserves their pending delivery status", async () => {
-    server.use(
-      http.get("*/v1/reviews/r1/delivery-status", () =>
-        HttpResponse.json([
-          {
-            id: "d1",
-            review_id: "r1",
-            contribution_id: "user-1",
-            owner_chat_id: "chat-1",
-            delivered: false,
-          },
-        ]),
-      ),
+    const bus = serveReviewBus(({ topic }) =>
+      topic === "review.deliveries"
+        ? [
+            {
+              id: "d1",
+              review_id: "r1",
+              contribution_id: "user-1",
+              owner_chat_id: "chat-1",
+              delivered: false,
+            },
+          ]
+        : undefined,
     );
-    render(
+    const { store } = render(
       objects(
         reviewWith([
           {
@@ -200,15 +201,20 @@ describe("ReviewObjects reply density", () => {
         ]),
       ),
     );
-    expect(
-      screen.getByText("Please check this edge case."),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Show full reply" }),
-    ).not.toBeInTheDocument();
-    expect(
-      await screen.findByText(/Saved to review · awaiting chat delivery/),
-    ).toBeInTheDocument();
+    bus.start(store);
+    try {
+      expect(
+        screen.getByText("Please check this edge case."),
+      ).toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Show full reply" }),
+      ).not.toBeInTheDocument();
+      expect(
+        await screen.findByText(/Saved to review · awaiting chat delivery/),
+      ).toBeInTheDocument();
+    } finally {
+      stopReviewBus(store);
+    }
   });
 
   it("collapses line-heavy replies even when their character count is small", () => {

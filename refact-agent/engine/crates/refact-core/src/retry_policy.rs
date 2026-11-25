@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -781,27 +780,36 @@ pub fn retry_delay_for_attempt(retry_attempt: usize) -> Duration {
         .unwrap_or_else(|| *LLM_RETRY_DELAYS.last().unwrap())
 }
 
-pub async fn sleep_or_abort(delay: Duration, abort_flag: Arc<AtomicBool>) -> bool {
-    let mut heartbeat = tokio::time::interval(Duration::from_millis(200));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let sleep = tokio::time::sleep(delay);
-    tokio::pin!(sleep);
-
-    loop {
-        tokio::select! {
-            _ = &mut sleep => return false,
-            _ = heartbeat.tick() => {
-                if abort_flag.load(Ordering::SeqCst) {
-                    return true;
-                }
-            }
-        }
+pub async fn sleep_or_abort(delay: Duration, abort: &tokio_util::sync::CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        _ = abort.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_wait_observes_stop_without_advancing_time() {
+        let abort = tokio_util::sync::CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let wait = sleep_or_abort(Duration::from_secs(30), &abort);
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("backoff ended before cancellation"),
+            _ = tokio::task::yield_now() => {},
+        }
+        abort.cancel();
+        assert!(wait.await);
+        assert_eq!(tokio::time::Instant::now(), start);
+        assert!(sleep_or_abort(Duration::ZERO, &abort).await);
+        assert!(!sleep_or_abort(Duration::from_secs(1), &Default::default()).await);
+        assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(1));
+    }
 
     #[derive(Clone, Copy)]
     struct ErrorCase {

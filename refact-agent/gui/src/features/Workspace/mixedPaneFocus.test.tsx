@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
+import { coreBusFixture } from "../../__tests__/coreBusFixture";
 import { setUpStore } from "../../app/store";
 import {
   fireEvent,
@@ -13,7 +14,14 @@ import { server } from "../../utils/mockServer";
 import { createChatWithId, switchToThread } from "../Chat/Thread";
 import { useThreadId } from "../Chat/Thread/ChatThreadContext";
 import { openTask, setTaskActiveChat } from "../Tasks/tasksSlice";
-import { tasksApi } from "../../services/refact/tasks";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import type {
+  TaskBoard,
+  TaskDetailProjection,
+} from "../../services/refact/tasks";
 import {
   saveTaskWorkspaceTab,
   setProjectStorageNamespace,
@@ -80,64 +88,87 @@ describe("mixed Task and Chat pane focus convergence", () => {
     localStorage.clear();
     sessionStorage.clear();
     setProjectStorageNamespace(undefined);
-    for (const id of ["a", "b"]) saveTaskWorkspaceTab(id, "chat");
-    server.use(
-      http.get("*/v1/tasks/:id", ({ params }) =>
-        HttpResponse.json({
-          meta: {
-            id: String(params.id),
-            name: `Task ${String(params.id)}`,
-            status: "active",
-            created_at: "t0",
-            updated_at: "t0",
-            cards_total: 1,
-            cards_done: 0,
-            cards_failed: 0,
-            agents_active: 1,
-            base_branch: "main",
-          },
-        }),
-      ),
-      http.get("*/v1/tasks/:id/board", ({ params }) =>
-        HttpResponse.json({
-          schema_version: 1,
-          rev: 1,
-          columns: [{ id: "doing", title: "Doing" }],
-          cards: [
-            {
-              id: `card-${String(params.id)}`,
-              title: `Card ${String(params.id)}`,
-              column: "doing",
-              priority: "P1",
-              depends_on: [],
-              instructions: "",
-              assignee: "agent",
-              agent_chat_id: `agent-${String(params.id)}`,
-              status_updates: [],
-              final_report: null,
-              created_at: "t0",
-              started_at: "t0",
-              completed_at: null,
-              target_files: [],
+    const taskIds = ["a", "b"];
+    const date = "2026-01-01T00:00:00Z";
+    for (const id of taskIds) saveTaskWorkspaceTab(id, "chat");
+    const bus = coreBusFixture([
+      ...taskIds.flatMap((id) => [
+        {
+          topic: "task.detail" as const,
+          resource_id: id,
+          payload: {
+            meta: {
+              id,
+              name: `Task ${id}`,
+              status: "active",
+              created_at: date,
+              updated_at: date,
+              cards_total: 1,
+              cards_done: 0,
+              cards_failed: 0,
+              agents_active: 1,
+              base_branch: "main",
             },
-          ],
-        }),
-      ),
-      http.get("*/v1/tasks/:id/trajectories/:role", ({ params }) =>
-        HttpResponse.json(
-          params.role === "agents"
-            ? [
-                {
-                  id: `agent-${String(params.id)}`,
-                  title: "Stored agent",
-                  mode: "TASK_AGENT",
-                  created_at: "t0",
-                  updated_at: "t0",
-                },
-              ]
-            : [],
-        ),
-      ),
+            board_summary: {},
+            planner_trajectories: [],
+            agent_trajectories: [
+              {
+                id: `agent-${id}`,
+                title: "Stored agent",
+                mode: "TASK_AGENT",
+                created_at: date,
+                updated_at: date,
+              },
+            ],
+          } satisfies TaskDetailProjection,
+        },
+        {
+          topic: "task.board" as const,
+          resource_id: id,
+          payload: {
+            schema_version: 1,
+            rev: 1,
+            columns: [{ id: "doing", title: "Doing" }],
+            cards: [
+              {
+                id: `card-${id}`,
+                title: `Card ${id}`,
+                column: "doing",
+                priority: "P1",
+                depends_on: [],
+                instructions: "",
+                assignee: "agent",
+                agent_chat_id: `agent-${id}`,
+                status_updates: [],
+                final_report: null,
+                created_at: date,
+                started_at: date,
+                completed_at: null,
+                target_files: [],
+              },
+            ],
+          } satisfies TaskBoard,
+        },
+      ]),
+      {
+        topic: "workspace.worktrees",
+        payload: {
+          list: {
+            project_hash: "project-test",
+            source_workspace_root: "/repo",
+            source_current_branch: "main",
+            worktrees: [],
+          },
+          summary: {},
+        },
+      },
+      {
+        topic: "catalog.modes",
+        payload: { schema_version: 1, sections: { modes: { modes: [] } } },
+      },
+    ]);
+    server.use(
+      ...bus.handlers,
       http.get("*/v1/trajectories/:id", ({ params }) =>
         HttpResponse.json({
           id: String(params.id),
@@ -145,17 +176,19 @@ describe("mixed Task and Chat pane focus convergence", () => {
           model: "",
           mode: "TASK_AGENT",
           messages: [],
-          created_at: "t0",
-          updated_at: "t0",
+          created_at: date,
+          updated_at: date,
         }),
-      ),
-      http.get("*/v1/worktrees", () => HttpResponse.json({ worktrees: [] })),
-      http.get("*/v1/chat-modes", () =>
-        HttpResponse.json({ modes: [], errors: [] }),
       ),
     );
     const initialStore = setUpStore({
-      config: { host: "web", lspPort: 8001, apiKey: null, themeProps: {} },
+      config: {
+        host: "web",
+        lspPort: 8001,
+        apiKey: null,
+        themeProps: {},
+        engineServed: true,
+      },
     });
     initialStore.dispatch(
       createChatWithId({ id: "regular", title: "Regular chat" }),
@@ -163,7 +196,7 @@ describe("mixed Task and Chat pane focus convergence", () => {
     initialStore.dispatch(
       createChatWithId({ id: "hidden-control", title: "Hidden control" }),
     );
-    for (const id of ["a", "b"]) {
+    for (const id of taskIds) {
       initialStore.dispatch(openTask({ id, name: `Task ${id}` }));
       initialStore.dispatch(
         setTaskActiveChat({
@@ -218,6 +251,11 @@ describe("mixed Task and Chat pane focus convergence", () => {
     });
     const tabId = store.getState().workspace.activeTabId;
     if (!tabId) throw new Error("Missing mixed workspace root");
+    store.dispatch(startEventBus());
+    onTestFinished(() => {
+      store.dispatch(stopEventBus());
+      bus.close();
+    });
     const dispatch = vi.spyOn(store, "dispatch");
     const switches = () =>
       dispatch.mock.calls.filter(
@@ -295,8 +333,5 @@ describe("mixed Task and Chat pane focus convergence", () => {
     ).toEqual(["agent-a", "agent-b"]);
     unmount();
     dispatch.mockRestore();
-    act(() => {
-      store.dispatch(tasksApi.util.resetApiState());
-    });
   });
 });

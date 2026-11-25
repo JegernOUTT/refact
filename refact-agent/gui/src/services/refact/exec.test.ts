@@ -1,13 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "vitest";
 
 import type { EngineApiConnection } from "./chatCommands";
-import {
-  execSubscribeUrl,
-  killExec,
-  readExec,
-  resizeExec,
-  writeProcessStdin,
-} from "./exec";
+import { killExec, resizeExec, spawnExec, writeProcessStdin } from "./exec";
 
 const CONNECTION: EngineApiConnection = {
   host: "ide",
@@ -43,7 +37,7 @@ describe("exec service chat ownership", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    await readExec("process/one", 17, CONNECTION, "chat-a", "secret", true);
+    await spawnExec({ chat_id: "chat-a", pty: true }, CONNECTION, "secret");
     await killExec("process/one", CONNECTION, "chat-a", "secret");
     await resizeExec("process/one", 40, 120, CONNECTION, "chat-a", "secret");
     await writeProcessStdin(
@@ -54,11 +48,17 @@ describe("exec service chat ownership", () => {
       "secret",
     );
 
-    const read = capturedRequest(fetchMock, 0);
-    expect(read.url).toBe(
-      "http://127.0.0.1:8123/v1/exec/process%2Fone/read?since_seq=17&limit=10000&raw=true&chat_id=chat-a",
-    );
-    expect(read.headers.get("Authorization")).toBe("Bearer secret");
+    const spawn = capturedRequest(fetchMock, 0);
+    expect(spawn.url).toBe("http://127.0.0.1:8123/v1/exec/spawn");
+    await expect(spawn.json()).resolves.toEqual({
+      chat_id: "chat-a",
+      pty: true,
+    });
+    for (let index = 0; index < fetchMock.mock.calls.length; index++) {
+      const request = capturedRequest(fetchMock, index);
+      expect(request.method).toBe("POST");
+      expect(request.headers.get("Authorization")).toBe("Bearer secret");
+    }
 
     const kill = capturedRequest(fetchMock, 1);
     expect(kill.url).toBe(
@@ -79,11 +79,5 @@ describe("exec service chat ownership", () => {
       chars: "hello",
       chat_id: "chat-a",
     });
-  });
-
-  test("includes chat_id and the raw cursor in the EventSource URL", () => {
-    expect(execSubscribeUrl("process/one", CONNECTION, "chat-a", 23)).toBe(
-      "http://127.0.0.1:8123/v1/exec/process%2Fone/subscribe?since_seq=23&chat_id=chat-a",
-    );
   });
 });

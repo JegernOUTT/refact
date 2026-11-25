@@ -22,8 +22,19 @@ import {
     connectionIssueForAttachError,
     shouldRunLifecycleGeneration,
 } from './launchRustLifecycle';
-import { WorkerHealthProbe } from './launchRustHealth';
-import { emptyRuntimeVersions, lastObserved, observedVersion, workerBuildObservation, type RuntimeVersions } from './runtimeVersions';
+import {
+    ClientState,
+    type CapsState,
+    type CustomizationState,
+    type EngineIdentityState,
+    type IndexingRefreshResult,
+    type WorkerHealthState,
+} from './clientState';
+import { BusOwner, type BusClock, type BusFailure, type BusLost } from './eventBus/owner';
+import { BUS_CONTROL_PATH, BUS_STREAM_PATH } from './eventBus/protocol';
+import { ViewRelay, type BusBridgeMessage } from './eventBus/relay';
+import { nodeBusTransport, type BusTransport } from './eventBus/transport';
+import { emptyRuntimeVersions, lastObserved, observedVersion, type RuntimeVersions } from './runtimeVersions';
 
 const DEBUG_HTTP_PORT = 8001;
 const DEBUG_LSP_PORT = 8002;
@@ -53,23 +64,38 @@ export class RustBinaryBlob {
     private reconnectGeneration: number | undefined = undefined;
     private reconnectTimer: NodeJS.Timeout | undefined = undefined;
     private reconnectAttempts: number = 0;
+    private busRecoveryAttempted: boolean = false;
     private openedProjects: Map<string, refactDaemon.OpenProjectResponse> = new Map();
+    private primaryWorkspaceRoot?: string;
     private attachState: RefactBackendConnectionStatus = "connecting";
     private connectionIssue: RefactConnectionIssue | null = null;
     private attachStage: RefactConnectionIssue["stage"] = "engine_resolution";
     private controlPort: number = refactDaemon.DEFAULT_DAEMON_PORT;
-    private workerHealthProbe: WorkerHealthProbe;
+    private readonly busOwner: BusOwner;
+    private readonly clientState: ClientState;
+    private busGeneration: number = -1;
+    private capsAnnounced: boolean = false;
+    private readonly customizationListeners: Set<() => void> = new Set();
+    private readonly projectReadyListeners: Set<() => void> = new Set();
     private runtimeVersions: RuntimeVersions;
     private warned_engine_fallbacks: Set<string> = new Set();
 
-    constructor(asset_path: string, binary_cache_path?: string) {
+    constructor(asset_path: string, binary_cache_path?: string, deps: { transport?: BusTransport; clock?: BusClock } = {}) {
         this.asset_path = asset_path;
         this.runtimeVersions = emptyRuntimeVersions(this.plugin_metadata_version());
         this.binary_cache_path = binary_cache_path ?? path.join(asset_path, "refact-bin");
-        this.workerHealthProbe = new WorkerHealthProbe({
-            probe: () => this.probe_attached_worker(),
-            recover: () => this.recover_unhealthy_worker(),
-        });
+        this.busOwner = new BusOwner(deps.transport ?? nodeBusTransport, {
+            connected: () => this.on_bus_connected(),
+            lost: event => this.on_bus_lost(event),
+            failed: failure => this.on_bus_failed(failure),
+        }, { clock: deps.clock, log: message => console.log(message) });
+        this.clientState = new ClientState(this.busOwner, {
+            indexing: value => global.status_bar?.update_indexing_status(value),
+            caps: value => this.apply_caps(value),
+            customization: value => this.apply_customization(value),
+            identity: value => this.apply_identity(value),
+            health: value => this.apply_health(value),
+        }, message => console.log(message));
         this.lsp_client_options = {
             documentSelector: [{ scheme: 'file', language: '*' }],
             diagnosticCollectionName: 'RUST LSP',
@@ -141,10 +167,10 @@ export class RustBinaryBlob {
     }
 
     public workspace_folders_changed(): void {
-        if (this.connectionIssue?.code !== "workspace_required" || !this.workspace_roots().length) {
-            return;
-        }
-        // Clear synchronously: multiple webviews observe the same folder event.
+        if (this.x_debug()) { return; }
+        const primary = this.workspace_roots()[0];
+        if (primary === this.primaryWorkspaceRoot) { return; }
+        this.primaryWorkspaceRoot = primary;
         this.set_attach_state("connecting");
         void this.settings_changed();
     }
@@ -199,18 +225,73 @@ export class RustBinaryBlob {
     }
 
     private mark_lsp_disconnected(): void {
-        this.workerHealthProbe.stop();
+        this.stop_bus();
         this.stale_runtime_versions();
         global.have_caps = false;
         this.set_attach_state("connecting");
     }
 
-    private mark_lsp_ready(): void {
-        this.set_attach_state("ready");
-        this.reconnectAttempts = 0;
-        if (!this.x_debug()) {
-            this.workerHealthProbe.start();
+    private stop_bus(): void {
+        this.busGeneration = -1;
+        this.capsAnnounced = false;
+        this.busOwner.detach();
+        this.clientState.detached();
+    }
+
+    private start_bus(generation: number): void {
+        const streamUrl = this.project_proxy_url(BUS_STREAM_PATH);
+        const controlUrl = this.project_proxy_url(BUS_CONTROL_PATH);
+        if (!streamUrl || !controlUrl) { return; }
+        this.busGeneration = generation;
+        this.capsAnnounced = false;
+        this.busOwner.attach({
+            streamUrl,
+            controlUrl,
+            expect: "project",
+            authToken: this.x_debug() ? "" : this.daemon_auth_token,
+        });
+    }
+
+    private is_current_bus(): boolean {
+        return this.busGeneration >= 0 && this.is_current_generation(this.busGeneration);
+    }
+
+    public bus_owner(): BusOwner {
+        return this.busOwner;
+    }
+
+    public open_bus_view(post: (message: BusBridgeMessage) => unknown): ViewRelay {
+        return new ViewRelay(this.busOwner, post, message => console.log(message));
+    }
+
+    public customization(): CustomizationState | null {
+        return this.clientState.customization();
+    }
+
+    public on_customization_changed(listener: () => void): () => void {
+        this.customizationListeners.add(listener);
+        return () => { this.customizationListeners.delete(listener); };
+    }
+
+    public on_project_ready(listener: () => void): () => void {
+        this.projectReadyListeners.add(listener);
+        return () => { this.projectReadyListeners.delete(listener); };
+    }
+
+    public refresh_indexing_status(report: (result: IndexingRefreshResult) => void): Promise<void> {
+        if (!this.backend_ready()) {
+            report("unavailable");
+            return Promise.resolve();
         }
+        this.clientState.refreshIndexing(report);
+        return Promise.resolve();
+    }
+
+    private mark_lsp_ready(generation: number): void {
+        this.set_attach_state("ready");
+        this.start_bus(generation);
+        this.reconnectAttempts = 0;
+        for (const listener of this.projectReadyListeners) { listener(); }
     }
 
     private mark_worker_unhealthy(): void {
@@ -220,62 +301,91 @@ export class RustBinaryBlob {
         this.set_attach_state("failed", { code: "engine_start_failed", stage: "health_check" });
     }
 
-    private async probe_attached_worker(): Promise<boolean> {
-        if (this.x_debug() || this.attachState !== "ready" || !this.port || !this.project_id) {
-            return true;
+    private on_bus_connected(): void {
+        if (this.is_current_bus()) { this.busRecoveryAttempted = false; }
+    }
+
+    private on_bus_lost(event: BusLost): void {
+        if (!this.is_current_bus()) { return; }
+        console.log(["event bus connection lost", event.reason, event.code]);
+        this.clientState.connectionLost();
+        this.stale_runtime_versions();
+        this.publish_runtime_versions();
+    }
+
+    private on_bus_failed(failure: BusFailure): void {
+        if (!this.is_current_bus()) { return; }
+        console.log(["event bus failed", failure.kind, failure.detail]);
+        if (this.x_debug() || failure.authClosing) {
+            this.dispose_lsp_client();
+            this.clientState.detached();
+            this.stale_runtime_versions();
+            const issue = { code: "engine_start_failed", stage: "health_check" } as const;
+            this.set_attach_state("failed", issue);
+            global.status_bar?.set_socket_error(true, connectionIssueDescription(issue));
+            return;
         }
-        const generation = this.lifecycleGeneration;
-        const endpoint = this.rust_url();
-        const roots = JSON.stringify(this.workspace_roots());
-        const current = () => roots === JSON.stringify(this.workspace_roots()) && this.is_current_generation(generation) && this.attachState === "ready" && endpoint === this.rust_url();
-        const staleWorker = () => {
-            if (current() && this.runtimeVersions.worker?.state === "observed") {
-                this.runtimeVersions.worker = lastObserved(this.runtimeVersions.worker);
-                this.publish_runtime_versions();
-            }
-        };
-        try {
-            const resp = await this.fetch_project_proxy_once("/v1/build_info", {
-                method: "GET",
-                redirect: "follow",
-                cache: "no-cache",
-                referrer: "no-referrer",
-            }, { timeout: 5000 });
-            if (!current()) { return true; }
-            if (resp.status !== 200) {
-                staleWorker();
-                console.log(["worker health http status", resp.status]);
-                return false;
-            }
-            try {
-                const info = await resp.json();
-                if (!current()) { return true; }
-                const observation = workerBuildObservation(info);
-                if (!observation) { staleWorker(); }
-                if (observation) {
-                    const previous = this.runtimeVersions.worker;
-                    this.runtimeVersions.worker = observation;
-                    if (previous?.state !== observation.state || previous?.version !== observation.version || previous?.commit !== observation.commit) {
-                        this.publish_runtime_versions();
-                    }
-                }
-            } catch (error) {
-                staleWorker();
-                console.log(["worker build info parse error", error]);
-            }
-            return true;
-        } catch (error) {
-            staleWorker();
-            console.log(["worker health error", error]);
-            return !current();
+        this.recover_unhealthy_worker();
+    }
+
+    private apply_health(value: WorkerHealthState | null): void {
+        if (value?.state === "offline" && this.is_current_bus()) { this.recover_unhealthy_worker(); }
+    }
+
+    private apply_identity(value: EngineIdentityState | null): void {
+        if (!value || !this.is_current_bus()) { return; }
+        const previous = this.runtimeVersions.worker;
+        const observation = observedVersion("worker", value.version);
+        this.runtimeVersions.worker = observation;
+        if (previous?.state !== observation.state || previous?.version !== observation.version || previous?.commit !== observation.commit) {
+            this.publish_runtime_versions();
         }
     }
 
-    private recover_unhealthy_worker(): void {
-        if (this.x_debug() || !this.is_current_generation(this.lifecycleGeneration)) {
+    private apply_caps(value: CapsState | null): void {
+        if (!value) {
+            global.chat_models = [];
+            global.have_caps = false;
+            global.status_bar?.choose_color();
             return;
         }
-        console.log("RUST worker health failed repeatedly; scheduling daemon reconnect");
+        global.chat_models = value.chat_models;
+        global.chat_default_model = value.chat_default_model;
+        global.have_caps = true;
+        global.status_bar?.set_socket_error(false, "");
+        global.status_bar?.choose_color();
+        if (!this.capsAnnounced) {
+            this.capsAnnounced = true;
+            const editor = vscode.window.activeTextEditor;
+            if (editor) { fetchAPI.lsp_set_active_document(editor); }
+        }
+    }
+
+    private apply_customization(value: CustomizationState | null): void {
+        global.toolbox_config = value
+            ? { system_prompts: value.system_prompts, toolbox_commands: value.toolbox_commands } as unknown as ToolboxConfig
+            : undefined;
+        if (value) {
+            void Promise.resolve()
+                .then(() => QuickActionProvider.updateActions(value.toolbox_commands as Record<string, ToolboxCommand>))
+                .then(() => register_commands())
+                .catch(error => console.log(["customization commands", error]));
+        }
+        for (const listener of this.customizationListeners) { listener(); }
+    }
+
+    private recover_unhealthy_worker(): void {
+        if (this.x_debug() || this.reconnectTimer || !this.is_current_generation(this.lifecycleGeneration)) {
+            return;
+        }
+        if (this.busRecoveryAttempted) {
+            console.log("RUST worker is still unhealthy after a recovery; not restarting it again");
+            this.reconnectGeneration = undefined;
+            this.mark_worker_unhealthy();
+            return;
+        }
+        this.busRecoveryAttempted = true;
+        console.log("RUST worker lost its event bus; scheduling daemon reconnect");
         this.mark_worker_unhealthy();
         this.reconnectGeneration = this.lifecycleGeneration;
         this.schedule_lsp_reconnect(this.lifecycleGeneration);
@@ -310,9 +420,12 @@ export class RustBinaryBlob {
 
     private enqueueLifecycle(operation: (generation: number) => Promise<void>, automatic = false): Promise<void> {
         const generation = ++this.lifecycleGeneration;
+        this.primaryWorkspaceRoot = this.workspace_roots()[0];
+        this.stop_bus();
         if (automatic) {
             this.stale_runtime_versions();
         } else {
+            this.busRecoveryAttempted = false;
             this.runtimeVersions = emptyRuntimeVersions(this.plugin_metadata_version());
         }
         const run = this.lifecycleQueue.catch(() => undefined).then(() => {
@@ -326,7 +439,6 @@ export class RustBinaryBlob {
     }
 
     private async settings_changed_serialized(generation: number, automatic = false) {
-        this.workerHealthProbe.stop();
         const heldIssue = automatic && this.connectionIssue?.code === "workspace_busy" ? this.connectionIssue : null;
         this.attachStage = "engine_resolution";
         if (!automatic) {
@@ -353,7 +465,7 @@ export class RustBinaryBlob {
             global.status_bar.set_socket_error(true, connectionIssueDescription(issue));
             if ((issue.code === "workspace_busy" || issue.stage === "lsp_attach" || issue.stage === "health_check") && !this.x_debug()) {
                 this.reconnectGeneration = generation;
-                this.schedule_lsp_reconnect(generation, issue.code === "workspace_busy" ? 5000 : 0);
+                this.schedule_lsp_reconnect(generation, issue.code === "workspace_busy");
             }
             if (issue?.code === "workspace_required") {
                 this.workspace_folders_changed();
@@ -499,7 +611,7 @@ export class RustBinaryBlob {
 
     public async stop_lsp(generation: number = this.lifecycleGeneration) {
         if (this.is_current_generation(generation)) {
-            this.workerHealthProbe.stop();
+            this.stop_bus();
             this.reconnectGeneration = undefined;
             this.clearReconnectTimer();
         }
@@ -507,15 +619,17 @@ export class RustBinaryBlob {
         if (my_lsp_client_copy) {
             console.log("RUST STOP");
             const ts = Date.now();
+            let stopTimer: NodeJS.Timeout | undefined;
             try {
                 await Promise.race([
                     my_lsp_client_copy.stop(),
-                    new Promise<void>(resolve => setTimeout(resolve, lspClientStopTimeoutMs)),
+                    new Promise<void>(resolve => { stopTimer = setTimeout(resolve, lspClientStopTimeoutMs); }),
                 ]);
                 console.log(`RUST /STOP completed in ${Date.now() - ts}ms`);
             } catch (e) {
                 console.log(`RUST STOP ERROR e=${e}`);
             } finally {
+                if (stopTimer) { clearTimeout(stopTimer); }
                 console.log("RUST STOP FINALLY");
             }
         }
@@ -525,7 +639,11 @@ export class RustBinaryBlob {
     }
 
     public lsp_dispose() {
-        this.workerHealthProbe.stop();
+        this.stop_bus();
+        this.dispose_lsp_client();
+    }
+
+    private dispose_lsp_client() {
         if (this.lsp_disposable) {
             this.lsp_disposable.dispose();
             this.lsp_disposable = undefined;
@@ -539,7 +657,9 @@ export class RustBinaryBlob {
     }
 
     public async terminate() {
-        this.workerHealthProbe.dispose();
+        this.busGeneration = -1;
+        this.busOwner.dispose();
+        this.clientState.dispose();
         this.lifecycleGeneration++;
         this.runtimeVersions = emptyRuntimeVersions(this.plugin_metadata_version());
         this.reconnectGeneration = undefined;
@@ -592,9 +712,18 @@ export class RustBinaryBlob {
         if (!url) {
             return Promise.reject("No rust binary working");
         }
+        return this.fetch_project_proxy_url(url, this.x_debug() ? "" : this.daemon_auth_token, init, fetchInit);
+    }
+
+    private fetch_project_proxy_url(
+        url: string,
+        authToken: string,
+        init: ProjectProxyRequestInit,
+        fetchInit?: Partial<fetchH2.FetchInit>,
+    ): Promise<fetchH2.Response> {
         const request = new fetchH2.Request(url, {
             ...init,
-            headers: refactDaemon.daemonRequestHeaders(this.x_debug() ? "" : this.daemon_auth_token, init.headers),
+            headers: refactDaemon.daemonRequestHeaders(authToken, init.headers),
         });
         return fetchH2.fetch(request, fetchInit);
     }
@@ -635,12 +764,18 @@ export class RustBinaryBlob {
         const port = this.port;
         const projectResponse = await this.open_primary_project_response(root, port, this.daemon_auth_token);
         if (!this.is_current_generation(generation) || this.port !== port) { return; }
-        this.daemon_auth_token = this.auth_token_for_port(this.port, this.daemon_auth_token);
+        const authToken = this.auth_token_for_port(this.port, this.daemon_auth_token);
+        const workerChanged = this.project_id !== projectResponse.response.project_id ||
+            this.lsp_port !== projectResponse.lspPort || this.daemon_auth_token !== authToken ||
+            this.openedProjects.values().next().value?.worker?.pid !== projectResponse.response.worker?.pid;
+        if (workerChanged) { this.stop_bus(); }
+        this.daemon_auth_token = authToken;
         this.openedProjects.clear();
         this.openedProjects.set(root, projectResponse.response);
         if (this.project_id !== projectResponse.response.project_id) { this.runtimeVersions.worker = null; }
         this.project_id = projectResponse.response.project_id;
         this.lsp_port = projectResponse.lspPort;
+        if (workerChanged && this.attachState === "ready") { this.start_bus(generation); }
     }
 
     private auth_token_for_port(port: number, fallback?: string | null): string {
@@ -657,69 +792,12 @@ export class RustBinaryBlob {
     }
 
     private reset_daemon_state(): void {
+        this.stop_bus();
         this.project_id = "";
         this.lsp_port = 0;
         this.port = 0;
         this.daemon_auth_token = "";
         this.openedProjects.clear();
-    }
-
-    public async read_caps() {
-        try {
-            const resp = await this.fetch_project_proxy("/v1/caps", {
-                method: "GET",
-                redirect: "follow",
-                cache: "no-cache",
-                referrer: "no-referrer"
-            }, { timeout: 5000 });
-            if (resp.status !== 200) {
-                console.log(["read_caps http status", resp.status]);
-                return Promise.reject("read_caps bad status");
-            }
-            let json = await resp.json();
-            console.log(["successful read_caps", json]);
-            global.chat_models = Object.keys(json["chat_models"]);
-            global.chat_default_model = json["chat_default_model"] || "";
-            global.have_caps = true;
-            global.status_bar.set_socket_error(false, "");
-        } catch (e) {
-            global.chat_models = [];
-            global.have_caps = false;
-            console.log(["read_caps:", e]);
-        }
-        global.status_bar.choose_color();
-        fetchAPI.maybe_show_rag_status();
-        let current_editor = vscode.window.activeTextEditor;
-        if (current_editor) {
-            fetchAPI.lsp_set_active_document(current_editor);
-        }
-
-        const promptCustomization = await fetchAPI.get_prompt_customization().catch(error => {
-            console.log(["get_prompt_customization", error]);
-            return undefined;
-        });
-        if (promptCustomization && promptCustomization.toolbox_commands) {
-            await QuickActionProvider.updateActions(promptCustomization.toolbox_commands as Record<string, ToolboxCommand>);
-        }
-    }
-
-    public async ping() {
-        try {
-            let resp = await this.fetch_project_proxy("/v1/ping", {
-                method: "GET",
-                redirect: "follow",
-                cache: "no-cache",
-                referrer: "no-referrer",
-            }, { timeout: 5000 });
-            if (resp.status !== 200) {
-                console.log(["ping http status", resp.status]);
-                return false;
-            }
-            return true;
-        } catch (e) {
-            console.log(["ping error:", e]);
-        }
-        return false;
     }
 
     private async wait_lsp_client_ready(client: lspClient.LanguageClient): Promise<void> {
@@ -856,20 +934,8 @@ export class RustBinaryBlob {
                         return;
                     }
                     clientReady = true;
-                    this.mark_lsp_ready();
-                    void this.probe_attached_worker();
+                    this.mark_lsp_ready(generation);
                     console.log(`RUST /START`);
-                    await this.read_caps();
-                    if (!this.is_current_generation(generation)) {
-                        finish();
-                        return;
-                    }
-                    if (this.lsp_socket !== socket) {
-                        this.mark_lsp_disconnected();
-                        finish();
-                        return;
-                    }
-                    await this.fetch_toolbox_config().catch(error => console.log(["fetch_toolbox_config", error]));
                 } catch (e) {
                     const error = e instanceof Error ? e : new Error(String(e));
                     console.log(`RUST START PROBLEM e=${error.message}`);
@@ -898,41 +964,23 @@ export class RustBinaryBlob {
         });
     }
 
-    async fetch_toolbox_config(): Promise<ToolboxConfig> {
-        const response = await this.fetch_project_proxy("/v1/customization", { method: "GET" }, { timeout: 5000 });
-
-        if (!response.ok) {
-            console.log([
-                "fetch_toolbox_config: Error fetching toolbox config",
-                response.status,
-                this.project_proxy_url("/v1/customization"),
-            ]);
-            return Promise.reject(
-                `Error fetching toolbox config: [status: ${response.status}] [statusText: ${response.statusText}]`
-            );
-        }
-
-        const json = await response.json() as ToolboxConfig;
-        console.log(["success fetch_toolbox_config", json]);
-
-        global.toolbox_config = json;
-        await register_commands();
-        return json;
-    }
-
-    private schedule_lsp_reconnect(generation: number, minimumDelay = 0) {
+    private schedule_lsp_reconnect(generation: number, workspaceBusy = false) {
         if (this.reconnectTimer || !this.is_current_generation(generation)) {
             return;
         }
-        const delay = Math.max(minimumDelay, Math.min(30000, 1000 * Math.pow(2, this.reconnectAttempts++)));
+        const root = this.primaryWorkspaceRoot;
+        const delay = Math.max(workspaceBusy ? 5000 : 0, Math.min(30000, 1000 * Math.pow(2, this.reconnectAttempts++)));
         console.log(`RUST scheduling daemon LSP reconnect in ${delay}ms`);
-        this.reconnectTimer = setTimeout(() => {
+        const timer = setTimeout(() => {
+            if (this.reconnectTimer !== timer) { return; }
             this.reconnectTimer = undefined;
             if (!this.is_current_generation(generation) || this.reconnectGeneration !== generation) {
                 return;
             }
+            if (workspaceBusy && (this.x_debug() || !root || this.workspace_roots()[0] !== root)) { return; }
             void this.enqueueLifecycle(async (nextGeneration) => this.settings_changed_serialized(nextGeneration, true), true);
         }, delay);
+        this.reconnectTimer = timer;
     }
 
     private clearReconnectTimer() {

@@ -10,7 +10,10 @@
 use std::time::Duration;
 
 use chrono::{Datelike, Timelike, Utc};
-use crate::e2e_helpers::{e2e_enabled, make_project, wait_for, DaemonProcess, E2eDirs};
+use crate::e2e_helpers::{
+    e2e_enabled, make_project, read_json_file, watch_file, DaemonProcess, E2eDirs, TestBus,
+};
+use refact_runtime_api::event_bus::{Scope, Topic};
 use serde_json::{json, Value};
 
 fn future_minute_cron(offset_secs: i64) -> (String, u64) {
@@ -144,6 +147,66 @@ async fn open_project(daemon: &DaemonProcess, root: &std::path::Path) -> Value {
     project
 }
 
+async fn snapshot_where(
+    bus: &mut TestBus,
+    topic: Topic,
+    timeout: Duration,
+    predicate: impl Fn(&Value) -> bool,
+) -> Value {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let (actual, value) = bus.next_snapshot().await.expect("event-bus snapshot");
+            if actual == topic && predicate(&value) {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {topic:?} snapshot"))
+}
+
+fn active_workers(workers: &Value) -> usize {
+    workers
+        .as_array()
+        .expect("daemon.workers rows")
+        .iter()
+        .filter(|row| row["state"] != "stopped")
+        .count()
+}
+
+async fn assert_project_worker_ready(daemon: &DaemonProcess, project_id: &str) {
+    let mut bus = daemon.project_bus(project_id).await;
+    let scope = Scope::project(project_id);
+    bus.replace(&[
+        (Topic::WorkerHealth, scope.clone()),
+        (Topic::EngineIdentity, scope),
+    ])
+    .await
+    .unwrap();
+    let (mut health, mut identity) = (None, None);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (topic, payload) = bus.next_snapshot().await.expect("project bus snapshot");
+            match topic {
+                Topic::WorkerHealth => health = (payload["state"] == "ready").then_some(payload),
+                Topic::EngineIdentity => identity = Some(payload),
+                _ => {}
+            }
+            if let (Some(health), Some(identity)) = (&health, &identity) {
+                assert_eq!(identity["kind"], "worker");
+                assert_eq!(identity["project_id"], project_id);
+                assert!(identity["instance_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()));
+                assert_eq!(health["instance_id"], identity["instance_id"]);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("same worker identity and ready health visible through daemon");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires owned daemon E2E runner"]
 async fn real_worker_smoke_lifecycle_through_daemon() {
@@ -154,22 +217,26 @@ async fn real_worker_smoke_lifecycle_through_daemon() {
     let dirs = E2eDirs::new();
     dirs.write_daemon_config(1800);
     let project = make_project("daemon-smoke");
-    let daemon = DaemonProcess::start(&dirs).await;
+    let mut daemon = DaemonProcess::start(&dirs).await;
 
     let opened = open_project(&daemon, project.path()).await;
     let project_id = opened["project_id"].as_str().unwrap().to_string();
     assert_eq!(opened["worker"]["state"], "ready");
 
-    let ping = daemon.get(&format!("/p/{project_id}/v1/ping")).await;
-    assert!(
-        ping.status().is_success(),
-        "ping returned {}",
-        ping.status()
-    );
-    assert!(!ping.text().await.unwrap().trim().is_empty());
-
-    let status = daemon.status().await;
-    assert_eq!(status["workers"], 1);
+    assert_project_worker_ready(&daemon, &project_id).await;
+    daemon
+        .bus
+        .replace(&[(Topic::DaemonWorkers, Scope::Daemon)])
+        .await
+        .unwrap();
+    let workers = snapshot_where(
+        &mut daemon.bus,
+        Topic::DaemonWorkers,
+        Duration::from_secs(30),
+        |_| true,
+    )
+    .await;
+    assert_eq!(active_workers(&workers), 1);
 
     let stopped = daemon
         .post_json(&format!("/daemon/v1/projects/{project_id}/stop"), json!({}))
@@ -179,65 +246,75 @@ async fn real_worker_smoke_lifecycle_through_daemon() {
         "stop returned {}",
         stopped.status()
     );
-    let status = wait_for(Duration::from_secs(30), || {
-        let daemon = &daemon;
-        async move {
-            let status = daemon.status().await;
-            (status["workers"].as_u64() == Some(0)).then_some(status)
-        }
-    })
+    let workers = snapshot_where(
+        &mut daemon.bus,
+        Topic::DaemonWorkers,
+        Duration::from_secs(30),
+        |rows| active_workers(rows) == 0,
+    )
     .await;
-    assert_eq!(status["workers"], 0);
+    assert_eq!(active_workers(&workers), 0);
 
     daemon.shutdown().await;
 }
 
 // Only control-plane reads are allowed until the restarted daemon proves cron wake.
 async fn wait_for_cold_cron_worker(
-    daemon: &DaemonProcess,
+    daemon: &mut DaemonProcess,
     project_id: &str,
     old_pid: u64,
     task_id: &str,
     timeout: Duration,
+    expect_cron_pending: bool,
 ) {
-    wait_for(timeout, || async {
-        let response = daemon.get("/daemon/v1/events").await;
-        let text = response.text().await.ok()?;
-        // A restarted daemon has a fresh in-memory event bus; disk history is not replayed.
-        let woke = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
-            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-            .any(|event| {
-                event["kind"] == "cron_wake"
-                    && event["project_id"] == project_id
-                    && event["payload"]["task_id"] == task_id
-            });
-        if !woke {
-            return None;
-        }
-        let rows = daemon
-            .get("/daemon/v1/workers")
-            .await
-            .json::<Vec<Value>>()
-            .await
-            .ok()?;
-        rows.iter()
-            .any(|row| {
-                row["project_id"] == project_id
-                    && row["state"] == "ready"
-                    && row["pid"].as_u64().is_some_and(|pid| pid != old_pid)
-            })
-            .then_some(())
-    })
-    .await;
-    let project = daemon
-        .get(&format!("/daemon/v1/projects/{project_id}"))
-        .await
-        .json::<Value>()
+    daemon
+        .bus
+        .replace(&[
+            (Topic::DaemonEvents, Scope::Daemon),
+            (Topic::DaemonWorkers, Scope::Daemon),
+            (Topic::DaemonProjects, Scope::Daemon),
+        ])
         .await
         .unwrap();
-    assert_eq!(project["automation_suspended"], false);
+    tokio::time::timeout(timeout, async {
+        let (mut woke, mut ready, mut project) = (false, false, None);
+        loop {
+            let (topic, value) = daemon
+                .bus
+                .next_snapshot()
+                .await
+                .expect("cold cron bus snapshot");
+            let rows = value.as_array().expect("daemon topic rows");
+            match topic {
+                // A restarted daemon has a fresh in-memory event bus; disk history is not replayed.
+                Topic::DaemonEvents => {
+                    woke |= rows.iter().any(|event| {
+                        event["kind"] == "cron_wake"
+                            && event["project_id"] == project_id
+                            && event["payload"]["task_id"] == task_id
+                    })
+                }
+                Topic::DaemonWorkers => {
+                    ready = rows.iter().any(|row| {
+                        row["project_id"] == project_id
+                            && row["state"] == "ready"
+                            && row["pid"].as_u64().is_some_and(|pid| pid != old_pid)
+                            && (!expect_cron_pending || row["cron_next_fire_ms"].as_u64().is_some())
+                    }) && (!expect_cron_pending || active_workers(&value) == 1);
+                }
+                Topic::DaemonProjects => {
+                    project = rows.iter().find(|row| row["id"] == project_id).cloned()
+                }
+                other => panic!("unexpected cold cron topic {other:?}"),
+            }
+            if let Some(project) = project.as_ref().filter(|_| woke && ready) {
+                assert_eq!(project["automation_suspended"], false);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("exact cron wake, matching restarted worker, and project state");
 }
 
 async fn ready_worker_cron_rows(daemon: &DaemonProcess, project_id: &str) -> Vec<Value> {
@@ -292,34 +369,46 @@ async fn durable_cron_fires_without_clients_attached() {
         (Utc::now().timestamp_millis() as u64) < target_ms,
         "setup missed scheduled occurrence"
     );
-    let daemon = DaemonProcess::start(&dirs).await;
+    let trajectory = project
+        .path()
+        .join(".refact/trajectories")
+        .join(format!("{chat_id}.json"));
+    let (_watch, mut changes) = watch_file(&trajectory);
+    let mut daemon = DaemonProcess::start(&dirs).await;
     wait_for_cold_cron_worker(
-        &daemon,
+        &mut daemon,
         &project_id,
         old_pid,
         "automation",
         Duration::from_secs(120),
+        false,
     )
     .await;
 
     // One-shot rows are removed on fire. Empty schedules alone are NEVER evidence of firing:
     // require the exact delivered cron event from the persisted fixture trajectory as well.
-    let trajectory = project
-        .path()
-        .join(".refact/trajectories")
-        .join(format!("{chat_id}.json"));
-    wait_for(Duration::from_secs(150), || async {
-        let bytes = tokio::fs::read(&trajectory).await.ok()?;
-        let saved: Value = serde_json::from_slice(&bytes).ok()?;
-        let delivered = saved["messages"].as_array()?.iter().any(|message| {
-            let event = &message["event"];
-            event["subkind"] == "cron_fire"
-                && event["payload"]["task_id"] == "cron_e2e_once"
-                && event["payload"]["recurring"] == false
-        });
-        (delivered && Utc::now().timestamp_millis() as u64 >= target_ms).then_some(())
+    tokio::time::timeout(Duration::from_secs(150), async {
+        loop {
+            if let Some(saved) = read_json_file(&trajectory).await {
+                if saved["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        let event = &message["event"];
+                        event["subkind"] == "cron_fire"
+                            && event["payload"]["task_id"] == "cron_e2e_once"
+                            && event["payload"]["recurring"] == false
+                    })
+                }) {
+                    let remaining_ms =
+                        target_ms.saturating_sub(Utc::now().timestamp_millis() as u64);
+                    tokio::time::sleep(Duration::from_millis(remaining_ms)).await;
+                    break;
+                }
+            }
+            changes.changed().await.expect("trajectory watcher closed");
+        }
     })
-    .await;
+    .await
+    .expect("exact cron delivery in the persisted trajectory");
     let rows = ready_worker_cron_rows(&daemon, &project_id).await;
     assert!(
         rows.iter()
@@ -363,18 +452,16 @@ async fn past_due_durable_cron_wakes_dead_worker_without_clients() {
     let project_id = opened["project_id"].as_str().unwrap().to_string();
     let old_pid = opened["worker"]["pid"].as_u64().unwrap();
     daemon.shutdown().await;
-    let daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
+    let mut daemon = DaemonProcess::start_with_extra_env(&dirs, &env).await;
     wait_for_cold_cron_worker(
-        &daemon,
+        &mut daemon,
         &project_id,
         old_pid,
         "cron_e2e_once",
         Duration::from_secs(75),
+        true,
     )
     .await;
-    let status = daemon.status().await;
-    assert_eq!(status["workers"], 1);
-    assert!(status["cron_pending"].get(&project_id).is_some());
     assert_eq!(
         std::fs::read(&tasks_path).unwrap(),
         fixture_bytes,
@@ -427,52 +514,66 @@ async fn idle_stop_then_proxy_rewakes_worker() {
     let dirs = E2eDirs::new();
     dirs.write_daemon_config(5);
     let project = make_project("daemon-idle");
-    let daemon = DaemonProcess::start(&dirs).await;
+    let mut daemon = DaemonProcess::start(&dirs).await;
     let opened = open_project(&daemon, project.path()).await;
     let project_id = opened["project_id"].as_str().unwrap().to_string();
-    let first_pid = opened["worker"]["pid"].as_u64();
-
-    wait_for(Duration::from_secs(90), || {
-        let daemon = &daemon;
-        async move {
-            let status = daemon.status().await;
-            (status["workers"].as_u64() == Some(0)).then_some(())
-        }
-    })
+    let first_pid = opened["worker"]["pid"]
+        .as_u64()
+        .expect("initial worker PID");
+    daemon
+        .bus
+        .replace(&[(Topic::DaemonWorkers, Scope::Daemon)])
+        .await
+        .unwrap();
+    snapshot_where(
+        &mut daemon.bus,
+        Topic::DaemonWorkers,
+        Duration::from_secs(90),
+        |rows| active_workers(rows) == 0,
+    )
     .await;
 
-    let ping = daemon.get(&format!("/p/{project_id}/v1/ping")).await;
+    // Observing the bus cannot wake the worker. A retained project command must traverse the proxy.
+    let root =
+        reqwest::Url::from_directory_path(dunce::canonicalize(project.path()).unwrap()).unwrap();
+    let response = daemon
+        .post_json(
+            &format!("/p/{project_id}/v1/lsp-initialize"),
+            json!({"project_roots": [root.as_str()]}),
+        )
+        .await;
     assert!(
-        ping.status().is_success(),
-        "ping returned {}",
-        ping.status()
+        response.status().is_success(),
+        "proxied LSP initialize returned {}",
+        response.status()
     );
-    assert!(!ping.text().await.unwrap().trim().is_empty());
+    assert_eq!(response.json::<Value>().await.unwrap()["success"], 1);
 
-    let status = wait_for(Duration::from_secs(30), || {
-        let daemon = &daemon;
-        let project_id = project_id.clone();
-        async move {
-            let project = daemon
-                .get(&format!("/daemon/v1/projects/{project_id}"))
-                .await
-                .json::<Value>()
-                .await
-                .ok()?;
-            let status = daemon.status().await;
-            (status["workers"].as_u64() == Some(1)).then_some(project)
-        }
-    })
+    let workers = snapshot_where(
+        &mut daemon.bus,
+        Topic::DaemonWorkers,
+        Duration::from_secs(30),
+        |rows| {
+            active_workers(rows) == 1
+                && rows
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["project_id"] == project_id && row["state"] == "ready")
+        },
+    )
     .await;
-    assert_eq!(status["id"], project_id);
-    let worker = daemon.get(&format!("/p/{project_id}/v1/ping")).await;
-    assert!(worker.status().is_success());
-    let current_status = daemon.status().await;
-    assert_eq!(current_status["workers"], 1);
-    if let Some(first_pid) = first_pid {
-        let opened_again = open_project(&daemon, project.path()).await;
-        assert_ne!(opened_again["worker"]["pid"].as_u64(), Some(first_pid));
-    }
+    let ready = workers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["project_id"] == project_id)
+        .unwrap();
+    assert_ne!(
+        ready["pid"].as_u64().expect("replacement worker PID"),
+        first_pid
+    );
+    assert_project_worker_ready(&daemon, &project_id).await;
 
     daemon.shutdown().await;
 }

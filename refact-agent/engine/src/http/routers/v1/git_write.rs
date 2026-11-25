@@ -671,6 +671,7 @@ pub async fn handle_v1_git_commit_v2(
     let amend = request.amend;
     let lock = repo_mutation_lock(&root);
     let _guard = lock.lock().await;
+    let _changed = crate::event_bus::workspace_topics::GitMutation;
 
     let blocking_root = root.clone();
     let blocking_paths = paths.clone();
@@ -808,6 +809,7 @@ pub async fn handle_v1_git_rollback(
     let root = resolve_root(&app, request.root).await?;
     let lock = repo_mutation_lock(&root);
     let _guard = lock.lock().await;
+    let _changed = crate::event_bus::workspace_topics::GitMutation;
 
     let classify_root = root.clone();
     let (response, restore, added, untracked) = run_blocking(move || {
@@ -1000,6 +1002,53 @@ fn read_revision_file(
             tree_blob(&repository, &tree, path)
         }
     }
+}
+
+#[derive(Serialize)]
+pub(super) struct DiffFileIdentity {
+    head: Option<String>,
+    index: Option<String>,
+    worktree: Option<String>,
+}
+
+pub(super) fn diff_file_identities(
+    root: &Path,
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<String, DiffFileIdentity>, String> {
+    use sha2::{Digest, Sha256};
+
+    if paths.is_empty() {
+        return Ok(Default::default());
+    }
+    let repo = Repository::open(root).map_err(|error| error.to_string())?;
+    let tree = repo.head().ok().and_then(|head| head.peel_to_tree().ok());
+    let index = repo.index().ok();
+    Ok(paths
+        .iter()
+        .map(|raw| {
+            let path = Path::new(raw);
+            let head = tree
+                .as_ref()
+                .and_then(|tree| tree.get_path(path).ok())
+                .map(|entry| entry.id().to_string());
+            let index = index
+                .as_ref()
+                .and_then(|index| index.get_path(path, 0))
+                .map(|entry| entry.id.to_string());
+            let worktree = read_revision_file(root, path, "WORKTREE")
+                .ok()
+                .flatten()
+                .map(|(size, bytes)| format!("{size}:{}", hex::encode(Sha256::digest(bytes))));
+            (
+                raw.clone(),
+                DiffFileIdentity {
+                    head,
+                    index,
+                    worktree,
+                },
+            )
+        })
+        .collect())
 }
 
 pub async fn handle_v1_git_file(
@@ -1516,12 +1565,22 @@ mod tests {
             (StatusCode::NOT_FOUND, json!("not_found"))
         );
 
-        let uri = format!(
-            "/v1/git/diff?root={}&against=head&path=a%2A.txt&path=new.txt",
-            encoded_root
-        );
-        let (status, body) = send(&router, "GET", &uri, None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        *gcx.documents_state.workspace_vcs_roots.lock().unwrap() = vec![dir.path().to_path_buf()];
+        let body = serde_json::to_value(
+            super::super::git_read::project_git_diff(
+                gcx,
+                super::super::git_read::DiffQuery {
+                    root: Some(root),
+                    paths: vec!["a*.txt".into(), "new.txt".into()],
+                    against_head: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
         let patch = body["roots"][0]["patch"].as_str().unwrap();
         assert!(patch.contains("-star v2\n+star worktree\n"), "{patch}");
         assert!(patch.contains("+untracked body\n"), "{patch}");

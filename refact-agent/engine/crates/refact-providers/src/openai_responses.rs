@@ -7,10 +7,6 @@ use serde_json::json;
 
 use refact_core::llm_types::WireFormat;
 use crate::config::resolve_env_var;
-use crate::llm_http_retry::{
-    insert_llm_http_header_retry_config, LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-    LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-};
 use crate::traits::{
     CustomModelConfig, ModelPricing, ModelSource, ProviderRuntime, ProviderTrait,
     parse_enabled_models, parse_custom_models, set_model_enabled_impl,
@@ -101,13 +97,7 @@ available:
     fn build_runtime(&self) -> Result<ProviderRuntime, String> {
         let api_key = resolve_env_var(&self.api_key, "", "openai_responses api_key");
 
-        let mut extra_headers = HashMap::new();
-        insert_llm_http_header_retry_config(
-            &mut extra_headers,
-            true,
-            LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-            LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-        );
+        let extra_headers = HashMap::new();
 
         Ok(ProviderRuntime {
             name: self.name().to_string(),

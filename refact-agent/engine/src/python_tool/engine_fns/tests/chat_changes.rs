@@ -31,13 +31,16 @@ async fn busy_chat(app: &AppState) {
     }
     caps.defaults.chat_default_model = "zone/model-a".into();
     {
-        let mut state = app.gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 3600;
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + 3600,
+        )
+        .await;
     }
     let session = session(app).await;
     let mut s = session.lock().await;
@@ -219,9 +222,9 @@ async fn queued_mode_switch_clears_the_frozen_request_prefix() {
 async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
     let (_dir, app, _) = fixture().await;
     busy_chat(&app).await;
-    let code = "out = []\nfor name, kw in [('chat.set_reasoning', dict(reasoning_effort='medium')), ('chat.set_reasoning', dict()), ('chat.set_sampling', dict(temperature=2.5)), ('chat.set_context', dict(context_tokens_cap=100000)), ('chat.set_flags', dict(zone_flag=True)), ('chat.set_recovery', dict(max_retries=101)), ('chat.set_recovery', dict(reset=True, max_retries=1)), ('chat.set_goal_budget', dict(max_turns=3))]:\n    try:\n        await engine(name, **kw)\n        out.append('ok')\n    except TypeError as e:\n        out.append('TypeError')\nout";
+    let code = "out = []\nfor name, kw in [('chat.set_reasoning', dict(reasoning_effort='medium')), ('chat.set_reasoning', dict()), ('chat.set_sampling', dict(temperature=2.5)), ('chat.set_context', dict(context_tokens_cap=100000)), ('chat.set_flags', dict(zone_flag=True)), ('chat.set_flags', dict(checkpoints_enabled=False)), ('chat.set_recovery', dict(max_retries=101)), ('chat.set_recovery', dict(reset=True, max_retries=1)), ('chat.set_goal_budget', dict(max_turns=3))]:\n    try:\n        await engine(name, **kw)\n        out.append('ok')\n    except TypeError as e:\n        out.append('TypeError')\nout";
     let out = result(&run(&app, code).await);
-    assert_eq!(out, json!(vec!["TypeError"; 8]), "{out}");
+    assert_eq!(out, json!(vec!["TypeError"; 9]), "{out}");
     let (request, _) = approve(
         &app,
         "await engine('chat.set_reasoning', reasoning_effort='high')",
@@ -230,12 +233,12 @@ async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
     assert_eq!(request.engine.unwrap().items[0].new, Some(json!("high")));
     let (request, _) = approve(
         &app,
-        "await engine('chat.set_flags', checkpoints_enabled=False)",
+        "await engine('chat.set_flags', include_project_info=False)",
     )
     .await;
     let engine = request.engine.unwrap();
-    assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Risky);
-    assert!(engine.warning.unwrap().contains("checkpoints"));
+    assert_eq!(engine.class, refact_chat_api::PythonEngineClass::Change);
+    assert!(engine.warning.is_none());
     let (request, _) = approve(&app, "await engine('chat.set_recovery', max_retries=5)").await;
     assert!(request
         .engine
@@ -257,7 +260,7 @@ async fn reasoning_sampling_context_flags_and_recovery_are_checked() {
     end_turn(&app).await;
     let t = thread(&app).await;
     assert_eq!(t.reasoning_effort.as_deref(), Some("high"));
-    assert!(!t.checkpoints_enabled);
+    assert!(!t.include_project_info);
     assert_eq!(t.recovery_policy.and_then(|p| p.max_retries), Some(5));
     assert_eq!(t.context_tokens_cap, Some(8000));
     assert!(t.auto_compression_cap_pending);
@@ -351,10 +354,8 @@ async fn cancel_queued_removes_one_item_and_is_destructive_for_user_messages() {
                 json!({"type":"user_message","content":"zone typed text"}),
             ),
         ] {
-            let mut request = command;
-            request["client_request_id"] = json!(id);
             s.command_queue
-                .push_back(serde_json::from_value(request).unwrap());
+                .push_back(crate::chat::test_command_request(id, command));
         }
     }
     let (request, m) = approve(

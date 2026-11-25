@@ -407,11 +407,16 @@ test("read-only error recovery and native anchor handoff remain operable", async
   await page.evaluate(() => window.__reviewFixture?.fail());
   const canvas = page.getByRole("region", { name: "Review canvas" });
   await expect(canvas).toHaveAttribute("data-read-only", "true");
-  await expect(draft).toBeDisabled();
+  await expect(
+    intro.getByRole("button", { name: "Ask", exact: true }),
+  ).toBeDisabled();
+  await expect(draft).toHaveValue("Synthetic recovery draft");
+  await expect(draft).toBeEditable();
+  await draft.fill("Synthetic recovery draft edited offline");
   await shot(page, "error-before-recovery");
   await page.evaluate(() => window.__reviewFixture?.recover());
   await expect(canvas).toHaveAttribute("data-read-only", "false");
-  await expect(draft).toHaveValue("Synthetic recovery draft");
+  await expect(draft).toHaveValue("Synthetic recovery draft edited offline");
   await showLiveVisual(page, block(page, "visual"));
   const frame = page.frameLocator('iframe[title="Tour visual"]');
   await frame.locator("#invalid-anchor").click();

@@ -739,13 +739,17 @@ impl BuddyScheduler {
                     result.speech_intent = Some(candidate.intent);
                     result.speech = Some(speech.clone());
                     if candidate.template.is_none() {
-                        result.runtime_event = Some(speech_runtime_event(
-                            job_id,
-                            candidate.intent,
-                            &speech,
-                            candidate.runtime_event_title,
-                            candidate.runtime_event_description,
-                        ));
+                        result.runtime_event = Some(if editorial_enabled {
+                            planned_speech_runtime_event(job_id, &candidate)
+                        } else {
+                            speech_runtime_event(
+                                job_id,
+                                candidate.intent,
+                                &speech,
+                                candidate.runtime_event_title,
+                                candidate.runtime_event_description,
+                            )
+                        });
                     }
                 }
             }
@@ -905,7 +909,12 @@ impl BuddyScheduler {
                     }
                 }
                 if let Some((path, report)) = workflow_failure_write {
-                    BuddyService::append_workflow_failure_transcript(&path, &report).await;
+                    BuddyService::append_workflow_failure_transcript(
+                        &gcx.buddy.buddy_events_tx,
+                        &path,
+                        &report,
+                    )
+                    .await;
                 }
             }
         }
@@ -964,6 +973,7 @@ mod tests {
         id: String,
         intent: SpeechIntent,
         activity_title: String,
+        runtime_title: &'static str,
     }
 
     #[async_trait::async_trait]
@@ -991,7 +1001,7 @@ mod tests {
                 None,
                 self.activity_title.clone(),
                 self.activity_title.clone(),
-                self.activity_title.clone(),
+                self.runtime_title.into(),
                 Some(self.activity_title.clone()),
             );
             BuddyJobResult {
@@ -1040,6 +1050,7 @@ mod tests {
                 id: "unavailable_editorial".into(),
                 intent: SpeechIntent::Insight,
                 activity_title: "saved factual event".into(),
+                runtime_title: "saved factual event",
             })],
         };
         let buddy_arc = test_service(&dir, crate::buddy::state::default_buddy_state()).await;
@@ -1059,6 +1070,55 @@ mod tests {
         assert_eq!(service.state.recent_activities.len(), 1);
         assert_eq!(service.runtime_queue.items.len(), 1);
         assert!(service.runtime_queue.items[0].speech_text.is_none());
+    }
+
+    #[tokio::test]
+    async fn editorial_scheduler_keeps_rendered_speech_out_of_runtime_cards() {
+        const PRIVATE: &str = "Synthetic editorial sentence stays out of passive runtime cards.";
+        let (voice, renderer) = crate::buddy::voice_service::test_voice_service_with_responses(
+            vec![Some(PRIVATE.into())],
+        );
+        let _voice = crate::buddy::voice_service::install_test_voice_service(voice).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(dir.path()).unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            root.join("cache"),
+            root.join("config"),
+        )
+        .await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
+        let app = AppState::from_gcx(gcx).await;
+        let runtime = crate::buddy::operator_runtime::open_project_runtime(&root).unwrap();
+        let buddy = test_service(&dir, crate::buddy::state::default_buddy_state()).await;
+        let mut service = buddy.lock().await.take().unwrap();
+        service.project_root = root.clone();
+        service.operator_features.storage = true;
+        service.operator_features.editorial = true;
+        service.outcome_runtime = Some(runtime.clone());
+        service.settings.quiet_hours_mode = crate::buddy::settings::QuietHoursMode::Off;
+        let buddy = app.buddy.buddy.clone();
+        *buddy.lock().await = Some(service);
+        let scheduler = BuddyScheduler {
+            jobs: vec![Box::new(DeferredSpeechJob {
+                id: "synthetic_editorial".into(),
+                intent: SpeechIntent::Insight,
+                activity_title: "Factual fixture card".into(),
+                runtime_title: "",
+            })],
+        };
+        scheduler.tick(app, buddy.clone(), &root).await;
+        assert_eq!(renderer.calls(), 1);
+        let guard = buddy.lock().await;
+        let service = guard.as_ref().unwrap();
+        let speech = service.active_speech.as_ref().unwrap();
+        assert!(speech.editorial_delivery_required);
+        assert_eq!(speech.text, PRIVATE);
+        assert!(!service.runtime_queue.items.is_empty());
+        for event in &service.runtime_queue.items {
+            assert!(!serde_json::to_string(event).unwrap().contains(PRIVATE));
+        }
+        drop(guard);
+        runtime.shutdown().await;
     }
 
     #[tokio::test]

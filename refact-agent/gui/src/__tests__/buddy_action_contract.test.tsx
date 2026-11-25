@@ -1,3 +1,29 @@
+function StateBridge() {
+  useBuddyStateBridge(true);
+  return null;
+}
+
+function renderOpportunityCard(opportunity: BuddyOpportunity) {
+  const store = setUpStore({ config: withBuddyWebConfig(CONFIG_STATE.config) });
+  attachBuddyTestBus(store);
+  return render(
+    <>
+      <StateBridge />
+      <BuddyOpportunityCard opportunity={opportunity} />
+    </>,
+    { store },
+  );
+}
+
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
+import { selectBuddyOperatorStatus } from "../features/Buddy/bus/operatorStatus";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../features/Buddy/__tests__/buddyStateBusFixture";
+import type { BuddyPulse } from "../features/Buddy/types";
+import { makePulse } from "../features/Buddy/__tests__/buddyHomeFixtures";
 import React from "react";
 import { Provider } from "react-redux";
 import { Theme } from "@radix-ui/themes";
@@ -218,9 +244,6 @@ function setupCompanionRender() {
 
 function setupCompanionApiHandlers() {
   server.use(
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
     http.post("*/v1/buddy/runtime/:id/dismiss", () =>
       HttpResponse.json({ dismissed: true }),
     ),
@@ -250,8 +273,20 @@ function pinCompanionTime() {
   vi.setSystemTime(new Date("2024-01-01T00:00:00Z"));
 }
 
-function renderExecutor() {
-  const store = setUpStore({ ...CONFIG_STATE });
+async function renderExecutor() {
+  const store = setUpStore({ config: withBuddyWebConfig(CONFIG_STATE.config) });
+  attachBuddyTestBus(store, [
+    buddyStateFrame(makeSnapshot("Retained snapshot")),
+  ]);
+  render(<StateBridge />, { store });
+  await waitFor(() => {
+    expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+      "disabled",
+    );
+    expect(store.getState().buddy.snapshot?.state.identity.name).toBe(
+      "Retained snapshot",
+    );
+  });
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <Provider store={store}>
       <Theme>{children}</Theme>
@@ -288,36 +323,69 @@ describe("buddy action execution contract", () => {
     suggestionId: "worktree-suggestion",
   };
 
-  function installPulseHandlers(options?: {
+  async function installPulseHandlers(options?: {
     enabled?: boolean;
     readOnly?: boolean;
-    failure?: "settings" | "pulse" | "draft" | "missing-id";
+    failure?: "state" | "draft" | "missing-id";
   }) {
-    const calls = { pulse: 0, draft: 0, resolved: 0, body: null as unknown };
-    server.use(
-      http.get("*/v1/buddy/settings", () =>
-        options?.failure === "settings"
-          ? HttpResponse.json({ detail: "settings offline" }, { status: 503 })
-          : HttpResponse.json({
-              ...makeSnapshot().settings,
-              enabled: options?.enabled ?? true,
-              autonomy_level: options?.readOnly ? "read_only" : "suggest",
-            }),
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    const base = makeSnapshot();
+    const worktrees = {
+      total: 3,
+      dirty: 1,
+      clean: 2,
+      disk_usage_bytes: null,
+    } as BuddyPulse["worktrees"];
+    const pulse = {
+      ...makePulse({ generated_at: "2026-09-05T00:00:00Z", worktrees }),
+      diagnostics: {
+        ...makePulse().diagnostics,
+        private_text: "must not appear in report",
+      },
+    };
+    const snapshot = {
+      ...base,
+      pulse,
+      settings: {
+        ...base.settings,
+        enabled: options?.enabled ?? true,
+        autonomy_level: options?.readOnly
+          ? ("read_only" as const)
+          : ("suggest" as const),
+      },
+    };
+    attachBuddyTestBus(store, [
+      options?.failure === "state"
+        ? {
+            topic: "buddy.state",
+            type: "unavailable",
+            payload: { code: "unavailable" },
+          }
+        : buddyStateFrame(snapshot),
+    ]);
+    render(<StateBridge />, { store });
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
       ),
-      http.get("*/v1/buddy/pulse", () => {
-        calls.pulse += 1;
-        return options?.failure === "pulse"
-          ? HttpResponse.json({ detail: "pulse offline" }, { status: 503 })
-          : HttpResponse.json({
-              generated_at: "2026-09-05T00:00:00Z",
-              worktrees: {
-                total: 3,
-                dirty: 1,
-                clean: 2,
-                disk_usage_bytes: null,
-              },
-              diagnostics: { private_text: "must not appear in report" },
-            });
+    );
+    await waitFor(() => {
+      if (options?.failure === "state")
+        expect(store.getState().buddy.stateError).toBeTruthy();
+      else expect(store.getState().buddy.stateProjection?.revision).toBe(1);
+    });
+    const calls = {
+      reads: [] as string[],
+      draft: 0,
+      resolved: 0,
+      body: null as unknown,
+    };
+    server.use(
+      http.get(/\/v1\/buddy\/(settings|pulse)$/, ({ request }) => {
+        calls.reads.push(new URL(request.url).pathname);
+        return HttpResponse.json(null, { status: 410 });
       }),
       http.post("*/v1/buddy/drafts/pulse_report", async ({ request }) => {
         calls.draft += 1;
@@ -334,12 +402,11 @@ describe("buddy action execution contract", () => {
         return HttpResponse.json({ dismissed: true });
       }),
     );
-    return calls;
+    return { calls, store };
   }
 
   it("creates a worktree report draft before opening it and resolving the suggestion", async () => {
-    const calls = installPulseHandlers();
-    const store = setUpStore(CONFIG_STATE);
+    const { calls, store } = await installPulseHandlers();
     const outcome = await executeBuddyAction(
       pulseControl,
       store.dispatch,
@@ -347,7 +414,7 @@ describe("buddy action execution contract", () => {
     );
 
     expect(outcome).toEqual({ status: "ok" });
-    expect(calls.pulse).toBe(1);
+    expect(calls.reads).toEqual([]);
     expect(calls.draft).toBe(1);
     expect(calls.resolved).toBe(1);
     expect(calls.body).toEqual({
@@ -362,11 +429,10 @@ describe("buddy action execution contract", () => {
     });
   });
 
-  it.each(["settings", "pulse", "draft", "missing-id"] as const)(
+  it.each(["state", "draft", "missing-id"] as const)(
     "keeps the suggestion unresolved and reports %s failure without navigation",
     async (failure) => {
-      const calls = installPulseHandlers({ failure });
-      const store = setUpStore(CONFIG_STATE);
+      const { calls, store } = await installPulseHandlers({ failure });
       const before = store.getState().pages;
       const outcome = await executeBuddyAction(
         pulseControl,
@@ -374,14 +440,15 @@ describe("buddy action execution contract", () => {
         pulseContext,
       );
 
-      expect(outcome.status).toBe("failed");
-      expect(calls.resolved).toBe(0);
-      expect(calls.draft).toBe(
-        failure === "settings" || failure === "pulse" ? 0 : 1,
+      expect(outcome.status).toBe(
+        failure === "state" ? "unsupported" : "failed",
       );
+      expect(calls.reads).toEqual([]);
+      expect(calls.resolved).toBe(0);
+      expect(calls.draft).toBe(failure === "state" ? 0 : 1);
       expect(store.getState().pages).toEqual(before);
       expect(store.getState().buddy.activeSpeech?.text).toContain(
-        "Could not create",
+        failure === "state" ? "allowed to create drafts" : "Could not create",
       );
     },
   );
@@ -389,8 +456,7 @@ describe("buddy action execution contract", () => {
   it.each([{ readOnly: true }, { enabled: false }])(
     "does not create drafts when current settings forbid it: %j",
     async (settings) => {
-      const calls = installPulseHandlers(settings);
-      const store = setUpStore(CONFIG_STATE);
+      const { calls, store } = await installPulseHandlers(settings);
       const outcome = await executeBuddyAction(
         pulseControl,
         store.dispatch,
@@ -398,7 +464,7 @@ describe("buddy action execution contract", () => {
       );
 
       expect(outcome.status).toBe("unsupported");
-      expect(calls.pulse).toBe(0);
+      expect(calls.reads).toEqual([]);
       expect(calls.draft).toBe(0);
       expect(calls.resolved).toBe(0);
       expect(store.getState().buddy.activeSpeech?.text).toContain(
@@ -415,8 +481,7 @@ describe("buddy action execution contract", () => {
   ])(
     "reports unavailable or malformed %s without falsely resolving the suggestion",
     async (action) => {
-      const calls = installPulseHandlers();
-      const store = setUpStore(CONFIG_STATE);
+      const { calls, store } = await installPulseHandlers();
       const outcome = await executeBuddyAction(
         { ...pulseControl, action },
         store.dispatch,
@@ -431,8 +496,7 @@ describe("buddy action execution contract", () => {
   );
 
   it("supports dismiss_speech without resolving the underlying suggestion", async () => {
-    const calls = installPulseHandlers();
-    const store = setUpStore(CONFIG_STATE);
+    const { calls, store } = await installPulseHandlers();
     expect(
       await executeBuddyAction(
         { ...pulseControl, action: "dismiss_speech" },
@@ -462,9 +526,12 @@ describe("buddy action execution contract", () => {
         { kind: "open_page", page: { type: "stats" } },
       ],
     });
-    const { user } = render(<BuddyOpportunityCard opportunity={opp} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { store, user } = renderOpportunityCard(opp);
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
+      ),
+    );
 
     await user.click(screen.getByRole("button", { name: "Open Stats" }));
 
@@ -473,7 +540,7 @@ describe("buddy action execution contract", () => {
     });
   });
 
-  it("accept_response_dispatches_snapshot_to_redux", async () => {
+  it("accepts the action result without replacing retained Buddy state", async () => {
     server.use(
       http.post("*/v1/buddy/opportunities/:id/accept", () =>
         HttpResponse.json({
@@ -486,12 +553,14 @@ describe("buddy action execution contract", () => {
       ),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = { kind: "open_page", page: { type: "buddy" } };
     await execute(action, makeOpportunity({ proposed_actions: [action] }), 0);
 
+    expect(lastPage(store)).toMatchObject({ name: "buddy" });
+    expect(store.getState().buddy.verdictReaction?.kind).toBe("accept");
     expect(store.getState().buddy.snapshot?.state.identity.name).toBe(
-      "Backend Snapshot",
+      "Retained snapshot",
     );
   });
 
@@ -507,7 +576,7 @@ describe("buddy action execution contract", () => {
       ),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = {
       kind: "draft_skill",
       draft_id: "",
@@ -532,7 +601,7 @@ describe("buddy action execution contract", () => {
       ),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const beforePages = store.getState().pages.length;
     const action: BuddyAction = { kind: "open_page", page: { type: "buddy" } };
     await execute(action, makeOpportunity({ proposed_actions: [action] }), 0);
@@ -557,14 +626,15 @@ describe("buddy action execution contract", () => {
       }),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = { kind: "dismiss" };
     await execute(action, makeOpportunity({ proposed_actions: [action] }), 0);
 
     expect(dismissCalled).toBe(true);
     expect(acceptCalled).toBe(false);
+    expect(store.getState().buddy.verdictReaction?.kind).toBe("dismiss");
     expect(store.getState().buddy.snapshot?.state.identity.name).toBe(
-      "Dismiss Snapshot",
+      "Retained snapshot",
     );
   });
 
@@ -586,9 +656,12 @@ describe("buddy action execution contract", () => {
       item_id: "github",
     };
     const opp = makeOpportunity({ proposed_actions: [action] });
-    const { user } = render(<BuddyOpportunityCard opportunity={opp} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { store, user } = renderOpportunityCard(opp);
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
+      ),
+    );
 
     const button = screen.getByRole("button", { name: "Install MCP" });
     await user.click(button);
@@ -615,9 +688,12 @@ describe("buddy action execution contract", () => {
 
     const action: BuddyAction = { kind: "dismiss" };
     const opp = makeOpportunity({ proposed_actions: [action] });
-    const { user } = render(<BuddyOpportunityCard opportunity={opp} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { store, user } = renderOpportunityCard(opp);
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
+      ),
+    );
 
     const button = screen.getByRole("button", { name: "Dismiss" });
     await user.click(button);
@@ -636,23 +712,25 @@ describe("buddy action execution contract", () => {
       proposed_actions: [{ kind: "open_page", page: { type: "buddy" } }],
     });
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [opportunity] }),
-      ),
       http.post("*/v1/buddy/opportunities/:id/accept", () =>
         HttpResponse.json({ detail: "accept failed" }, { status: 500 }),
       ),
     );
-    const store = setUpStore();
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot("Companion", { opportunities: [opportunity] }),
       ),
+    ]);
+    const { container } = render(
+      <>
+        <StateBridge />
+        <BuddyChatCompanion chatId="chat-a" />
+      </>,
+      { store },
     );
-
-    const { container } = render(<BuddyChatCompanion chatId="chat-a" />, {
-      store,
-    });
     await waitFor(() => {
       expect(
         container.querySelector(
@@ -679,8 +757,7 @@ describe("buddy action execution contract", () => {
     setupCompanionRender();
     setupCompanionApiHandlers();
     pinCompanionTime();
-    const calls = installPulseHandlers({ failure: "draft" });
-    const store = setUpStore(CONFIG_STATE);
+    const { calls, store } = await installPulseHandlers({ failure: "draft" });
     const runtime = makeRuntimeEvent({
       id: "runtime-pulse-fails",
       controls: [pulseControl],
@@ -778,23 +855,25 @@ describe("buddy action execution contract", () => {
       proposed_actions: [{ kind: "dismiss" }],
     });
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [opportunity] }),
-      ),
       http.post("*/v1/buddy/opportunities/:id/dismiss", () =>
         HttpResponse.json({ detail: "dismiss failed" }, { status: 409 }),
       ),
     );
-    const store = setUpStore();
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot("Companion", { opportunities: [opportunity] }),
       ),
+    ]);
+    const { container } = render(
+      <>
+        <StateBridge />
+        <BuddyChatCompanion chatId="chat-a" />
+      </>,
+      { store },
     );
-
-    const { container } = render(<BuddyChatCompanion chatId="chat-a" />, {
-      store,
-    });
     await waitFor(() => {
       expect(
         container.querySelector(
@@ -932,7 +1011,7 @@ describe("buddy action execution contract", () => {
       ),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = {
       kind: "offer_marketplace_install",
       market_kind: "mcp",
@@ -953,7 +1032,7 @@ describe("buddy action execution contract", () => {
       ),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = {
       kind: "offer_marketplace_install",
       market_kind: "mcp",
@@ -985,7 +1064,7 @@ describe("buddy action execution contract", () => {
       }),
     );
 
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     await execute({ kind: "open_page", page: { type: "stats" } }, null, -1);
 
     expect(lastPage(store)).toMatchObject({ name: "stats dashboard" });
@@ -1004,7 +1083,7 @@ describe("buddy action execution contract", () => {
         }),
       ),
     );
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const action: BuddyAction = { kind: "open_page", page: { type: "buddy" } };
     const outcome = await execute(
       action,
@@ -1030,7 +1109,7 @@ describe("buddy action execution contract", () => {
         }),
       ),
     );
-    const { store, execute } = renderExecutor();
+    const { store, execute } = await renderExecutor();
     const snapshot = store.getState().buddy.snapshot;
     const action: BuddyAction = { kind: "open_page", page: { type: "buddy" } };
     const outcome = await execute(

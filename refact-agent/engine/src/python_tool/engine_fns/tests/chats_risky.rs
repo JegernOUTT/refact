@@ -21,13 +21,16 @@ pub(super) async fn install(app: &AppState) {
         );
     }
     caps.defaults.chat_default_model = "model".into();
-    let mut state = app.gcx.caps_state.write().await;
-    state.caps = Some(Arc::new(caps));
-    state.last_attempted_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
+    crate::global_context::tests::install_stamped_caps(
+        &app.gcx,
+        Arc::new(caps),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600,
+    )
+    .await;
 }
 
 pub(super) fn message(id: &str, role: &str, text: &str) -> ChatMessage {
@@ -77,6 +80,7 @@ pub(super) async fn other(
         .write()
         .await
         .insert(id.into(), arc.clone());
+    crate::chat::trajectories::bind_saved_live_writer_for_test(app, &arc).await;
     arc
 }
 
@@ -1197,7 +1201,6 @@ async fn stop_goal_leaves_the_recovery_alone_when_nothing_was_queued() {
             },
             next_retry_at_ms: None,
             deadline_at_ms: None,
-            retry_not_before_ms: None,
             terminal_reason: None,
             attempts: Vec::new(),
         });

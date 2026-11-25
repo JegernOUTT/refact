@@ -347,197 +347,134 @@ tokio::task_local! {
         std::cell::RefCell<Option<futures::future::BoxFuture<'static, ()>>>;
 }
 
-/// Stage a goal-free destination, durably relinquish source ownership, then
-/// activate the target. Failures can leave a recoverable inactive target, never
-/// two durable owners. The caller holds the source lock throughout this commit.
+pub(crate) struct TransitionPin {
+    version: u64,
+    fingerprint: Value,
+    marker: Option<Value>,
+    abort: Arc<std::sync::atomic::AtomicBool>,
+    aborted: bool,
+}
+
+impl TransitionPin {
+    pub(crate) fn capture(source: &crate::chat::types::ChatSession) -> Self {
+        Self {
+            version: source.trajectory_version,
+            fingerprint: transition_fingerprint(source),
+            marker: source.pending_mode_handoff.clone(),
+            abort: source.abort_flag.clone(),
+            aborted: source.abort_flag.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    fn check(&self, source: &crate::chat::types::ChatSession) -> Result<(), TransitionCommitError> {
+        if source.closed || self.version != source.trajectory_version
+            || self.marker != source.pending_mode_handoff
+            || self.fingerprint != transition_fingerprint(source)
+            || !Arc::ptr_eq(&self.abort, &source.abort_flag)
+        {
+            return Err(TransitionCommitError::Failed("Source trajectory changed during transition publication".into()));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn persist_transition(
     gcx: Arc<crate::global_context::GlobalContext>,
-    source: &mut crate::chat::types::ChatSession,
+    source: Arc<AMutex<crate::chat::types::ChatSession>>,
+    pin: TransitionPin,
     snapshot: &TrajectorySnapshot,
     transfer: &crate::agentic::mode_transition::GoalTransferResult,
 ) -> Result<(), TransitionCommitError> {
-    let Some(meta) = snapshot
-        .task_meta
-        .as_ref()
-        .filter(|meta| snapshot.mode == "task_planner" && meta.role == "planner")
-    else {
-        return persist_goal_transition(gcx, source, snapshot, transfer)
-            .await
-            .map_err(TransitionCommitError::Failed);
+    use crate::chat::trajectories::{activate_transition, publish_transition_source, save_trajectory_snapshot, stage_transition};
+    let (source_id, source_mode, source_goal) = {
+        let source = source.lock().await;
+        pin.check(&source)?;
+        (source.chat_id.clone(), source.thread.mode.clone(), source.goal.clone())
     };
-    let canonical = crate::tasks::goal::preflight_planner_transition(
-        gcx.clone(),
-        &meta.task_id,
-        &source.chat_id,
-        &snapshot.chat_id,
-        source.goal.as_ref(),
-    )
-    .await
-    .map_err(|error| classify_planner_custody_refusal(&meta.task_id, error))?;
-    let mut destination = snapshot.clone();
-    let mut staged = destination.clone();
-    staged.goal = None;
-    staged.goal_ledger.clear();
-    let mut messages = refact_core::active_context::legacy_rebuild_input(&staged.messages)
-        .map_err(|e| e.to_string())?;
-    messages.retain(|message| {
-        !matches!(message.role.as_str(), "goal" | "plan")
-            && !matches!(
-                message
-                    .extra
-                    .get("event")
-                    .and_then(|event| event.get("subkind"))
-                    .and_then(Value::as_str),
-                Some("goal_delta" | "plan_delta" | "goal_pursuit")
-            )
-    });
-    staged.messages = transition_report(
-        &messages,
-        source.trajectory_version,
-        snapshot.model.clone(),
-        source.thread.mode.clone(),
-        snapshot.mode.clone(),
-    )?;
-    crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), staged).await?;
-    #[cfg(test)]
-    if let Some(race) = AFTER_PLANNER_STAGED
-        .try_with(|race| race.borrow_mut().take())
-        .ok()
-        .flatten()
-    {
-        race.await;
+    let planner = snapshot.task_meta.as_ref().filter(|meta| snapshot.mode == "task_planner" && meta.role == "planner");
+    if planner.is_none() && !transfer.transferred() {
+        return save_trajectory_snapshot(gcx, snapshot.clone()).await.map_err(Into::into);
     }
-    crate::tasks::goal::move_planner_controller(
-        gcx.clone(),
-        &meta.task_id,
-        &source.chat_id,
-        &snapshot.chat_id,
-    )
-    .await
-    .map_err(|error| classify_planner_custody_refusal(&meta.task_id, error))?;
-    let result = if let Some(record) = canonical {
-        destination.goal = record.snapshot(&meta.task_id);
-        destination.goal_ledger = record.ledger;
-        messages.extend(record.messages);
-        destination.messages = transition_report(
-            &messages,
-            source.trajectory_version,
-            snapshot.model.clone(),
-            source.thread.mode.clone(),
-            snapshot.mode.clone(),
-        )?;
-        crate::chat::trajectories::save_trajectory_snapshot(gcx.clone(), destination).await
-    } else {
-        match persist_goal_transition(gcx.clone(), source, &destination, transfer).await {
-            Ok(()) => {
-                crate::tasks::goal::initialize_transition_goal(
-                    gcx.clone(),
-                    &meta.task_id,
-                    &snapshot.chat_id,
-                    refact_core::active_context::legacy_rebuild_input(&snapshot.messages)
-                        .map_err(|e| e.to_string())?,
-                    snapshot.goal_ledger.clone(),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        }
+    let canonical = match planner {
+        Some(meta) => crate::tasks::goal::preflight_planner_transition(
+            gcx.clone(), &meta.task_id, &source_id, &snapshot.chat_id, source_goal.as_ref(),
+        ).await.map_err(|error| classify_planner_custody_refusal(&meta.task_id, error))?,
+        None => None,
     };
-    result.map_err(|error| {
-        format!(
-            "Planner destination {} retained; activation requires recovery: {error}",
-            snapshot.chat_id
-        )
-    })?;
-    if source.goal.as_ref().is_some_and(|goal| {
-        goal.owner
-            == Some(refact_chat_api::GoalOwner::Task {
-                id: meta.task_id.clone(),
-            })
-    }) {
-        if let Some(goal) = source.goal.as_mut() {
-            goal.active = false;
-            goal.status = refact_chat_api::GoalStatus::Paused;
-        }
-        source.emit_goal_status();
-    }
-    Ok(())
-}
-
-async fn persist_goal_transition(
-    gcx: Arc<crate::global_context::GlobalContext>,
-    source: &mut crate::chat::types::ChatSession,
-    snapshot: &TrajectorySnapshot,
-    transfer: &crate::agentic::mode_transition::GoalTransferResult,
-) -> Result<(), String> {
-    use crate::chat::trajectories::{save_trajectory_snapshot, trajectory_snapshot_from_session};
-    if !transfer.transferred() {
-        return save_trajectory_snapshot(gcx, snapshot.clone()).await;
-    }
     let mut staged = snapshot.clone();
     staged.goal = None;
     staged.goal_ledger.clear();
-    let mut active = refact_core::active_context::active_context(&staged.messages)
-        .map_err(|e| e.to_string())?
-        .messages;
-    active.retain(|m| {
-        m.role != "goal"
-            && !matches!(
-                m.extra
-                    .get("event")
-                    .and_then(|event| event.get("subkind"))
-                    .and_then(Value::as_str),
-                Some("goal_delta" | "plan_delta" | "goal_pursuit")
-            )
+    let mut messages = refact_core::active_context::legacy_rebuild_input(&staged.messages).map_err(|e| e.to_string())?;
+    messages.retain(|message| {
+        !matches!(message.role.as_str(), "goal" | "plan")
+            && !matches!(message.extra.get("event").and_then(|event| event.get("subkind")).and_then(Value::as_str), Some("goal_delta" | "plan_delta" | "goal_pursuit"))
     });
-    staged.messages = transition_report(
-        &active,
-        source.trajectory_version,
-        snapshot.model.clone(),
-        source.thread.mode.clone(),
-        snapshot.mode.clone(),
-    )?;
-    save_trajectory_snapshot(gcx.clone(), staged).await?;
-    let mut source_snapshot = trajectory_snapshot_from_session(source);
-    source_snapshot.messages = transfer.source_messages.clone();
-    source_snapshot.goal = transfer.source_goal.clone();
-    source_snapshot
-        .goal_ledger
-        .push(refact_chat_api::GoalLedgerEntry {
-            seq: source.goal_ledger_last_seq() + 1,
-            at_ms: epoch_ms_now(),
-            op: refact_chat_api::GoalLedgerOp::TransferredOut {
-                target_chat_id: snapshot.chat_id.clone(),
-            },
-        });
-    source_snapshot.version += 1;
-    save_trajectory_snapshot(gcx.clone(), source_snapshot.clone())
-        .await
-        .map_err(|e| {
-            format!(
-                "Source transfer save failed; inactive destination {} retained: {e}",
-                snapshot.chat_id
-            )
+    staged.messages = transition_report(&messages, pin.version, snapshot.model.clone(), source_mode.clone(), snapshot.mode.clone())?;
+    let destination_pin = stage_transition(gcx.clone(), staged).await?;
+    #[cfg(test)]
+    if let Some(race) = AFTER_PLANNER_STAGED.try_with(|race| race.borrow_mut().take()).ok().flatten() {
+        race.await;
+    }
+    {
+        let live = source.lock().await;
+        pin.check(&live)?;
+    }
+    let mut destination = snapshot.clone();
+    if let Some(meta) = planner {
+        let abort = pin.abort.clone();
+        let aborted = pin.aborted;
+        crate::tasks::goal::move_planner_controller_when(gcx.clone(), &meta.task_id, &source_id, &snapshot.chat_id, move || {
+            abort.load(std::sync::atomic::Ordering::Acquire) == aborted
+        }).await.map_err(|error| classify_planner_custody_refusal(&meta.task_id, error))?;
+        if let Some(record) = canonical {
+            destination.goal = record.snapshot(&meta.task_id);
+            destination.goal_ledger = record.ledger;
+            messages.extend(record.messages);
+            destination.messages = transition_report(&messages, pin.version, snapshot.model.clone(), source_mode, snapshot.mode.clone())?;
+        } else if destination.goal.is_some() {
+            crate::tasks::goal::initialize_transition_goal(
+                gcx.clone(), &meta.task_id, &snapshot.chat_id,
+                refact_core::active_context::legacy_rebuild_input(&snapshot.messages).map_err(|e| e.to_string())?,
+                snapshot.goal_ledger.clone(),
+            ).await?;
+        }
+    }
+    let version = {
+        let mut live = source.lock().await;
+        if transfer.transferred() {
+            pin.check(&live)?;
+            crate::chat::trajectories::validate_trajectory_id(&live.chat_id).map_err(|e| {
+                TransitionCommitError::Failed(format!("Source unavailable; inactive destination {} retained: {}", snapshot.chat_id, e.message))
+            })?;
+            live.goal_ledger_append(refact_chat_api::GoalLedgerOp::TransferredOut { target_chat_id: snapshot.chat_id.clone() });
+            live.set_goal_projection(transfer.source_goal.clone());
+            live.reset_cache_guard_snapshot();
+            live.thread.previous_response_id = None;
+            live.thread.frozen_request_prefix = None;
+            live.provider_usage_stale = true;
+            live.replace_messages(transfer.source_messages.clone());
+            live.emit_goal_status();
+            let event = live.snapshot();
+            live.emit(event);
+        } else if let Some(meta) = planner {
+            if let Some(goal) = live.goal.as_mut().filter(|goal| goal.owner == Some(refact_chat_api::GoalOwner::Task { id: meta.task_id.clone() })) {
+                goal.active = false;
+                goal.status = refact_chat_api::GoalStatus::Paused;
+                live.mark_persisted_runtime_changed();
+                live.emit_goal_status();
+            }
+        }
+        live.trajectory_version
+    };
+    if transfer.transferred() {
+        let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
+        publish_transition_source(&app, &source, version).await.map_err(|error| {
+            TransitionCommitError::Failed(format!("Source publication failed; inactive destination {} retained: {error}", snapshot.chat_id))
         })?;
-    source.messages = source_snapshot.messages;
-    source.increment_version();
-    source.touch();
-    source.reset_cache_guard_snapshot();
-    source.thread.previous_response_id = None;
-    source.thread.frozen_request_prefix = None;
-    source.provider_usage_stale = true;
-    source.goal_ledger = source_snapshot.goal_ledger;
-    source.set_goal_projection(transfer.source_goal.clone());
-    source.emit_goal_status();
-    let event = source.snapshot();
-    source.emit(event);
-    let mut committed = snapshot.clone();
-    committed.version += 1;
-    save_trajectory_snapshot(gcx, committed).await.map_err(|e| {
-        format!(
-            "Source transferred; destination {} activation requires retry: {e}",
-            snapshot.chat_id
-        )
+    }
+    destination.version += 1;
+    activate_transition(gcx, destination, &destination_pin).await.map_err(|error| {
+        TransitionCommitError::Failed(format!("Destination {} activation requires recovery: {error}", snapshot.chat_id))
     })
 }
 
@@ -725,7 +662,7 @@ async fn finalize_handoff_inner(
         .await
         .chat
         .facade;
-    let (chat_id, source_version, source_thread, source_fingerprint, abort) = {
+    let (chat_id, source_version, source_thread, source_fingerprint, abort, abort_token) = {
         let session = session_arc.lock().await;
         if session.runtime.state != SessionState::Idle
             || session.closed
@@ -739,6 +676,7 @@ async fn finalize_handoff_inner(
             session.thread.clone(),
             transition_fingerprint(&session),
             session.abort_flag.clone(),
+            session.execution_cancellation.clone(),
         )
     };
 
@@ -889,6 +827,7 @@ async fn finalize_handoff_inner(
             model_override: None,
             chat_model: Some(thread.model.clone()),
             abort_flag: Some(abort.clone()),
+            abort_token: Some(abort_token),
             hints: Some(decisions),
             target_budget_symbols: None,
             preserve_goal_messages: false,
@@ -897,7 +836,7 @@ async fn finalize_handoff_inner(
     ))
     .await?;
     let mut new_messages = outcome.messages;
-    let mut source = session_arc.lock().await;
+    let source = session_arc.lock().await;
     if source.pending_mode_handoff.as_ref() != Some(&payload)
         || source.trajectory_version != source_version
         || source.runtime.state != SessionState::Idle
@@ -961,6 +900,7 @@ async fn finalize_handoff_inner(
 
     let snapshot_task_meta = task_meta.clone();
     let snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -982,8 +922,7 @@ async fn finalize_handoff_inner(
         tool_use: thread.tool_use.clone(),
         messages: snapshot_messages.clone(),
         created_at: now,
-        boost_reasoning: thread.boost_reasoning.unwrap_or(false),
-        checkpoints_enabled: thread.checkpoints_enabled,
+        boost_reasoning: thread.boost_reasoning,
         context_tokens_cap: thread.context_tokens_cap,
         auto_compression_cap: thread.auto_compression_cap,
         auto_compression_cap_pending: thread.auto_compression_cap.is_none(),
@@ -1024,8 +963,9 @@ async fn finalize_handoff_inner(
         ),
     };
 
-    persist_transition(gcx.clone(), &mut source, &snapshot, &transferred_goal).await?;
+    let pin = TransitionPin::capture(&source);
     drop(source);
+    persist_transition(gcx.clone(), session_arc.clone(), pin, &snapshot, &transferred_goal).await?;
     let app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     let python =
         crate::python_tool::workspace::PythonWorkspace::fork(&app, &chat_id, &new_chat_id).await?;
@@ -1049,16 +989,9 @@ async fn finalize_handoff_inner(
 
     let mut source = session_arc.lock().await;
     let (updated, message) = handoff_completion_messages(&source.messages, tool_call_id, &result)?;
-    let mut completion = crate::chat::trajectories::trajectory_snapshot_from_session(&source);
-    completion.messages = updated.clone();
-    completion.version += 1;
-    crate::chat::trajectories::save_trajectory_snapshot(gcx, completion)
-        .await
-        .map_err(|e| {
-            format!("Destination {new_chat_id} saved, but acknowledgement persistence failed: {e}")
-        })?;
     publish_handoff_completion(&mut source, updated, message);
-
+    drop(source);
+    crate::chat::trajectories::maybe_save_trajectory_background(app, session_arc.clone());
     Ok(())
 }
 
@@ -1077,12 +1010,20 @@ pub async fn finalize_pending_handoff(
         }
         session.pending_mode_handoff = Some(payload.clone());
     }
-    let result = finalize_handoff_inner(gcx, session_arc, payload.clone()).await;
-    let mut session = session_arc.lock().await;
-    if session.pending_mode_handoff.as_ref() == Some(&payload) {
-        session.pending_mode_handoff = None;
-    }
-    result
+    let source = session_arc.clone();
+    let actor = crate::file_activity::current_actor().unwrap_or_default();
+    tokio::spawn(crate::file_activity::TOOL_ACTOR.scope(actor, async move {
+        let result = finalize_handoff_inner(gcx, &source, payload.clone()).await;
+        let mut session = source.lock().await;
+        if session.pending_mode_handoff.as_ref() == Some(&payload) {
+            session.pending_mode_handoff = None;
+            if let Err(error) = result {
+                session.append_error_message_deduped(&format!("Handoff failed: {error}"));
+            }
+            session.queue_notify.notify_waiters();
+        }
+    }));
+    Ok(())
 }
 
 #[cfg(test)]

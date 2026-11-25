@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent, waitFor } from "../../../utils/test-utils";
-import { server } from "../../../utils/mockServer";
 import { act } from "react-dom/test-utils";
-import * as subscription from "../../../services/refact/causalSubscription";
-import { causalApi } from "../../../services/refact/causal";
+import { describe, expect, it } from "vitest";
+import { screen, fireEvent } from "../../../utils/test-utils";
+import { encodeVariant } from "../../../services/refact/eventBus/variant";
+import {
+  coordinationBusFixture,
+  renderOnBus,
+} from "../WorkPanel/coordinationBusTestFixture";
 import { CausalTracePanel } from "./CausalTracePanel";
 import { causalPageFixture } from "../../../services/refact/causalFixtures";
 import type {
@@ -12,37 +13,32 @@ import type {
   CausalPage,
 } from "../../../services/refact/causalTypes";
 
-afterEach(() => vi.restoreAllMocks());
+const renderPanel = (chatId?: string) =>
+  renderOnBus(<CausalTracePanel chatId={chatId} />);
 
-const renderPanel = () =>
-  render(<CausalTracePanel />, {
-    preloadedState: {
-      config: {
-        host: "ide",
-        lspPort: 8001,
-        themeProps: { appearance: "dark" },
-      },
+function traceHandler(
+  page: Record<string, unknown> | CausalPage,
+  root = "decision:d",
+) {
+  return coordinationBusFixture([
+    {
+      topic: "work.causal",
+      variant: encodeVariant("work-trace", { root }),
+      payload: page,
     },
-  });
-
-function settingsHandler() {
-  server.use(
-    http.get("*/v1/coordination-settings", () =>
-      HttpResponse.json({ effective: {} }),
-    ),
-  );
+  ]);
 }
 
-function traceHandler(page: Record<string, unknown> | CausalPage) {
-  server.use(http.get("*/v1/work/causal", () => HttpResponse.json(page)));
-}
-
-function trace(root = "decision:d") {
-  renderPanel();
+function selectRoot(root: string) {
   fireEvent.change(screen.getByLabelText("Root event id"), {
     target: { value: root },
   });
   fireEvent.click(screen.getByRole("button", { name: "Trace" }));
+}
+
+function trace(root = "decision:d") {
+  renderPanel();
+  selectRoot(root);
 }
 
 const event = (index: number): CausalEvent => ({
@@ -57,19 +53,20 @@ const event = (index: number): CausalEvent => ({
 
 describe("Causal trace panel", () => {
   it("asks for a root before claiming anything about causality", async () => {
-    settingsHandler();
     renderPanel();
     expect(await screen.findByText("No event selected")).toBeInTheDocument();
     expect(screen.queryByLabelText("Replay of recorded decisions")).toBeNull();
   });
 
   it("renders an explicit unavailable state rather than an empty success", async () => {
-    settingsHandler();
-    server.use(
-      http.get("*/v1/work/causal", () =>
-        HttpResponse.json({ code: "scope_denied" }, { status: 403 }),
-      ),
-    );
+    coordinationBusFixture([
+      {
+        topic: "work.causal",
+        variant: encodeVariant("work-trace", { root: "decision:d" }),
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
     trace();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Trace unavailable",
@@ -78,7 +75,6 @@ describe("Causal trace panel", () => {
   });
 
   it("renders a recorded event with nothing left to trace as a gap, not as nothing happening", async () => {
-    settingsHandler();
     traceHandler({
       ...causalPageFixture,
       events: [],
@@ -101,7 +97,6 @@ describe("Causal trace panel", () => {
   });
 
   it("renders one event and its resolved and unknown edges", async () => {
-    settingsHandler();
     traceHandler(causalPageFixture);
     trace();
     expect(await screen.findByText("decision:d")).toBeInTheDocument();
@@ -115,7 +110,6 @@ describe("Causal trace panel", () => {
   });
 
   it("shows a cause the trace does not carry as a gap instead of an edge", async () => {
-    settingsHandler();
     traceHandler({
       ...causalPageFixture,
       events: [causalPageFixture.events[0]],
@@ -136,7 +130,6 @@ describe("Causal trace panel", () => {
   });
 
   it("names an absent durable ledger as a reason the trace is incomplete", async () => {
-    settingsHandler();
     traceHandler({
       ...causalPageFixture,
       durable: false,
@@ -151,7 +144,6 @@ describe("Causal trace panel", () => {
   });
 
   it("never claims a complete trace while gaps are reported", async () => {
-    settingsHandler();
     traceHandler({ ...causalPageFixture, complete: true });
     trace();
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -160,7 +152,6 @@ describe("Causal trace panel", () => {
   });
 
   it("pages a large trace instead of rendering every node", async () => {
-    settingsHandler();
     const page: CausalPage = {
       ...causalPageFixture,
       root: "event:10000",
@@ -174,7 +165,7 @@ describe("Causal trace panel", () => {
       complete: true,
       replay: { ...causalPageFixture.replay, steps: 10_000 },
     };
-    traceHandler(page);
+    traceHandler(page, "event:10000");
     trace("event:10000");
     expect(await screen.findByText("event:10000")).toBeInTheDocument();
     expect(screen.getAllByText(/^event:\d+$/)).toHaveLength(50);
@@ -183,7 +174,6 @@ describe("Causal trace panel", () => {
   });
 
   it("reports a replay divergence with the diverging step named", async () => {
-    settingsHandler();
     traceHandler({
       ...causalPageFixture,
       replay: {
@@ -213,7 +203,6 @@ describe("Causal trace panel", () => {
   });
 
   it("states that replay does not reproduce model output and claims nothing more", async () => {
-    settingsHandler();
     traceHandler(causalPageFixture);
     trace();
     const replay = await screen.findByLabelText("Replay of recorded decisions");
@@ -235,123 +224,59 @@ describe("Causal trace panel", () => {
     expect(copy).toMatch(/coordination decisions only/);
   });
 
-  it("rejects a REST completion dispatched before a stream denial until an explicit fresh request", async () => {
-    const streams: subscription.CausalStreamOptions[] = [];
-    let release!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
+  it("selects a chat-scoped root, clears on denial, and ignores pushed events for an old root", async () => {
+    const chatId = "chat-a";
+    const old = encodeVariant("work-trace", { root: "old" });
+    const next = encodeVariant("work-trace", { root: "new" });
+    const oldPage = {
+      ...causalPageFixture,
+      root: "old",
+      events: [event(1)],
+      returned: 1,
+    };
+    const newPage = {
+      ...causalPageFixture,
+      root: "new",
+      events: [event(2)],
+      returned: 1,
+    };
+    const bus = coordinationBusFixture([
+      { topic: "work.causal", chatId, variant: old, payload: oldPage },
+      { topic: "work.causal", chatId, variant: next, payload: newPage },
+    ]);
+    renderPanel(chatId);
+    selectRoot("old");
+    expect(await screen.findByText("event:1")).toBeInTheDocument();
+    await act(async () => {
+      bus.topicError("work.causal", "revoked", old, chatId);
+      await Promise.resolve();
     });
-    let requests = 0;
-    vi.spyOn(subscription, "subscribeToCausalTrace").mockImplementation(
-      (_url, _token, options) => {
-        streams.push(options);
-        return vi.fn();
-      },
-    );
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 60_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work/causal", async () => {
-        requests += 1;
-        if (requests === 2) await pending;
-        return HttpResponse.json(causalPageFixture);
-      }),
-    );
-    const view = renderPanel();
-    fireEvent.change(screen.getByLabelText("Root event id"), {
-      target: { value: "decision:d" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Trace" }));
-    await screen.findByText("decision:d");
-    await waitFor(() => expect(streams).toHaveLength(1));
-    fireEvent.click(
-      screen.getByRole("button", { name: "Refresh causal trace" }),
-    );
-    await waitFor(() => expect(requests).toBe(2));
-    act(() =>
-      streams[streams.length - 1].onError("denied", {
-        kind: "http",
-        status: 403,
-      }),
-    );
-    await screen.findByRole("alert");
-    release();
-    await waitFor(() =>
-      expect(
-        view.store.dispatch(causalApi.util.getRunningQueriesThunk()),
-      ).toHaveLength(0),
-    );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Access is denied for this scope",
-    );
-    expect(JSON.stringify(view.store.getState().causalApi)).not.toContain(
-      '"event_id":"decision:d"',
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-    expect(await screen.findByText("decision:d")).toBeInTheDocument();
-    expect(requests).toBe(3);
-    view.unmount();
-    view.store.dispatch(causalApi.util.resetApiState());
-  });
-
-  it("retains a stale trace on transport loss but clears it on scope denial and ignores an old root", async () => {
-    const streams: subscription.CausalStreamOptions[] = [];
-    vi.spyOn(subscription, "subscribeToCausalTrace").mockImplementation(
-      (_url, _token, options) => {
-        streams.push(options);
-        return vi.fn();
-      },
-    );
-    server.use(
-      http.get("*/v1/coordination-settings", () =>
-        HttpResponse.json({
-          effective: {
-            work_stream_timeout_ms: 60_000,
-            work_reconnect_max_ms: 60_000,
-          },
-        }),
-      ),
-      http.get("*/v1/work/causal", ({ request }) => {
-        const root = new URL(request.url).searchParams.get("root");
-        return HttpResponse.json({ ...causalPageFixture, root });
-      }),
-    );
-    trace();
-    await screen.findByText("decision:d");
-    await waitFor(() => expect(streams).toHaveLength(1));
-    act(() => streams[0].onError("raw private error", { kind: "transport" }));
-    expect(screen.getByText("decision:d")).toBeInTheDocument();
-    expect(screen.getByText(/Showing a stale snapshot/)).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Root event id"), {
-      target: { value: "other" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Trace" }));
-    await waitFor(() => expect(streams).toHaveLength(2));
-    act(() =>
-      streams[0].onSnapshot({
-        ...causalPageFixture,
-        events: [{ ...causalPageFixture.events[0], event_id: "late:private" }],
-        total: 1,
-        returned: 1,
-      }),
-    );
-    expect(screen.queryByText("late:private")).not.toBeInTheDocument();
-    act(() => streams[1].onError("secret", { kind: "http", status: 403 }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Access is denied for this scope",
+      "Access is denied",
     );
-    expect(screen.queryByText("decision:d")).not.toBeInTheDocument();
+    expect(screen.queryByText("event:1")).not.toBeInTheDocument();
+    selectRoot("new");
+    expect(await screen.findByText("event:2")).toBeInTheDocument();
+    await act(async () => {
+      bus.push({
+        topic: "work.causal",
+        chatId,
+        variant: old,
+        payload: oldPage,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByText("event:1")).not.toBeInTheDocument();
     expect(
-      screen.queryByLabelText("Replay of recorded decisions"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/Showing a stale snapshot/),
-    ).not.toBeInTheDocument();
+      bus.controls.flatMap((control) => control.replace ?? []),
+    ).toContainEqual(
+      expect.objectContaining({
+        topic: "work.causal",
+        scope: expect.objectContaining({
+          chat_id: chatId,
+          variant: next,
+        }) as unknown,
+      }),
+    );
   });
 });

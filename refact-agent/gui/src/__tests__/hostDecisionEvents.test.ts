@@ -120,7 +120,6 @@ describe("native host decision producers", () => {
         boost_reasoning: false,
         context_tokens_cap: 8192,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {

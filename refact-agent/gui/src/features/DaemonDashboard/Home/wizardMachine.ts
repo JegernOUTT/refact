@@ -145,7 +145,12 @@ export function wizardReducer(
       };
     }
     case "providers_checked": {
-      if (state.step !== "provider_check") return state;
+      if (
+        state.step !== "provider_check" &&
+        state.step !== "provider_setup_pointer" &&
+        state.step !== "ready_for_chat"
+      )
+        return state;
       if (event.configured && state.established) {
         return { ...state, step: "done", providerProbeFailed: false };
       }
@@ -156,7 +161,7 @@ export function wizardReducer(
       };
     }
     case "providers_check_failed":
-      return state.step === "provider_check"
+      return state.step === "provider_check" || state.step === "ready_for_chat"
         ? {
             ...state,
             step: "provider_setup_pointer",

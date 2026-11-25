@@ -105,8 +105,7 @@ pub struct CandidateAssessmentRequest {
     pub workflow_id: String,
 }
 
-/// Durable result of an admitted candidate assessment: the retained report identity and, when
-/// the report named the bound candidate, the prepared (user-confirmation-required) action.
+/// Durable result of an admitted, read-only candidate assessment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateAssessment {
@@ -127,6 +126,7 @@ pub struct CandidateAssessment {
     pub work_id: Option<String>,
     pub artifact_id: Option<String>,
     pub artifact_revision: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_spec_hash: Option<String>,
     pub error: Option<String>,
 }
@@ -1486,7 +1486,7 @@ pub(crate) async fn validate_candidate_assessment(
         || !crate::buddy::actor::validate_workflow_id(&binding.workflow_id)
         || !matches!(
             workflow_action_family(&binding.workflow_id),
-            WorkflowActionFamily::IsolatedCandidateCheckpoint
+            WorkflowActionFamily::IsolatedCandidateAssessment
         )
         || validate_control_id(&binding.control_id).is_err()
         || binding.run_id != expected_run_id
@@ -1576,7 +1576,7 @@ pub(crate) async fn assess_candidate(
     if !crate::buddy::actor::validate_workflow_id(&request.workflow_id)
         || !matches!(
             workflow_action_family(&request.workflow_id),
-            WorkflowActionFamily::IsolatedCandidateCheckpoint
+            WorkflowActionFamily::IsolatedCandidateAssessment
         )
     {
         return Err("workflow does not assess isolated code candidates".into());
@@ -1616,6 +1616,7 @@ pub(crate) async fn assess_candidate(
         }
         // Claimed before generation: whatever happened, it is never replayed.
         let mut value = existing.value;
+        value.action_spec_hash = None;
         if value.state == "admitted" {
             value.state = "outcome_unknown".into();
         }
@@ -1742,16 +1743,6 @@ pub(crate) async fn assess_candidate(
                 if let Ok(Some(work)) = runtime.get_work_item(outcome.value.work_id).await {
                     assessment.artifact_id = work.value.current_artifact_id.clone();
                     assessment.artifact_revision = work.value.current_artifact_revision;
-                    assessment.action_spec_hash = runtime
-                        .desk_actions(work.value.id.clone())
-                        .await
-                        .ok()
-                        .and_then(|actions| {
-                            actions
-                                .into_iter()
-                                .find(|action| action.spec.authority_class == refact_buddy_core::operator_types::AuthorityClass::Mutating)
-                                .map(|action| action.spec_hash)
-                        });
                 }
             } else {
                 assessment.state = "outcome_unknown".into();
@@ -2496,9 +2487,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_assessment_router_connects_all_code_families_without_execution_or_replay() {
+    async fn candidate_assessment_router_reports_all_code_families_without_execution_or_replay() {
         use refact_buddy_core::autonomous_workflows::*;
-        use refact_buddy_core::operator_types::{AuthorityClass, ConfirmationClass, RunStatus};
+        use refact_buddy_core::operator_types::{AuthorityClass, RunStatus};
         let families = [
             REFACT_SELF_CRITIC_WORKFLOW_ID,
             REFACT_COMPILE_SNIFFER_WORKFLOW_ID,
@@ -2600,30 +2591,35 @@ mod tests {
             assert!(artifact
                 .value
                 .body
-                .contains("no new tests or verification were performed"));
+                .contains("No new tests or verification were performed."));
             let actions = fx
                 .runtime
                 .desk_actions(work.value.id.clone())
                 .await
                 .unwrap();
-            let action = actions
-                .iter()
-                .find(|a| a.spec.adapter == "project_code")
-                .expect("connected candidate action");
-            assert_eq!(response["action_spec_hash"], action.spec_hash);
-            assert_eq!(
-                action.spec.confirmation,
-                ConfirmationClass::UserConfirmationRequired
-            );
-            assert_eq!(action.spec.authority_class, AuthorityClass::Mutating);
-            assert_eq!(action.spec.expected_version, before_version);
-            assert!(action.latest_execution.is_none());
-            assert!(super::super::resource_execution::load_prepared(
-                &fx.runtime,
-                action.spec_hash.clone()
-            )
-            .await
-            .is_ok());
+            assert!(response["action_spec_hash"].is_null());
+            assert_eq!(actions.len(), 2, "{workflow}");
+            assert!(actions.iter().any(|action| {
+                action.spec.kind == CHECK_SAVED_EVIDENCE_ACTION_ID
+                    && action.spec.authority_class == AuthorityClass::ReadOnly
+                    && action.latest_execution.is_none()
+            }));
+            assert!(actions.iter().any(|action| {
+                action.spec.kind == super::super::desk_actions::DISMISS_NOT_A_PROBLEM
+                    && action.spec.authority_class == AuthorityClass::Mutating
+                    && action.spec.resource.resource_kind == "work_item"
+                    && action.spec.resource.resource_id == work.value.id
+                    && action.latest_execution.is_none()
+            }));
+            assert!(fx
+                .runtime
+                .with_store(|store| {
+                    store.list_documents::<serde_json::Value>("prepared_action", None, 1)
+                })
+                .await
+                .unwrap()
+                .entries
+                .is_empty());
             let sequence = fx.seq().await;
             assert_eq!(fx.post(body, None).await, (status, response.clone()));
             assert_eq!(fx.seq().await, sequence);

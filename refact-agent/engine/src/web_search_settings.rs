@@ -109,6 +109,20 @@ impl WebSearchSettings {
         self.response_with_runtime(&self.runtime_config())
     }
 
+    pub(crate) fn event_projection(&self) -> Value {
+        let mut response = self.response();
+        if let Ok(mut endpoint) = url::Url::parse(&self.searxng_url) {
+            endpoint.set_query(None);
+            endpoint.set_fragment(None);
+            let _ = endpoint.set_username("");
+            let _ = endpoint.set_password(None);
+            response["config"]["searxng_url"] = json!(endpoint.as_str());
+        } else {
+            response["config"]["searxng_url"] = json!("");
+        }
+        response
+    }
+
     fn response_with_runtime(&self, runtime: &WebSearchConfig) -> Value {
         let mut config = json!({"schema_version":1,"deadline_ms":self.deadline_ms,"provider_timeout_ms":self.provider_timeout_ms,"prefer_builtin_over_native":self.prefer_builtin_over_native,"searxng_url":self.searxng_url,"providers":{}});
         let providers: Vec<Value> = provider_catalog().iter().map(|info| {

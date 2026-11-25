@@ -44,10 +44,11 @@ class InventoryTests(unittest.TestCase):
 
     def test_named_suite_completion_rejects_compile_only_empty_and_partial(self):
         entry = next(e for e in ci.load_inventory()['entries'] if e['id'] == 'vscode-npm-test')
-        complete = '\n'.join('CI_SUITE_COMPLETED ' + name + '.test.js'
-                             for name in ('sidebar', 'refactDaemon', 'launchRustHealth', 'hostRelease'))
+        prior_suites = '\n'.join('CI_SUITE_COMPLETED ' + name + '.test.js'
+                                 for name in ('sidebar', 'refactDaemon', 'launchRustHealth', 'hostRelease'))
+        complete = prior_suites + '\nCI_SUITE_COMPLETED clientState.test.js'
         for output, expected in [('', 'FAIL'), ('compile passed; lint ok', 'FAIL'),
-                                 ('CI_SUITE_COMPLETED hostRelease.test.js', 'FAIL'),
+                                 ('CI_SUITE_COMPLETED hostRelease.test.js', 'FAIL'), (prior_suites, 'FAIL'),
                                  (complete, 'PASS'), (complete + '\n' + complete, 'FAIL')]:
             executor = Mock(return_value=subprocess.CompletedProcess([], 0, output))
             with contextlib.redirect_stdout(io.StringIO()):
@@ -60,8 +61,10 @@ class InventoryTests(unittest.TestCase):
             (directory / 'out').mkdir()
             for name in ci.VSCODE_SUITE_FILES:
                 (directory / 'out' / name).write_text('fixture')
-            for failure in range(5):
-                executor = Mock(side_effect=[subprocess.CompletedProcess([], 1 if i == failure else 0) for i in range(5)])
+            command_count = 1 + len(ci.VSCODE_SUITE_FILES)
+            for failure in range(command_count):
+                executor = Mock(side_effect=[subprocess.CompletedProcess([], 1 if i == failure else 0)
+                                             for i in range(command_count)])
                 output = io.StringIO()
                 with contextlib.redirect_stdout(output):
                     self.assertEqual(ci.vscode_test(executor, package, directory), 1)

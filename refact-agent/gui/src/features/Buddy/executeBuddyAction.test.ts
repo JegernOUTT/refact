@@ -1,3 +1,12 @@
+import { createElement } from "react";
+import { render, waitFor } from "../../utils/test-utils";
+import { useBuddyStateBridge } from "./bus/useBuddyStateBridge";
+import { selectBuddyOperatorStatus } from "./bus/operatorStatus";
+import {
+  attachBuddyTestBus,
+  withBuddyWebConfig,
+} from "./__tests__/buddyStateBusFixture";
+import { operatorStatus } from "./__tests__/buddyHomeFixtures";
 import { describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { server } from "../../utils/mockServer";
@@ -61,6 +70,11 @@ const allProductionActions = [
   ...new Set(DIRECT_PRODUCTION_CONTROLS.flatMap(({ actions }) => actions)),
 ];
 
+function Bridge() {
+  useBuddyStateBridge(true);
+  return null;
+}
+
 function control(action: string, action_param?: string): BuddyControl {
   return {
     id: `production-${action}`,
@@ -77,34 +91,24 @@ function makeDispatch() {
 }
 
 describe("operator compatibility authority", () => {
-  it.each(["enabled", "unavailable"])(
+  it.each(["enabled", "unavailable"] as const)(
     "blocks legacy suggestion dismissal when %s without sending a second lifecycle request",
     async (mode) => {
       let writes = 0;
       server.use(
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json({
-            schema_version: 1,
-            mode,
-            features: {
-              storage: true,
-              actions: false,
-              supervision: false,
-              improvement: false,
-              editorial: false,
-            },
-            project: { project_id: "p", canonical_root: "/p" },
-            worker: { worker_id: "w", engine_instance_id: "e", epoch: 1 },
-          }),
-        ),
         http.post("*/v1/buddy/suggestions/:id/dismiss", () => {
           writes += 1;
           return HttpResponse.json({});
         }),
       );
-      const store = setUpStore({
-        config: { lspPort: 8001, host: "vscode", themeProps: {} },
-      });
+      const store = setUpStore({ config: withBuddyWebConfig() });
+      attachBuddyTestBus(store, [], operatorStatus(mode));
+      render(createElement(Bridge), { store });
+      await waitFor(() =>
+        expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+          mode,
+        ),
+      );
       expect(
         await executeBuddyAction(
           control("dismiss_suggestion", "suggestion"),
@@ -145,25 +149,6 @@ describe("executeBuddyAction production control contract", () => {
     async (action) => {
       const requests: string[] = [];
       server.use(
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json({
-            schema_version: 1,
-            mode: "enabled",
-            features: {
-              storage: true,
-              actions: false,
-              supervision: false,
-              improvement: false,
-              editorial: false,
-            },
-            project: { project_id: "fixture", canonical_root: "/fixture" },
-            worker: {
-              worker_id: "worker",
-              engine_instance_id: "engine",
-              epoch: 1,
-            },
-          }),
-        ),
         http.post("*/v1/buddy/suggestions/:id/dismiss", ({ request }) => {
           requests.push(request.url);
           return HttpResponse.json({});
@@ -173,9 +158,14 @@ describe("executeBuddyAction production control contract", () => {
           return HttpResponse.json({});
         }),
       );
-      const store = setUpStore({
-        config: { lspPort: 8001, host: "vscode", themeProps: {} },
-      });
+      const store = setUpStore({ config: withBuddyWebConfig() });
+      attachBuddyTestBus(store, [], operatorStatus("enabled"));
+      render(createElement(Bridge), { store });
+      await waitFor(() =>
+        expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+          "enabled",
+        ),
+      );
       await expect(
         executeBuddyAction(
           control(action, "origin-suggestion"),

@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
 import classNames from "classnames";
 
-import { Button } from "../../../../../components/ui";
 import type { ProjectResource } from "../projectResource";
 import styles from "../ProjectDetail.module.css";
 
@@ -30,14 +29,10 @@ export function Fact({
 export function ResourceView<T>({
   resource,
   errorText,
-  onRetry,
-  timeoutText = "Request timed out.",
   children,
 }: {
   resource: ProjectResource<T>;
   errorText: string;
-  onRetry?: () => void;
-  timeoutText?: string;
   children: (data: T) => ReactNode;
 }) {
   if (resource.state === "loading") {
@@ -46,14 +41,7 @@ export function ResourceView<T>({
   if (resource.state === "error") {
     return (
       <div className={styles.resourceError} role="alert">
-        <p className={styles.muted}>
-          {resource.kind === "timeout" ? timeoutText : errorText}
-        </p>
-        {onRetry ? (
-          <Button onClick={onRetry} size="sm" variant="soft">
-            Retry
-          </Button>
-        ) : null}
+        <p className={styles.muted}>{errorText}</p>
       </div>
     );
   }

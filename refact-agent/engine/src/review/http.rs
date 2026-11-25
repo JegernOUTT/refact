@@ -35,7 +35,7 @@ async fn resolve(
         .await
         .map_err(|e| error(StatusCode::NOT_FOUND, e))
 }
-/// What the canvas reads on every poll. Provenance lists stay in the store, and of the
+/// Provenance lists stay in the store, and of the
 /// unchanged files only those the review points at are listed; the rest load on demand.
 pub(crate) fn slim(mut review: Review) -> Review {
     review.privacy.clear();
@@ -112,8 +112,6 @@ pub(crate) fn slim(mut review: Review) -> Review {
 }
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/reviews/by-chat/:chat_id", get(by_chat))
-        .route("/reviews/:id", get(get_review))
         .route("/reviews/:id/files", get(file))
         .route(
             "/reviews/:id/candidates/:candidate_id/files",
@@ -121,7 +119,6 @@ pub fn router() -> Router<AppState> {
         )
         .route("/reviews/:id/history", get(history))
         .route("/reviews/:id/handoff", get(handoff))
-        .route("/review-stacks/by-chat/:chat", get(stack_by_chat))
         .route("/review-stacks/by-chat/:chat/prepare", post(stack_prepare))
         .route("/review-stacks/by-chat/:chat/import", post(stack_import))
         .route("/review-stacks/by-chat/:chat/refresh", post(stack_refresh))
@@ -138,7 +135,6 @@ pub fn router() -> Router<AppState> {
             "/review-stacks/by-chat/:chat/cumulative/:member",
             get(stack_cumulative),
         )
-        .route("/reviews/:id/delivery-status", get(delivery_status))
         .route("/reviews/:id/blobs/:digest", get(blob))
         .route("/reviews/:id/anchors", post(anchor))
         .route("/reviews/:id/mutations", post(mutate))
@@ -157,15 +153,6 @@ async fn handoff(
         .await
         .map(Json)
         .map_err(|e| error(StatusCode::CONFLICT, e))
-}
-async fn stack_by_chat(
-    State(app): State<AppState>,
-    Path(chat): Path<String>,
-) -> ApiResult<Option<refact_review_core::StackManifest>> {
-    super::stacks::get(&app, &chat)
-        .await
-        .map(Json)
-        .map_err(|e| error(StatusCode::NOT_FOUND, e))
 }
 async fn stack_prepare(
     State(app): State<AppState>,
@@ -257,55 +244,6 @@ async fn stack_cumulative(
         .await
         .map(Json)
         .map_err(|e| error(StatusCode::CONFLICT, e))
-}
-async fn by_chat(
-    State(app): State<AppState>,
-    Path(chat): Path<String>,
-) -> ApiResult<Option<Review>> {
-    let root = service::trusted_root(&app, &chat)
-        .await
-        .map_err(|e| error(StatusCode::NOT_FOUND, e))?;
-    let review = service::get_for_chat(root.clone(), chat)
-        .await
-        .map_err(core_error)?;
-    let review = if let Some(r) = review {
-        Some(
-            super::runs::refresh_runs(&app, root.clone(), r)
-                .await
-                .map_err(|e| error(StatusCode::CONFLICT, e))?,
-        )
-    } else {
-        None
-    };
-    if let Some(r) = &review {
-        if let Err(e) = chat_bridge::flush_read_only(&app, root, r).await {
-            tracing::warn!(error=%e,"review delivery pending");
-        }
-    }
-    Ok(Json(review.map(slim)))
-}
-async fn get_review(State(app): State<AppState>, Path(id): Path<String>) -> ApiResult<Review> {
-    let (root, review) = resolve(&app, &id).await?;
-    let review = super::runs::refresh_runs(&app, root.clone(), review)
-        .await
-        .map_err(|e| error(StatusCode::CONFLICT, e))?;
-    if let Err(e) = chat_bridge::flush_read_only(&app, root, &review).await {
-        tracing::warn!(error=%e,"review delivery pending");
-    }
-    Ok(Json(slim(review)))
-}
-async fn delivery_status(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-) -> ApiResult<Vec<refact_review_core::ReviewDelivery>> {
-    let (root, review) = resolve(&app, &id).await?;
-    if let Err(e) = chat_bridge::flush_read_only(&app, root.clone(), &review).await {
-        tracing::warn!(error=%e, "review delivery pending");
-    }
-    service::with_store(root, move |s| s.pending_deliveries(&id))
-        .await
-        .map(Json)
-        .map_err(core_error)
 }
 async fn history(
     State(app): State<AppState>,

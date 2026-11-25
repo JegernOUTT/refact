@@ -24,7 +24,6 @@ import {
 import { useAppDispatch, useAppSelector } from "../../hooks";
 import { pop, push } from "../Pages/pagesSlice";
 import {
-  useListTasksQuery,
   useCreateTaskMutation,
   useDeleteTaskMutation,
   TaskMeta,
@@ -32,8 +31,11 @@ import {
 } from "../../services/refact/tasks";
 import { getEngineEndpointIdentity } from "../../services/refact/apiUrl";
 import { selectConfig } from "../Config/configSlice";
-import { openTask } from "./tasksSlice";
+import { openTask, selectTaskMetas } from "./tasksSlice";
 import { humanizeIdentifier } from "../../utils/displayNames";
+import { selectTasksSection } from "../Sidebar/sidebarSlice";
+import { useBusProjection } from "../../services/refact/eventBus/store";
+import { tasksInterest } from "../../services/refact/sidebarSubscription";
 import styles from "./Tasks.module.css";
 
 // Task list keeps the product wording "Done" for `completed`; the shared
@@ -177,15 +179,11 @@ export const TaskList: React.FC<TaskListProps> = ({ backFromTasks }) => {
 
 const TaskListContent: React.FC<TaskListProps> = ({ backFromTasks }) => {
   const dispatch = useAppDispatch();
-  const {
-    data: tasks = [],
-    isLoading,
-    isFetching,
-    error: listError,
-    refetch,
-  } = useListTasksQuery(undefined, {
-    pollingInterval: 0,
-  });
+  const tasks = useAppSelector(selectTaskMetas);
+  const { status, error: sectionError } = useAppSelector(selectTasksSection);
+  const { isFetching, isError, refetch } = useBusProjection(tasksInterest);
+  const isLoading = status === "loading" && !isError;
+  const listError = sectionError ?? (isError ? "Tasks unavailable" : null);
   const [createTask, { isLoading: createPending }] = useCreateTaskMutation();
   const [deleteTask, { isLoading: deletePending }] = useDeleteTaskMutation();
   const [newTaskName, setNewTaskName] = useState("");
@@ -313,7 +311,7 @@ const TaskListContent: React.FC<TaskListProps> = ({ backFromTasks }) => {
             size="sm"
             variant="soft"
             disabled={isFetching}
-            onClick={() => void refetch()}
+            onClick={refetch}
           >
             Retry tasks
           </Button>

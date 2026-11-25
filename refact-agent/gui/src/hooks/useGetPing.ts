@@ -1,50 +1,54 @@
 import { useEffect } from "react";
+import { useStore } from "react-redux";
 
+import type { RootState } from "../app/store";
+import { selectBackendStatus, setBackendStatus } from "../features/Connection";
 import { selectConfig } from "../features/Config/configSlice";
-import { pingApi } from "../services/refact/ping";
-import { useAppSelector } from "./useAppSelector";
-import { useAppDispatch } from "./useAppDispatch";
-import { setBackendStatus } from "../features/Connection";
 import { hasUsableEngineEndpoint } from "../services/refact/apiUrl";
-import { useIsDocumentVisible } from "./useIsDocumentVisible";
+import {
+  useBusConnection,
+  useBusProjection,
+} from "../services/refact/eventBus/store";
+import type { WorkerHealth } from "../services/refact/ping";
+import { useAppDispatch } from "./useAppDispatch";
+import { useAppSelector } from "./useAppSelector";
+
+const workerHealth = { topic: "worker.health" };
 
 export const useGetPing = () => {
   const dispatch = useAppDispatch();
+  const store = useStore<RootState>();
   const config = useAppSelector(selectConfig);
-  const args = {
-    host: config.host,
-    dev: config.dev,
-    engineServed: config.engineServed,
-    lspPort: config.lspPort,
-    lspUrl: config.lspUrl,
-  };
-  const canPing = hasUsableEngineEndpoint(config);
-  const visible = useIsDocumentVisible(() => {
-    if (canPing)
-      void dispatch(
-        pingApi.endpoints.ping.initiate(args, {
-          subscribe: false,
-          forceRefetch: true,
-        }),
-      );
-  });
-  const cached = pingApi.endpoints.ping.useQueryState(args);
-  const interval = cached.isError ? 2000 : 8000;
-  const result = pingApi.endpoints.ping.useQuery(args, {
-    pollingInterval: visible ? interval : 0,
-    refetchOnMountOrArgChange: false,
-    skip: !canPing,
-  });
+  const enabled = hasUsableEngineEndpoint(config);
+  const query = useBusProjection<WorkerHealth>(
+    enabled ? workerHealth : undefined,
+  );
+  const connection = useBusConnection();
+  const status =
+    connection.status === "failed" ||
+    (connection.status === "reconnecting" && connection.error !== undefined) ||
+    query.isError ||
+    query.data?.state === "offline" ||
+    query.data?.state === "draining"
+      ? "offline"
+      : connection.status === "connected" && query.data?.state === "ready"
+        ? "online"
+        : "unknown";
+  const error = !enabled
+    ? "Backend port is not available"
+    : status === "offline"
+      ? "Backend connection is unavailable"
+      : undefined;
 
   useEffect(() => {
-    if (canPing) return;
-    dispatch(
-      setBackendStatus({
-        status: "unknown",
-        error: "Backend port is not available",
-      }),
-    );
-  }, [canPing, dispatch]);
+    if (selectBackendStatus(store.getState()) !== status) {
+      dispatch(setBackendStatus({ status, error }));
+    }
+  }, [dispatch, error, status, store]);
 
-  return result;
+  return {
+    ...query,
+    connection,
+    data: status === "online" ? query.data : undefined,
+  };
 };

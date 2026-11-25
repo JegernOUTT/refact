@@ -1,4 +1,4 @@
-schema_version: 43
+schema_version: 44
 id: agent
 title: Agent
 description: Full multi-step workflow with tools and editing capabilities
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: true
   auto_approve_editing_tools: true
   auto_approve_dangerous_commands: false
 

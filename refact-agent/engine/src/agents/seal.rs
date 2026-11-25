@@ -17,12 +17,23 @@ pub async fn seal_reason(app: &AppState, chat_id: &str) -> Option<SealReason> {
     }
 
     let session = app.chat.sessions.read().await.get(chat_id).cloned()?;
-    let task_meta = session.lock().await.thread.task_meta.clone()?;
+    let (task_meta, source) = {
+        let session = session.lock().await;
+        (session.thread.task_meta.clone()?, crate::coordination::scope::session_source_root(&session))
+    };
     if task_meta.role != "agents" {
         return None;
     }
     let card_id = task_meta.card_id?;
-    task_card_seal_reason(app, chat_id, &task_meta.task_id, &card_id).await
+    let Some(board) = app.gcx.task_card_states.execution_board(&app.gcx.config_dir, source.as_deref(), &task_meta.task_id) else {
+        return Some(SealReason::TaskAuthorityUnavailable { task_id: task_meta.task_id });
+    };
+    let column = match board.get_card(&card_id) {
+        None => "deleted".to_owned(),
+        Some(card) if card.column != "doing" || card.agent_chat_id.as_deref().is_some_and(|owner| owner != chat_id) => card.column.clone(),
+        Some(_) => return None,
+    };
+    Some(SealReason::TaskCardLeftDoing { task_id: task_meta.task_id, card_id, column })
 }
 
 pub(crate) async fn task_card_seal_reason(

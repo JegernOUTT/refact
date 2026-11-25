@@ -1,7 +1,9 @@
 import { Button, Surface } from "../../../../../components/ui";
 import type { DaemonWorker } from "../../../../../services/refact/daemon";
 import type { TaskMeta } from "../../../../../services/refact/tasks";
-import { useProjectResource } from "../projectResource";
+import { parseTaskEvent } from "../../../../../services/refact/sidebarSubscription";
+import type { ProjectionFrame } from "../../../../../services/refact/eventBus/store";
+import { useProjectList, type ProjectResource } from "../projectResource";
 import { WorkerGate } from "../WorkerGate";
 import { Fact, ResourceView } from "./shared";
 import styles from "../ProjectDetail.module.css";
@@ -17,14 +19,38 @@ const TASK_COLUMNS = [
 ] as const;
 
 type TasksTabProps = {
-  daemonBase: string;
   worker: DaemonWorker;
   openUrl: string;
-  onMutated: () => void;
 };
 
-function parseTasks(data: unknown): TaskMeta[] | null {
-  return Array.isArray(data) ? (data as TaskMeta[]) : null;
+function reduceTasks(
+  current: ProjectResource<TaskMeta[]>,
+  frame: ProjectionFrame,
+): ProjectResource<TaskMeta[]> {
+  if (frame.type === "unavailable") return { state: "error" };
+  const event = parseTaskEvent(frame.payload);
+  if (frame.type === "snapshot") {
+    return event?.type === "snapshot"
+      ? { state: "ready", data: event.tasks }
+      : { state: "error" };
+  }
+  if (current.state !== "ready" || !event) return current;
+  if (event.type === "task_created" || event.type === "task_updated") {
+    return {
+      state: "ready",
+      data: [
+        ...current.data.filter((task) => task.id !== event.task_id),
+        event.meta,
+      ],
+    };
+  }
+  if (event.type === "task_deleted") {
+    return {
+      state: "ready",
+      data: current.data.filter((task) => task.id !== event.task_id),
+    };
+  }
+  return current;
 }
 
 function taskCountsByStatus(
@@ -54,23 +80,18 @@ function topActiveTasks(tasks: TaskMeta[], limit: number): TaskMeta[] {
 }
 
 function TasksContent({
-  daemonBase,
   projectId,
   openUrl,
 }: {
-  daemonBase: string;
   projectId: string;
   openUrl: string;
 }) {
-  const tasks = useProjectResource(daemonBase, projectId, "/tasks", parseTasks);
+  const tasks = useProjectList("tasks.list", projectId, reduceTasks);
 
   return (
     <Surface className={styles.section} radius="card" variant="glass">
       <h3 className={styles.sectionTitle}>Task board</h3>
-      <ResourceView
-        errorText="Tasks are unavailable."
-        resource={tasks.resource}
-      >
+      <ResourceView errorText="Tasks are unavailable." resource={tasks}>
         {(items) => {
           const counts = taskCountsByStatus(items);
           const activeTasks = topActiveTasks(items, MAX_ACTIVE_TASKS);
@@ -116,20 +137,11 @@ function TasksContent({
   );
 }
 
-export function TasksTab({
-  daemonBase,
-  worker,
-  openUrl,
-  onMutated,
-}: TasksTabProps) {
+export function TasksTab({ worker, openUrl }: TasksTabProps) {
   return (
     <div className={styles.tabBody}>
-      <WorkerGate onMutated={onMutated} worker={worker}>
-        <TasksContent
-          daemonBase={daemonBase}
-          openUrl={openUrl}
-          projectId={worker.project_id}
-        />
+      <WorkerGate worker={worker}>
+        <TasksContent openUrl={openUrl} projectId={worker.project_id} />
       </WorkerGate>
     </div>
   );

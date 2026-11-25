@@ -1,11 +1,15 @@
 import { createAction, createSlice, PayloadAction } from "@reduxjs/toolkit";
 import { RootState } from "../../app/store";
-import { tasksApi } from "../../services/refact/tasks";
+import { tasksApi, type TaskMeta } from "../../services/refact/tasks";
 import type { TaskEvent } from "../../services/refact/sidebarSubscription";
 import {
   loadPersistedTasksUIState,
   savePersistedTasksUIState,
 } from "../../utils/chatUiPersistence";
+import {
+  resetSidebarState,
+  sidebarWorkspaceChanged,
+} from "../Sidebar/sidebarSlice";
 import { hydratePersistedChatTabs } from "../Chat/Thread/actions";
 
 type ActiveChat =
@@ -33,6 +37,7 @@ export interface OpenTask {
 
 export interface TasksUIState {
   openTasks: OpenTask[];
+  list?: TaskMeta[];
 }
 
 function persistTasksUIState(state: TasksUIState): void {
@@ -48,10 +53,25 @@ function persistTasksUIState(state: TasksUIState): void {
 
 const initialState: TasksUIState = loadPersistedTasksUIState();
 
+export const taskSseEventReceived = createAction<TaskEvent>(
+  "tasks/sseEventReceived",
+);
+
+const EMPTY_TASKS: TaskMeta[] = [];
+
+export const selectTaskMetas = (state: RootState): TaskMeta[] =>
+  state.tasksUI.list ?? EMPTY_TASKS;
+
+const sortByUpdated = (a: TaskMeta, b: TaskMeta) =>
+  b.updated_at.localeCompare(a.updated_at);
+
 export const tasksSlice = createSlice({
   name: "tasksUI",
   initialState,
   reducers: {
+    clearTaskList: (state) => {
+      delete state.list;
+    },
     openTask: (state, action: PayloadAction<{ id: string; name: string }>) => {
       const rawName = action.payload.name;
       const sanitizedName =
@@ -181,6 +201,18 @@ export const tasksSlice = createSlice({
         persistTasksUIState(state);
       }
     },
+    reconcilePlannerIds: (
+      state,
+      action: PayloadAction<{ taskId: string; plannerIds: string[] }>,
+    ) => {
+      const task = state.openTasks.find((t) => t.id === action.payload.taskId);
+      if (task?.pendingPlannerIds?.length) {
+        const listed = new Set(action.payload.plannerIds);
+        task.pendingPlannerIds = task.pendingPlannerIds.filter(
+          (id) => !listed.has(id),
+        );
+      }
+    },
     setTaskActiveChat: (
       state,
       action: PayloadAction<{ taskId: string; activeChat: ActiveChat }>,
@@ -199,31 +231,38 @@ export const tasksSlice = createSlice({
     builder.addCase(tasksApi.util.resetApiState, (state) => {
       for (const task of state.openTasks) delete task.pendingPlannerIds;
     });
-    builder.addMatcher(
-      tasksApi.endpoints.listTaskTrajectories.matchFulfilled,
-      (state, { meta, payload }) => {
-        const { taskId, role } = meta.arg.originalArgs;
-        if (role !== "planner") return;
-        const task = state.openTasks.find((t) => t.id === taskId);
-        if (task?.pendingPlannerIds?.length) {
-          const listed = new Set(payload.map((p) => p.id));
-          task.pendingPlannerIds = task.pendingPlannerIds.filter(
-            (id) => !listed.has(id),
-          );
-        }
-      },
-    );
+    builder.addCase(resetSidebarState, (state) => {
+      delete state.list;
+    });
+    builder.addCase(sidebarWorkspaceChanged, (state) => {
+      delete state.list;
+    });
+    builder.addCase(taskSseEventReceived, (state, { payload: event }) => {
+      switch (event.type) {
+        case "snapshot":
+          state.list = [...event.tasks].sort(sortByUpdated);
+          break;
+        case "task_created":
+        case "task_updated":
+          state.list = [
+            event.meta,
+            ...(state.list ?? []).filter((task) => task.id !== event.task_id),
+          ].sort(sortByUpdated);
+          break;
+        case "task_deleted":
+          if (state.list)
+            state.list = state.list.filter((task) => task.id !== event.task_id);
+          break;
+      }
+    });
   },
   selectors: {
     selectOpenTasks: (state) => state.openTasks,
   },
 });
 
-export const taskSseEventReceived = createAction<TaskEvent>(
-  "tasks/sseEventReceived",
-);
-
 export const {
+  clearTaskList,
   openTask,
   closeTask,
   reorderOpenTasks,
@@ -233,6 +272,7 @@ export const {
   removePlannerChat,
   restorePlannerChat,
   setTaskActiveChat,
+  reconcilePlannerIds,
 } = tasksSlice.actions;
 export const { selectOpenTasks } = tasksSlice.selectors;
 

@@ -50,6 +50,7 @@ export type ComboBoxProps = {
   commands: CommandCompletionResponse;
   onChange: (value: string) => void;
   value: string;
+  resetVersion?: number;
   onSubmit: React.KeyboardEventHandler<HTMLTextAreaElement>;
   onArgumentPlaceholdersChange?: (placeholders: string[]) => void;
   placeholder?: string;
@@ -67,6 +68,7 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
   placeholder,
   onChange,
   value,
+  resetVersion,
   render,
   requestCommandsCompletion,
   onHelpClick,
@@ -96,6 +98,22 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
   const hasMatches = useMemo(() => {
     return matches.length > 0;
   }, [matches]);
+
+  const previousResetVersion = useRef(resetVersion);
+  React.useLayoutEffect(() => {
+    if (previousResetVersion.current === resetVersion) return;
+    previousResetVersion.current = resetVersion;
+    argModeActiveRef.current = false;
+    insertedPlaceholdersRef.current = [];
+    suppressOpenValueRef.current = null;
+    dismissedTriggerRef.current = null;
+    setPendingSelection(null);
+    setLastPasteTimestamp(0);
+    combobox.hide();
+    combobox.setState("activeId", null);
+    combobox.setState("activeValue", undefined);
+    combobox.setSelectedValue("");
+  }, [combobox, resetVersion]);
 
   React.useEffect(() => {
     if (pendingSelection === null) return;
@@ -427,9 +445,10 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
     [acceptCompletion],
   );
 
-  const popoverWidth = ref.current
-    ? ref.current.getBoundingClientRect().width - 8
-    : null;
+  const popoverWidth =
+    hasMatches && ref.current
+      ? ref.current.getBoundingClientRect().width - 8
+      : null;
 
   useEffect(() => {
     const maybeItem = combobox.item(state.activeId);
@@ -463,31 +482,32 @@ export const ComboBox: React.FC<ComboBoxProps> = ({
           onSubmit: onSubmit,
         })}
       />
-      <Portal>
-        <Popover
-          store={combobox}
-          hidden={!hasMatches}
-          getAnchorRect={() => {
-            const textarea = ref.current;
-            if (!textarea) return null;
-            return getAnchorRect(textarea, ["@", "/", " "]);
-          }}
-          maxWidth={popoverWidth}
-          title={popoverTitle(commands, value)}
-          meta={`${matches.length} ${
-            matches.length === 1 ? "match" : "matches"
-          }`}
-        >
-          {matches.map((item, index) => (
-            <Item
-              key={item + "-" + index}
-              value={item}
-              detail={commands.completion_details?.[item]}
-              onClick={(e) => onItemClick(item, e)}
-            />
-          ))}
-        </Popover>
-      </Portal>
+      {hasMatches && (
+        <Portal>
+          <Popover
+            store={combobox}
+            getAnchorRect={() => {
+              const textarea = ref.current;
+              if (!textarea) return null;
+              return getAnchorRect(textarea, ["@", "/", " "]);
+            }}
+            maxWidth={popoverWidth}
+            title={popoverTitle(commands, value)}
+            meta={`${matches.length} ${
+              matches.length === 1 ? "match" : "matches"
+            }`}
+          >
+            {matches.map((item, index) => (
+              <Item
+                key={item + "-" + index}
+                value={item}
+                detail={commands.completion_details?.[item]}
+                onClick={(e) => onItemClick(item, e)}
+              />
+            ))}
+          </Popover>
+        </Portal>
+      )}
     </>
   );
 };

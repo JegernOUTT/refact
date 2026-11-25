@@ -1,31 +1,18 @@
 use std::collections::HashMap;
-use std::convert::Infallible;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::atomic::Ordering;
-use std::time::Duration;
-
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::Response;
 use axum::Json;
-use hyper::Body;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::broadcast;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
-use crate::exec::{
-    ExecOutputChunk, ExecOutputStream, ExecOwnerMeta, ExecProcessFilter, ExecProcessId,
-    ExecProcessSnapshot, ExecRawRead, ExecSpawnRequest, ExecStatus,
-};
+use crate::exec::{ExecOwnerMeta, ExecProcessId, ExecProcessSnapshot, ExecSpawnRequest, ExecStatus};
 use crate::files_correction::{canonicalize_normalized_path, get_active_workspace_folder};
 
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COLS: u16 = 80;
-const DEFAULT_READ_LIMIT: usize = 1000;
-const MAX_READ_LIMIT: usize = 10_000;
-const RAW_TAIL_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ExecSpawnHttpRequest {
@@ -50,62 +37,9 @@ pub struct ExecSpawnHttpResponse {
     pub command_preview: String,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ExecProcessHttpSnapshot {
-    pub process_id: String,
-    pub status: &'static str,
-    pub command_preview: String,
-    pub created_at_ms: u64,
-    pub tty: bool,
-    pub service_name: Option<String>,
-    pub exit_code: Option<i32>,
-    pub ended_at_ms: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ExecListHttpResponse {
-    pub processes: Vec<ExecProcessHttpSnapshot>,
-}
-
 #[derive(Debug, Default, Deserialize)]
 pub struct ExecAccessQuery {
     pub chat_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ExecReadQuery {
-    #[serde(default)]
-    pub since_seq: u64,
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub raw: bool,
-    pub chat_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ExecSubscribeQuery {
-    #[serde(default)]
-    pub since_seq: u64,
-    pub chat_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ExecOutputHttpChunk {
-    pub seq: u64,
-    pub stream: &'static str,
-    pub text: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub offset: Option<u64>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ExecReadHttpResponse {
-    pub command: String,
-    pub chunks: Vec<ExecOutputHttpChunk>,
-    pub next_seq: u64,
-    pub status: &'static str,
-    pub exit_code: Option<i32>,
-    pub ended_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,7 +90,7 @@ fn exec_http_disabled() -> bool {
         .unwrap_or(false)
 }
 
-async fn active_workspace(app: &AppState) -> Result<PathBuf, ScratchError> {
+pub(crate) async fn active_workspace(app: &AppState) -> Result<PathBuf, ScratchError> {
     get_active_workspace_folder(app.gcx.clone())
         .await
         .map(canonicalize_normalized_path)
@@ -168,24 +102,29 @@ async fn active_workspace(app: &AppState) -> Result<PathBuf, ScratchError> {
         })
 }
 
-async fn chat_worktree_workspace(
+pub(crate) async fn chat_worktree_workspace(
     app: &AppState,
     workspace: &FsPath,
     chat_id: Option<&str>,
+    restore_session: bool,
 ) -> Result<Option<PathBuf>, ScratchError> {
     let Some(chat_id) = chat_id.filter(|id| !id.is_empty()) else {
         return Ok(None);
     };
-    match crate::chat::session_runtime::restore_session_if_trajectory_exists(
-        app.clone(),
-        &app.chat.sessions,
-        chat_id,
-    )
-    .await
-    {
-        crate::chat::session_runtime::SessionRestore::Open => {}
-        crate::chat::session_runtime::SessionRestore::NoTrajectory => return Ok(None),
-        crate::chat::session_runtime::SessionRestore::Refused(error) => return Err(error.into()),
+    if restore_session {
+        match crate::chat::session_runtime::restore_session_if_trajectory_exists(
+            app.clone(),
+            &app.chat.sessions,
+            chat_id,
+        )
+        .await
+        {
+            crate::chat::session_runtime::SessionRestore::Open => {}
+            crate::chat::session_runtime::SessionRestore::NoTrajectory => return Ok(None),
+            crate::chat::session_runtime::SessionRestore::Refused(error) => {
+                return Err(error.into())
+            }
+        }
     }
     let session = app.chat.sessions.read().await.get(chat_id).cloned();
     let Some(session) = session else {
@@ -239,6 +178,15 @@ async fn authorize_process(
     process_id: &ExecProcessId,
     chat_id: Option<&str>,
 ) -> Result<(ExecProcessSnapshot, PathBuf), ScratchError> {
+    authorize_process_inner(app, process_id, chat_id, true).await
+}
+
+pub(crate) async fn authorize_process_inner(
+    app: &AppState,
+    process_id: &ExecProcessId,
+    chat_id: Option<&str>,
+    restore_session: bool,
+) -> Result<(ExecProcessSnapshot, PathBuf), ScratchError> {
     let workspace = active_workspace(app).await?;
     let snapshot = app
         .runtime
@@ -262,10 +210,11 @@ async fn authorize_process(
         Ok(snapshot) => Ok((snapshot, workspace)),
         Err(error) => {
             if snapshot.meta.owner.chat_id.is_some() {
-                if let Some(root) = chat_worktree_workspace(app, &workspace, chat_id)
-                    .await
-                    .ok()
-                    .flatten()
+                if let Some(root) =
+                    chat_worktree_workspace(app, &workspace, chat_id, restore_session)
+                        .await
+                        .ok()
+                        .flatten()
                 {
                     let snapshot = app
                         .runtime
@@ -403,7 +352,7 @@ pub async fn handle_v1_exec_spawn(
     }
     let command = command_from_request(&request)?;
     let workspace = active_workspace(&app).await?;
-    let workspace = chat_worktree_workspace(&app, &workspace, request.chat_id.as_deref())
+    let workspace = chat_worktree_workspace(&app, &workspace, request.chat_id.as_deref(), true)
         .await?
         .unwrap_or(workspace);
     let cwd = resolve_cwd(&workspace, request.cwd.as_deref())?;
@@ -433,102 +382,6 @@ pub async fn handle_v1_exec_spawn(
         process_id: result.snapshot.meta.process_id.as_str().to_string(),
         status: status_label(&result.snapshot.status),
         command_preview: result.snapshot.meta.command,
-    }))
-}
-
-pub async fn handle_v1_exec_list(
-    State(app): State<AppState>,
-    Query(query): Query<ExecAccessQuery>,
-) -> Result<Json<ExecListHttpResponse>, ScratchError> {
-    let workspace = active_workspace(&app).await?;
-    let mut snapshots = app
-        .runtime
-        .exec_registry
-        .list(ExecProcessFilter {
-            chat_id: query.chat_id.clone(),
-            workspace: Some(workspace.clone()),
-            ..ExecProcessFilter::default()
-        })
-        .await;
-    if let Some(root) = chat_worktree_workspace(&app, &workspace, query.chat_id.as_deref())
-        .await
-        .ok()
-        .flatten()
-        .filter(|root| root != &workspace)
-    {
-        snapshots.extend(
-            app.runtime
-                .exec_registry
-                .list(ExecProcessFilter {
-                    chat_id: query.chat_id,
-                    workspace: Some(root),
-                    ..ExecProcessFilter::default()
-                })
-                .await,
-        );
-        snapshots.sort_by(|left, right| {
-            left.meta
-                .created_at_ms
-                .cmp(&right.meta.created_at_ms)
-                .then_with(|| {
-                    left.meta
-                        .process_id
-                        .as_str()
-                        .cmp(right.meta.process_id.as_str())
-                })
-        });
-    }
-    Ok(Json(ExecListHttpResponse {
-        processes: snapshots.iter().map(http_snapshot).collect(),
-    }))
-}
-
-pub async fn handle_v1_exec_read(
-    State(app): State<AppState>,
-    Path(process_id): Path<String>,
-    Query(query): Query<ExecReadQuery>,
-) -> Result<Json<ExecReadHttpResponse>, ScratchError> {
-    let process_id = ExecProcessId(process_id);
-    let (snapshot, _) = authorize_process(&app, &process_id, query.chat_id.as_deref()).await?;
-    if query.raw && snapshot.meta.tty {
-        let raw = app
-            .runtime
-            .exec_registry
-            .read_raw_since(&process_id, query.since_seq, Some(RAW_TAIL_MAX_BYTES))
-            .await;
-        let (chunks, next_seq) = match raw {
-            Some(raw) if !raw.text.is_empty() => {
-                let next_seq = raw.new_offset;
-                (vec![raw_http_chunk(&raw)], next_seq)
-            }
-            Some(raw) => (Vec::new(), raw.new_offset.max(query.since_seq)),
-            None => (Vec::new(), query.since_seq),
-        };
-        return Ok(Json(ExecReadHttpResponse {
-            command: snapshot.meta.command.clone(),
-            chunks,
-            next_seq,
-            status: status_label(&snapshot.status),
-            exit_code: exit_code(&snapshot.status),
-            ended_at_ms: snapshot.meta.ended_at_ms,
-        }));
-    }
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_READ_LIMIT)
-        .min(MAX_READ_LIMIT);
-    let read = app
-        .runtime
-        .exec_registry
-        .read(&process_id, query.since_seq, Some(limit))
-        .await;
-    Ok(Json(ExecReadHttpResponse {
-        command: snapshot.meta.command.clone(),
-        chunks: read.chunks.iter().map(http_chunk).collect(),
-        next_seq: read.next_seq,
-        status: status_label(&snapshot.status),
-        exit_code: exit_code(&snapshot.status),
-        ended_at_ms: snapshot.meta.ended_at_ms,
     }))
 }
 
@@ -595,287 +448,6 @@ pub async fn handle_v1_exec_stdin(
     }))
 }
 
-pub async fn handle_v1_exec_subscribe(
-    State(app): State<AppState>,
-    Path(process_id): Path<String>,
-    Query(query): Query<ExecSubscribeQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let process_id = ExecProcessId(process_id);
-    let (initial_snapshot, _) =
-        authorize_process(&app, &process_id, query.chat_id.as_deref()).await?;
-    if initial_snapshot.meta.tty {
-        return Ok(subscribe_raw_tty_stream(
-            app,
-            process_id,
-            initial_snapshot,
-            query.since_seq,
-        ));
-    }
-    let registry = app.runtime.exec_registry.clone();
-    let mut output_rx = registry.subscribe_output();
-    let initial_read = registry
-        .read(&process_id, 0, Some(DEFAULT_READ_LIMIT))
-        .await;
-    let mut next_seq = initial_read.next_seq;
-    let shutdown_flag = app.gcx.shutdown_flag.clone();
-
-    let stream = async_stream::stream! {
-        let snapshot = json!({
-            "command": initial_snapshot.meta.command,
-            "status": status_label(&initial_snapshot.status),
-            "chunks": initial_read.chunks.iter().map(http_chunk).collect::<Vec<_>>(),
-            "next_seq": initial_read.next_seq,
-            "exit_code": exit_code(&initial_snapshot.status),
-        });
-        yield Ok::<_, Infallible>(sse_event("snapshot", &snapshot));
-        if initial_snapshot.status.is_terminal() {
-            yield Ok::<_, Infallible>(sse_exit(&initial_snapshot));
-            return;
-        }
-
-        let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut status_poll = tokio::time::interval(Duration::from_millis(100));
-        status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut shutdown_poll = tokio::time::interval(Duration::from_millis(200));
-        shutdown_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                result = output_rx.recv() => {
-                    match result {
-                        Ok(chunk) if chunk.process_id == process_id && chunk.seq >= next_seq => {
-                            next_seq = chunk.seq.saturating_add(1);
-                            yield Ok::<_, Infallible>(sse_event("output", &http_chunk(&chunk)));
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            let read = registry.read(&process_id, next_seq, Some(MAX_READ_LIMIT)).await;
-                            for chunk in read.chunks {
-                                next_seq = chunk.seq.saturating_add(1);
-                                yield Ok::<_, Infallible>(sse_event("output", &http_chunk(&chunk)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = status_poll.tick() => {
-                    match registry.get(&process_id).await {
-                        Some(snapshot) if snapshot.status.is_terminal() => {
-                            let read = registry.read(&process_id, next_seq, Some(MAX_READ_LIMIT)).await;
-                            for chunk in read.chunks {
-                                yield Ok::<_, Infallible>(sse_event("output", &http_chunk(&chunk)));
-                            }
-                            yield Ok::<_, Infallible>(sse_exit(&snapshot));
-                            break;
-                        }
-                        Some(_) => {}
-                        None => break,
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    yield Ok::<_, Infallible>(": hb\n\n".to_string());
-                }
-                _ = shutdown_poll.tick() => {
-                    if shutdown_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/event-stream")
-        .header("Cache-Control", "no-cache")
-        .header("Connection", "keep-alive")
-        .body(Body::wrap_stream(stream))
-        .unwrap())
-}
-
-async fn next_raw_increment(
-    registry: &crate::exec::ExecRegistry,
-    process_id: &ExecProcessId,
-    offset: u64,
-) -> Option<ExecRawRead> {
-    registry
-        .read_raw_since(process_id, offset, None)
-        .await
-        .filter(|raw| !raw.text.is_empty())
-}
-
-fn subscribe_raw_tty_stream(
-    app: AppState,
-    process_id: ExecProcessId,
-    initial_snapshot: ExecProcessSnapshot,
-    since_offset: u64,
-) -> Response<Body> {
-    let registry = app.runtime.exec_registry.clone();
-    let mut output_rx = registry.subscribe_output();
-    let shutdown_flag = app.gcx.shutdown_flag.clone();
-
-    let stream = async_stream::stream! {
-        let initial = registry
-            .read_raw_since(&process_id, since_offset, Some(RAW_TAIL_MAX_BYTES))
-            .await;
-        let mut offset = initial
-            .as_ref()
-            .map(|raw| raw.new_offset)
-            .unwrap_or(since_offset)
-            .max(since_offset);
-        let chunks = match initial.as_ref() {
-            Some(raw) if !raw.text.is_empty() => vec![raw_http_chunk(raw)],
-            _ => Vec::new(),
-        };
-        let snapshot = json!({
-            "command": initial_snapshot.meta.command,
-            "status": status_label(&initial_snapshot.status),
-            "chunks": chunks,
-            "next_seq": offset,
-            "exit_code": exit_code(&initial_snapshot.status),
-        });
-        yield Ok::<_, Infallible>(sse_event("snapshot", &snapshot));
-        if initial_snapshot.status.is_terminal() {
-            yield Ok::<_, Infallible>(sse_exit(&initial_snapshot));
-            return;
-        }
-
-        let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut status_poll = tokio::time::interval(Duration::from_millis(100));
-        status_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut shutdown_poll = tokio::time::interval(Duration::from_millis(200));
-        shutdown_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-        loop {
-            tokio::select! {
-                result = output_rx.recv() => {
-                    match result {
-                        Ok(chunk) if chunk.process_id == process_id => {
-                            if let Some(raw) = next_raw_increment(&registry, &process_id, offset).await {
-                                offset = raw.new_offset;
-                                yield Ok::<_, Infallible>(sse_event("output", &raw_http_chunk(&raw)));
-                            }
-                        }
-                        Ok(_) => {}
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if let Some(raw) = next_raw_increment(&registry, &process_id, offset).await {
-                                offset = raw.new_offset;
-                                yield Ok::<_, Infallible>(sse_event("output", &raw_http_chunk(&raw)));
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                _ = status_poll.tick() => {
-                    match registry.get(&process_id).await {
-                        Some(snapshot) if snapshot.status.is_terminal() => {
-                            if let Some(raw) = next_raw_increment(&registry, &process_id, offset).await {
-                                yield Ok::<_, Infallible>(sse_event("output", &raw_http_chunk(&raw)));
-                            }
-                            yield Ok::<_, Infallible>(sse_exit(&snapshot));
-                            break;
-                        }
-                        Some(_) => {}
-                        None => break,
-                    }
-                }
-                _ = heartbeat.tick() => {
-                    yield Ok::<_, Infallible>(": hb\n\n".to_string());
-                }
-                _ = shutdown_poll.tick() => {
-                    if shutdown_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            }
-        }
-    };
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/event-stream")
-        .header("Cache-Control", "no-cache")
-        .header("Connection", "keep-alive")
-        .body(Body::wrap_stream(stream))
-        .unwrap()
-}
-
-fn http_snapshot(snapshot: &ExecProcessSnapshot) -> ExecProcessHttpSnapshot {
-    ExecProcessHttpSnapshot {
-        process_id: snapshot.meta.process_id.as_str().to_string(),
-        status: status_label(&snapshot.status),
-        command_preview: snapshot.meta.short_description.clone(),
-        created_at_ms: snapshot.meta.created_at_ms,
-        tty: snapshot.meta.tty,
-        service_name: snapshot.meta.owner.service_name.clone(),
-        exit_code: exit_code(&snapshot.status),
-        ended_at_ms: snapshot.meta.ended_at_ms,
-    }
-}
-
-fn http_chunk(chunk: &ExecOutputChunk) -> ExecOutputHttpChunk {
-    ExecOutputHttpChunk {
-        seq: chunk.seq,
-        stream: stream_label(&chunk.stream),
-        text: chunk.text.clone(),
-        offset: None,
-    }
-}
-
-fn raw_http_chunk(raw: &ExecRawRead) -> ExecOutputHttpChunk {
-    ExecOutputHttpChunk {
-        seq: raw.start_offset,
-        stream: "combined",
-        text: raw.text.clone(),
-        offset: Some(raw.new_offset),
-    }
-}
-
-fn sse_event<T: Serialize>(event: &str, value: &T) -> String {
-    let data = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    format!("event: {event}\ndata: {data}\n\n")
-}
-
-fn sse_exit(snapshot: &ExecProcessSnapshot) -> String {
-    sse_event(
-        "exit",
-        &json!({
-            "process_id": snapshot.meta.process_id.as_str(),
-            "status": status_label(&snapshot.status),
-            "exit_code": exit_code(&snapshot.status),
-            "ended_at_ms": snapshot.meta.ended_at_ms,
-        }),
-    )
-}
-
-fn stream_label(stream: &ExecOutputStream) -> &'static str {
-    match stream {
-        ExecOutputStream::Stdout => "stdout",
-        ExecOutputStream::Stderr => "stderr",
-        ExecOutputStream::Combined => "combined",
-    }
-}
-
-fn exit_code(status: &ExecStatus) -> Option<i32> {
-    match status {
-        ExecStatus::Exited {
-            exit_code,
-        } => *exit_code,
-        ExecStatus::SandboxLauncherFailed {
-            exit_code,
-        } => Some(*exit_code),
-        _ => None,
-    }
-}
-
 fn status_label(status: &ExecStatus) -> &'static str {
     match status {
         ExecStatus::Starting => "starting",
@@ -899,6 +471,7 @@ mod tests {
     use std::time::Duration;
 
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::{Request, StatusCode};
     use hyper::body::{to_bytes, HttpBody};
     use serde_json::{json, Value};
@@ -909,7 +482,8 @@ mod tests {
 
     async fn test_app() -> (tempfile::TempDir, AppState) {
         let temp = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut gcx = crate::global_context::tests::make_test_gcx().await;
+        std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![temp.path().to_path_buf()];
         (temp, AppState::from_gcx(gcx).await)
     }
@@ -1039,164 +613,275 @@ mod tests {
             .contains("exec HTTP is disabled"));
     }
 
-    #[cfg(unix)]
+    fn bus_router(app: &AppState) -> axum::Router {
+        make_refact_http_server(app.clone()).layer(axum::Extension(ConnectInfo(
+            "127.0.0.1:1234".parse::<std::net::SocketAddr>().unwrap(),
+        )))
+    }
+
+    struct Feed {
+        body: axum::body::BoxBody,
+        id: Value,
+        project: Value,
+        request_id: u64,
+    }
+
+    impl Feed {
+        async fn open(router: &axum::Router) -> Self {
+            let res = router
+                .clone()
+                .oneshot(Request::get("/v1/event-bus").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let mut body = res.into_body();
+            let hello = Self::record(&mut body).await;
+            assert_eq!(hello["type"], "hello");
+            Self {
+                body,
+                id: hello["payload"]["connection_id"].clone(),
+                project: hello["payload"]["identity"]["project_id"].clone(),
+                request_id: 0,
+            }
+        }
+
+        async fn record(body: &mut axum::body::BoxBody) -> Value {
+            let bytes = tokio::time::timeout(Duration::from_secs(8), body.data())
+                .await
+                .expect("bus timeout")
+                .expect("bus ended")
+                .unwrap();
+            serde_json::from_slice(bytes.strip_prefix(b"data:").expect("SSE data frame")).unwrap()
+        }
+
+        fn key(&self, chat: Option<&str>, process: Option<(&str, &str)>) -> Value {
+            let mut scope = json!({"kind":"project", "project_id":self.project});
+            if let Some(chat) = chat {
+                scope["chat_id"] = json!(chat);
+            }
+            let topic = if let Some((id, mode)) = process {
+                scope["resource_id"] = json!(id);
+                scope["variant"] = json!(mode);
+                "exec.process"
+            } else {
+                "exec.list"
+            };
+            json!({"topic":topic,"scope":scope})
+        }
+
+        async fn replace(
+            &mut self,
+            router: &axum::Router,
+            keys: Vec<Value>,
+        ) -> (StatusCode, Value) {
+            self.request_id += 1;
+            json_response(
+                router.clone(),
+                post_json(
+                    "/v1/event-bus/control",
+                    json!({
+                        "connection_id":self.id,"request_id":self.request_id,"replace":keys,
+                    }),
+                ),
+            )
+            .await
+        }
+
+        async fn matching(&mut self, accept: impl Fn(&Value) -> bool) -> Value {
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let record = Self::record(&mut self.body).await;
+                    if accept(&record) {
+                        return record;
+                    }
+                }
+            })
+            .await
+            .expect("expected matching exec bus record")
+        }
+
+        async fn next_non_heartbeat(&mut self) -> Value {
+            self.matching(|record| record["type"] != "heartbeat").await
+        }
+
+        async fn snapshot(
+            &mut self,
+            router: &axum::Router,
+            chat: Option<&str>,
+            process: Option<(&str, &str)>,
+        ) -> Value {
+            self.snapshot_frame(router, chat, process).await["payload"].clone()
+        }
+
+        async fn snapshot_frame(
+            &mut self,
+            router: &axum::Router,
+            chat: Option<&str>,
+            process: Option<(&str, &str)>,
+        ) -> Value {
+            let key = self.key(chat, process);
+            let (status, ack) = self.replace(router, vec![key.clone()]).await;
+            assert_eq!(status, StatusCode::OK, "{ack}");
+            let frame = self
+                .matching(|record| {
+                    record["scope"] == key["scope"]
+                        && record["subscription_revision"] == ack["subscription_revision"]
+                })
+                .await;
+            assert_eq!(frame["type"], "snapshot", "{frame}");
+            frame
+        }
+
+        async fn rejects(
+            &mut self,
+            router: &axum::Router,
+            chat: Option<&str>,
+            process: (&str, &str),
+            status: StatusCode,
+            code: &str,
+        ) {
+            let got = self
+                .replace(router, vec![self.key(chat, Some(process))])
+                .await;
+            assert_eq!(got, (status, json!({"code":code})));
+            let request_id = self.request_id;
+            self.matching(|r| {
+                r["type"] == "topic_error"
+                    && r["payload"]["code"] == code
+                    && r["payload"]["request_id"] == request_id
+            })
+            .await;
+        }
+    }
+
+    async fn open_chat(app: &AppState, id: &str, workspace: &std::path::Path) {
+        let mut session = crate::chat::types::ChatSession::new(id.into());
+        session.work_project_root = Some(crate::exec::types::normalize_workspace_path(workspace));
+        app.chat.sessions.write().await.insert(
+            id.into(),
+            std::sync::Arc::new(tokio::sync::Mutex::new(session)),
+        );
+    }
+
     #[tokio::test]
-    #[serial_test::parallel(exec_http_env)]
-    async fn exec_http_lifecycle_is_workspace_scoped() {
+    async fn retired_exec_routes_are_404() {
         let (_temp, app) = test_app().await;
-        let router = make_refact_http_server(app.clone());
-        let (status, spawned) = json_response(
-            router.clone(),
-            post_json(
-                "/v1/exec/spawn",
-                json!({ "argv": ["sh", "-c", "printf hello; sleep 30"], "pty": false }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let process_id = spawned["process_id"].as_str().unwrap();
-
-        let (status, listed) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(listed["processes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|process| process["process_id"] == process_id));
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let (status, read) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(format!("/v1/exec/{process_id}/read?since_seq=0&limit=10"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(read["chunks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|chunk| chunk["text"].as_str().unwrap().contains("hello")));
-
-        let (status, killed) = json_response(
-            router,
-            post_json(&format!("/v1/exec/{process_id}/kill"), json!({})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(killed["status"], "killed");
+        let router = bus_router(&app);
+        for path in [
+            "/v1/exec/list",
+            "/v1/exec/example/read",
+            "/v1/exec/example/subscribe",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(exec_http_env)]
-    async fn exec_http_spawn_and_list_are_optionally_chat_scoped() {
+    async fn exec_http_lifecycle_is_workspace_scoped() {
         let (_temp, app) = test_app().await;
-        let router = make_refact_http_server(app.clone());
-        let (status, chat_spawned) = json_response(
+        let router = bus_router(&app);
+        let (status, spawned) = json_response(
             router.clone(),
             post_json(
                 "/v1/exec/spawn",
-                json!({ "command": "sleep 30", "pty": false, "chat_id": "chat-a" }),
+                json!({"argv":["sh","-c","printf hello; sleep 30"],"pty":false}),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let chat_process_id = chat_spawned["process_id"].as_str().unwrap();
-        let chat_snapshot = app
-            .runtime
-            .exec_registry
-            .get(&crate::exec::ExecProcessId(chat_process_id.to_string()))
-            .await
-            .unwrap();
-        assert_eq!(chat_snapshot.meta.owner.chat_id.as_deref(), Some("chat-a"));
-
-        let (status, legacy_spawned) = json_response(
-            router.clone(),
-            post_json(
-                "/v1/exec/spawn",
-                json!({ "command": "sleep 30", "pty": false }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let legacy_process_id = legacy_spawned["process_id"].as_str().unwrap();
-        let legacy_snapshot = app
-            .runtime
-            .exec_registry
-            .get(&crate::exec::ExecProcessId(legacy_process_id.to_string()))
-            .await
-            .unwrap();
-        assert_eq!(legacy_snapshot.meta.owner.chat_id, None);
-
-        let (status, chat_list) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list?chat_id=chat-a")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let chat_processes = chat_list["processes"].as_array().unwrap();
-        assert!(chat_processes
-            .iter()
-            .any(|process| process["process_id"] == chat_process_id));
-        assert!(!chat_processes
-            .iter()
-            .any(|process| process["process_id"] == legacy_process_id));
-
-        let (status, other_list) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list?chat_id=chat-b")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(!other_list["processes"]
+        let id = spawned["process_id"].as_str().unwrap();
+        crate::event_bus::exec_topics::start(&app).await;
+        let mut feed = Feed::open(&router).await;
+        let list = feed.snapshot(&router, None, None).await;
+        assert!(list["processes"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|process| process["process_id"] == chat_process_id));
-
-        let (status, workspace_list) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+            .any(|p| p["process_id"] == id));
+        let read = feed.snapshot(&router, None, Some((id, "transcript"))).await;
+        let contains_hello = |chunks: &Value| {
+            chunks.as_array().is_some_and(|chunks| {
+                chunks
+                    .iter()
+                    .any(|c| c["text"].as_str().unwrap().contains("hello"))
+            })
+        };
+        if !contains_hello(&read["output"]["chunks"]) {
+            feed.matching(|r| r["type"] == "delta" && contains_hello(&r["payload"]["chunks"]))
+                .await;
+        }
+        let (status, killed) =
+            json_response(router, post_json(&format!("/v1/exec/{id}/kill"), json!({}))).await;
         assert_eq!(status, StatusCode::OK);
-        let workspace_processes = workspace_list["processes"].as_array().unwrap();
-        assert!(workspace_processes
-            .iter()
-            .any(|process| process["process_id"] == chat_process_id));
-        assert!(workspace_processes
-            .iter()
-            .any(|process| process["process_id"] == legacy_process_id));
+        assert_eq!(killed["status"], "killed");
+        feed.matching(|r| r["type"] == "delta" && r["payload"]["process"]["status"] == "killed")
+            .await;
+    }
 
-        for (process_id, chat_query) in [
-            (chat_process_id, "?chat_id=chat-a"),
-            (legacy_process_id, ""),
-        ] {
-            let (status, _) = json_response(
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(exec_http_env)]
+    async fn exec_http_spawn_and_bus_list_are_optionally_chat_scoped() {
+        let (temp, app) = test_app().await;
+        open_chat(&app, "chat-a", temp.path()).await;
+        open_chat(&app, "chat-b", temp.path()).await;
+        let router = bus_router(&app);
+        let mut ids = Vec::new();
+        for chat in [Some("chat-a"), None] {
+            let (status, spawned) = json_response(
                 router.clone(),
                 post_json(
-                    &format!("/v1/exec/{process_id}/kill{chat_query}"),
-                    json!({}),
+                    "/v1/exec/spawn",
+                    json!({"command":"sleep 30","pty":false,"chat_id":chat}),
                 ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let id = crate::exec::ExecProcessId(spawned["process_id"].as_str().unwrap().to_owned());
+            assert_eq!(
+                app.runtime
+                    .exec_registry
+                    .get(&id)
+                    .await
+                    .unwrap()
+                    .meta
+                    .owner
+                    .chat_id
+                    .as_deref(),
+                chat
+            );
+            ids.push(id);
+        }
+        crate::event_bus::exec_topics::start(&app).await;
+        let mut feed = Feed::open(&router).await;
+        for (chat, expected) in [
+            (Some("chat-a"), vec![ids[0].as_str()]),
+            (Some("chat-b"), vec![]),
+            (None, vec![ids[0].as_str(), ids[1].as_str()]),
+        ] {
+            let list = feed.snapshot(&router, chat, None).await;
+            let mut got = list["processes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["process_id"].as_str().unwrap())
+                .collect::<Vec<_>>();
+            let mut expected = expected;
+            got.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(got, expected);
+        }
+        for (id, query) in ids.iter().zip(["?chat_id=chat-a", ""]) {
+            let (status, _) = json_response(
+                router.clone(),
+                post_json(&format!("/v1/exec/{id}/kill{query}"), json!({})),
             )
             .await;
             assert_eq!(status, StatusCode::OK);
@@ -1207,9 +892,11 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(exec_http_env)]
     async fn registered_chat_worktree_process_access_requires_trusted_attachment() {
+        use crate::event_bus::hub::Partition;
         use crate::exec::{ExecMode, ExecProcessMeta};
         use crate::worktrees::service::WorktreeService;
         use crate::worktrees::types::CreateWorktreeRequest;
+        use refact_runtime_api::event_bus::TopicKey;
 
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -1226,14 +913,15 @@ mod tests {
         )
         .unwrap();
         let cache = temp.path().join("cache");
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
             cache.clone(),
             temp.path().join("config"),
         )
         .await;
+        std::sync::Arc::get_mut(&mut gcx).unwrap().cmdline.http_host = Some("127.0.0.1".into());
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
         let app = AppState::from_gcx(gcx).await;
-        let service = WorktreeService::new(cache, source).unwrap();
+        let service = WorktreeService::new(cache, source.clone()).unwrap();
         let worktree = service
             .create_worktree(CreateWorktreeRequest {
                 chat_id: Some("chat-a".into()),
@@ -1249,6 +937,7 @@ mod tests {
             .unwrap();
         let mut session = crate::chat::types::ChatSession::new("chat-a".into());
         session.thread.worktree = Some(worktree.clone());
+        session.work_project_root = Some(crate::exec::types::normalize_workspace_path(&source));
         let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
         app.chat
             .sessions
@@ -1277,128 +966,70 @@ mod tests {
                 1024,
             )
             .await;
-        let router = make_refact_http_server(app.clone());
-        let process_id = owned.meta.process_id.as_str();
-        let read_uri = format!("/v1/exec/{process_id}/read?chat_id=chat-a");
-        let (status, read) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(&read_uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
+        let router = bus_router(&app);
+        crate::event_bus::exec_topics::start(&app).await;
+        let id = owned.meta.process_id.as_str();
+        let foreign_id = forbidden.meta.process_id.as_str();
+        let mut feed = Feed::open(&router).await;
+        let snap = feed
+            .snapshot(&router, Some("chat-a"), Some((id, "transcript")))
+            .await;
+        assert_eq!(snap["process"]["command"], "printf original-command");
+        assert_eq!(snap["process"]["command_preview"], "Friendly task title");
+        let list = feed.snapshot(&router, Some("chat-a"), None).await;
         assert_eq!(
-            status,
-            StatusCode::OK,
-            "owning chat must read its registered worktree process"
-        );
-        assert_eq!(read["command"], "printf original-command");
-
-        let (status, listed) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list?chat_id=chat-a")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            listed["processes"]
+            list["processes"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .map(|p| p["process_id"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec![process_id]
+            [id]
         );
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/exec/{process_id}/subscribe?chat_id=chat-a"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let first = tokio::time::timeout(Duration::from_secs(5), response.into_body().data())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event = String::from_utf8(first.to_vec()).unwrap();
-        let data = event
-            .lines()
-            .find_map(|line| line.strip_prefix("data: "))
-            .unwrap();
-        let snapshot: Value = serde_json::from_str(data).unwrap();
-        assert_eq!(snapshot["command"], "printf original-command");
-        for uri in [
-            format!("/v1/exec/{process_id}/read"),
-            format!("/v1/exec/{process_id}/read?chat_id=chat-b"),
-            format!(
-                "/v1/exec/{}/read?chat_id=chat-a",
-                forbidden.meta.process_id.as_str()
-            ),
+        for (chat, pid) in [
+            (None, id),
+            (Some("chat-b"), id),
+            (Some("chat-a"), foreign_id),
         ] {
-            let (status, _) = json_response(
-                router.clone(),
-                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+            feed.rejects(
+                &router,
+                chat,
+                (pid, "transcript"),
+                StatusCode::FORBIDDEN,
+                "unauthorized",
             )
             .await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
         }
         session.lock().await.thread.worktree = None;
-        let (status, _) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(&read_uri)
-                .body(Body::empty())
-                .unwrap(),
+        feed.rejects(
+            &router,
+            Some("chat-a"),
+            (id, "transcript"),
+            StatusCode::FORBIDDEN,
+            "unauthorized",
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "chat id alone grants no worktree access"
-        );
         session.lock().await.thread.worktree = Some(crate::worktrees::types::WorktreeMeta {
             root: foreign.path().to_path_buf(),
             ..worktree.clone()
         });
-        let (status, _) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(format!(
-                    "/v1/exec/{}/read?chat_id=chat-a",
-                    forbidden.meta.process_id.as_str()
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            status,
+        feed.rejects(
+            &router,
+            Some("chat-a"),
+            (foreign_id, "transcript"),
             StatusCode::FORBIDDEN,
-            "forged session root grants no access"
-        );
-        session.lock().await.thread.worktree = Some(worktree.clone());
-        let (status, _) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(&read_uri)
-                .body(Body::empty())
-                .unwrap(),
+            "unauthorized",
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "restoring the trusted attachment restores access"
-        );
+        session.lock().await.thread.worktree = Some(worktree);
+        let previous = feed
+            .snapshot_frame(&router, Some("chat-a"), Some((id, "transcript")))
+            .await;
+        assert_eq!(previous["subscription_revision"], 3);
+        assert_eq!(previous["payload"]["process"]["process_id"], id);
+        let key = feed.key(Some("chat-a"), Some((id, "transcript")));
+        assert_eq!(previous["topic"], key["topic"]);
+        let previous_epoch = previous["epoch"].as_str().unwrap();
 
         let saved = {
             let session = session.lock().await;
@@ -1408,406 +1039,265 @@ mod tests {
             .await
             .unwrap();
         assert!(app.chat.sessions.write().await.remove("chat-a").is_some());
-        let (status, restored) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(&read_uri)
-                .body(Body::empty())
-                .unwrap(),
+        feed.rejects(
+            &router,
+            Some("chat-a"),
+            (id, "transcript"),
+            StatusCode::FORBIDDEN,
+            "unauthorized",
         )
         .await;
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "persisted owning chat can reconnect after eviction"
+        assert!(
+            !app.chat.sessions.read().await.contains_key("chat-a"),
+            "subscription must not restore an evicted chat"
         );
-        assert_eq!(restored["command"], "printf original-command");
+        app.chat.workspace_changed_tx.send(()).unwrap();
+        let revoked = feed.next_non_heartbeat().await;
+        assert_eq!(revoked["type"], "topic_error", "{revoked}");
+        assert_eq!(
+            revoked["payload"],
+            json!({"topic":key["topic"], "scope":key["scope"], "code":"not_found"})
+        );
+        assert!(matches!(
+            crate::chat::session_runtime::restore_session_if_trajectory_exists(
+                app.clone(),
+                &app.chat.sessions,
+                "chat-a"
+            )
+            .await,
+            crate::chat::session_runtime::SessionRestore::Open
+        ));
+        app.chat.workspace_changed_tx.send(()).unwrap();
+        let (status, ack) = feed.replace(&router, vec![key.clone()]).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(
+            ack,
+            json!({"request_id":feed.request_id, "subscription_revision":4})
+        );
+        let stream_ack = feed.next_non_heartbeat().await;
+        assert_eq!(stream_ack["type"], "subscription_ack", "{stream_ack}");
+        assert_eq!(stream_ack["payload"], ack);
+        let lane: TopicKey = serde_json::from_value(key.clone()).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while app.gcx.event_bus.cursor(&Partition::Project, &lane).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("restored attachment must publish a fresh projection");
+        let gap = feed.next_non_heartbeat().await;
+        let snapshot = feed.next_non_heartbeat().await;
+        for frame in [&gap, &snapshot] {
+            assert_eq!(frame["topic"], key["topic"], "{frame}");
+            assert_eq!(frame["scope"], key["scope"], "{frame}");
+            assert_eq!(frame["subscription_revision"], 4, "{frame}");
+            assert_eq!(frame["seq"], "0", "{frame}");
+        }
+        assert_eq!(gap["type"], "gap", "{gap}");
+        assert_eq!(gap["payload"], json!({"reason":"epoch_changed"}));
+        let new_epoch = gap["epoch"].as_str().unwrap();
+        assert!(!new_epoch.is_empty());
+        assert_ne!(new_epoch, previous_epoch);
+        assert_eq!(snapshot["type"], "snapshot", "{snapshot}");
+        assert_eq!(snapshot["epoch"], new_epoch);
+        assert_eq!(snapshot["payload"]["process"]["process_id"], id);
+        assert_eq!(
+            snapshot["payload"]["process"]["command"],
+            "printf original-command"
+        );
 
-        let expected_registry = service.load_registry().await.unwrap();
-        let mut registry = expected_registry.clone();
+        let expected = service.load_registry().await.unwrap();
+        let mut registry = expected.clone();
         registry.records.clear();
         service
-            .compare_and_save_registry(&expected_registry, &registry)
+            .compare_and_save_registry(&expected, &registry)
             .await
             .unwrap();
-        let (status, _) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(&read_uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(
-            status,
+        feed.rejects(
+            &router,
+            Some("chat-a"),
+            (id, "transcript"),
             StatusCode::FORBIDDEN,
-            "unregistered attachment grants no access"
-        );
-        let (_, listed) = json_response(
-            router,
-            Request::builder()
-                .uri("/v1/exec/list?chat_id=chat-a")
-                .body(Body::empty())
-                .unwrap(),
+            "unauthorized",
         )
         .await;
-        assert_eq!(listed["processes"], json!([]));
+        let list = feed.snapshot_frame(&router, Some("chat-a"), None).await;
+        assert_eq!(list["subscription_revision"], 5);
+        assert_eq!(list["payload"]["processes"], json!([]));
     }
 
     #[tokio::test]
-    async fn process_access_honors_chat_without_weakening_workspace_scope() {
+    async fn process_admission_honors_chat_without_weakening_workspace_scope() {
         let (temp, app) = test_app().await;
-        let owned = app
-            .runtime
-            .exec_registry
-            .register(
-                crate::exec::ExecProcessMeta::new(
-                    crate::exec::ExecMode::Background,
-                    "owned".to_string(),
-                )
-                .with_chat_id("chat-a")
-                .with_workspace(temp.path().to_path_buf()),
-                1024,
-            )
-            .await;
-        let legacy = app
-            .runtime
-            .exec_registry
-            .register(
-                crate::exec::ExecProcessMeta::new(
-                    crate::exec::ExecMode::Background,
-                    "legacy".to_string(),
-                )
-                .with_workspace(temp.path().to_path_buf()),
-                1024,
-            )
-            .await;
+        open_chat(&app, "chat-a", temp.path()).await;
+        open_chat(&app, "chat-b", temp.path()).await;
         let foreign = tempfile::tempdir().unwrap();
-        let foreign_owned = app
-            .runtime
-            .exec_registry
-            .register(
-                crate::exec::ExecProcessMeta::new(
-                    crate::exec::ExecMode::Background,
-                    "foreign".to_string(),
+        let registry = &app.runtime.exec_registry;
+        let mut ids = Vec::new();
+        for (command, chat, ws) in [
+            ("owned", Some("chat-a"), temp.path()),
+            ("legacy", None, temp.path()),
+            ("foreign", Some("chat-a"), foreign.path()),
+        ] {
+            let mut meta = crate::exec::ExecProcessMeta::new(
+                crate::exec::ExecMode::Background,
+                command.into(),
+            )
+            .with_workspace(ws.to_path_buf());
+            if let Some(chat) = chat {
+                meta = meta.with_chat_id(chat);
+            }
+            ids.push(registry.register(meta, 1024).await.meta.process_id);
+        }
+        let router = bus_router(&app);
+        crate::event_bus::exec_topics::start(&app).await;
+        let mut feed = Feed::open(&router).await;
+        for variant in ["raw", "transcript"] {
+            for (id, chat) in [(&ids[0], "chat-a"), (&ids[1], "chat-b")] {
+                let snapshot = feed
+                    .snapshot(&router, Some(chat), Some((id.as_str(), variant)))
+                    .await;
+                assert_eq!(snapshot["process"]["process_id"], id.as_str());
+                assert_eq!(snapshot["output"]["mode"], "transcript");
+            }
+            for (id, chat) in [
+                (&ids[0], None),
+                (&ids[0], Some("chat-b")),
+                (&ids[2], Some("chat-a")),
+            ] {
+                feed.rejects(
+                    &router,
+                    chat,
+                    (id.as_str(), variant),
+                    StatusCode::FORBIDDEN,
+                    "unauthorized",
                 )
-                .with_chat_id("chat-a")
-                .with_workspace(foreign.path().to_path_buf()),
-                1024,
+                .await;
+            }
+            feed.rejects(
+                &router,
+                Some("chat-a"),
+                ("unknown", variant),
+                StatusCode::NOT_FOUND,
+                "not_found",
             )
             .await;
-        let router = make_refact_http_server(app);
+        }
+    }
 
-        for uri in [
-            format!(
-                "/v1/exec/{}/read?chat_id=chat-a",
-                owned.meta.process_id.as_str()
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(exec_http_env)]
+    async fn process_stream_and_commands_honor_chat_ids() {
+        let (temp, app) = test_app().await;
+        open_chat(&app, "chat-a", temp.path()).await;
+        let router = bus_router(&app);
+        crate::event_bus::exec_topics::start(&app).await;
+        let (status, spawned) = json_response(
+            router.clone(),
+            post_json(
+                "/v1/exec/spawn",
+                json!({"command":"read line", "pty":true,"chat_id":"chat-a"}),
             ),
-            format!(
-                "/v1/exec/{}/read?chat_id=chat-b",
-                legacy.meta.process_id.as_str()
-            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = spawned["process_id"].as_str().unwrap();
+        let mut feed = Feed::open(&router).await;
+        for chat in [None, Some("chat-b")] {
+            for mode in ["raw", "transcript"] {
+                feed.rejects(
+                    &router,
+                    chat,
+                    (id, mode),
+                    StatusCode::FORBIDDEN,
+                    "unauthorized",
+                )
+                .await;
+            }
+            for (route, payload) in [
+                ("resize", json!({"rows":40,"cols":120,"chat_id":chat})),
+                ("stdin", json!({"chars":"nope","chat_id":chat})),
+                ("kill", json!({})),
+            ] {
+                let query = if route == "kill" && chat.is_some() {
+                    "?chat_id=chat-b"
+                } else {
+                    ""
+                };
+                let (status, _) = json_response(
+                    router.clone(),
+                    post_json(&format!("/v1/exec/{id}/{route}{query}"), payload),
+                )
+                .await;
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            }
+        }
+        assert_eq!(
+            feed.snapshot(&router, Some("chat-a"), Some((id, "raw")))
+                .await["process"]["process_id"],
+            id
+        );
+        for (route, payload) in [
+            ("resize", json!({"rows":40,"cols":120,"chat_id":"chat-a"})),
+            ("stdin", json!({"chars":"hello","chat_id":"chat-a"})),
+            ("kill?chat_id=chat-a", json!({})),
         ] {
             let (status, _) = json_response(
                 router.clone(),
-                Request::builder().uri(uri).body(Body::empty()).unwrap(),
+                post_json(&format!("/v1/exec/{id}/{route}"), payload),
             )
             .await;
             assert_eq!(status, StatusCode::OK);
         }
-
-        for uri in [
-            format!("/v1/exec/{}/read", owned.meta.process_id.as_str()),
-            format!(
-                "/v1/exec/{}/read?chat_id=chat-b",
-                owned.meta.process_id.as_str()
-            ),
-            format!(
-                "/v1/exec/{}/read?chat_id=chat-a",
-                foreign_owned.meta.process_id.as_str()
-            ),
-        ] {
-            let (status, _) = json_response(
-                router.clone(),
-                Request::builder().uri(uri).body(Body::empty()).unwrap(),
-            )
+        let status = feed
+            .matching(|r| r["type"] == "delta" && r["payload"]["process"]["status"] == "killed")
             .await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-        }
+        assert_eq!(status["payload"]["process"]["process_id"], id);
     }
 
     #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(exec_http_env)]
-    async fn chat_scoped_process_routes_honor_query_and_body_chat_ids() {
+    async fn tty_snapshot_uses_raw_byte_cursor_and_preserves_nonzero_exit() {
         let (_temp, app) = test_app().await;
-        let router = make_refact_http_server(app);
+        let router = bus_router(&app);
         let (status, spawned) = json_response(
             router.clone(),
             post_json(
                 "/v1/exec/spawn",
-                json!({
-                    "command": "read line",
-                    "pty": true,
-                    "chat_id": "chat-a"
-                }),
+                json!({"command":"printf 'x\\r\\ny\\r\\n'; exit 3","pty":true}),
             ),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let process_id = spawned["process_id"].as_str().unwrap();
-
-        for request in [
-            Request::builder()
-                .uri(format!("/v1/exec/{process_id}/read?since_seq=0"))
-                .body(Body::empty())
-                .unwrap(),
-            post_json(
-                &format!("/v1/exec/{process_id}/resize"),
-                json!({ "rows": 40, "cols": 120 }),
-            ),
-            post_json(
-                &format!("/v1/exec/{process_id}/stdin"),
-                json!({ "chars": "nope" }),
-            ),
-            post_json(&format!("/v1/exec/{process_id}/kill"), json!({})),
-            Request::builder()
-                .uri(format!(
-                    "/v1/exec/{process_id}/read?chat_id=chat-b&since_seq=0"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-            post_json(
-                &format!("/v1/exec/{process_id}/resize"),
-                json!({ "rows": 40, "cols": 120, "chat_id": "chat-b" }),
-            ),
-            post_json(
-                &format!("/v1/exec/{process_id}/stdin"),
-                json!({ "chars": "nope", "chat_id": "chat-b" }),
-            ),
-            post_json(
-                &format!("/v1/exec/{process_id}/kill?chat_id=chat-b"),
-                json!({}),
-            ),
-        ] {
-            let (status, _) = json_response(router.clone(), request).await;
-            assert_eq!(status, StatusCode::FORBIDDEN);
-        }
-
-        for chat_query in ["", "?chat_id=chat-b"] {
-            let response = router
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/v1/exec/{process_id}/subscribe{chat_query}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        }
-
-        let (status, _) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(format!(
-                    "/v1/exec/{process_id}/read?chat_id=chat-a&since_seq=0"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-
-        let (status, _) = json_response(
-            router.clone(),
-            post_json(
-                &format!("/v1/exec/{process_id}/resize"),
-                json!({ "rows": 40, "cols": 120, "chat_id": "chat-a" }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-
-        let (status, _) = json_response(
-            router.clone(),
-            post_json(
-                &format!("/v1/exec/{process_id}/stdin"),
-                json!({ "chars": "hello", "chat_id": "chat-a" }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/exec/{process_id}/subscribe?chat_id=chat-a"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let (status, killed) = json_response(
-            router,
-            post_json(
-                &format!("/v1/exec/{process_id}/kill?chat_id=chat-a"),
-                json!({}),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(killed["status"], "killed");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::parallel(exec_http_env)]
-    async fn read_raw_uses_byte_cursor_for_tty_process() {
-        let (_temp, app) = test_app().await;
-        let router = make_refact_http_server(app.clone());
-        let (status, spawned) = json_response(
-            router.clone(),
-            post_json(
-                "/v1/exec/spawn",
-                json!({ "command": "printf 'x\\r\\ny\\r\\n'", "pty": true }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let process_id = spawned["process_id"].as_str().unwrap().to_string();
-        let exec_process_id = crate::exec::ExecProcessId(process_id.clone());
+        let id = spawned["process_id"].as_str().unwrap();
         app.runtime
             .exec_registry
-            .wait(&exec_process_id)
+            .wait(&crate::exec::ExecProcessId(id.into()))
             .await
             .unwrap();
-
-        let (status, read) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri(format!("/v1/exec/{process_id}/read?raw=true&since_seq=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let chunks = read["chunks"].as_array().unwrap();
-        assert_eq!(chunks.len(), 1);
-        let text = chunks[0]["text"].as_str().unwrap();
-        assert!(
-            text.contains("\r\n"),
-            "raw read must keep CRLF byte-faithful: {text:?}"
-        );
-        let next_seq = read["next_seq"].as_u64().unwrap();
-        assert!(next_seq > 0);
-        assert_eq!(chunks[0]["offset"].as_u64().unwrap(), next_seq);
-        assert_eq!(chunks[0]["seq"].as_u64().unwrap(), 0);
-
-        let (status, drained) = json_response(
-            router,
-            Request::builder()
-                .uri(format!(
-                    "/v1/exec/{process_id}/read?raw=true&since_seq={next_seq}"
-                ))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(drained["chunks"].as_array().unwrap().is_empty());
-        assert_eq!(drained["next_seq"].as_u64().unwrap(), next_seq);
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::parallel(exec_http_env)]
-    async fn nonzero_exit_code_is_exposed_by_list_read_and_sse() {
-        let (_temp, app) = test_app().await;
-        let router = make_refact_http_server(app);
-        let (status, spawned) = json_response(
-            router.clone(),
-            post_json(
-                "/v1/exec/spawn",
-                json!({ "argv": ["sh", "-c", "exit 3"], "pty": false }),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let process_id = spawned["process_id"].as_str().unwrap().to_string();
-
-        let response = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/v1/exec/{process_id}/subscribe"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let mut body = response.into_body();
-        let collected = tokio::time::timeout(Duration::from_secs(10), async move {
-            let mut text = String::new();
-            while let Some(chunk) = body.data().await {
-                text.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
-                if text.contains("event: exit") {
-                    break;
-                }
-            }
-            text
-        })
-        .await
-        .expect("SSE stream should terminate after exit");
-
-        assert!(collected.contains("event: exit"), "{collected:?}");
-        assert!(
-            collected.contains("\"exit_code\":3"),
-            "SSE exit event must carry the exit code: {collected:?}"
-        );
-
-        let (status, listed) = json_response(
-            router.clone(),
-            Request::builder()
-                .uri("/v1/exec/list")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let listed_process = listed["processes"]
+        crate::event_bus::exec_topics::start(&app).await;
+        let mut feed = Feed::open(&router).await;
+        let snapshot = feed.snapshot(&router, None, Some((id, "raw"))).await;
+        let chunk = &snapshot["output"]["chunks"][0];
+        assert!(chunk["text"].as_str().unwrap().contains("\r\n"));
+        assert_eq!(chunk["seq"], 0);
+        assert_eq!(chunk["offset"], snapshot["output"]["next"]);
+        assert_eq!(chunk["offset"], chunk["text"].as_str().unwrap().len());
+        let row = &snapshot["process"];
+        assert_eq!(row["status"], "exited");
+        assert_eq!(row["exit_code"], 3);
+        assert!(row["ended_at_ms"].as_u64().unwrap() > 0);
+        let list = feed.snapshot(&router, None, None).await;
+        let row = list["processes"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|process| process["process_id"] == process_id.as_str())
-            .expect("spawned process must be listed")
-            .clone();
-        assert_eq!(listed_process["status"], "exited");
-        assert_eq!(listed_process["exit_code"], json!(3));
-        assert!(
-            listed_process["ended_at_ms"].as_u64().unwrap_or_default() > 0,
-            "list must expose ended_at_ms after exit: {listed_process:?}"
-        );
-
-        let (status, read) = json_response(
-            router,
-            Request::builder()
-                .uri(format!("/v1/exec/{process_id}/read?since_seq=0"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(read["status"], "exited");
-        assert_eq!(read["exit_code"], json!(3));
-        assert!(
-            read["ended_at_ms"].as_u64().unwrap_or_default() > 0,
-            "read must expose ended_at_ms after exit: {read:?}"
-        );
+            .find(|r| r["process_id"] == id)
+            .unwrap();
+        assert_eq!(row["status"], "exited");
+        assert_eq!(row["exit_code"], 3);
+        assert!(row["ended_at_ms"].as_u64().unwrap() > 0);
     }
 }

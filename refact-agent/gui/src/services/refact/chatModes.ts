@@ -1,10 +1,9 @@
-import { RootState } from "../../app/store";
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { buildApiUrlFromState, hasUsableEngineEndpoint } from "./apiUrl";
+import { createApi, fakeBaseQuery } from "@reduxjs/toolkit/query";
+import { isChatModesMetadata, readMetadataSection } from "./clientState";
+import { useBusProjection } from "./eventBus/store";
 
 export type ChatModeThreadDefaults = {
   include_project_info: boolean;
-  checkpoints_enabled: boolean;
   auto_approve_editing_tools: boolean;
   auto_approve_dangerous_commands: boolean;
 };
@@ -28,47 +27,32 @@ export type ChatModeError = {
   error: string;
 };
 
-export type ChatModesResponse = {
+export type ChatModesMetadata = {
   modes: ChatModeInfo[];
+};
+
+export type ChatModesResponse = ChatModesMetadata & {
   errors: ChatModeError[];
 };
 
 export const chatModesApi = createApi({
   reducerPath: "chatModes",
-  baseQuery: fetchBaseQuery({
-    prepareHeaders: (headers, { getState }) => {
-      const token = (getState() as RootState).config.apiKey;
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-      return headers;
-    },
-  }),
-  endpoints: (builder) => ({
-    getChatModes: builder.query<ChatModesResponse, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        if (!hasUsableEngineEndpoint(state.config)) {
-          return {
-            error: { status: 500, data: "Missing engine endpoint in config" },
-          };
-        }
-
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/chat-modes"),
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-
-        if (result.error) {
-          return { error: result.error };
-        }
-
-        return { data: result.data as ChatModesResponse };
-      },
-    }),
-  }),
-  refetchOnMountOrArgChange: true,
+  baseQuery: fakeBaseQuery(),
+  endpoints: () => ({}),
 });
 
-export const { useGetChatModesQuery } = chatModesApi;
+const modes = { topic: "catalog.modes" };
+
+export function useGetChatModesQuery(_arg?: undefined) {
+  const query = useBusProjection<unknown>(modes);
+  const value = readMetadataSection(query.data, "modes");
+  const data = !query.isError && isChatModesMetadata(value) ? value : undefined;
+  const status = data
+    ? "ready"
+    : query.isError || query.data !== undefined
+      ? "unavailable"
+      : query.isLoading || query.isFetching
+        ? "connecting"
+        : "inactive";
+  return { status, data, isLoading: status === "connecting" } as const;
+}

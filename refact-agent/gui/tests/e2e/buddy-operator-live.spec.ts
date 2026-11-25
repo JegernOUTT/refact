@@ -7,11 +7,82 @@ import {
 } from "@playwright/test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { parseNativeDecisionsBody } from "../../src/features/Buddy/bus/native";
+import { parseBuddySnapshotEnvelope } from "../../src/features/Buddy/bus/envelope";
+import { EventBusClient } from "../../src/services/refact/eventBus/client";
+import type { ControlRequest } from "../../src/services/refact/eventBus/protocol";
+import { fetchBusTransport } from "../../src/services/refact/eventBus/transport";
 
 const questionPath = "/v1/buddy/decisions/questions/b02-native/b02-question";
 const effect = "/scratch/project/.refact/commands/b02-browser.md";
 const origin = "http://127.0.0.1:4173";
 const headers = { Authorization: "Bearer scratch-only-not-a-secret" };
+const questionIdentity = {
+  project_root: "/scratch/project",
+  chat_id: "b02-native",
+  tool_call_id: "b02-question",
+  asked_at_ms: 7,
+};
+
+type Decisions = ReturnType<typeof parseNativeDecisionsBody>;
+
+function readDecisionSnapshot<T>(select: (body: Decisions) => T | undefined) {
+  return new Promise<T>((resolve, reject) => {
+    const client = new EventBusClient(
+      fetchBusTransport(
+        `${origin}/v1/event-bus`,
+        headers.Authorization.slice("Bearer ".length),
+      ),
+      {
+        status(status, error) {
+          if (status === "failed") finish(new Error(error?.message));
+        },
+        hello(identity) {
+          if (!identity.project_id)
+            return finish(new Error("Decision bus has no project identity"));
+          client.replace([
+            {
+              topic: "buddy.decisions",
+              scope: { kind: "project", project_id: identity.project_id },
+            },
+          ]);
+        },
+        frame(_id, frame) {
+          if (frame.type !== "snapshot") return;
+          try {
+            const { body } = parseBuddySnapshotEnvelope(
+              frame.payload,
+              parseNativeDecisionsBody,
+            );
+            if (body.project_root !== questionIdentity.project_root)
+              throw new Error("Decision bus published the wrong project root");
+            const result = select(body);
+            if (result === undefined) return;
+            clearTimeout(deadline);
+            client.stop();
+            resolve(result);
+          } catch (error) {
+            finish(error);
+          }
+        },
+        topicError(_id, error) {
+          finish(new Error(error.message));
+        },
+        invalidate() {},
+      },
+    );
+    const deadline = setTimeout(
+      () => finish(new Error("Timed out waiting for the decision snapshot")),
+      10_000,
+    );
+    function finish(error: unknown) {
+      clearTimeout(deadline);
+      client.stop();
+      reject(error);
+    }
+    client.start();
+  });
+}
 
 async function openDesk(page: Page) {
   await page.goto("/tests/e2e/buddy-operator-live.html");
@@ -215,15 +286,35 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
     await chooseYes(decision(page));
     const pendingRefresh = second.waitForResponse(
       (response) =>
-        response.request().method() === "GET" &&
-        new URL(response.url()).pathname === questionPath,
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/v1/event-bus/control" &&
+        (response.request().postDataJSON() as ControlRequest).reset?.some(
+          ({ topic }) => topic === "buddy.decisions",
+        ) === true,
     );
     await decision(second)
       .getByRole("button", { name: "Refresh decision status" })
       .click();
     const pendingResponse = await pendingRefresh;
-    expect((await pendingResponse.json()).question.status).toBe("pending");
+    expect(pendingResponse.ok()).toBe(true);
+    expect(
+      (pendingResponse.request().postDataJSON() as ControlRequest).reset,
+    ).toEqual([
+      {
+        topic: "buddy.decisions",
+        scope: { kind: "project", project_id: expect.any(String) },
+      },
+    ]);
     await pendingResponse.finished();
+    const pending = await readDecisionSnapshot(({ questions }) =>
+      questions.find(
+        (row) =>
+          row.chat_id === questionIdentity.chat_id &&
+          row.question.tool_call_id === questionIdentity.tool_call_id &&
+          row.question.asked_at_ms === questionIdentity.asked_at_ms,
+      ),
+    );
+    expect(pending.question.status).toBe("pending");
     await settleSecond(
       decision(second).getByRole("button", {
         name: "Submit response",
@@ -273,15 +364,23 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
         exact: true,
       }),
     ).toBeDisabled();
-    const durableUrl = `${questionPath}?project_root=/scratch/project`;
-    const durable = await secondContext.request.get(durableUrl);
-    expect(durable.ok()).toBe(true);
-    const resolved: unknown = await durable.json();
-    expect(resolved).toMatchObject({ question: { status: "answered" } });
+    const durableDecision = () =>
+      readDecisionSnapshot(({ recent }) => {
+        const matching = recent.filter(
+          (row) =>
+            row.durable &&
+            row.chat_id === questionIdentity.chat_id &&
+            row.tool_call_id === questionIdentity.tool_call_id &&
+            row.asked_at_ms === questionIdentity.asked_at_ms,
+        );
+        return matching.length > 0 ? matching : undefined;
+      });
+    const resolved = await durableDecision();
+    expect(resolved).toEqual([
+      { ...questionIdentity, durable: true, status: "answered" },
+    ]);
     await restart(2);
-    const restored = await secondContext.request.get(durableUrl);
-    expect(restored.ok()).toBe(true);
-    expect(await restored.json()).toEqual(resolved);
+    expect(await durableDecision()).toEqual(resolved);
     const staleAfterRestart = await secondContext.request.post(questionPath, {
       data: {
         project_root: "/scratch/project",
@@ -319,6 +418,8 @@ test("actual GUI effect, receipt, two native clients and restart with intelligen
     expect(
       requests.filter((request) => request === `POST ${questionPath}`),
     ).toHaveLength(2);
+    expect(requests).not.toContain(`GET ${questionPath}`);
+    expect(requests).not.toContain("GET /v1/buddy/decisions/current");
     expect(external).toEqual([]);
     writeFileSync(
       "/scratch/browser-requests.json",

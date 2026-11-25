@@ -139,9 +139,7 @@ impl ProjectRegistry {
         root: PathBuf,
         settings: Option<ProjectSettings>,
     ) -> Result<ProjectEntry, String> {
-        let id = self
-            .entry_id_for_root(&root)
-            .unwrap_or_else(|| project_id(&root));
+        let id = self.id_for_open(&root);
         let now = now_ms();
         if let Some(existing) = self.entries.get(&id) {
             if existing.root != root {
@@ -183,6 +181,27 @@ impl ProjectRegistry {
 
     pub fn get(&self, id: &str) -> Option<&ProjectEntry> {
         self.entries.get(id)
+    }
+
+    pub(super) fn project_log_owner(&self, id: &str) -> Option<&ProjectEntry> {
+        let entry = self.entries.get(id)?;
+        (!id.is_empty()
+            && entry.id == id
+            && entry.root.is_absolute()
+            && !self
+                .entries
+                .iter()
+                .any(|(key, other)| key != id && other.id == id))
+        .then_some(entry)
+    }
+
+    pub(super) fn project_log_path(&self, daemon_dir: &Path, id: &str) -> Option<PathBuf> {
+        let entry = self.project_log_owner(id)?;
+        Some(super::paths::project_worker_log_path(
+            daemon_dir,
+            id,
+            &entry.root,
+        ))
     }
 
     pub async fn set_automation_suspended(
@@ -235,10 +254,11 @@ impl ProjectRegistry {
         Ok(None)
     }
 
-    fn entry_id_for_root(&self, root: &Path) -> Option<String> {
+    pub(super) fn id_for_open(&self, root: &Path) -> String {
         self.entries
             .iter()
             .find_map(|(id, entry)| (entry.root == root).then(|| id.clone()))
+            .unwrap_or_else(|| project_id(root))
     }
 }
 
@@ -332,33 +352,14 @@ pub async fn open_project(
             return (StatusCode::BAD_REQUEST, Json(json!({"error": message}))).into_response();
         }
     };
-    let entry = {
-        let mut registry = state.projects.write().await;
-        match registry
-            .open_with_settings(root, request.settings.clone())
-            .await
-        {
-            Ok(entry) => match registry.set_automation_suspended(&entry.id, false).await {
-                Ok(Some(entry)) => {
-                    state.supervisor.set_automation_suspended(&entry.id, false);
-                    entry
-                }
-                Ok(None) => unreachable!("just opened project missing"),
-                Err(error) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": error})),
-                    )
-                        .into_response()
-                }
-            },
-            Err(error) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": error})),
-                )
-                    .into_response();
-            }
+    let entry = match state.open_registered_project(root, request.settings).await {
+        Ok(entry) => entry,
+        Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": error})),
+            )
+                .into_response();
         }
     };
     state.sync_project_liveness(&entry).await;
@@ -501,38 +502,8 @@ pub async fn forget_project(
     State((state, _)): State<(Arc<DaemonState>, u16)>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    {
-        let registry = state.projects.read().await;
-        if registry.get(&id).is_none() {
-            return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
-        }
-    }
-    if let Err(error) = state.supervisor.stop_worker(&id).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": error})),
-        )
-            .into_response();
-    }
-    let result = {
-        let mut registry = state.projects.write().await;
-        registry.forget(&id).await
-    };
-    match result {
-        Ok(true) => {
-            if let Err(error) = state.purge_project_runtime(&id).await {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"error": error})),
-                )
-                    .into_response();
-            }
-            let _ = state
-                .events
-                .emit("project_forgotten", Some(id), json!({}))
-                .await;
-            Json(json!({"success": true})).into_response()
-        }
+    match state.forget_registered_project(id).await {
+        Ok(true) => Json(json!({"success": true})).into_response(),
         Ok(false) => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -579,6 +550,57 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn project_log_lookup_validates_persisted_ownership_before_using_the_safe_key() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("projects.json");
+        let root = dir.path().join("root");
+        let another_root = dir.path().join("another");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&another_root).unwrap();
+        let mut registry = ProjectRegistry::empty(path.clone());
+        let mut entry = registry.open(root.clone()).await.unwrap();
+        let id = "../../stored/id";
+        entry.id = id.to_string();
+        let load = |entries: HashMap<&str, &ProjectEntry>| {
+            std::fs::write(&path, serde_json::to_vec(&entries).unwrap()).unwrap();
+            ProjectRegistry::load(path.clone())
+        };
+        let registry = load(HashMap::from([(id, &entry)])).await;
+        let log = registry.project_log_path(dir.path(), id).unwrap();
+        assert_eq!(log.parent().unwrap(), dir.path().join("logs"));
+        let name = log.file_name().unwrap().to_str().unwrap();
+        assert_eq!(name.len(), "project-worker-".len() + 64 + ".log".len());
+        assert!(crate::daemon::paths::is_project_worker_log_name(name));
+        assert_ne!(
+            log,
+            crate::daemon::paths::project_worker_log_path(dir.path(), id, &another_root)
+        );
+        assert_ne!(
+            log,
+            crate::daemon::paths::project_worker_log_path(dir.path(), "unrelated-id", &root)
+        );
+
+        let registry = load(HashMap::from([("mismatch", &entry)])).await;
+        assert!(registry.project_log_path(dir.path(), id).is_none());
+        assert!(registry.project_log_path(dir.path(), "mismatch").is_none());
+        let registry = load(HashMap::from([(id, &entry), ("alias", &entry)])).await;
+        assert!(registry.project_log_path(dir.path(), id).is_none());
+        assert!(registry.project_log_path(dir.path(), "alias").is_none());
+
+        for invalid in [PathBuf::from("relative"), PathBuf::new()] {
+            entry.root = invalid;
+            let registry = load(HashMap::from([(id, &entry)])).await;
+            assert!(registry.project_log_owner(id).is_none());
+            assert!(registry.project_log_path(dir.path(), id).is_none());
+        }
+        entry.root = dir.path().join("missing-absolute-root");
+        assert!(!entry.root.exists());
+        let registry = load(HashMap::from([(id, &entry)])).await;
+        assert_eq!(registry.project_log_owner(id), Some(&entry));
+        assert!(registry.project_log_path(dir.path(), id).is_some());
+    }
 
     struct EnvGuard {
         keys: Vec<(&'static str, Option<String>)>,
@@ -796,195 +818,273 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(daemon)]
     async fn open_list_get_pin_forget_flow() {
-        let Some(_env) = EnvGuard::fake_worker() else {
+        use crate::daemon::{chat_client, config::DaemonConfig, events::EventBus, server};
+        use crate::daemon::{state::WorkerRow, supervisor::WorkerState};
+        use futures::{stream::BoxStream, FutureExt, StreamExt};
+        use refact_runtime_api::event_bus::{Cursor, DataEnvelope, DataType, Interest, Scope, Topic};
+        use reqwest::{Method, StatusCode};
+        use serde::de::DeserializeOwned;
+        use std::{panic::AssertUnwindSafe, time::Duration};
+
+        type Feed = BoxStream<'static, Result<DataEnvelope, chat_client::ChatClientError>>;
+
+        #[derive(Debug, Default)]
+        struct Rows {
+            projects: Option<(Cursor, Vec<ProjectView>)>,
+            workers: Option<(Cursor, Vec<WorkerRow>)>,
+        }
+
+        fn set_rows<T: DeserializeOwned>(rows: &mut Option<(Cursor, Vec<T>)>, data: DataEnvelope) {
+            if let Some((previous, _)) = rows.as_ref() {
+                assert_eq!(data.epoch, previous.epoch, "{} epoch", data.topic.name());
+                assert!(data.seq > previous.seq, "{} sequence", data.topic.name());
+            }
+            *rows = Some((
+                Cursor {
+                    epoch: data.epoch,
+                    seq: data.seq,
+                },
+                serde_json::from_value(data.payload).expect("daemon snapshot rows"),
+            ));
+        }
+
+        impl Rows {
+            async fn wait_for(
+                &mut self,
+                feed: &mut Feed,
+                stage: &str,
+                matches: impl Fn(&[ProjectView], &[WorkerRow]) -> bool,
+            ) {
+                let result = tokio::time::timeout(Duration::from_secs(10), async {
+                    loop {
+                        let data = feed
+                            .next()
+                            .await
+                            .expect("root bus ended")
+                            .expect("root bus");
+                        assert_eq!(data.scope, Scope::Daemon);
+                        assert_eq!(data.subscription_revision, 1);
+                        match (data.topic, data.data_type) {
+                            (Topic::DaemonProjects, DataType::Snapshot) => {
+                                set_rows(&mut self.projects, data);
+                            }
+                            (Topic::DaemonWorkers, DataType::Snapshot) => {
+                                set_rows(&mut self.workers, data);
+                            }
+                            (Topic::DaemonProjects, DataType::Unavailable)
+                                if self.projects.is_none() => {}
+                            (Topic::DaemonWorkers, DataType::Unavailable)
+                                if self.workers.is_none() => {}
+                            _ => panic!("{stage}: unexpected root bus record {data:?}"),
+                        }
+                        if let (Some((_, projects)), Some((_, workers))) =
+                            (&self.projects, &self.workers)
+                        {
+                            if matches(projects, workers) {
+                                return;
+                            }
+                        }
+                    }
+                })
+                .await;
+                assert!(result.is_ok(), "{stage}: last root bus rows: {self:?}");
+            }
+        }
+
+        let Some(mut env) = EnvGuard::fake_worker() else {
             return;
         };
-        use crate::daemon::{config::DaemonConfig, events::EventBus, state::DaemonState};
-        use axum::body::Body;
-        use hyper::{Request, StatusCode};
-        use tower::ServiceExt;
-
         let dir = tempdir().unwrap();
+        let cache_key = "REFACT_DAEMON_CACHE_DIR";
+        env.keys.push((cache_key, std::env::var(cache_key).ok()));
+        std::env::set_var(cache_key, dir.path().join("cache"));
         let proj = dir.path().join("myproject");
-        std::fs::create_dir_all(&proj).unwrap();
-
-        let state = DaemonState::new(
-            DaemonConfig::default(),
+        std::fs::create_dir(&proj).unwrap();
+        let canonical_root = canonicalize_root(proj.to_str().unwrap()).unwrap();
+        let token = crate::daemon::auth::generate_token();
+        let mut config = DaemonConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            ..DaemonConfig::default()
+        };
+        config.auth.enabled = true;
+        config.auth.token = Some(token.clone());
+        let listener = server::bind_listener(&config).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let state = DaemonState::new_with_daemon_dir(
+            config,
             EventBus::new(dir.path().join("events.jsonl")),
-            None,
+            Some(token.clone()),
+            dir.path().join("daemon"),
+            port,
         );
-        state.load_projects(dir.path().join("projects.json")).await;
+        let projects_path = dir.path().join("projects.json");
+        state.load_projects(projects_path.clone()).await;
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            server::prepare(listener, state.clone(), port).unwrap(),
+        ));
 
-        let router = crate::daemon::server::make_router(state.clone(), 8488);
-
-        let body =
-            serde_json::to_vec(&serde_json::json!({"root": proj.to_str().unwrap()})).unwrap();
-        let resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/daemon/v1/projects/open")
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .unwrap(),
+        let result = AssertUnwindSafe(async {
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let base = format!("http://127.0.0.1:{port}/daemon/v1");
+            let request = |method, path: &str| {
+                client
+                    .request(method, format!("{base}{path}"))
+                    .bearer_auth(&token)
+                    .timeout(Duration::from_secs(125))
+            };
+            let interests = [Topic::DaemonProjects, Topic::DaemonWorkers]
+                .into_iter()
+                .map(|topic| Interest {
+                    topic,
+                    scope: Scope::Daemon,
+                    cursor: None,
+                })
+                .collect();
+            let mut feed = chat_client::subscribe_bus(
+                &client,
+                &format!("{base}/event-bus"),
+                Some(&token),
+                interests,
             )
             .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = hyper::body::to_bytes(resp.into_body()).await.unwrap();
-        let open_resp: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let project_id = open_resp["project_id"].as_str().unwrap().to_string();
-        assert_eq!(open_resp["worker"]["state"], "ready");
-        assert!(open_resp["worker"]["pid"].as_u64().is_some());
+            .expect("subscribe on the authenticated root bus");
+            let mut rows = Rows::default();
+            rows.wait_for(&mut feed, "initial", |projects, workers| {
+                projects.is_empty() && workers.is_empty()
+            })
+            .await;
 
-        let list_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/daemon/v1/projects")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(list_resp.status(), StatusCode::OK);
-        let bytes = hyper::body::to_bytes(list_resp.into_body()).await.unwrap();
-        let list: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(list.len(), 1);
+            let response = request(Method::POST, "/projects/open")
+                .json(&json!({"root": proj}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let opened: serde_json::Value = response.json().await.unwrap();
+            let project_id = opened["project_id"].as_str().unwrap();
+            assert_eq!(project_id, super::project_id(&canonical_root));
+            let opened_worker: WorkerInfo =
+                serde_json::from_value(opened["worker"].clone()).unwrap();
+            assert_eq!(opened_worker.state, WorkerState::Ready);
+            assert!(opened_worker.pid.is_some());
+            let project_path = format!("/projects/{project_id}");
+            let is_project = |projects: &[ProjectView], pinned, suspended| {
+                matches!(projects, [row] if row.entry.id == project_id
+                    && row.entry.root == canonical_root && row.entry.pinned == pinned
+                    && row.entry.automation_suspended == suspended)
+            };
+            let is_worker = |workers: &[WorkerRow], state, pid| {
+                matches!(workers, [row] if row.project_id == project_id
+                    && row.root == canonical_root && row.state == state && row.pid == pid)
+            };
+            rows.wait_for(&mut feed, "registered and ready", |projects, workers| {
+                is_project(projects, false, false)
+                    && is_worker(workers, WorkerState::Ready, opened_worker.pid)
+            })
+            .await;
 
-        let get_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/daemon/v1/projects/{project_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(get_resp.status(), StatusCode::OK);
+            for (path, expected) in [
+                ("/projects", StatusCode::NOT_FOUND),
+                (project_path.as_str(), StatusCode::METHOD_NOT_ALLOWED),
+            ] {
+                let response = request(Method::GET, path).send().await.unwrap();
+                assert_eq!(response.status(), expected, "retired GET {path}");
+            }
 
-        let pin_body = serde_json::to_vec(&serde_json::json!({"pinned": true})).unwrap();
-        let pin_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/daemon/v1/projects/{project_id}/pin"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(pin_body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(pin_resp.status(), StatusCode::OK);
-        let bytes = hyper::body::to_bytes(pin_resp.into_body()).await.unwrap();
-        let pinned_entry: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(pinned_entry["pinned"], true);
+            let response = request(Method::POST, &format!("{project_path}/pin"))
+                .json(&json!({"pinned": true}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let pinned: ProjectEntry = response.json().await.unwrap();
+            assert!(pinned.pinned);
+            rows.wait_for(&mut feed, "pinned", |projects, _| {
+                is_project(projects, true, false)
+            })
+            .await;
 
-        let restart_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/daemon/v1/projects/{project_id}/restart"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(restart_resp.status(), StatusCode::OK);
-        let bytes = hyper::body::to_bytes(restart_resp.into_body())
-            .await
-            .unwrap();
-        let restarted: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(restarted["state"], "ready");
+            let restart_path = format!("{project_path}/restart");
+            let response = request(Method::POST, &restart_path).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let restarted: WorkerInfo = response.json().await.unwrap();
+            assert_eq!(restarted.state, WorkerState::Ready);
+            assert!(restarted.pid.is_some());
+            assert_ne!(restarted.pid, opened_worker.pid);
+            rows.wait_for(&mut feed, "restarted and ready", |projects, workers| {
+                is_project(projects, true, false)
+                    && is_worker(workers, WorkerState::Ready, restarted.pid)
+            })
+            .await;
 
-        let stop_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/daemon/v1/projects/{project_id}/stop"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(stop_resp.status(), StatusCode::OK);
-        let bytes = hyper::body::to_bytes(stop_resp.into_body()).await.unwrap();
-        let stopped: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(stopped["state"], "stopped");
-        let held = state
-            .projects
-            .read()
-            .await
-            .get(&project_id)
+            let response = request(Method::POST, &format!("{project_path}/stop"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let stopped: WorkerInfo = response.json().await.unwrap();
+            assert_eq!(stopped.state, WorkerState::Stopped);
+            rows.wait_for(&mut feed, "explicitly stopped", |projects, workers| {
+                is_project(projects, true, true) && is_worker(workers, WorkerState::Stopped, None)
+            })
+            .await;
+            let held = state.projects.read().await.get(project_id).unwrap().clone();
+            assert!(held.automation_suspended);
+            assert!(state.supervisor.ensure_worker_auto(&held).await.is_err());
+            let persisted = ProjectRegistry::load(projects_path).await;
+            assert!(persisted.get(project_id).unwrap().automation_suspended);
+
+            let response = request(Method::POST, &restart_path).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let resumed: WorkerInfo = response.json().await.unwrap();
+            assert!(resumed.pid.is_some());
+            rows.wait_for(&mut feed, "resumed and ready", |projects, workers| {
+                is_project(projects, true, false)
+                    && is_worker(workers, WorkerState::Ready, resumed.pid)
+            })
+            .await;
+            assert!(
+                !state
+                    .projects
+                    .read()
+                    .await
+                    .get(project_id)
+                    .unwrap()
+                    .automation_suspended
+            );
+            assert_eq!(
+                state
+                    .supervisor
+                    .worker_info(project_id)
+                    .await
+                    .unwrap()
+                    .state,
+                WorkerState::Ready
+            );
+
+            let response = request(Method::DELETE, &project_path).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(state.supervisor.worker_info(project_id).await.is_none());
+            rows.wait_for(&mut feed, "forgotten", |projects, workers| {
+                projects.is_empty() && workers.is_empty()
+            })
+            .await;
+        })
+        .catch_unwind()
+        .await;
+        state.request_shutdown("test".into());
+        let result_workers =
+            tokio::time::timeout(Duration::from_secs(30), state.supervisor.stop_all()).await;
+        let result_server = tokio::time::timeout(Duration::from_secs(10), server).await;
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        result_workers.expect("worker shutdown timed out");
+        result_server
+            .expect("daemon shutdown timed out")
             .unwrap()
-            .clone();
-        assert!(held.automation_suspended);
-        assert!(state.supervisor.ensure_worker_auto(&held).await.is_err());
-        let persisted = ProjectRegistry::load(dir.path().join("projects.json")).await;
-        assert!(persisted.get(&project_id).unwrap().automation_suspended);
-
-        let resumed = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/daemon/v1/projects/{project_id}/restart"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
             .unwrap();
-        assert_eq!(resumed.status(), StatusCode::OK);
-        assert!(
-            !state
-                .projects
-                .read()
-                .await
-                .get(&project_id)
-                .unwrap()
-                .automation_suspended
-        );
-        assert_eq!(
-            state
-                .supervisor
-                .worker_info(&project_id)
-                .await
-                .unwrap()
-                .state,
-            crate::daemon::supervisor::WorkerState::Ready
-        );
-
-        let forget_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("DELETE")
-                    .uri(format!("/daemon/v1/projects/{project_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(forget_resp.status(), StatusCode::OK);
-        assert!(state.supervisor.worker_info(&project_id).await.is_none());
-
-        let gone_resp = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/daemon/v1/projects/{project_id}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(gone_resp.status(), StatusCode::NOT_FOUND);
-        state.supervisor.stop_all().await;
     }
 
     #[tokio::test]

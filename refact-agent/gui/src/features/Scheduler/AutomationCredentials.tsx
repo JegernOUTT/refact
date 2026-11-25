@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useState } from "react";
 import { Flex, Heading, Text } from "@radix-ui/themes";
 import { Button, Field, FieldText } from "../../components/ui";
 import { useAppSelector } from "../../hooks/useAppSelector";
@@ -52,9 +52,6 @@ export function AutomationCredentials() {
       );
     }
   }, [token]);
-  useEffect(() => {
-    if (available) void refresh();
-  }, [available, refresh]);
 
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -83,9 +80,10 @@ export function AutomationCredentials() {
     setNotice("");
     try {
       await mutateCredential(request, token);
-      await refresh();
+      setCatalog(null);
+      setSelection(null);
       setNotice(
-        "Credential operation completed. Enrollment does not authorize any source.",
+        "Credential operation completed. Refresh to view current metadata. Enrollment does not authorize any source.",
       );
     } catch {
       setNotice(

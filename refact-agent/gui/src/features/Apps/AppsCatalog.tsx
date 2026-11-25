@@ -18,7 +18,7 @@ import {
   isAppRecord,
   isAppManifest,
   type CatalogApp,
-  useGetAppsQuery,
+  useAppsCatalog,
 } from "../../services/refact/apps";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import { AppIcon } from "./AppIcon";
@@ -551,7 +551,6 @@ export function AppsCatalog({
   );
 }
 
-/** Dock content only; the rail owns the always-mounted stream listener. */
 export function AppsDockPanel() {
   const dispatch = useAppDispatch();
   const focusedChatId = useAppSelector(selectFocusedWorkspaceChatId);
@@ -561,10 +560,7 @@ export function AppsDockPanel() {
     hasUsableEngineEndpoint(state.config),
   );
   const isNarrow = useMediaQuery(WORKSPACE_NARROW_QUERY);
-  const { data, isLoading, isError, refetch } = useGetAppsQuery(chatId, {
-    skip: !ready,
-    pollingInterval: 15000,
-  });
+  const { data, isLoading, isError, refetch } = useAppsCatalog(ready);
   const onNavigate = () => {
     if (isNarrow) dispatch(setDockOpen(false));
   };
@@ -576,9 +572,7 @@ export function AppsDockPanel() {
       loading={isLoading}
       unavailable={!ready}
       error={isError}
-      onRetry={() => {
-        void refetch();
-      }}
+      onRetry={refetch}
       onNavigate={onNavigate}
       onOpen={(app) => {
         dispatch(

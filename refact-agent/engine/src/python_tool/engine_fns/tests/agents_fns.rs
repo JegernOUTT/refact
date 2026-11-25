@@ -17,15 +17,16 @@ pub(super) async fn scoped_session(app: &AppState, project: &std::path::Path) {
             ..Default::default()
         }),
     );
-    let (root, _) = crate::caps::project_model_defaults_state(app.gcx.clone()).await;
     {
-        let mut state = app.gcx.caps_state.write().await;
-        state.caps = Some(std::sync::Arc::new(caps));
-        state.loaded_project_root = Some(root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            std::sync::Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let session = session(app).await;
     let mut session = session.lock().await;
@@ -300,30 +301,20 @@ async fn agents_tasks_and_set_task() {
 }
 
 #[tokio::test]
-async fn agents_worktrees_wait_graph_and_checkpoints() {
+async fn agents_worktrees_and_wait_graph() {
     let (dir, app, ccx) = fixture().await;
     init_repo(&dir.path().join("project"));
     scoped_session(&app, &dir.path().join("project")).await;
-    {
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), "hi".into());
-        message.checkpoints = vec![refact_core::chat_types::Checkpoint {
-            workspace_folder: dir.path().join("project"),
-            commit_hash: "abc123".into(),
-        }];
-        ccx.lock().await.messages = vec![message];
-    }
     let m = run_ccx(
         ccx,
-        "w = await engine('agents.worktrees')\nc = await engine('agents.checkpoints')\ng = await engine('agents.wait_graph')\ntry:\n    await engine('agents.worktree_diff', worktree_id='nothing-here')\n    d = 'ran'\nexcept TypeError as e:\n    d = str(e)\n[w['data'], c['data'], d, g['ok'], g['data'], g['error']]",
+        "w = await engine('agents.worktrees')\ng = await engine('agents.wait_graph')\ntry:\n    await engine('agents.worktree_diff', worktree_id='nothing-here')\n    d = 'ran'\nexcept TypeError as e:\n    d = str(e)\n[w['data'], d, g['ok'], g['data'], g['error']]",
     )
     .await;
     let out = result(&m);
     assert!(out.is_array(), "{}", m.content.content_text_only());
     assert_eq!(out[0]["worktrees"], json!([]), "{out}");
     assert_eq!(out[0]["truncated"], false);
-    assert_eq!(out[1]["checkpoints"][0]["commit_hash"], "abc123", "{out}");
-    assert_eq!(out[1]["checkpoints"][0]["message_index"], 0);
-    assert_ne!(out[2], "ran", "{out}");
-    assert_eq!(out[3], true, "{out}");
-    assert_eq!(out[4]["wait_graph"]["edges"], json!([]), "{out}");
+    assert_ne!(out[1], "ran", "{out}");
+    assert_eq!(out[2], true, "{out}");
+    assert_eq!(out[3]["wait_graph"]["edges"], json!([]), "{out}");
 }

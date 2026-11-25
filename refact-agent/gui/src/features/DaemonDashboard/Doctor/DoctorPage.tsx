@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw, Stethoscope } from "lucide-react";
 
 import {
@@ -26,6 +26,7 @@ import {
   type DoctorSeverity,
   type StaleModelFix,
 } from "./clientChecks";
+import { useDoctorObservations } from "./useDoctorObservations";
 import { applyStaleModelFix } from "./fixActions";
 import { FindingCard } from "./FindingCard";
 import styles from "./Doctor.module.css";
@@ -50,7 +51,7 @@ type FixStatus = "idle" | "applying" | "applied" | "error";
 
 function FixOutcome({ status }: { status: FixStatus }) {
   if (status === "applied") {
-    return <span className={styles.fixSuccess}>Applied — rechecking</span>;
+    return <span className={styles.fixSuccess}>Applied</span>;
   }
   if (status === "error") {
     return <span className={styles.fixError}>Fix failed. Try again.</span>;
@@ -61,11 +62,9 @@ function FixOutcome({ status }: { status: FixStatus }) {
 function StaleModelFixControl({
   daemonBase,
   fix,
-  onRecheck,
 }: {
   daemonBase: string;
   fix: StaleModelFix;
-  onRecheck: () => void;
 }) {
   const [model, setModel] = useState(fix.availableModels[0] ?? "");
   const [status, setStatus] = useState<FixStatus>("idle");
@@ -79,7 +78,6 @@ function StaleModelFixControl({
     try {
       await applyStaleModelFix(daemonBase, fix, model);
       setStatus("applied");
-      onRecheck();
     } catch {
       setStatus("error");
     }
@@ -105,13 +103,7 @@ function StaleModelFixControl({
   );
 }
 
-function RestartWorkerFixControl({
-  projectId,
-  onRecheck,
-}: {
-  projectId: string;
-  onRecheck: () => void;
-}) {
+function RestartWorkerFixControl({ projectId }: { projectId: string }) {
   const [restartProject, result] = useRestartProjectMutation();
   const [status, setStatus] = useState<FixStatus>("idle");
 
@@ -120,7 +112,6 @@ function RestartWorkerFixControl({
     try {
       await restartProject(projectId).unwrap();
       setStatus("applied");
-      onRecheck();
     } catch {
       setStatus("error");
     }
@@ -183,29 +174,16 @@ function FindingFix({
   daemonBase,
   fix,
   onOpenSettings,
-  onRecheck,
 }: {
   daemonBase: string;
   fix: DoctorFix;
   onOpenSettings: () => void;
-  onRecheck: () => void;
 }) {
   switch (fix.kind) {
     case "stale_default_model":
-      return (
-        <StaleModelFixControl
-          daemonBase={daemonBase}
-          fix={fix}
-          onRecheck={onRecheck}
-        />
-      );
+      return <StaleModelFixControl daemonBase={daemonBase} fix={fix} />;
     case "restart_worker":
-      return (
-        <RestartWorkerFixControl
-          onRecheck={onRecheck}
-          projectId={fix.projectId}
-        />
-      );
+      return <RestartWorkerFixControl projectId={fix.projectId} />;
     case "run_update":
       return (
         <Button onClick={onOpenSettings} size="sm">
@@ -242,43 +220,60 @@ export function DoctorPage() {
   const dispatch = useAppDispatch();
   const config = useAppSelector(selectConfig);
   const daemonBase = resolveDaemonBaseUrl(config);
-  const { data: workersData, isLoading: workersLoading } =
-    useListProjectsQuery(undefined);
-  const workers = workersData ?? emptyWorkers;
-  const [findings, setFindings] = useState<DoctorFinding[] | null>(null);
-  const [running, setRunning] = useState(true);
-  const [runToken, setRunToken] = useState(0);
+  const {
+    data: workers,
+    isLoading: workersLoading,
+    error: workersError,
+  } = useListProjectsQuery();
+  const observations = useDoctorObservations(workers ?? emptyWorkers);
+  const [liveFindings, setLiveFindings] = useState<DoctorFinding[] | null>(
+    null,
+  );
+  const [running, setRunning] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
 
-  const recheck = useCallback(() => {
-    setRunToken((token) => token + 1);
-  }, []);
+  async function recheck() {
+    if (pending.current && !pending.current.signal.aborted) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setRunning(true);
+    try {
+      const [serverFindings, clientFindings] = await Promise.all([
+        fetchServerFindings(daemonBase, controller.signal).catch(() => [
+          serverCheckFailedFinding,
+        ]),
+        runClientChecks(daemonBase, observations.projects, controller.signal),
+      ]);
+      if (!controller.signal.aborted)
+        setLiveFindings([...serverFindings, ...clientFindings]);
+    } finally {
+      if (!controller.signal.aborted) setRunning(false);
+      if (pending.current === controller) pending.current = null;
+    }
+  }
 
   const openSettings = useCallback(() => {
     dispatch(navigateDashboard({ page: "settings", params: {} }));
   }, [dispatch]);
-
-  useEffect(() => {
-    if (workersLoading) return;
-    const controller = new AbortController();
-    setRunning(true);
-    void Promise.all([
-      fetchServerFindings(daemonBase, controller.signal).catch(() => [
-        serverCheckFailedFinding,
-      ]),
-      runClientChecks(daemonBase, workers, controller.signal),
-    ]).then(([serverFindings, clientFindings]) => {
-      if (controller.signal.aborted) return;
-      setFindings([...serverFindings, ...clientFindings]);
-      setRunning(false);
-    });
-    return () => controller.abort();
-  }, [daemonBase, runToken, workers, workersLoading]);
+  const findings = useMemo(
+    () => [
+      ...new Map(
+        [...(liveFindings ?? []), ...observations.findings].map((finding) => [
+          finding.id,
+          finding,
+        ]),
+      ).values(),
+    ],
+    [liveFindings, observations.findings],
+  );
+  const loading = workersLoading || observations.loading;
 
   const sections = useMemo(
     () =>
       SEVERITY_SECTIONS.map((section) => ({
         ...section,
-        findings: (findings ?? []).filter(
+        findings: findings.filter(
           (finding) => finding.severity === section.severity,
         ),
       })).filter((section) => section.findings.length > 0),
@@ -286,13 +281,15 @@ export function DoctorPage() {
   );
 
   const infoFindings = useMemo(
-    () => (findings ?? []).filter((finding) => finding.severity === "info"),
+    () => findings.filter((finding) => finding.severity === "info"),
     [findings],
   );
 
   const allGreen =
     !running &&
-    findings !== null &&
+    !loading &&
+    !workersError &&
+    liveFindings !== null &&
     findings.every((finding) => finding.severity === "info");
 
   return (
@@ -302,13 +299,18 @@ export function DoctorPage() {
           <h2 id="doctor-heading">Doctor</h2>
           <p>Daemon and project health checks with guided fixes.</p>
         </div>
-        <Button disabled={running} onClick={recheck} variant="outline">
+        <Button
+          disabled={running || loading}
+          onClick={() => void recheck()}
+          variant="outline"
+        >
           <Icon icon={RefreshCw} size="sm" />
           {running ? "Running checks…" : "Run checks"}
         </Button>
       </header>
 
-      {running && findings === null ? (
+      {(loading || (running && liveFindings === null)) &&
+      findings.length === 0 ? (
         <Surface
           aria-label="Running checks"
           className={styles.group}
@@ -333,6 +335,18 @@ export function DoctorPage() {
         </Surface>
       ) : null}
 
+      {workersError ? <p role="alert">Project health is unavailable.</p> : null}
+      {!loading &&
+      !running &&
+      !workersError &&
+      liveFindings === null &&
+      findings.length === 0 ? (
+        <EmptyState
+          description="No issues reported by the live project data. Run checks for a daemon and provider diagnostic."
+          icon={Stethoscope}
+          title="No project issues reported"
+        />
+      ) : null}
       {allGreen ? (
         <EmptyState
           description="Daemon, workers, providers, and default models look healthy."
@@ -358,7 +372,6 @@ export function DoctorPage() {
                 finding={finding}
                 key={finding.id}
                 onOpenSettings={openSettings}
-                onRecheck={recheck}
               />
             ))}
           </ul>
@@ -384,7 +397,6 @@ export function DoctorPage() {
                   finding={finding}
                   key={finding.id}
                   onOpenSettings={openSettings}
-                  onRecheck={recheck}
                 />
               ))}
             </ul>
@@ -399,12 +411,10 @@ function FindingCardWithFix({
   daemonBase,
   finding,
   onOpenSettings,
-  onRecheck,
 }: {
   daemonBase: string;
   finding: DoctorFinding;
   onOpenSettings: () => void;
-  onRecheck: () => void;
 }) {
   return (
     <FindingCard
@@ -414,7 +424,6 @@ function FindingCardWithFix({
             daemonBase={daemonBase}
             fix={finding.fix}
             onOpenSettings={onOpenSettings}
-            onRecheck={onRecheck}
           />
         ) : undefined
       }

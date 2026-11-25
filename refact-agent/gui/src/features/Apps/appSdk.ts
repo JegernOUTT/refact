@@ -268,6 +268,7 @@ export type AppBridgeHostOptions = AppBinding & {
   getFrame: () => HTMLIFrameElement | null;
   handlers: AppChildHandlers;
   onRejected?: (reason: string, data: unknown) => void;
+  onReady?: () => void;
 };
 
 type Pending = {
@@ -498,6 +499,7 @@ export class AppBridgeHost {
           result: result ?? null,
         }),
       );
+      if (req.method === "ready") this.options.onReady?.();
     } catch (err) {
       if (epoch !== this.epoch) return;
       const code = err instanceof AppBridgeError ? err.code : "handler_error";

@@ -1,12 +1,11 @@
 //! Structured metrics and the auditable explanation log (M10).
 //!
 //! Two things live here. **Series** measure the pressure points this program
-//! already has: queue latency, permits, provider pressure and its AIMD state,
-//! unknown file attribution, stale-write rejections, delivery lag, duplicates
-//! and expiry, abandoned claims, recovery decisions, evidence cache validity,
-//! causal-trace completeness and context payload size. **Explanations** record
-//! why an automatic decision was taken: the decision, the inputs that produced
-//! it and the rule that fired.
+//! already has: queue latency, unknown file attribution, stale-write
+//! rejections, delivery lag, duplicates and expiry, abandoned claims, recovery
+//! decisions, evidence cache validity, causal-trace completeness and context
+//! payload size. **Explanations** record why an automatic decision was taken:
+//! the decision, the inputs that produced it and the rule that fired.
 //!
 //! **Never fails, never delays.** Recording is an in-memory map update behind a
 //! mutex whose poisoning is recovered, exactly as O-3a's causal recorder
@@ -37,16 +36,12 @@ use sha2::{Digest, Sha256};
 /// Label names safe to export. A label outside this set is dropped rather than
 /// guessed at, because an arbitrary key is how an environment value escapes.
 pub const ALLOWED_LABELS: &[&str] = &[
-    "bucket", "class", "decision", "kind", "outcome", "priority", "reason", "result", "source",
-    "state", "verdict",
+    "decision", "kind", "outcome", "reason", "result", "source", "state", "verdict",
 ];
 
 pub const EVIDENCE_VERDICTS: &str = "evidence_verdicts";
 pub const EVIDENCE_CACHE: &str = "evidence_cache";
 pub const QUEUE_LATENCY_MS: &str = "queue_latency_ms";
-pub const PERMITS: &str = "permits";
-pub const PROVIDER_PRESSURE: &str = "provider_pressure";
-pub const PROVIDER_AIMD: &str = "provider_aimd";
 pub const UNKNOWN_FILE_ATTRIBUTION: &str = "unknown_file_attribution";
 pub const STALE_WRITE_REJECTIONS: &str = "stale_write_rejections";
 pub const DELIVERY_LAG_MS: &str = "delivery_lag_ms";
@@ -74,7 +69,6 @@ pub enum Decision {
     Denial,
     Retry,
     MergeRefusal,
-    BackpressureDeferral,
     GoalCompletion,
     GoalRefusal,
 }
@@ -86,7 +80,6 @@ impl Decision {
             Decision::Denial => "denial",
             Decision::Retry => "retry",
             Decision::MergeRefusal => "merge_refusal",
-            Decision::BackpressureDeferral => "backpressure_deferral",
             Decision::GoalCompletion => "goal_completion",
             Decision::GoalRefusal => "goal_refusal",
         }
@@ -415,10 +408,12 @@ impl MetricsRecorder {
         }
         if !series.contains_key(&key) && series.len() >= caps.max_series {
             bump(&mut series, SeriesKey::new(SERIES_DROPPED, Vec::new()), 1);
+            crate::event_bus::work_topics::METRICS_CHANGED.bump();
             return;
         }
         let updated = apply(series.get(&key).copied());
         series.insert(key, updated);
+        crate::event_bus::work_topics::METRICS_CHANGED.bump();
     }
 
     pub fn increment(&self, name: &'static str, labels: Vec<(&'static str, String)>, by: u64) {
@@ -513,6 +508,7 @@ impl MetricsRecorder {
             evicted += 1;
         }
         drop(explanations);
+        crate::event_bus::work_topics::METRICS_CHANGED.bump();
         if evicted > 0 {
             self.increment_with(caps, EXPLANATIONS_DROPPED, Vec::new(), evicted);
         }
@@ -560,6 +556,7 @@ impl MetricsRecorder {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        crate::event_bus::work_topics::METRICS_CHANGED.bump();
     }
 }
 
@@ -700,67 +697,6 @@ pub fn record_trace_completeness(complete: bool) {
 
 pub fn record_context_payload(kind: &'static str, bytes: i64) {
     observe(CONTEXT_PAYLOAD_BYTES, vec![label("kind", kind)], bytes);
-}
-
-/// Sample provider pressure and AIMD state from the registry's own snapshot.
-/// Reading what the controller already tracks adds nothing to the request path.
-pub fn sample_provider_pressure() {
-    if !caps().enabled {
-        return;
-    }
-    let Some(registry) = refact_providers::pressure::pressure_registry() else {
-        return;
-    };
-    for bucket in registry.snapshots() {
-        let name = bucket.bucket.clone();
-        gauge(
-            PERMITS,
-            vec![label("bucket", name.clone()), label("kind", "in_flight")],
-            i64::from(bucket.in_flight),
-        );
-        gauge(
-            PERMITS,
-            vec![
-                label("bucket", name.clone()),
-                label("kind", "interactive_in_flight"),
-            ],
-            i64::from(bucket.interactive_in_flight),
-        );
-        gauge(
-            PERMITS,
-            vec![label("bucket", name.clone()), label("kind", "limit")],
-            i64::from(bucket.limit),
-        );
-        gauge(
-            PROVIDER_AIMD,
-            vec![
-                label("bucket", name.clone()),
-                label("state", "consecutive_successes"),
-            ],
-            i64::from(bucket.consecutive_successes),
-        );
-        gauge(
-            PROVIDER_AIMD,
-            vec![
-                label("bucket", name.clone()),
-                label("state", "consecutive_retryable_failures"),
-            ],
-            i64::from(bucket.consecutive_retryable_failures),
-        );
-        let breaker = match &bucket.breaker {
-            Some(state) => state.class.as_str(),
-            None => "closed",
-        };
-        gauge(
-            PROVIDER_PRESSURE,
-            vec![label("bucket", name.clone()), label("state", "breaker")],
-            i64::from(bucket.breaker.is_some()),
-        );
-        count(
-            PROVIDER_PRESSURE,
-            vec![label("bucket", name), label("class", breaker.to_string())],
-        );
-    }
 }
 
 #[cfg(test)]
@@ -1064,20 +1000,5 @@ mod tests {
                 "a denial without a reason is not an explanation: {denial:?}"
             );
         }
-    }
-
-    #[test]
-    fn a_provider_bucket_key_carries_a_fingerprint_and_not_the_credential() {
-        let secret = "sk-live-ZZQ2ab3Ccd4Eef5Ggh6Iij7Kkl8M";
-        let bucket = refact_providers::pressure::bucket_key("openai", secret);
-        assert!(!bucket.contains(secret));
-        let recorder = MetricsRecorder::new();
-        recorder.gauge(
-            PERMITS,
-            vec![("bucket", bucket), ("kind", "limit".to_string())],
-            4,
-        );
-        let exported = serde_json::to_string(&recorder.snapshot()).unwrap();
-        assert!(!exported.contains(secret));
     }
 }

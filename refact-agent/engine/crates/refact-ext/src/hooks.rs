@@ -291,13 +291,27 @@ fn hooks_from_map(
     result
 }
 
+pub fn parse_refact_hooks_yaml(
+    content: &str,
+    source: CommandSource,
+) -> Result<Vec<HookConfig>, serde_yaml::Error> {
+    serde_yaml::from_str::<HooksFile>(content).map(|file| hooks_from_map(file.hooks, source))
+}
+
+pub fn parse_claude_hooks_settings(
+    content: &str,
+    source: CommandSource,
+) -> Result<Vec<HookConfig>, serde_json::Error> {
+    serde_json::from_str::<HooksFile>(content).map(|file| hooks_from_map(file.hooks, source))
+}
+
 async fn load_hooks_from_refact_yaml(path: &Path, source: CommandSource) -> Vec<HookConfig> {
     let content = match tokio::fs::read_to_string(path).await {
         Ok(c) => c,
         Err(_) => return vec![],
     };
-    match serde_yaml::from_str::<HooksFile>(&content) {
-        Ok(file) => hooks_from_map(file.hooks, source),
+    match parse_refact_hooks_yaml(&content, source) {
+        Ok(hooks) => hooks,
         Err(e) => {
             tracing::warn!("Failed to parse hooks.yaml {:?}: {}", path, e);
             vec![]
@@ -310,8 +324,8 @@ async fn load_hooks_from_claude_settings(path: &Path, source: CommandSource) -> 
         Ok(c) => c,
         Err(_) => return vec![],
     };
-    match serde_json::from_str::<HooksFile>(&content) {
-        Ok(file) => hooks_from_map(file.hooks, source),
+    match parse_claude_hooks_settings(&content, source) {
+        Ok(hooks) => hooks,
         Err(e) => {
             tracing::warn!("Failed to parse settings.json {:?}: {}", path, e);
             vec![]

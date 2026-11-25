@@ -1,6 +1,12 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import {
+  createApi,
+  fetchBaseQuery,
+  skipToken,
+} from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState, type QueryParams } from "./apiUrl";
+import { useBusProjection, type ProjectInterest } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
 
 export type WorktreeLifecycleState =
   | "active"
@@ -494,56 +500,7 @@ export const worktreesApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["Worktrees"],
   endpoints: (builder) => ({
-    listWorktrees: builder.query<
-      WorktreeListResponse,
-      ListWorktreesRequest | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildWorktreeUrl(state, "/worktrees", {
-            source_workspace_root: args?.source_workspace_root,
-            include_branches: args?.include_branches === true,
-          }),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WorktreeListResponse };
-      },
-      serializeQueryArgs: ({ endpointName, queryArgs }) =>
-        `${endpointName}:${JSON.stringify({
-          source_workspace_root: queryArgs?.source_workspace_root ?? null,
-          include_branches: queryArgs?.include_branches === true,
-        })}`,
-      providesTags: (result) =>
-        result
-          ? [
-              { type: "Worktrees", id: "LIST" },
-              ...result.worktrees.map((worktree) => ({
-                type: "Worktrees" as const,
-                id: worktree.meta.id,
-              })),
-            ]
-          : [{ type: "Worktrees", id: "LIST" }],
-    }),
-
-    getWorktreesSummary: builder.query<
-      WorktreeInventory,
-      { source_workspace_root?: string } | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildWorktreeUrl(state, "/worktrees/summary", {
-            source_workspace_root: args?.source_workspace_root,
-          }),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WorktreeInventory };
-      },
-      providesTags: [{ type: "Worktrees", id: "SUMMARY" }],
-    }),
     cleanupWorktreesDryRun: builder.mutation<
       WorktreeCleanupPlan,
       WorktreeCleanupRequest
@@ -573,10 +530,6 @@ export const worktreesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as WorktreeCleanupResult };
       },
-      invalidatesTags: [
-        { type: "Worktrees", id: "LIST" },
-        { type: "Worktrees", id: "SUMMARY" },
-      ],
     }),
     createWorktree: builder.mutation<
       CreateWorktreeResponse,
@@ -592,46 +545,6 @@ export const worktreesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as CreateWorktreeResponse };
       },
-      invalidatesTags: ["Worktrees"],
-    }),
-    getWorktree: builder.query<WorktreeRecordView, GetWorktreeRequest>({
-      queryFn: async ({ id, source_workspace_root }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildWorktreeUrl(state, `/worktrees/${encodeURIComponent(id)}`, {
-            source_workspace_root,
-          }),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WorktreeRecordView };
-      },
-      providesTags: (_result, _error, { id }) => [{ type: "Worktrees", id }],
-    }),
-    getWorktreeDiff: builder.query<
-      WorktreeDiffResponse,
-      GetWorktreeDiffRequest
-    >({
-      queryFn: async (
-        { id, source_workspace_root, max_patch_bytes },
-        api,
-        _opts,
-        baseQuery,
-      ) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildWorktreeUrl(
-            state,
-            `/worktrees/${encodeURIComponent(id)}/diff`,
-            {
-              source_workspace_root,
-              max_patch_bytes,
-            },
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WorktreeDiffResponse };
-      },
-      providesTags: (_result, _error, { id }) => [{ type: "Worktrees", id }],
     }),
     mergeWorktree: builder.mutation<
       MergeWorktreeResponse,
@@ -658,41 +571,6 @@ export const worktreesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as MergeWorktreeResponse };
       },
-      invalidatesTags: (_result, _error, { id }) => [
-        { type: "Worktrees", id },
-        { type: "Worktrees", id: "LIST" },
-        { type: "Worktrees", id: "SUMMARY" },
-      ],
-    }),
-    getWorktreeSyncStatus: builder.query<
-      WorktreeSyncResponse,
-      GetWorktreeSyncStatusRequest
-    >({
-      queryFn: async (
-        { id, source_workspace_root, target_branch },
-        api,
-        _opts,
-        baseQuery,
-      ) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildWorktreeUrl(
-            state,
-            `/worktrees/${encodeURIComponent(id)}/sync`,
-            { source_workspace_root },
-          ),
-          method: "POST",
-          body: {
-            action: "status",
-            target_branch,
-          } satisfies WorktreeSyncRequest,
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as WorktreeSyncResponse };
-      },
-      providesTags: (_result, _error, { id }) => [
-        { type: "Worktrees", id: `SYNC:${id}` },
-      ],
     }),
     syncWorktree: builder.mutation<WorktreeSyncResponse, SyncWorktreeRequest>({
       queryFn: async (
@@ -714,12 +592,6 @@ export const worktreesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as WorktreeSyncResponse };
       },
-      invalidatesTags: (_result, _error, { id }) => [
-        { type: "Worktrees", id },
-        { type: "Worktrees", id: `SYNC:${id}` },
-        { type: "Worktrees", id: "LIST" },
-        { type: "Worktrees", id: "SUMMARY" },
-      ],
     }),
     deleteWorktree: builder.mutation<
       DeleteWorktreeResponse,
@@ -743,11 +615,6 @@ export const worktreesApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as DeleteWorktreeResponse };
       },
-      invalidatesTags: (_result, _error, { id }) => [
-        { type: "Worktrees", id },
-        { type: "Worktrees", id: "LIST" },
-        { type: "Worktrees", id: "SUMMARY" },
-      ],
     }),
     openWorktree: builder.mutation<OpenWorktreeResponse, OpenWorktreeRequest>({
       queryFn: async ({ id, source_workspace_root }, api, _opts, baseQuery) => {
@@ -770,16 +637,126 @@ export const worktreesApi = createApi({
 });
 
 export const {
-  useListWorktreesQuery,
-  useGetWorktreesSummaryQuery,
   useCleanupWorktreesDryRunMutation,
   useCleanupWorktreesMutation,
   useCreateWorktreeMutation,
-  useGetWorktreeQuery,
-  useGetWorktreeDiffQuery,
   useMergeWorktreeMutation,
-  useGetWorktreeSyncStatusQuery,
   useSyncWorktreeMutation,
   useDeleteWorktreeMutation,
   useOpenWorktreeMutation,
 } = worktreesApi;
+
+export type WorkspaceWorktreesSnapshot = {
+  list: WorktreeListResponse;
+  summary: WorktreeInventory;
+};
+
+export const workspaceWorktreesInterest = { topic: "workspace.worktrees" };
+
+function useWorktreeProjection<T>(
+  interest: ProjectInterest | undefined,
+  requested: boolean,
+) {
+  const projection = useBusProjection<T>(interest);
+  if (!requested || interest) return projection;
+  return {
+    ...projection,
+    isError: true,
+    error: {
+      code: "invalid_scope",
+      message: "The worktree selector is too long.",
+    },
+  };
+}
+
+function useWorktreeInventory(
+  args: ListWorktreesRequest | undefined | typeof skipToken,
+) {
+  const active = args !== skipToken;
+  return useWorktreeProjection<WorkspaceWorktreesSnapshot>(
+    active ? worktreeInventoryInterest(args) : undefined,
+    active,
+  );
+}
+
+function worktreeInventoryInterest(
+  args: ListWorktreesRequest | undefined,
+): ProjectInterest | undefined {
+  if (!args?.source_workspace_root && args?.include_branches !== false)
+    return workspaceWorktreesInterest;
+  const variant = encodeVariant("list", {
+    source_workspace_root: args.source_workspace_root,
+    include_branches: args.include_branches,
+  });
+  return variant ? { ...workspaceWorktreesInterest, variant } : undefined;
+}
+
+export function useListWorktreesQuery(
+  args: ListWorktreesRequest | undefined | typeof skipToken,
+) {
+  const projection = useWorktreeInventory(args);
+  const data = projection.data?.list;
+  return { ...projection, data, isSuccess: data !== undefined };
+}
+
+export function useGetWorktreesSummaryQuery(
+  args:
+    | Pick<ListWorktreesRequest, "source_workspace_root">
+    | undefined
+    | typeof skipToken,
+) {
+  const projection = useWorktreeInventory(args);
+  const data = projection.data?.summary;
+  return { ...projection, data, isSuccess: data !== undefined };
+}
+
+export function useGetWorktreeQuery(
+  args: GetWorktreeRequest | typeof skipToken,
+) {
+  const variant =
+    args === skipToken
+      ? undefined
+      : encodeVariant("detail", {
+          id: args.id,
+          source_workspace_root: args.source_workspace_root,
+        });
+  return useWorktreeProjection<WorktreeRecordView>(
+    variant ? { ...workspaceWorktreesInterest, variant } : undefined,
+    args !== skipToken,
+  );
+}
+
+export function useGetWorktreeDiffQuery(
+  args: GetWorktreeDiffRequest | typeof skipToken,
+) {
+  const variant =
+    args === skipToken
+      ? undefined
+      : encodeVariant("diff", {
+          id: args.id,
+          source_workspace_root: args.source_workspace_root,
+          max_patch_bytes: args.max_patch_bytes,
+        });
+  return useWorktreeProjection<WorktreeDiffResponse>(
+    variant ? { ...workspaceWorktreesInterest, variant } : undefined,
+    args !== skipToken,
+  );
+}
+
+export function useGetWorktreeSyncStatusQuery(
+  args: GetWorktreeSyncStatusRequest,
+  options?: { skip?: boolean },
+) {
+  const active = options?.skip !== true;
+  const variant = active
+    ? encodeVariant("sync", {
+        id: args.id,
+        source_workspace_root: args.source_workspace_root,
+        target_branch: args.target_branch,
+      })
+    : undefined;
+  return useWorktreeProjection<WorktreeSyncResponse>(
+    variant ? { ...workspaceWorktreesInterest, variant } : undefined,
+    active,
+  );
+}

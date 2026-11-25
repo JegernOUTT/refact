@@ -5,7 +5,7 @@ import {
   type BrowserTabTitleSource,
 } from "../Browser/browserTabTitle";
 import { selectBrowserTabHintNames } from "../Browser/browserViews";
-import { selectProjectBrowserStatus } from "../Browser/useProjectBrowserStatus";
+import { useProjectBrowserProjection } from "../Browser/useProjectBrowserStatus";
 import {
   selectAllThreads,
   selectTabsDisplayData,
@@ -260,7 +260,7 @@ export function useTabDisplay() {
   const tabs = useAppSelector(selectTabsDisplayData);
   const threads = useAppSelector(selectAllThreads);
   const tasks = useAppSelector(selectOpenTasksFromRoot);
-  const browserStatus = useAppSelector(selectProjectBrowserStatus);
+  const { status: browserStatus } = useProjectBrowserProjection();
   const browserNames = useAppSelector(selectBrowserTabHintNames);
   const tabsById = new Map(tabs.map((tab) => [tab.id, tab]));
   const tasksById = new Map(tasks.map((task) => [task.id, task]));

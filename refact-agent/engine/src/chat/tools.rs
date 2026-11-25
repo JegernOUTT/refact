@@ -230,7 +230,7 @@ pub enum ToolStepOutcome {
 
 use super::types::*;
 use super::trajectories::{
-    maybe_save_trajectory_with_intent, maybe_save_trajectory_background_with_intent,
+    maybe_save_trajectory_background,
 };
 use super::goal_verifier::{
     should_verify_goal_on_done, verify_goal_before_completion, GoalCompletionGateOutcome,
@@ -2459,9 +2459,11 @@ mod tests {
             let app = output_fixture_app().await;
             let state = PythonJobCompletion::new(app.clone(), "detach-race".into(), "call".into());
             let completed = state.completed.clone();
+            let detach = state.detach.clone();
             // Reproduce terminal cleanup winning immediately before Accepted is handled.
             drop(state);
-            publish_python_detach(&app, "detach-race", "call", "job", &completed);
+            publish_python_detach(&app, "detach-race", "call", "job", &completed, &detach);
+            assert!(!detach.is_cancelled());
             assert!(app.python_tool.detached.lock().unwrap().is_empty());
             app.runtime.tool_jobs.shutdown().await;
         })
@@ -2474,7 +2476,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             let app = output_fixture_app().await;
             let state = PythonJobCompletion::new(app.clone(), "detach-race".into(), "call".into());
-            publish_python_detach(&app, "detach-race", "call", "job", &state.completed);
+            publish_python_detach(&app, "detach-race", "call", "job", &state.completed, &state.detach);
+            assert!(state.detach.is_cancelled());
             assert_eq!(app.python_tool.detached.lock().unwrap().len(), 1);
             drop(state);
             assert!(app.python_tool.detached.lock().unwrap().is_empty());
@@ -3884,10 +3887,9 @@ pub async fn process_tool_calls_once(
         session.release_turn_only_state();
         session.set_runtime_state(SessionState::Idle, None);
         drop(session);
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
         return ToolStepOutcome::Continue;
     }
@@ -3986,10 +3988,9 @@ pub async fn process_tool_calls_once(
         session.release_turn_only_state();
         session.set_runtime_state(SessionState::Idle, None);
         drop(session);
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
         return ToolStepOutcome::Continue;
     }
@@ -4239,12 +4240,10 @@ pub async fn process_tool_calls_once(
             }
             GoalCompletionGateOutcome::Finalized => {}
             GoalCompletionGateOutcome::Rearmed | GoalCompletionGateOutcome::Waiting => {
-                maybe_save_trajectory_with_intent(
+                maybe_save_trajectory_background(
                     app.clone(),
                     session_arc.clone(),
-                    TrajectoryCommitIntent::Required,
-                )
-                .await;
+                );
                 return ToolStepOutcome::Stop;
             }
             GoalCompletionGateOutcome::BudgetExhausted(_) => {}
@@ -4260,17 +4259,14 @@ pub async fn process_tool_calls_once(
     let checkpoint_span =
         perf_diagnostics::span(PerfComponent::ToolCheckpointScheduling, None, None);
     if was_aborted || tool_initiated_stop {
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
     } else {
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
     }
     checkpoint_span.finish_tool(PerfOutcome::Success, 1, 1, None);
@@ -5297,6 +5293,7 @@ struct PythonJobCompletion {
     chat: String,
     call: String,
     completed: Arc<AtomicBool>,
+    detach: tokio_util::sync::CancellationToken,
 }
 impl PythonJobCompletion {
     fn new(app: AppState, chat: String, call: String) -> Self {
@@ -5305,6 +5302,7 @@ impl PythonJobCompletion {
             chat,
             call,
             completed: Arc::new(AtomicBool::new(false)),
+            detach: tokio_util::sync::CancellationToken::new(),
         }
     }
 }
@@ -5323,10 +5321,12 @@ fn publish_python_detach(
     call: &str,
     job: &str,
     completed: &AtomicBool,
+    detach: &tokio_util::sync::CancellationToken,
 ) {
     let mut detached = app.python_tool.detached.lock().unwrap();
     if !completed.load(Ordering::Acquire) {
         detached.insert((chat.into(), call.into()), job.into());
+        detach.cancel();
     }
 }
 
@@ -5533,26 +5533,31 @@ async fn execute_admitted_tool(
             && context.subchat_depth == 0
             && context.background_agent_id.is_none();
         (
-            context.abort_flag.clone(),
+            context.execution_cancellation.clone(),
             attached_python.then(|| context.execution_abort.clone()),
         )
     };
-    let admission_shutdown = app.runtime.shutdown_flag.clone();
+    let admission_shutdown = app.gcx.shutdown.clone();
     let python_app = app.clone();
     let python_chat = chat_id.clone();
     let python_completion = is_python
         .then(|| PythonJobCompletion::new(app.clone(), chat_id.clone(), tool_call.id.clone()));
     let python_completed = python_completion
         .as_ref()
-        .map(|state| state.completed.clone());
-    let make = move |cancel: Arc<AtomicBool>| async move {
+        .map(|state| (state.completed.clone(), state.detach.clone()));
+    let make = move |cancel: Arc<AtomicBool>, job_cancellation| async move {
+        let python_detach = python_completion.as_ref().map(|state| state.detach.clone());
         let _python_completion = python_completion;
         // submit acquires the lifecycle lease before this future is created/polled.
         let _guards = operation_guards;
         let frozen = ccx
             .lock()
             .await
-            .freeze_tool_job(&tool_call.id, cancel.clone());
+            .freeze_tool_job(&tool_call.id, cancel.clone())
+            .map(|mut context| {
+                context.execution_cancellation = job_cancellation;
+                context
+            });
         let frozen = match frozen {
             Ok(context) => Arc::new(AMutex::new(context)),
             Err(error) => {
@@ -5603,6 +5608,12 @@ async fn execute_admitted_tool(
             native_abort,
             expected_execution,
         );
+        let invocation = async {
+            match python_detach {
+                Some(detach) => crate::tools::tool_python::DETACH.scope(detach, invocation).await,
+                None => invocation.await,
+            }
+        };
         let invocation_result = match native_fence {
             Some(fence) => {
                 fence
@@ -5697,11 +5708,11 @@ async fn execute_admitted_tool(
     };
     let result = if wait_until_terminal && !force_background {
         runtime
-            .submit_unbounded_with_abort(binding, admission_abort, admission_shutdown, make)
+            .submit_unbounded_with_cancellation(binding, admission_abort, admission_shutdown, make)
             .await
     } else {
         runtime
-            .submit_with_abort(
+            .submit_with_cancellation(
                 binding,
                 if force_background {
                     std::time::Duration::ZERO
@@ -5723,13 +5734,14 @@ async fn execute_admitted_tool(
             result.context_files,
         ),
         Ok(crate::tool_jobs::Submission::Accepted(receipt)) => {
-            if let Some(completed) = python_completed {
+            if let Some((completed, detach)) = python_completed {
                 publish_python_detach(
                     &python_app,
                     &python_chat,
                     &call_for_error.id,
                     &receipt.job_id,
                     &completed,
+                    &detach,
                 );
             }
             (
@@ -6139,24 +6151,22 @@ async fn runner_capacity_wait<T>(
     future: impl std::future::Future<Output = Result<T, refact_work_core::AdmissionError>>,
 ) -> Result<T, String> {
     let span = perf_diagnostics::span(PerfComponent::ToolRunnerCapacityWait, None, None);
-    let abort = ccx.lock().await.abort_flag.clone();
-    tokio::pin!(future);
-    loop {
-        if abort.load(Ordering::Relaxed) || app.runtime.shutdown_flag.load(Ordering::Relaxed) {
+    let abort = ccx.lock().await.execution_cancellation.clone();
+    let stopped = async { tokio::select! { _ = abort.cancelled() => {}, _ = app.gcx.shutdown.cancelled() => {} } };
+    tokio::select! {
+        biased;
+        _ = stopped => {
             execution.cancel();
             span.finish_tool(PerfOutcome::Cancelled, 1, 1, None);
-            return Err("Aborted while waiting for execution capacity".into());
-        }
-        tokio::select! {
-            result = &mut future => {
-                span.finish_tool(
-                    if result.is_ok() { PerfOutcome::Success } else { PerfOutcome::Failure },
-                    1, 1, None,
-                );
-                return result.map_err(|error| error.to_string());
-            },
-            _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-        }
+            Err("Aborted while waiting for execution capacity".into())
+        },
+        result = future => {
+            span.finish_tool(
+                if result.is_ok() { PerfOutcome::Success } else { PerfOutcome::Failure },
+                1, 1, None,
+            );
+            result.map_err(|error| error.to_string())
+        },
     }
 }
 

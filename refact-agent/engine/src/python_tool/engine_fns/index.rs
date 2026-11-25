@@ -251,23 +251,15 @@ fn status<'a>(
         let mut data = serde_json::Map::new();
         let mut text = Vec::new();
         if wanted(args, "codegraph") {
-            let rag = crate::http::routers::v1::status::get_rag_status(gcx.clone()).await;
-            if wanted(args, "codegraph") {
-                let mut codegraph = to_value(&rag.codegraph)?;
-                if let Some(error) = codegraph["error"].as_str() {
-                    codegraph["error"] = json!(redact(error));
-                }
-                let filter = PathFilter::new(ctx).await?;
-                if let Some(paths) = codegraph["parse_failure_paths"].as_array_mut() {
-                    paths.retain(|p| p.as_str().is_some_and(|p| filter.allows(p)));
-                }
-                text.push(format!(
-                    "codegraph {} ({} queued)",
-                    codegraph["state"].as_str().unwrap_or_default(),
-                    codegraph["queued"]
-                ));
-                data.insert("codegraph".into(), codegraph);
-            }
+            let mut status = crate::codegraph::cg_status::get_codegraph_status(gcx.clone()).await;
+            status.error = redact(&status.error);
+            let filter = PathFilter::new(ctx).await?;
+            status.parse_failure_paths.retain(|path| filter.allows(path));
+            text.push(format!(
+                "codegraph {} ({} queued)",
+                status.state, status.queued
+            ));
+            data.insert("codegraph".into(), to_value(&status)?);
         }
         if wanted(args, "file_index") {
             let file_index = to_value(gcx.file_index.status())?;

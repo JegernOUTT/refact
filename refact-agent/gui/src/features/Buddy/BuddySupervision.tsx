@@ -1,5 +1,4 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { skipToken } from "@reduxjs/toolkit/query";
 import { v4 as uuidv4 } from "uuid";
 import { ShieldCheck } from "lucide-react";
 import {
@@ -12,12 +11,10 @@ import {
 } from "../../components/ui";
 import { Checkbox } from "../../components/Checkbox";
 import { useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
 import {
   useChangeBuddySupervisionMutation,
-  useGetBuddySupervisionContextQuery,
-  useGetBuddySupervisionStatusQuery,
+  useBuddySupervisionProjection,
   buildSupervisionGrant,
   buildGoalIntake,
   buildSteeringNotes,
@@ -30,6 +27,7 @@ import {
   MAX_TARGET_FILES,
   SUPERVISED_ENGINEERING_TOOLS,
   SUPERVISED_READ_TOOLS,
+  type BuddySupervisionBody,
   type ControlKind,
   type GrantedScope,
   type NativePause,
@@ -49,8 +47,6 @@ import {
   buddyName,
 } from "./ui";
 import styles from "./BuddySupervision.module.css";
-
-const SUPERVISION_POLLING_INTERVAL_MS = 5000;
 
 function pauseSummary(pause: NativePause | null): string {
   if (!pause) return "Pause: not reported (no running worker seen).";
@@ -79,13 +75,7 @@ function unavailableReason(context: SupervisionContext): string {
   return "";
 }
 
-function blockedReason(
-  context: SupervisionContext,
-  fresh: boolean,
-  visible: boolean,
-): string {
-  if (!visible)
-    return "Controls are paused while this page is in the background.";
+function blockedReason(context: SupervisionContext, fresh: boolean): string {
   if (!fresh) return "Checking the latest status for this project.";
   return unavailableReason(context);
 }
@@ -173,13 +163,17 @@ function Controls({
   context,
   identity,
   fresh,
+  mandates,
+  refreshing,
+  refresh,
 }: {
   context: SupervisionContext;
   identity: string;
   fresh: boolean;
+  mandates: BuddySupervisionBody["mandates"];
+  refreshing: boolean;
+  refresh: () => void;
 }) {
-  const statusRefetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => statusRefetchRef.current());
   const [change] = useChangeBuddySupervisionMutation();
   const [model, setModel] = useState("");
   const [turns, setTurns] = useState("10");
@@ -214,25 +208,11 @@ function Controls({
     project && context.worker && id
       ? { endpoint_identity: identity, project, worker: context.worker, id }
       : null;
-  const status = useGetBuddySupervisionStatusQuery(
-    args && observe ? args : skipToken,
-    {
-      pollingInterval: visible ? SUPERVISION_POLLING_INTERVAL_MS : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  statusRefetchRef.current = () => {
-    if (observe && !status.error) void status.refetch();
-  };
   const snapshot =
-    !fresh || Boolean(status.error) || status.isFetching
-      ? undefined
-      : status.currentData;
+    fresh && observe
+      ? mandates.find((entry) => entry.mandate_id === id)?.status
+      : undefined;
   const available =
-    visible &&
     fresh &&
     !!project &&
     !!context.worker &&
@@ -241,20 +221,14 @@ function Controls({
     context.features.storage;
   const blocked = !available || busy || uncertain;
   const formDisabled = blocked || !!id;
-  const reason = available ? "" : blockedReason(context, fresh, visible);
+  const reason = available ? "" : blockedReason(context, fresh);
   const unavailable = unavailableReason(context) !== "";
   const buddyLabel = useAppSelector(
     (state) => selectBuddySnapshot(state)?.state.identity.name,
   );
   useEffect(() => {
-    if (status.currentData && !status.error && !status.isFetching)
-      setUncertain(false);
-  }, [
-    status.currentData,
-    status.error,
-    status.isFetching,
-    status.fulfilledTimeStamp,
-  ]);
+    if (snapshot) setUncertain(false);
+  }, [snapshot]);
   const resetConfirmation = () => {
     setConfirmed(false);
     setExpanded(false);
@@ -299,7 +273,6 @@ function Controls({
           ? "Stop received. Cancelling may still be in progress; check the status below."
           : "Request received, not finished yet. The status below is the source of truth.",
       );
-      if (observe) void status.refetch();
     } catch {
       setUncertain(true);
       setError(
@@ -655,20 +628,20 @@ function Controls({
               disabled={!available || busy}
               onClick={() => {
                 setObserve(true);
-                if (observe) void status.refetch();
+                refresh();
               }}
             >
               Refresh status
             </Button>
           </div>
-          {status.isFetching && (
+          {refreshing && (
             <Text as="p" size="1" role="status" className={styles.note}>
               Refreshing status…
             </Text>
           )}
-          {Boolean(status.error) && (
+          {observe && !refreshing && !snapshot && (
             <Text as="p" size="1" role="alert" className={styles.alert}>
-              Status unavailable. Treat the state as unknown, not finished.
+              Status not reported. Treat the state as unknown, not finished.
             </Text>
           )}
           {snapshot && (
@@ -714,7 +687,7 @@ function Controls({
                 <Button
                   disabled={
                     blocked ||
-                    status.isFetching ||
+                    refreshing ||
                     snapshot.link.revoked ||
                     snapshot.link.dispatch_attempted ||
                     snapshot.native_goal?.status !== "paused"
@@ -727,9 +700,7 @@ function Controls({
                 </Button>
                 <Button
                   variant="ghost"
-                  disabled={
-                    blocked || status.isFetching || snapshot.link.revoked
-                  }
+                  disabled={blocked || refreshing || snapshot.link.revoked}
                   onClick={() => {
                     if (args) void run({ ...args, operation: "reconcile" });
                   }}
@@ -752,7 +723,7 @@ function Controls({
                 <Button
                   variant="ghost"
                   disabled={
-                    blocked || status.isFetching || !steerable || pauseRequested
+                    blocked || refreshing || !steerable || pauseRequested
                   }
                   onClick={() => control("pause")}
                 >
@@ -761,19 +732,14 @@ function Controls({
                 <Button
                   variant="ghost"
                   disabled={
-                    blocked ||
-                    status.isFetching ||
-                    !steerable ||
-                    !pauseRequested
+                    blocked || refreshing || !steerable || !pauseRequested
                   }
                   onClick={() => control("resume")}
                 >
                   Resume worker
                 </Button>
                 <Button
-                  disabled={
-                    !available || busy || status.isFetching || !cancelable
-                  }
+                  disabled={!available || busy || refreshing || !cancelable}
                   onClick={() => control("cancel")}
                 >
                   Cancel worker
@@ -795,7 +761,7 @@ function Controls({
               <div className={styles.actions}>
                 <Button
                   disabled={
-                    blocked || status.isFetching || !steerable || !selectedNote
+                    blocked || refreshing || !steerable || !selectedNote
                   }
                   onClick={() => control("message", selectedNote?.note_id)}
                 >
@@ -837,28 +803,10 @@ function Controls({
   );
 }
 function Supervision({ identity }: { identity: string }) {
-  const [halted, setHalted] = useState(false);
-  const refetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchRef.current());
-  const query = useGetBuddySupervisionContextQuery(
-    { endpoint_identity: identity },
-    {
-      pollingInterval: visible && !halted ? SUPERVISION_POLLING_INTERVAL_MS : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  refetchRef.current = () => {
-    if (!halted && !query.error) void query.refetch();
-  };
-  const context = query.currentData;
-  const failed = Boolean(query.error);
-  useEffect(() => {
-    setHalted(failed);
-  }, [failed]);
-  if (failed)
+  const query = useBuddySupervisionProjection();
+  const data = query.currentData?.body;
+  const context = data?.context;
+  if (query.isError)
     return (
       <BuddySection
         title="Supervision"
@@ -868,19 +816,19 @@ function Supervision({ identity }: { identity: string }) {
         <BuddyErrorCallout
           thing="supervision"
           details="No permission or finished work is assumed. Approvals and stop controls still work."
-          onRetry={() => void query.refetch()}
+          onRetry={query.refetch}
           retrying={query.isFetching}
         />
       </BuddySection>
     );
-  if (!context?.features.supervision) return null;
+  if (!data || !context?.features.supervision) return null;
   return (
     <BuddySection
       title="Supervision"
       icon={ShieldCheck}
       aria-label="Buddy supervision"
       action={
-        <Button size="sm" variant="ghost" onClick={() => void query.refetch()}>
+        <Button size="sm" variant="ghost" onClick={query.refetch}>
           {BUDDY_VERBS.refresh}
         </Button>
       }
@@ -894,7 +842,10 @@ function Supervision({ identity }: { identity: string }) {
         ])}
         context={context}
         identity={identity}
-        fresh={!query.error && !query.isFetching}
+        fresh={!query.isFetching && data.privileged}
+        mandates={data.mandates}
+        refreshing={query.isFetching}
+        refresh={query.refetch}
       />
     </BuddySection>
   );

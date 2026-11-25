@@ -1,10 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Badge, Surface } from "../../../components/ui";
-import { useAppDispatch } from "../../../hooks";
-import {
-  trajectoriesApi,
-  useListTrajectoriesPaginatedQuery,
-} from "../../../services/refact/trajectories";
+import { useAppSelector, useLoadMoreHistory } from "../../../hooks";
 import type { TrajectoryMeta } from "../../../services/refact/trajectories";
 import { Spinner } from "../../../components/Spinner";
 import { ErrorCallout } from "../../../components/Callout";
@@ -27,22 +23,6 @@ type SortKey =
   | "total_lines_added";
 
 type BadgeTone = React.ComponentProps<typeof Badge>["tone"];
-
-type PagingState = {
-  items: TrajectoryMeta[];
-  isLoading: boolean;
-  error: string | null;
-};
-
-function rangeCovered(
-  rows: TrajectoryMeta[],
-  from: string | undefined,
-  hasMore: boolean,
-) {
-  if (!hasMore) return true;
-  if (!from) return false;
-  return rows.some((row) => row.updated_at < from);
-}
 
 function getProvider(model: string) {
   return model.includes("/") ? model.split("/")[0] : "—";
@@ -70,98 +50,49 @@ function formatStatus(status: TrajectoryMeta["session_state"]) {
 }
 
 export const ThreadsTab: React.FC<Props> = ({ dateRange }) => {
-  const dispatch = useAppDispatch();
   const dateArgs = useMemo(() => dateRangeToApiArgs(dateRange), [dateRange]);
+  const chats = useAppSelector((state) => state.history.chats);
+  const isLoading = useAppSelector((state) => state.history.isLoading);
+  const loadError = useAppSelector((state) => state.history.loadError);
   const {
-    data: trajData,
-    isLoading,
-    isError,
-  } = useListTrajectoriesPaginatedQuery({ limit: 200 });
+    loadMore,
+    hasMore,
+    isLoading: paging,
+    error: pagingError,
+  } = useLoadMoreHistory();
   const [search, setSearch] = useState("");
   const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({
     key: "total_tokens",
     asc: false,
   });
-  const [paging, setPaging] = useState<PagingState>({
-    items: [],
-    isLoading: false,
-    error: null,
-  });
+  const rawItems = useMemo(
+    () =>
+      Object.values(chats).map((chat) => ({
+        id: chat.id,
+        title: chat.title,
+        model: chat.model,
+        mode: chat.mode ?? "",
+        updated_at: chat.updatedAt,
+        session_state: chat.session_state,
+        message_count: chat.message_count ?? chat.messages.length,
+        total_prompt_tokens: chat.total_prompt_tokens,
+        total_completion_tokens: chat.total_completion_tokens,
+        total_tokens: chat.total_tokens,
+        total_cache_read_tokens: chat.total_cache_read_tokens,
+        total_cost_usd: chat.total_cost_usd,
+        total_lines_added: chat.total_lines_added ?? 0,
+        total_lines_removed: chat.total_lines_removed ?? 0,
+      })),
+    [chats],
+  );
+
+  const error = loadError ?? pagingError;
 
   useEffect(() => {
-    if (!trajData) return;
-
-    const firstPage = trajData;
-    let cancelled = false;
-    const isCancelled = () => cancelled;
-    let activeRequest: { unsubscribe: () => void } | null = null;
-
-    async function loadCoveredRange() {
-      let rows = [...firstPage.items];
-      let cursor = firstPage.next_cursor;
-      let hasMore = firstPage.has_more;
-      setPaging({
-        items: [],
-        isLoading: !rangeCovered(rows, dateArgs.from, hasMore),
-        error: null,
-      });
-
-      while (
-        !isCancelled() &&
-        cursor &&
-        hasMore &&
-        !rangeCovered(rows, dateArgs.from, hasMore)
-      ) {
-        const request = dispatch(
-          trajectoriesApi.endpoints.listTrajectoriesPaginated.initiate(
-            { limit: 200, cursor },
-            { forceRefetch: true, subscribe: false },
-          ),
-        );
-        activeRequest = request;
-
-        try {
-          const result = await request.unwrap();
-          request.unsubscribe();
-          activeRequest = null;
-          if (isCancelled()) return;
-
-          rows = [...rows, ...result.items];
-          cursor = result.next_cursor;
-          hasMore = result.has_more;
-          setPaging({
-            items: rows.slice(firstPage.items.length),
-            isLoading: !rangeCovered(rows, dateArgs.from, hasMore),
-            error: null,
-          });
-        } catch (err) {
-          request.unsubscribe();
-          activeRequest = null;
-          if (!isCancelled()) {
-            setPaging({
-              items: rows.slice(firstPage.items.length),
-              isLoading: false,
-              error:
-                err instanceof Error ? err.message : "Failed to load threads",
-            });
-          }
-          return;
-        }
-      }
-    }
-
-    void loadCoveredRange();
-
-    return () => {
-      cancelled = true;
-      activeRequest?.unsubscribe();
-    };
-  }, [dispatch, trajData, dateArgs.from]);
-
-  const rawItems = useMemo(() => {
-    if (!trajData) return [];
-    return [...trajData.items, ...paging.items];
-  }, [trajData, paging.items]);
+    if (isLoading || error !== null || paging || !hasMore) return;
+    const from = dateArgs.from;
+    if (!from || !rawItems.some((row) => row.updated_at < from)) loadMore();
+  }, [dateArgs.from, hasMore, isLoading, error, loadMore, paging, rawItems]);
 
   const items = useMemo(() => {
     let rows = rawItems.filter((item) => {
@@ -205,11 +136,11 @@ export const ThreadsTab: React.FC<Props> = ({ dateRange }) => {
   }, [rawItems, search, sort, dateArgs.from, dateArgs.to]);
 
   if (isLoading) return <Spinner spinning />;
-  if (isError || paging.error) {
+  if (error) {
     return <ErrorCallout>Failed to load threads</ErrorCallout>;
   }
 
-  if (!trajData || trajData.total_count === 0) {
+  if (rawItems.length === 0 && !hasMore) {
     return (
       <p className={styles.emptyText}>
         No threads yet. Start chatting to see stats!
@@ -239,7 +170,7 @@ export const ThreadsTab: React.FC<Props> = ({ dateRange }) => {
 
       {items.length === 0 ? (
         <p className={styles.emptyText}>
-          {paging.isLoading ? "Loading more threads…" : "No matching threads."}
+          {paging ? "Loading more threads…" : "No matching threads."}
         </p>
       ) : (
         <Surface

@@ -504,6 +504,7 @@ impl<T> BuddyAdmission<T> {
                 return Err("Buddy memory input changed during admission".into());
             }
             svc.memory_ops = replacement;
+            svc.set_pulse(svc.pulse.clone());
         }
         svc.operator_opportunity_projection = projection;
         for draft in pending.drafts {
@@ -831,6 +832,7 @@ impl BuddyService {
                 .unwrap_or_else(|| "operator store unavailable".to_string());
             warn!("buddy: operator store unavailable, operator status stays unavailable: {reason}");
         }
+        let _ = self.events_tx.send(BuddyEvent::ServiceChanged);
     }
 
     pub(crate) fn operator_unavailable_status(&self) -> OperatorUnavailableStatus {
@@ -902,6 +904,7 @@ impl BuddyService {
         }
         self.outcome_runtime = Some(runtime);
         self.operator_open_failure = None;
+        let _ = self.events_tx.send(BuddyEvent::ServiceChanged);
         true
     }
 
@@ -1312,7 +1315,11 @@ impl BuddyService {
     }
 
     pub fn set_memory_ops(&mut self, memory_ops: MemoryOpsState) {
+        let changed = self.memory_ops != memory_ops;
         self.memory_ops = memory_ops;
+        if changed {
+            self.set_pulse(self.pulse.clone());
+        }
         if !self.operator_features.storage {
             for opp in self.memory_batch_opportunities() {
                 self.surface_opportunity_with_cooldown(opp, 24 * 60 * 60);
@@ -1677,13 +1684,18 @@ impl BuddyService {
             intent: intent.map(|i| super::speech_policy::intent_key(i).to_string()),
             allowed: decision.allowed,
             reason: decision.reason.to_string(),
-            preview: crate::llm::safe_truncate(&speech.text, 120).to_string(),
+            preview: if speech.editorial_delivery_required {
+                String::new()
+            } else {
+                crate::llm::safe_truncate(&redact_sensitive(&speech.text), 120).to_string()
+            },
             source: speech
                 .dedupe_key
                 .clone()
                 .unwrap_or_else(|| speech.id.clone()),
         };
         self.state.speech_decisions.push(record);
+        let _ = self.events_tx.send(BuddyEvent::SpeechDecisionsChanged);
         let overflow = self.state.speech_decisions.len().saturating_sub(50);
         if overflow > 0 {
             self.state.speech_decisions.drain(..overflow);
@@ -2389,10 +2401,13 @@ impl BuddyService {
         }
         let project_root = self.project_root.clone();
         let ctx_for_disk = ctx.clone();
+        let events = self.events_tx.clone();
         let handle = tokio::spawn(async move {
             if let Err(err) = super::storage::append_diagnostic(&project_root, &ctx_for_disk).await
             {
                 warn!("buddy: failed to persist diagnostic history: {}", err);
+            } else {
+                let _ = events.send(BuddyEvent::DiagnosticsPersisted);
             }
         });
         self.track_background_task(handle);
@@ -2477,25 +2492,27 @@ impl BuddyService {
         workflow_id: &str,
         output_summary: &str,
         success: bool,
-    ) {
+    ) -> bool {
         Self::append_workflow_transcript_to_path(
+            &self.events_tx,
             project_root,
             workflow_id,
             output_summary,
             success,
         )
-        .await;
+        .await
     }
 
     pub async fn append_workflow_transcript_to_path(
+        events_tx: &broadcast::Sender<BuddyEvent>,
         project_root: &std::path::Path,
         workflow_id: &str,
         output_summary: &str,
         success: bool,
-    ) {
+    ) -> bool {
         if !validate_workflow_id(workflow_id) {
             warn!("buddy: rejecting invalid workflow_id: {:?}", workflow_id);
-            return;
+            return false;
         }
         let path = project_root.join(format!(
             ".refact/buddy/chats/workflows/{}.json",
@@ -2507,32 +2524,42 @@ impl BuddyService {
                     "buddy: failed to create workflow transcript dir {:?}: {}",
                     parent, error
                 );
-                return;
+                return false;
             }
         }
-        super::workflows::append_workflow_entry(&path, output_summary, success).await;
+        if !super::workflows::append_workflow_entry(&path, output_summary, success).await {
+            return false;
+        }
+        let _ = events_tx.send(BuddyEvent::ConversationsChanged);
+        true
     }
 
     pub async fn append_workflow_failure_transcript(
+        events_tx: &broadcast::Sender<BuddyEvent>,
         path: &std::path::Path,
         report: &super::workflows::WorkflowFailureReport,
-    ) {
+    ) -> bool {
         if let Some(parent) = path.parent() {
             if let Err(err) = tokio::fs::create_dir_all(parent).await {
                 warn!(
                     "buddy: failed to create workflow transcript dir {:?}: {}",
                     parent, err
                 );
-                return;
+                return false;
             }
         }
-        super::workflows::append_workflow_entry_with_failure(
+        if !super::workflows::append_workflow_entry_with_failure(
             path,
             &report.detail,
             false,
             Some((&report.category, report.summary.as_str())),
         )
-        .await;
+        .await
+        {
+            return false;
+        }
+        let _ = events_tx.send(BuddyEvent::ConversationsChanged);
+        true
     }
 
     fn workflow_failure_transcript_write(
@@ -3483,6 +3510,7 @@ async fn initialize_buddy_background(gcx: AppState) -> Option<BuddyBackgroundCon
 
     let buddy_arc = gcx.buddy.buddy.clone();
     *buddy_arc.lock().await = Some(service);
+    let _ = gcx.buddy.buddy_events_tx.send(BuddyEvent::ServiceChanged);
     let initial_pulse =
         super::pulse::build_pulse(gcx.clone(), &project_root, &FactStore::new()).await;
     {
@@ -4043,6 +4071,7 @@ async fn shutdown_buddy_background(context: BuddyBackgroundContext) {
     // Dropping the taken service also drops the writer sender so the writer task can finish.
     let mut service = context.buddy_arc.lock().await.take();
     if let Some(svc) = service.as_ref() {
+        let _ = svc.events_tx.send(BuddyEvent::ServiceChanged);
         if let Some(tx) = &svc.queue_writer {
             let _ = tx.send(RuntimeQueueWriteOp::Compact(svc.runtime_queue.clone()));
         }

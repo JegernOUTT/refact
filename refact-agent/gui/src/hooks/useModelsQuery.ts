@@ -1,4 +1,4 @@
-import { modelsApi } from "../services/refact";
+import { modelsApi, useGetModelsQuery } from "../services/refact";
 
 import type { GetModelArgs, GetModelDefaultsArgs } from "../services/refact";
 
@@ -7,7 +7,7 @@ export function useGetModelsByProviderNameQuery({
 }: {
   providerName: string;
 }) {
-  return modelsApi.useGetModelsQuery({ providerName });
+  return useGetModelsQuery({ providerName });
 }
 
 export function useGetModelConfiguration(args: GetModelArgs) {

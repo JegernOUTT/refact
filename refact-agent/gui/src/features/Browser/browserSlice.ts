@@ -9,6 +9,10 @@ import {
   type ProjectBrowserInputHealth,
 } from "../../services/refact/browser";
 import { applyChatEvent } from "../Chat/Thread/actions";
+import {
+  projectBrowserStatusObserved,
+  selectBrowserStatusKey,
+} from "./browserViews";
 
 export type DiffBox = {
   x: number;
@@ -109,6 +113,7 @@ export type BrowserState = {
   runtimes: Record<string, BrowserRuntime | undefined>;
   browserUiOpen: Record<string, boolean>;
   projectInput?: {
+    key: string;
     runtimeId: string;
     tabs: Record<string, ProjectTabInput | undefined>;
   };
@@ -562,31 +567,33 @@ export const browserSlice = createSlice({
       }
     });
     builder
-      .addMatcher(
-        browserApi.endpoints.projectBrowserStatus.matchFulfilled,
-        (state, { payload }) => {
-          if (!payload.running) {
-            delete state.projectInput;
-            return;
+      .addCase(projectBrowserStatusObserved, (state, { payload }) => {
+        const { key, status } = payload;
+        if (!status.running && !status.busy) {
+          delete state.projectInput;
+          return;
+        }
+        const runtimeId = status.runtime_id;
+        if (!runtimeId) return;
+        const project: NonNullable<BrowserState["projectInput"]> =
+          state.projectInput?.key === key &&
+          state.projectInput.runtimeId === runtimeId
+            ? state.projectInput
+            : (state.projectInput = { key, runtimeId, tabs: {} });
+        if (status.busy) return;
+        const tabs: typeof project.tabs = {};
+        for (const { tab_id, input } of status.tabs) {
+          const tabKey = projectTabKey(tab_id);
+          const tab = (tabs[tabKey] = project.tabs[tabKey] ?? {});
+          if (input) acceptInputHealth(tab, input);
+        }
+        if (status.connected) {
+          for (const [tabKey, tab] of Object.entries(project.tabs)) {
+            if (tab?.closed) tabs[tabKey] = tab;
           }
-          const runtimeId = payload.runtime_id;
-          if (!runtimeId) return;
-          const project: NonNullable<BrowserState["projectInput"]> =
-            state.projectInput?.runtimeId === runtimeId
-              ? state.projectInput
-              : (state.projectInput = { runtimeId, tabs: {} });
-          if (payload.busy) return;
-          const tabs: typeof project.tabs = {};
-          for (const { tab_id, input } of payload.tabs) {
-            const key = projectTabKey(tab_id);
-            const tab = (tabs[key] = project.tabs[key] ?? {});
-            if (input) acceptInputHealth(tab, input);
-          }
-          project.tabs = payload.connected
-            ? tabs
-            : { ...project.tabs, ...tabs };
-        },
-      )
+          project.tabs = tabs;
+        } else project.tabs = { ...project.tabs, ...tabs };
+      })
       .addMatcher(
         browserApi.endpoints.projectBrowserInput.matchFulfilled,
         (state, action) => {
@@ -681,4 +688,6 @@ export const selectProjectTabInput = (
   runtimeId: string | null | undefined,
   tabId: string,
 ): ProjectTabInput | undefined =>
-  runtimeId ? projectTabInput(state.browser, runtimeId, tabId) : undefined;
+  runtimeId && state.browser.projectInput?.key === selectBrowserStatusKey(state)
+    ? projectTabInput(state.browser, runtimeId, tabId)
+    : undefined;

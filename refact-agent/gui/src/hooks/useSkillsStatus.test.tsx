@@ -1,127 +1,105 @@
-import React from "react";
-import { renderHook, waitFor } from "@testing-library/react";
-import { act } from "react-dom/test-utils";
-import { http, HttpResponse } from "msw";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
+import { cleanup, renderHook, waitFor } from "@testing-library/react";
+import type { PropsWithChildren } from "react";
 import { Provider } from "react-redux";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-
-import { setUpStore } from "../app/store";
+import { afterEach, describe, expect, it } from "vitest";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { setUpStore, type AppStore } from "../app/store";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
 import { useSkillsStatus } from "./useSkillsStatus";
-import { server } from "../utils/mockServer";
-import { createDefaultChatState } from "../utils/test-utils";
-import { applyChatEvent } from "../features/Chat/Thread/actions";
-import type { ChatEventEnvelope } from "../services/refact/chatSubscription";
 
-const CHAT_ID = "chat-skills";
+const act = rtlAct as typeof DomAct;
 
-const LOADED_SKILLS = {
-  skills_available: 2,
-  skills_included: ["review"],
-  skills_enabled: true,
-  active_skill: "review",
-};
-
-function renderSkillsStatus() {
-  const chat = createDefaultChatState();
-  const runtime = chat.threads[chat.current_thread_id];
-  runtime.thread.id = CHAT_ID;
-  runtime.last_applied_seq = "1";
-  runtime.snapshot_received = true;
+const stores: AppStore[] = [];
+function createWrapper() {
   const store = setUpStore({
-    chat: {
-      ...chat,
-      current_thread_id: CHAT_ID,
-      open_thread_ids: [CHAT_ID],
-      threads: { [CHAT_ID]: runtime },
-    },
     config: {
       host: "web",
-      engineServed: true,
-      lspPort: 8001,
+      lspUrl: "https://catalog.example/refact/v1/ping?obsolete=1",
+      lspPort: 0,
       themeProps: {},
     },
   });
-  const wrapper = ({ children }: { children: React.ReactNode }) => (
+  stores.push(store);
+  const wrapper = ({ children }: PropsWithChildren) => (
     <Provider store={store}>{children}</Provider>
   );
   return {
     store,
-    ...renderHook(() => useSkillsStatus(CHAT_ID), { wrapper }),
+    wrapper,
+    start: () =>
+      act(() => {
+        store.dispatch(startEventBus());
+      }),
   };
 }
 
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  cleanup();
+});
+
 describe("useSkillsStatus", () => {
-  beforeEach(() => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("reports the skills of a live chat session", async () => {
-    server.use(
-      http.get(`*/v1/chats/${CHAT_ID}/skills-status`, () =>
-        HttpResponse.json(LOADED_SKILLS),
-      ),
-    );
-
-    const { result } = renderSkillsStatus();
-
-    await waitFor(() => expect(result.current.skillsAvailable).toBe(2));
-    expect(result.current.skillsEnabled).toBe(true);
-    expect(result.current.skillsIncluded).toEqual(["review"]);
-    expect(result.current.activeSkill).toBe("review");
-  });
-
-  it("does not poll an idle chat every few seconds", async () => {
-    let requests = 0;
-    server.use(
-      http.get(`*/v1/chats/${CHAT_ID}/skills-status`, () => {
-        requests += 1;
-        return HttpResponse.json(LOADED_SKILLS);
-      }),
-    );
-
-    const { result } = renderSkillsStatus();
-
-    await waitFor(() => expect(result.current.skillsAvailable).toBe(2));
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(requests).toBe(1);
-  });
-
-  it("refetches when a skill is activated in the chat", async () => {
-    let requests = 0;
-    server.use(
-      http.get(`*/v1/chats/${CHAT_ID}/skills-status`, () => {
-        requests += 1;
-        return requests === 1
-          ? new HttpResponse(null, { status: 404 })
-          : HttpResponse.json(LOADED_SKILLS);
-      }),
-    );
-
-    const { result, store } = renderSkillsStatus();
-    await waitFor(() => expect(requests).toBe(1));
-    expect(result.current.activeSkill).toBeNull();
-
-    act(() => {
-      store.dispatch(
-        applyChatEvent({
-          type: "message_added",
-          chat_id: CHAT_ID,
-          seq: "2",
-          index: 0,
-          message: {
-            role: "cd_instruction",
-            content: "skill activated",
-            message_id: "skill-1",
-          },
-        } as ChatEventEnvelope),
-      );
+  it("distinguishes pending from a known empty skill set and updates from chat-scoped frames", async () => {
+    const bus = catalogEventBus({
+      "chat.skills": {
+        skills_available: 0,
+        skills_included: [],
+        skills_enabled: true,
+        active_skill: null,
+      },
     });
-
-    await waitFor(() => expect(result.current.activeSkill).toBe("review"));
-    expect(requests).toBe(2);
+    const { wrapper, start } = createWrapper();
+    const { result, rerender } = renderHook(
+      (id: string) => useSkillsStatus(id),
+      { wrapper, initialProps: "chat-first" },
+    );
+    expect(result.current.status).toBe("pending");
+    start();
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        status: "ready",
+        skillsAvailable: 0,
+        skillsEnabled: true,
+      }),
+    );
+    expect(bus.controls[0].replace?.[0].scope).toMatchObject({
+      chat_id: "chat-first",
+    });
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("chat.skills", {
+        skills_available: 2,
+        skills_included: ["review"],
+        skills_enabled: true,
+        active_skill: "review",
+      });
+    });
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        activeSkill: "review",
+        skillsIncluded: ["review"],
+      }),
+    );
+    rerender("chat-second");
+    expect(result.current.status).toBe("pending");
+    expect(result.current.activeSkill).toBeNull();
+    await waitFor(() =>
+      expect(result.current).toMatchObject({
+        status: "ready",
+        skillsAvailable: 0,
+      }),
+    );
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(2);
+    expect(bus.controls[1].replace?.[0].scope).toMatchObject({
+      chat_id: "chat-second",
+    });
+    await act(async () => {
+      await Promise.resolve();
+      bus.update("chat.skills", { code: "unavailable" }, "unavailable");
+    });
+    await waitFor(() => expect(result.current.status).toBe("unavailable"));
   });
 });

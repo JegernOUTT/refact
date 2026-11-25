@@ -1,12 +1,17 @@
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use refact_runtime_api::event_bus::Identity;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
+
+#[path = "../../support/event_bus.rs"]
+mod event_bus;
+pub use event_bus::TestBus;
 
 pub const E2E_ENV: &str = "REFACT_DAEMON_E2E";
 
@@ -37,7 +42,7 @@ impl E2eDirs {
     pub fn write_daemon_config(&self, idle_timeout_secs: u64) {
         std::fs::write(
             self.daemon_dir.join("daemon.yaml"),
-            format!("port: 0\nbind: 127.0.0.1\nidle_timeout_secs: {idle_timeout_secs}\n"),
+            format!("port: 0\nbind: 127.0.0.1\nidle_timeout_secs: {idle_timeout_secs}\nauth:\n  enabled: true\n"),
         )
         .unwrap();
     }
@@ -45,7 +50,10 @@ impl E2eDirs {
 
 pub struct DaemonProcess {
     child: Child,
-    daemon_dir: PathBuf,
+    base_url: String,
+    token: String,
+    client: reqwest::Client,
+    pub bus: TestBus,
 }
 
 impl DaemonProcess {
@@ -54,11 +62,13 @@ impl DaemonProcess {
     }
 
     pub async fn start_with_extra_env(dirs: &E2eDirs, extra_env: &[(&str, &str)]) -> Self {
+        let launch_nonce = uuid::Uuid::new_v4().to_string();
         let mut command = Command::new(refact_bin());
         command
             .arg("daemon")
             .arg("--foreground")
             .env("REFACT_DAEMON_DIR", &dirs.daemon_dir)
+            .env("REFACT_DAEMON_LAUNCH_NONCE", &launch_nonce)
             .env("HOME", &dirs.home_dir)
             .env("XDG_CACHE_HOME", dirs.home_dir.join(".cache"))
             .env("REFACT_DISABLE_SCHEDULER", "0")
@@ -74,28 +84,45 @@ impl DaemonProcess {
         for (key, value) in extra_env {
             command.env(key, value);
         }
-        let child = command.spawn().unwrap();
-        let process = Self {
-            child,
-            daemon_dir: dirs.daemon_dir.clone(),
+        let path = dirs.daemon_dir.join("daemon.json");
+        let (_watch, mut changes) = watch_file(&path);
+        let mut child = command.spawn().unwrap();
+        let info = tokio::select! {
+            result = child.wait() => panic!("daemon exited before discovery: {result:?}"),
+            info = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(info) = read_json_file(&path).await {
+                        if info["launch_nonce"] == launch_nonce {
+                            break info;
+                        }
+                    }
+                    changes.changed().await.expect("discovery watcher closed");
+                }
+            }) => info.expect("timed out waiting for owned daemon discovery"),
         };
-        process.wait_for_status().await;
-        process
-    }
-
-    pub async fn status(&self) -> Value {
-        let info = self.daemon_info().await;
-        get_json(&format!(
-            "{}/daemon/v1/status",
-            self.base_url_from_info(&info)
-        ))
-        .await
+        assert_eq!(info["pid"].as_u64(), child.id().map(u64::from));
+        let base_url = format!("http://127.0.0.1:{}", info["port"].as_u64().unwrap());
+        let token = info["auth_token"].as_str().unwrap().to_owned();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let bus = TestBus::connect(&client, format!("{base_url}/daemon/v1/event-bus"), &token)
+            .await
+            .expect("authenticated daemon hello");
+        assert!(matches!(&bus.hello.identity, Identity::Daemon {
+            instance_id, launch_nonce: Some(actual), project_id: None,
+        } if !instance_id.is_empty() && actual == &launch_nonce));
+        Self {
+            child,
+            base_url,
+            token,
+            client,
+            bus,
+        }
     }
 
     pub async fn post_json(&self, path: &str, body: Value) -> reqwest::Response {
-        let info = self.daemon_info().await;
-        reqwest::Client::new()
-            .post(format!("{}{}", self.base_url_from_info(&info), path))
+        self.client
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
             .json(&body)
             .send()
             .await
@@ -103,24 +130,30 @@ impl DaemonProcess {
     }
 
     pub async fn get(&self, path: &str) -> reqwest::Response {
-        let info = self.daemon_info().await;
-        reqwest::Client::new()
-            .get(format!("{}{}", self.base_url_from_info(&info), path))
+        self.client
+            .get(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token)
             .send()
             .await
             .unwrap()
     }
 
-    pub async fn daemon_info(&self) -> Value {
-        let path = self.daemon_dir.join("daemon.json");
-        wait_for(Duration::from_secs(30), || {
-            let path = path.clone();
-            async move {
-                let content = tokio::fs::read_to_string(&path).await.ok()?;
-                serde_json::from_str::<Value>(&content).ok()
-            }
-        })
+    pub async fn project_bus(&self, project_id: &str) -> TestBus {
+        let project_client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let bus = TestBus::connect(
+            &project_client,
+            format!("{}/p/{project_id}/v1/event-bus", self.base_url),
+            &self.token,
+        )
         .await
+        .expect("authenticated project hello");
+        assert!(matches!(
+            (&self.bus.hello.identity, &bus.hello.identity),
+            (Identity::Daemon { instance_id: global_id, .. }, Identity::Daemon {
+                instance_id, project_id: Some(actual), ..
+            }) if instance_id == global_id && actual == project_id
+        ));
+        bus
     }
 
     pub async fn shutdown(mut self) {
@@ -131,23 +164,6 @@ impl DaemonProcess {
             .await
             .expect("owned daemon must finish graceful shutdown before restart")
             .expect("reap owned daemon");
-    }
-
-    async fn wait_for_status(&self) {
-        wait_for(Duration::from_secs(30), || async {
-            let info = self.daemon_info().await;
-            let url = format!("{}/daemon/v1/status", self.base_url_from_info(&info));
-            match reqwest::get(url).await {
-                Ok(response) if response.status().is_success() => Some(()),
-                _ => None,
-            }
-        })
-        .await;
-    }
-
-    fn base_url_from_info(&self, info: &Value) -> String {
-        let port = info["port"].as_u64().unwrap();
-        format!("http://127.0.0.1:{port}")
     }
 }
 
@@ -174,29 +190,30 @@ pub fn refact_bin() -> PathBuf {
         })
 }
 
-pub async fn wait_for<T, F, Fut>(timeout: Duration, mut f: F) -> T
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<T>>,
-{
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(value) = f().await {
-            return value;
+pub fn watch_file(
+    path: &std::path::Path,
+) -> (
+    notify::RecommendedWatcher,
+    tokio::sync::watch::Receiver<u64>,
+) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    let target = path.to_owned();
+    let (changed, changes) = tokio::sync::watch::channel(0u64);
+    let mut watch = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let event = event.expect("test filesystem watcher error");
+        if !matches!(event.kind, EventKind::Access(_)) && event.paths.contains(&target) {
+            changed.send_modify(|revision| *revision += 1);
         }
-        assert!(Instant::now() < deadline, "timed out waiting for condition");
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
+    })
+    .expect("create test filesystem watcher");
+    watch
+        .watch(path.parent().unwrap(), RecursiveMode::NonRecursive)
+        .expect("watch test file's directory across atomic replacements");
+    (watch, changes)
 }
 
-pub async fn get_json(url: &str) -> Value {
-    let response = reqwest::get(url).await.unwrap();
-    assert!(
-        response.status().is_success(),
-        "GET {url} returned {}",
-        response.status()
-    );
-    response.json::<Value>().await.unwrap()
+pub async fn read_json_file(path: &std::path::Path) -> Option<Value> {
+    serde_json::from_slice(&tokio::fs::read(path).await.ok()?).ok()
 }
 
 pub fn make_project(name: &str) -> TempDir {

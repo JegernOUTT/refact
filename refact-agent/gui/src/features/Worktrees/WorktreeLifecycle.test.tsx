@@ -3,7 +3,7 @@ import { useState } from "react";
 import { http, HttpResponse } from "msw";
 import { Popover } from "@radix-ui/themes";
 import { setUpStore } from "../../app/store";
-import { fireEvent, render, screen, waitFor } from "../../utils/test-utils";
+import { fireEvent, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import type { Chat } from "../Chat/Thread/types";
 import type {
@@ -12,6 +12,7 @@ import type {
   WorktreeListResponse,
   WorktreeMeta,
   WorktreeRecordView,
+  WorktreeSyncResponse,
 } from "../../services/refact";
 import type { TaskBoard, TaskMeta } from "../../services/refact/tasks";
 import { WorktreeDiffSurface } from "./WorktreeDiffSurface";
@@ -19,6 +20,13 @@ import { WorktreeDiffPanel } from "./WorktreeDiffPanel";
 import { MergeWorktreeModal } from "./MergeWorktreeModal";
 import { WorktreeMenu } from "./WorktreeMenu";
 import { TaskWorkspace } from "../Tasks/TaskWorkspace";
+
+import { variantParams } from "../Workspace/FilesPanel/workspaceBusFixture";
+import {
+  installWorktreeBus,
+  inventorySnapshot,
+  renderOnWorktreeBus as render,
+} from "./worktreeBusTestFixture";
 
 type JsonObject = Record<string, unknown>;
 
@@ -28,6 +36,7 @@ function configState(host: Host = "web") {
   return {
     host,
     lspPort: 8001,
+    lspUrl: "http://127.0.0.1:8001",
     apiKey: null,
     themeProps: { appearance: "dark" as const },
     features: { images: true, statistics: true, ast: true },
@@ -170,20 +179,26 @@ function makeChatState(chatId: string, worktree?: WorktreeMeta | null): Chat {
     },
     system_prompt: {},
     tool_use: "agent",
-    checkpoints_enabled: true,
     sse_refresh_requested: null,
     stream_version: 0,
   };
 }
 
-function worktreesList(records: WorktreeRecordView[]) {
-  return http.get("*/v1/worktrees", () =>
-    HttpResponse.json(makeWorktreeList(records)),
-  );
-}
+let records: WorktreeRecordView[];
+let bus: ReturnType<typeof installWorktreeBus>;
 
-function diffHandler(diff = makeDiff()) {
-  return http.get("*/v1/worktrees/:id/diff", () => HttpResponse.json(diff));
+function syncStatus(id: string, targetBranch: string): WorktreeSyncResponse {
+  return {
+    id,
+    status: "idle",
+    source_head: "src-head",
+    target_branch: targetBranch,
+    target_head: "tgt-head",
+    operation: null,
+    conflicts: [],
+    warnings: [],
+    instructions: "",
+  };
 }
 
 function mergeHandler(response: MergeWorktreeResponse, calls: JsonObject[]) {
@@ -243,6 +258,9 @@ function taskHandlers(record: WorktreeRecordView) {
     http.get("*/v1/tasks/task-1/trajectories/planner", () =>
       HttpResponse.json([]),
     ),
+    http.get("*/v1/tasks/task-1/trajectories/agents", () =>
+      HttpResponse.json([]),
+    ),
     http.get("*/v1/task/task-1/memories", () =>
       HttpResponse.json({
         task_id: "task-1",
@@ -258,28 +276,47 @@ function taskHandlers(record: WorktreeRecordView) {
     ),
     http.get("*/v1/caps", () => HttpResponse.json({ chat_models: [] })),
     http.post("*/v1/buddy/diagnostics/collect", () => HttpResponse.json({})),
-    worktreesList([record]),
   ];
 }
 
 beforeEach(() => {
-  server.use(
-    worktreesList([]),
-    http.post("*/v1/worktrees/:id/sync", ({ params }) =>
-      HttpResponse.json({
-        id: String(params.id),
-        status: "idle",
-        source_head: "src-head",
-        target_branch: "main",
-        target_head: "tgt-head",
-        operation: null,
-        conflicts: [],
-        warnings: [],
-        instructions: "",
-      }),
-    ),
-    http.get("*/v1/tools", () => HttpResponse.json([])),
-  );
+  records = [];
+  bus = installWorktreeBus(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic === "workspace.git" && kind === "diff") {
+      const root = params.get("root");
+      const path = params.get("paths");
+      if (root && path === "src/lib.rs") {
+        return {
+          roots: [
+            {
+              root,
+              patch: "",
+              truncated: false,
+              file_identities: {
+                [path]: {
+                  head: "head-content",
+                  index: "index-content",
+                  worktree: "worktree-content",
+                },
+              },
+            },
+          ],
+        };
+      }
+    }
+    if (topic !== "workspace.worktrees") return undefined;
+    const id = params.get("id") ?? "";
+    if (kind === "diff") return makeDiff(id);
+    if (kind === "detail")
+      return records.find((record) => record.meta.id === id);
+    if (kind === "sync")
+      return syncStatus(id, params.get("target_branch") ?? "main");
+    if (kind === "" || kind === "list")
+      return inventorySnapshot(makeWorktreeList(records));
+    return undefined;
+  });
+  server.use(http.get("*/v1/tools", () => HttpResponse.json([])));
 });
 
 describe("Worktree lifecycle GUI", () => {
@@ -303,7 +340,6 @@ describe("Worktree lifecycle GUI", () => {
   });
 
   test("diff surface queries an id, shows layers and truncation independently of the viewer", async () => {
-    const requestedIds: string[] = [];
     server.use(
       http.get("*/v1/git/file", () =>
         HttpResponse.json({
@@ -314,12 +350,6 @@ describe("Worktree lifecycle GUI", () => {
           size_bytes: 0,
         }),
       ),
-    );
-    server.use(
-      http.get("*/v1/worktrees/:id/diff", ({ params }) => {
-        requestedIds.push(String(params.id));
-        return HttpResponse.json(makeDiff("wt-id-only"));
-      }),
     );
     render(
       <WorktreeDiffSurface
@@ -340,7 +370,27 @@ describe("Worktree lifecycle GUI", () => {
       screen.getByRole("button", { name: /src\/lib.rs committed/ }),
     ).toBeInTheDocument();
     expect(screen.getByText(/Summary patch truncated/)).toBeInTheDocument();
-    expect(requestedIds).toEqual(["wt-id-only"]);
+    const diffQueries = bus.controls
+      .flatMap((request) => request.replace ?? [])
+      .flatMap(({ topic, scope }) => {
+        if (topic !== "workspace.worktrees" || scope.kind !== "project")
+          return [];
+        const { kind, params } = variantParams(scope.variant);
+        return kind === "diff"
+          ? [
+              {
+                id: params.get("id"),
+                root: params.get("source_workspace_root"),
+              },
+            ]
+          : [];
+      });
+    expect(diffQueries).not.toHaveLength(0);
+    expect(
+      diffQueries.every(
+        ({ id, root }) => id === "wt-id-only" && root === "/repo",
+      ),
+    ).toBe(true);
   });
 
   test("merge modal success path invalidates task queries and shows summary", async () => {
@@ -916,30 +966,10 @@ describe("Worktree lifecycle GUI", () => {
       http.post("*/v1/worktrees/:id/sync", async ({ request }) => {
         const body = (await request.json()) as { action: string };
         syncActions.push(body.action);
-        return HttpResponse.json({
-          id: record.meta.id,
-          status: body.action === "start" ? "conflicts" : "idle",
-          source_head: "src-head",
-          target_branch: "main",
-          target_head: "tgt-head",
-          operation:
-            body.action === "start"
-              ? {
-                  operation_id: "op-1",
-                  revision: 1,
-                  source_head: "src-head",
-                  target_branch: "main",
-                  target_head: "tgt-head",
-                  phase: "integrating",
-                }
-              : null,
-          conflicts:
-            body.action === "start"
-              ? [{ path: "src/conflict.ts", kind: "unmerged" }]
-              : [],
-          warnings: [],
-          instructions: "",
-        });
+        return HttpResponse.json(
+          { error: "Unexpected synchronization mutation" },
+          { status: 409 },
+        );
       }),
       mergeHandler(
         {
@@ -984,7 +1014,7 @@ describe("Worktree lifecycle GUI", () => {
       screen.getByRole("button", { name: "Ask Refact to resolve conflicts" }),
     );
     await waitFor(() => expect(askRefact).toHaveBeenCalledOnce());
-    expect(syncActions.filter((action) => action !== "status")).toEqual([]);
+    expect(syncActions).toEqual([]);
     const [files, response, handoff] = askRefact.mock.calls[0] as unknown as [
       string[],
       MergeWorktreeResponse,
@@ -1001,7 +1031,6 @@ describe("Worktree lifecycle GUI", () => {
     const record = makeRecord("wt-menu", "refact/task/menu");
     const mergeCalls: JsonObject[] = [];
     server.use(
-      diffHandler(makeDiff(record.meta.id)),
       mergeHandler(
         {
           id: record.meta.id,
@@ -1154,6 +1183,7 @@ describe("Worktree lifecycle GUI", () => {
 
   test("task workspace shows worktree badge and card detail actions", async () => {
     const record = makeRecord("wt-task", "refact/task/T-1");
+    records = [record];
     server.use(...taskHandlers(record));
 
     const { user } = render(<TaskWorkspace taskId="task-1" />, {

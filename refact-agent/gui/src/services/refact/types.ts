@@ -1,5 +1,4 @@
 import { LspChatMode } from "../../features/Chat";
-import { Checkpoint } from "../../features/Checkpoints/types";
 import { Usage } from "./chat";
 import { MCPArgs, MCPEnvs } from "./integrations";
 
@@ -672,12 +671,18 @@ export type UserMessageContentWithImage =
       text: string;
     }
   | UserImage;
+
+type LegacyWorkspaceCheckpoint = {
+  workspace_folder: string;
+  commit_hash: string;
+};
+
 export interface UserMessage extends BaseMessage {
   role: "user";
   content:
     | string
     | (UserMessageContentWithImage | ProcessedUserMessageContentWithImages)[];
-  checkpoints?: Checkpoint[];
+  checkpoints?: LegacyWorkspaceCheckpoint[];
   compression_strength?: CompressionStrength;
 }
 
@@ -1343,6 +1348,7 @@ export type EventSubkind =
   | "plan_delta"
   | "goal_delta"
   | "goal_pursuit"
+  | "background_result"
   | "system_notice";
 
 export type EventMetadata = {
@@ -1376,6 +1382,7 @@ export function isEventSubkind(value: unknown): value is EventSubkind {
     value === "plan_delta" ||
     value === "goal_delta" ||
     value === "goal_pursuit" ||
+    value === "background_result" ||
     value === "system_notice"
   );
 }
@@ -1798,7 +1805,7 @@ export type ChatUserMessageResponse =
       id: string;
       role: "user" | "context_file" | "context_memory";
       content: string;
-      checkpoints?: Checkpoint[];
+      checkpoints?: LegacyWorkspaceCheckpoint[];
       compression_strength?: CompressionStrength;
     }
   | {
@@ -1810,7 +1817,7 @@ export type ChatUserMessageResponse =
             | UserMessageContentWithImage
             | ProcessedUserMessageContentWithImages
           )[];
-      checkpoints?: Checkpoint[];
+      checkpoints?: LegacyWorkspaceCheckpoint[];
       compression_strength?: CompressionStrength;
     };
 

@@ -8,6 +8,20 @@ import com.intellij.serviceContainer.AlreadyDisposedException
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.messages.MessageBus
+import com.smallcloud.refactai.eventbus.BUS_CONTROL_MESSAGE
+import com.smallcloud.refactai.eventbus.Interest
+import com.smallcloud.refactai.eventbus.busRecord
+import com.smallcloud.refactai.eventbus.closing
+import com.smallcloud.refactai.eventbus.BusClock
+import com.smallcloud.refactai.eventbus.RECONNECT_CAP_MS
+import com.smallcloud.refactai.eventbus.BusTransport
+import com.smallcloud.refactai.eventbus.FakeBusTransport
+import com.smallcloud.refactai.eventbus.FakeStream
+import com.smallcloud.refactai.eventbus.Fixtures
+import com.smallcloud.refactai.eventbus.ManualClock
+import com.smallcloud.refactai.eventbus.frame
+import com.smallcloud.refactai.eventbus.json
+import com.smallcloud.refactai.eventbus.key
 import com.smallcloud.refactai.io.AsyncConnection
 import com.smallcloud.refactai.io.HttpStatusException
 import com.smallcloud.refactai.panes.sharedchat.Events
@@ -30,6 +44,7 @@ import org.mockito.Mockito.mock
 import java.net.URI
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -120,18 +135,16 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     class TestLspProcessHolder(
         project: Project,
         private val fakeDaemonClient: FakeDaemonClient,
-        private val refreshWorkerState: Boolean = false,
         private val requiredVersion: String = "8.1.0",
     ) : LSPProcessHolder(project) {
         private val latch = CountDownLatch(1)
-        val retryAttempts = mutableListOf<Int>()
         val initializeCalls = AtomicInteger(0)
         val initializeEntered = CountDownLatch(1)
         val releaseInitialize = CountDownLatch(1)
         val ensureStartedBlockingEntered = CountDownLatch(1)
         val releaseEnsureStartedBlocking = CountDownLatch(1)
         val binaryResolutionCalls = AtomicInteger(0)
-        private val healthClockMs = AtomicLong(0)
+        private val clockValueMs = AtomicLong(0)
         private val binaryResolutionResults = mutableListOf<String?>()
         private val binaryResolutionResultIndex = AtomicInteger(0)
         val binaryResolutionEntered = CountDownLatch(1)
@@ -141,42 +154,53 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
         var blockBinaryResolution = false
         var signalDownloadStartDuringResolution = false
         val signalDownloadStartAfterBlockOnce = java.util.concurrent.atomic.AtomicBoolean(false)
-        val onRefreshOnce = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
         val initializedPorts = Collections.synchronizedList(mutableListOf<Int?>())
         @Volatile
         var sharedPathGate: CountDownLatch? = null
         @Volatile
         var sharedPathGateEntered: CountDownLatch? = null
+        val onInitializeOnce = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
         var initializeError: RuntimeException? = null
-        var probeResult = true
         var compatibleSharedBinaryPathResult: String? = null
         val terminalRegistrationPaths = Collections.synchronizedList(mutableListOf<String>())
         var binaryFailureMessage = "Failed to download the Refact engine (version 8.1.0) from GitHub releases"
         var selectedVersion: String? = null
-        var buildInfoResult: String? = null
-        var skipWorkerRefresh = false
-        val onBuildInfoOnce = java.util.concurrent.atomic.AtomicReference<(() -> Unit)?>(null)
+
+        /** The engine's bus, played by the test: nothing reaches the network and nothing runs on a timer. */
+        val bus = FakeBusTransport()
+        val busClockFake = ManualClock()
+        val retryDelays: MutableList<Long> = Collections.synchronizedList(mutableListOf<Long>())
+
+        override fun busTransport(): BusTransport = bus
+
+        override fun busClock(): BusClock = busClockFake
+
+        override fun busExecutor(): Executor = Executor { it.run() }
+
+        private val uiCallbacks = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+
+        override fun runOnUiThread(block: () -> Unit) {
+            uiCallbacks.add(block)
+        }
+
+        fun deliverUiCallbacks() {
+            while (true) (uiCallbacks.poll() ?: return).invoke()
+        }
+
+        override fun scheduleStartupRetry(delayMs: Long) {
+            retryDelays.add(delayMs)
+        }
 
         override fun selectedBinaryVersion(path: String): String? = selectedVersion
 
-        override fun getBuildInfo(): String {
-            val result = buildInfoResult
-            onBuildInfoOnce.getAndSet(null)?.invoke()
-            return result ?: super.getBuildInfo()
-        }
-
         override val daemonClient: RefactDaemonClient
             get() = fakeDaemonClient
-
-        override fun refreshAttachedWorkerState() {
-            onRefreshOnce.getAndSet(null)?.invoke()
-            if (refreshWorkerState && !skipWorkerRefresh) super.refreshAttachedWorkerState()
-        }
 
         override fun initializeAttachedProject() {
             initializeCalls.incrementAndGet()
             initializedPorts.add(baseUrlOrNull()?.port)
             initializeEntered.countDown()
+            onInitializeOnce.getAndSet(null)?.invoke()
             if (blockInitialize) {
                 releaseInitialize.await(2, TimeUnit.SECONDS)
             }
@@ -201,16 +225,8 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             terminalRegistrationPaths.add(resolvedPath)
         }
 
-        override fun sleepBeforeWakeRetry(attempt: Int) {
-            retryAttempts.add(attempt)
-        }
-
-        override fun probeAttachedWorker(): Boolean {
-            return probeResult
-        }
-
-        override fun healthNowMs(): Long {
-            return healthClockMs.get()
+        override fun clockMs(): Long {
+            return clockValueMs.get()
         }
 
         override fun resolveBinaryPathForDaemon(onDownloadStart: () -> Unit): String? {
@@ -268,13 +284,25 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             ensureStartedBlocking(reason)
         }
 
-        fun runHealthCheckOnceForTest() {
-            runHealthCheckOnce()
+        /** What the one-shot retry does when its hold ends. */
+        fun fireStartupRetryForTest() {
+            ensureStartedAsync("startup-retry")
         }
 
-        fun advanceHealthClock(ms: Long) {
-            healthClockMs.addAndGet(ms)
+        fun advanceClock(ms: Long) {
+            clockValueMs.addAndGet(ms)
         }
+
+        /** The live feed ends and every reconnect attempt is refused, as when the daemon has died. */
+        fun killWorkerBusForTest() {
+            bus.openError = { java.io.IOException("connection refused") }
+            bus.streams.last().end()
+            repeat(6) { busClockFake.advance(60_000) }
+        }
+
+        /** A worker the daemon has just started: its bus answers with hello and identity. */
+        fun helloFromWorker(stream: FakeStream = bus.streams.last(), deadlineMs: Long = 45_000): String =
+            bus.hello(stream, deadlineMs = deadlineMs)
 
         fun setBinaryResolutionResults(vararg results: String?) {
             binaryResolutionResults.clear()
@@ -308,9 +336,14 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
     private class RecordingStatusPublisher : LSPProcessHolderChangedNotifier {
         val statuses = Collections.synchronizedList(mutableListOf<LSPBackendConnectionStatus>())
+        val indexing = Collections.synchronizedList(mutableListOf<IndexingClientState?>())
 
         override fun backendConnectionStatusChanged(newStatus: LSPBackendConnectionStatus) {
             statuses.add(newStatus)
+        }
+
+        override fun indexingStatusChanged(status: IndexingClientState?) {
+            indexing.add(status)
         }
     }
 
@@ -383,6 +416,12 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
         }
     }
 
+    private fun identityFrame(version: String, revision: Long) = frame(
+        key("engine.identity"), "snapshot", "0", revision,
+        json("""{"kind":"worker","instance_id":"worker-1","project_id":"project-fixture","version":"$version"}"""),
+    )
+
+
     @Test
     fun testFailedConfigVersionAccessorDoesNotFetchWorkerOrDaemon() = withServer { server ->
         val fake = FakeDaemonClient().apply {
@@ -409,41 +448,45 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testBuildInfoResultDiscardedWhenWakeReplacesAttachmentInSameGeneration() {
+    fun testIdentityOfASupersededAttachmentIsDiscardedWhenWakeReplacesIt() {
         val fake = FakeDaemonClient()
-        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake, refreshWorkerState = true)
-        holder.buildInfoResult = """{"version":"stale-worker"}"""
-        holder.onBuildInfoOnce.set {
-            holder.skipWorkerRefresh = true
-            assertTrue(holder.wakeWorkerForRetry("nested-build-info-wake"))
-        }
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake)
         LSPProcessHolder.buildInfo = "previous-compatible-global"
         try {
             runOffEdt { holder.ensureStartedBlockingForTest("outer") }
+            val first = holder.bus.streams.single()
+            val firstConnection = holder.helloFromWorker(first)
+            assertTrue(runOffEdt { holder.wakeWorkerForRetry("nested-wake") })
             assertEquals(2, fake.openProjectCalls.get())
-            assertEquals(1, holder.initializeCalls.get())
-            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            assertTrue("the superseded feed is closed", first.closed)
+            val second = holder.bus.streams.last()
+            val secondConnection = holder.helloFromWorker(second)
+            first.push(identityFrame("stale-worker", holder.bus.revisionOf(firstConnection).coerceAtLeast(1)))
             assertNull(holder.runtimeVersions().worker)
             assertEquals("previous-compatible-global", LSPProcessHolder.buildInfo)
+            second.push(identityFrame("worker-9", holder.bus.revisionOf(secondConnection)))
+            assertEquals("worker-9", holder.runtimeVersions().worker!!.version)
+            assertEquals("""{"version":"worker-9"}""", LSPProcessHolder.buildInfo)
         } finally { holder.dispose() }
     }
 
     @Test
-    fun testBuildInfoResultDiscardedAfterExplicitGenerationChange() {
+    fun testIdentityOfAnOldGenerationIsDiscardedAfterAnExplicitChange() = withConfiguredDaemonPort {
         val fake = FakeDaemonClient()
-        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake, refreshWorkerState = true)
-        holder.buildInfoResult = """{"version":"old-worker"}"""
-        holder.onBuildInfoOnce.set {
-            holder.skipWorkerRefresh = true
-            fake.statusVersion = "8.4.0"
-            holder.settingsChanged("new-owner")
-        }
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake)
         try {
             runOffEdt { holder.ensureStartedBlockingForTest("old-owner") }
+            val old = holder.bus.streams.single()
+            val connection = holder.helloFromWorker(old)
+            fake.statusVersion = "8.4.0"
+            fake.port = 9202
+            AppSettingsState.instance.xDebugLSPPort = 9202
+            holder.settingsChanged("new-owner")
             waitForLifecycle(holder)
             assertEquals("8.4.0", holder.runtimeVersions().daemon!!.version)
+            old.push(identityFrame("old-worker", holder.bus.revisionOf(connection).coerceAtLeast(1)))
             assertNull(holder.runtimeVersions().worker)
-            assertEquals(1, holder.initializeCalls.get())
+            assertEquals(2, holder.initializeCalls.get())
         } finally { holder.dispose() }
     }
 
@@ -534,7 +577,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
             fake.openGateEntered = gateEntered
             fake.openGate = gate
-            holder.advanceHealthClock(5_000)
+            holder.advanceClock(5_000)
             holder.ensureStartedAsync("editor-config-request")
             assertTrue(gateEntered.await(3, TimeUnit.SECONDS))
             assertEquals(LSPBackendConnectionStatus.STARTING, holder.backendConnectionStatus())
@@ -554,7 +597,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
             publisher.broadcasts.clear()
             fake.openProjectError = null
-            holder.advanceHealthClock(10_000)
+            holder.advanceClock(10_000)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
 
@@ -693,8 +736,8 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             holder.setBinaryResolutionResults()
 
             fake.statusVersion = "8.0.0"
-            holder.probeResult = false
-            repeat(3) { holder.runHealthCheckOnceForTest() }
+            holder.helloFromWorker()
+            holder.killWorkerBusForTest()
             waitForLifecycle(holder)
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
             assertEquals(
@@ -704,8 +747,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
             fake.statusError = RuntimeException("daemon missing")
             repeat(5) {
-                holder.advanceHealthClock(60_000)
-                holder.runHealthCheckOnceForTest()
+                holder.advanceClock(60_000)
                 waitForLifecycle(holder)
                 holder.ensureStartedAsync("editor-config-request")
                 waitForLifecycle(holder)
@@ -718,7 +760,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(1, fake.openProjectCalls.get())
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
 
-            holder.probeResult = true
+            holder.bus.openError = null
             holder.settingsChanged("explicit-retry")
             waitForLifecycle(holder)
 
@@ -762,10 +804,10 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             holder.setBinaryResolutionResults()
 
             fake.statusError = RuntimeException("daemon missing")
-            holder.probeResult = false
-            repeat(3) { holder.runHealthCheckOnceForTest() }
+            holder.helloFromWorker()
+            holder.killWorkerBusForTest()
             waitForLifecycle(holder)
-            holder.advanceHealthClock(60_000)
+            holder.advanceClock(60_000)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             runOffEdt { holder.ensureStartedBlockingForTest("automatic-after-explicit") }
@@ -907,24 +949,23 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testExplicitSwitchDuringRefreshPreventsInitializingPreviousDaemon() = withConfiguredDaemonPort {
+    fun testExplicitSwitchDuringInitializePreventsOpeningThePreviousDaemonsFeed() = withConfiguredDaemonPort {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient().apply { port = 9101 }
         val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         try {
             AppSettingsState.instance.xDebugLSPPort = 9101
-            holder.onRefreshOnce.set {
+            holder.onInitializeOnce.set {
                 AppSettingsState.instance.xDebugLSPPort = 9202
                 fake.port = 9202
                 holder.settingsChanged("daemon-port-changed")
             }
             runOffEdt { holder.ensureStartedBlockingForTest("port-a") }
-            val initializedAfterStale = holder.initializedPorts.toList()
             waitForLifecycle(holder)
 
-            assertFalse(initializedAfterStale.contains(9101))
-            assertEquals(listOf<Int?>(9202), holder.initializedPorts.toList())
+            assertEquals(listOf<Int?>(9101, 9202), holder.initializedPorts.toList())
+            assertEquals(listOf(9202), holder.bus.streamEndpoints.map { it.streamUrl.port })
             assertEquals(listOf(9101), fake.detachedProjects.map { it.daemon.port })
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertEquals(9202, holder.baseUrlOrNull()?.port)
@@ -977,16 +1018,16 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testNestedFailedWakeDuringRefreshPreventsOuterReady() {
+    fun testNestedFailedWakeDuringInitializePreventsOuterReady() {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient()
         val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         val nestedResult = java.util.concurrent.atomic.AtomicReference<Boolean?>(null)
         try {
-            holder.onRefreshOnce.set {
+            holder.onInitializeOnce.set {
                 fake.openProjectError = RuntimeException("nested wake open failed")
-                nestedResult.set(holder.wakeWorkerForRetry("nested-refresh-wake"))
+                nestedResult.set(holder.wakeWorkerForRetry("nested-initialize-wake"))
             }
             runOffEdt { holder.ensureStartedBlockingForTest("outer-start") }
 
@@ -994,7 +1035,8 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
             assertFalse(holder.backendReady())
             assertNull(holder.baseUrlOrNull())
-            assertEquals(0, holder.initializeCalls.get())
+            assertEquals(1, holder.initializeCalls.get())
+            assertTrue(holder.bus.streams.isEmpty())
         } finally {
             holder.dispose()
         }
@@ -1152,52 +1194,73 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testBuildInfoUsesDaemonProjectV1Namespace() {
+    fun testBusUsesDaemonProjectV1NamespaceWithBearerAndAppliesIdentityFromIt() {
         val root = createTempDir().canonicalPath
-        val fake = FakeDaemonClient()
-        val holder = TestLspProcessHolder(mockProject(root), fake, refreshWorkerState = true)
+        val fake = FakeDaemonClient().apply { authToken = "daemon-token" }
+        val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
-        val previousConnection = InferenceGlobalContext.connection
-        val testConnection = AsyncConnection()
-        InferenceGlobalContext.connection = testConnection
         try {
-            withServer { server ->
-                fake.port = server.port
-                fake.baseUrlOverride = URI(server.url("/p/project-123/").toString())
-                server.enqueue(
-                    MockResponse.Builder()
-                        .code(200)
-                        .body("""{"version":"worker-9","commit":"worker-commit"}""")
-                        .build()
-                )
-                server.enqueue(
-                    MockResponse.Builder()
-                        .code(200)
-                        .addHeader("Content-Type", "application/json")
-                        .body("{}")
-                        .build()
-                )
-                server.enqueue(
-                    MockResponse.Builder()
-                        .code(200)
-                        .addHeader("Content-Type", "application/json")
-                        .body("{}")
-                        .build()
-                )
-
-                runOffEdt { holder.ensureStartedBlockingForTest("build-info") }
-
-                assertEquals("""{"version":"worker-9","commit":"worker-commit"}""", LSPProcessHolder.buildInfo)
-                assertEquals("worker-9", holder.runtimeVersions().worker!!.version)
-                assertEquals("worker-commit", holder.runtimeVersions().worker!!.commit)
-                assertEquals("8.1.0", holder.runtimeVersions().daemon!!.version)
-                assertEquals("/p/project-123/v1/build_info", server.takeRequest().path)
-                assertEquals("/p/project-123/v1/caps", server.takeRequest().path)
-                assertEquals("/p/project-123/v1/customization", server.takeRequest().path)
-            }
+            runOffEdt { holder.ensureStartedBlockingForTest("bus-namespace") }
+            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            val endpoint = holder.bus.streamEndpoints.single()
+            assertEquals(URI("http://127.0.0.1:8488/p/project-123/v1/event-bus"), endpoint.streamUrl)
+            assertEquals(URI("http://127.0.0.1:8488/p/project-123/v1/event-bus/control"), endpoint.controlUrl)
+            assertEquals("daemon-token", endpoint.authToken)
+            val connection = holder.helloFromWorker()
+            assertEquals(1, holder.bus.controls.size)
+            assertEquals("a worker's identity needs no request of its own", 1, holder.bus.streams.size)
+            holder.bus.streams.single().push(identityFrame("worker-9", holder.bus.revisionOf(connection)))
+            assertEquals("worker-9", holder.runtimeVersions().worker!!.version)
+            assertEquals("""{"version":"worker-9"}""", LSPProcessHolder.buildInfo)
+            assertEquals("8.1.0", holder.runtimeVersions().daemon!!.version)
         } finally {
-            InferenceGlobalContext.connection = previousConnection
-            testConnection.dispose()
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testStartupKeepsOnePhysicalFeedForSeveralViewsWithoutAnyLegacyRequestsOrHealthTimer() = withServer { server ->
+        val fake = FakeDaemonClient().apply { baseUrlOverride = server.url("/p/project-fixture/").toUri() }
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake)
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("one-feed") }
+            val stream = holder.bus.streams.single()
+            val connection = holder.helloFromWorker(stream)
+            val pages = (1..3).map { index ->
+                val messages = mutableListOf<com.google.gson.JsonObject>()
+                holder.openBusView({ messages.add(json(it)) }, "page-$index") to messages
+            }
+            val topics = pages.indices.map { key("test.page-$it") }
+            pages.forEachIndexed { i, (view, messages) ->
+                assertTrue(view.handleMessage("""{"type":"eventBus/ready","openId":1}"""))
+                val opened = messages.first().deepCopy()
+                assertEquals("eventBus/opened", opened.get("type").asString)
+                assertEquals("hello", messages[1].getAsJsonObject("payload").get("type").asString)
+                opened.addProperty("type", BUS_CONTROL_MESSAGE)
+                opened.addProperty("connectionId", connection)
+                opened.add("payload", json("""{"request_id":1,"replace":[${Interest(topics[i], null).toJson()}]}"""))
+                assertTrue(view.handleMessage(opened.toString()))
+            }
+            assertEquals(topics.map { it.topic }.toSet(), holder.bus.controls.last().replacedTopics.intersect(topics.map { it.topic }.toSet()))
+            val revision = holder.bus.revisionOf(connection)
+            topics.forEach { stream.push(frame(it, "snapshot", "0", revision, json("{}"))) }
+            pages.forEachIndexed { i, (_, messages) ->
+                assertEquals(1, messages.count { it.getAsJsonObject("payload")?.get("topic")?.asString == topics[i].topic })
+            }
+
+            val requests = holder.bus.controls.size
+            repeat(12) {
+                holder.advanceClock(15_000)
+                holder.busClockFake.advance(15_000)
+                stream.push(busRecord("heartbeat", json("{}")))
+            }
+            assertEquals(listOf(stream), holder.bus.streams)
+            assertEquals(requests, holder.bus.controls.size)
+            assertEquals(1, fake.statusCalls.get())
+            assertEquals("no legacy HTTP reads (including build info, caps, ping, customization or daemon status)", 0, server.requestCount)
+            assertTrue("no application health/startup timer", holder.retryDelays.isEmpty())
+            assertEquals("only the feed liveness deadline exists", 1, holder.busClockFake.pending())
+        } finally {
             holder.dispose()
         }
     }
@@ -1211,8 +1274,16 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
 
         runOffEdt { holder.ensureStartedBlockingForTest("dispose") }
         assertNotNull(holder.baseUrlOrNull())
+        val stream = holder.bus.streams.single()
+        holder.helloFromWorker(stream)
+        stream.end()
+        assertEquals(listOf(1_000L), holder.busClockFake.delays())
         holder.dispose()
 
+        assertTrue(stream.closed)
+        assertEquals(0, holder.busClockFake.pending())
+        holder.busClockFake.advance(120_000)
+        assertEquals(listOf(stream), holder.bus.streams)
         assertNull(holder.baseUrlOrNull())
         assertEquals(1, fake.openProjectCalls.get())
         assertEquals(1, fake.detachProjectCalls.get())
@@ -1220,46 +1291,55 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testFetchCustomizationRetriesAfterTransientWakeFailure() {
+    fun testCapsAndCustomizationComeFromTheBusAndCustomizationWaitsForItsFirstSnapshot() = withServer { server ->
         val root = createTempDir().canonicalPath
-        val fake = FakeDaemonClient()
+        val fake = FakeDaemonClient().apply { baseUrlOverride = server.url("/p/project-fixture/").toUri() }
         val holder = TestLspProcessHolder(mockProject(root), fake)
-        LSPProcessHolder.BIN_PATH = "/tmp/refact"
-        val previousConnection = InferenceGlobalContext.connection
-        val testConnection = AsyncConnection()
-        InferenceGlobalContext.connection = testConnection
         try {
-            withServer { server ->
-                fake.port = server.port
-                fake.baseUrlOverride = URI(server.url("/p/project-123/").toString())
-                server.enqueue(
-                    MockResponse.Builder()
-                        .code(503)
-                        .addHeader("Content-Type", "application/json")
-                        .body("worker warming")
-                        .build()
-                )
-                server.enqueue(
-                    MockResponse.Builder()
-                        .code(200)
-                        .addHeader("Content-Type", "application/json")
-                        .body("{\"code_lens\":{}}")
-                        .build()
-                )
-
-                runOffEdt { holder.ensureStartedBlockingForTest("customization") }
-                val customization = runOffEdt { holder.fetchCustomization() }
-
-                assertNotNull(customization)
-                assertTrue(customization!!.has("code_lens"))
-                assertEquals(2, fake.openProjectCalls.get())
-                assertEquals(listOf(1), holder.retryAttempts)
-                assertEquals("/p/project-123/v1/customization", server.takeRequest().path)
-                assertEquals("/p/project-123/v1/customization", server.takeRequest().path)
+            runOffEdt { holder.ensureStartedBlockingForTest("customization") }
+            val connection = holder.helloFromWorker()
+            assertNull(holder.getCachedCustomization())
+            assertEquals("", holder.capabilities.codeChatDefaultModel)
+            holder.bus.streams.single().push(Fixtures.record("catalog.caps", "snapshot").apply {
+                addProperty("subscription_revision", holder.bus.revisionOf(connection))
+                getAsJsonObject("payload").getAsJsonObject("sections").getAsJsonObject("caps")
+                    .addProperty("chat_default_model", "fixture-model")
+            })
+            assertEquals("fixture-model", holder.capabilities.codeChatDefaultModel)
+            val fetching = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val pending = ApplicationManager.getApplication().executeOnPooledThread<com.google.gson.JsonObject?> {
+                fetching.countDown()
+                try {
+                    holder.fetchCustomization()
+                } finally {
+                    finished.countDown()
+                }
             }
+            assertTrue(fetching.await(2, TimeUnit.SECONDS))
+            assertFalse("it waits for the engine's snapshot instead of asking for it", finished.await(150, TimeUnit.MILLISECONDS))
+            holder.bus.streams.single().push(
+                frame(key("catalog.customization"), "snapshot", "0", holder.bus.revisionOf(connection),
+                    json("""{"system_prompts":{},"toolbox_commands":{},"code_lens":{"k":{}}}""")),
+            )
+            val customization = pending.get(5, TimeUnit.SECONDS)
+            assertNotNull(customization)
+            assertTrue(customization!!.has("code_lens"))
+            assertSame(customization, holder.getCachedCustomization())
+            assertSame(customization, runOffEdt { holder.fetchCustomization() })
+            assertEquals(1, holder.bus.controls.size)
+            holder.settingsChanged("new-worker")
+            waitForLifecycle(holder)
+            assertNull("a new attachment does not serve the old worker's customization", holder.getCachedCustomization())
+            assertEquals("", holder.capabilities.codeChatDefaultModel)
+            val unanswered = ApplicationManager.getApplication().executeOnPooledThread<com.google.gson.JsonObject?> { holder.fetchCustomization() }
+            try {
+                assertNull("without a snapshot the wait ends at a deadline", unanswered.get(13, TimeUnit.SECONDS))
+            } finally {
+                unanswered.cancel(true)
+            }
+            assertEquals(0, server.requestCount)
         } finally {
-            InferenceGlobalContext.connection = previousConnection
-            testConnection.dispose()
             holder.dispose()
         }
     }
@@ -1279,7 +1359,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
                         .build()
                 )
 
-                val future = connection.get(URI(server.url("/v1/caps").toString())).get()
+                val future = connection.get(URI(server.url("/v1/lsp-initialize").toString())).get()
 
                 try {
                     future.get()
@@ -1410,7 +1490,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testFailedStateHealthCheckRetriesAndRecovers() {
+    fun testFailedStartIsRetriedOnceAtTheEndOfItsHoldWithDoublingBackoff() {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient().apply {
             openProjectError = RuntimeException("first open failed")
@@ -1421,15 +1501,23 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             runOffEdt { holder.ensureStartedBlockingForTest("transient-failure") }
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
             assertNull(holder.baseUrlOrNull())
+            assertEquals("a single one-shot retry is scheduled, not a loop", listOf(1_000L), holder.retryDelays.toList())
+
+            holder.advanceClock(1_000)
+            holder.fireStartupRetryForTest()
+            waitForLifecycle(holder)
+            assertEquals("the second failure doubles the hold", listOf(1_000L, 2_000L), holder.retryDelays.toList())
+            assertEquals(2, fake.openProjectCalls.get())
 
             fake.openProjectError = null
-            holder.advanceHealthClock(1_000)
-            holder.runHealthCheckOnceForTest()
+            holder.advanceClock(2_000)
+            holder.fireStartupRetryForTest()
             waitForLifecycle(holder)
 
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertTrue(holder.backendReady())
-            assertEquals(2, fake.openProjectCalls.get())
+            assertEquals(3, fake.openProjectCalls.get())
+            assertEquals("a successful start schedules nothing more", listOf(1_000L, 2_000L), holder.retryDelays.toList())
         } finally {
             holder.dispose()
         }
@@ -1451,7 +1539,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(1, holder.binaryResolutionCalls.get())
             assertEquals(0, fake.ensureDaemonCalls.get())
 
-            holder.runHealthCheckOnceForTest()
+            holder.fireStartupRetryForTest()
             waitForLifecycle(holder)
             runOffEdt { holder.ensureStartedBlockingForTest("suppressed-manual-retry") }
 
@@ -1485,15 +1573,15 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertTrue(holder.hasBinaryResolutionFailureForTest())
             assertEquals(1, holder.binaryResolutionCalls.get())
 
-            holder.advanceHealthClock(999)
-            holder.runHealthCheckOnceForTest()
+            holder.advanceClock(999)
+            holder.fireStartupRetryForTest()
             waitForLifecycle(holder)
             assertEquals(1, holder.binaryResolutionCalls.get())
 
-            holder.advanceHealthClock(1)
-            holder.runHealthCheckOnceForTest()
+            holder.advanceClock(1)
+            holder.fireStartupRetryForTest()
             waitForLifecycle(holder)
-            holder.advanceHealthClock(60_000)
+            holder.advanceClock(60_000)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             assertFalse(runOffEdt { holder.wakeWorkerForRetry("automatic-wake") })
@@ -1517,18 +1605,18 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testSingleFailedHealthProbeKeepsBackendReady() {
+    fun testALostFeedKeepsTheBackendReadyAndRetriesOnItsOwn() {
         val root = createTempDir().canonicalPath
         val publisher = RecordingStatusPublisher()
         val fake = FakeDaemonClient()
         val holder = TestLspProcessHolder(mockProject(root, publisher), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         try {
-            runOffEdt { holder.ensureStartedBlockingForTest("health-probe-start") }
+            runOffEdt { holder.ensureStartedBlockingForTest("lost-feed-start") }
+            holder.helloFromWorker()
             publisher.statuses.clear()
 
-            holder.probeResult = false
-            holder.runHealthCheckOnceForTest()
+            holder.bus.streams.single().end()
 
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertTrue(holder.backendReady())
@@ -1538,9 +1626,9 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(0, fake.detachProjectCalls.get())
             assertFalse(publisher.statuses.contains(LSPBackendConnectionStatus.FAILED))
 
-            holder.probeResult = true
-            holder.runHealthCheckOnceForTest()
-
+            holder.busClockFake.advance(1_000)
+            assertEquals("the feed reconnects by itself", 2, holder.bus.streams.size)
+            holder.helloFromWorker()
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertEquals(1, fake.openProjectCalls.get())
         } finally {
@@ -1549,26 +1637,53 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testSuccessfulHealthProbeResetsFailedProbeCounter() {
+    fun testFeedLossClearsIndexingUntilTheReplacementPublishes() {
+        for (idle in listOf(false, true)) {
+            val publisher = RecordingStatusPublisher()
+            val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath, publisher), FakeDaemonClient())
+            try {
+                runOffEdt { holder.ensureStartedBlockingForTest("indexing-loss") }
+                val stream = holder.bus.streams.single()
+                val connection = holder.helloFromWorker(stream, deadlineMs = 45_000)
+                stream.push(Fixtures.record("workspace.indexing", "snapshot").apply {
+                    addProperty("subscription_revision", holder.bus.revisionOf(connection))
+                })
+                assertNotNull(holder.indexingStatus)
+                if (idle) holder.busClockFake.advance(45_000) else stream.end()
+
+                assertNull("idle=$idle", holder.indexingStatus)
+                assertEquals("idle=$idle", listOf(4L, null), publisher.indexing.map { it?.queued })
+                assertTrue(holder.backendReady())
+
+                holder.busClockFake.advance(1_000)
+                holder.helloFromWorker()
+                assertNull("hello alone does not establish indexing state", holder.indexingStatus)
+                assertEquals(2, publisher.indexing.size)
+            } finally {
+                holder.dispose()
+            }
+        }
+    }
+
+    @Test
+    fun testARecoveredFeedStartsItsFailureCountOver() {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient()
         val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         try {
-            runOffEdt { holder.ensureStartedBlockingForTest("health-probe-start") }
-
-            holder.probeResult = false
-            holder.runHealthCheckOnceForTest()
-            holder.runHealthCheckOnceForTest()
-            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
-
-            holder.probeResult = true
-            holder.runHealthCheckOnceForTest()
-
-            holder.probeResult = false
-            holder.runHealthCheckOnceForTest()
-            holder.runHealthCheckOnceForTest()
-
+            runOffEdt { holder.ensureStartedBlockingForTest("recovered-feed-start") }
+            holder.helloFromWorker()
+            repeat(2) { round ->
+                holder.bus.openError = { java.io.IOException("refused") }
+                holder.bus.streams.last().end()
+                holder.busClockFake.advance(1_000)
+                holder.busClockFake.advance(2_000)
+                assertEquals("round $round: below the escalation threshold", LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+                holder.bus.openError = null
+                holder.busClockFake.advance(4_000)
+                holder.helloFromWorker()
+            }
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertTrue(holder.isWorking)
             assertNotNull(holder.baseUrlOrNull())
@@ -1581,74 +1696,270 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
     }
 
     @Test
-    fun testSettingsChangeResetsFailedProbeCounter() {
+    fun testANewAttachmentStartsWithAFreshFeedFailureCount() = withConfiguredDaemonPort {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient()
         val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         try {
-            runOffEdt { holder.ensureStartedBlockingForTest("health-probe-start") }
-
-            holder.probeResult = false
-            holder.runHealthCheckOnceForTest()
-            holder.runHealthCheckOnceForTest()
+            runOffEdt { holder.ensureStartedBlockingForTest("fresh-count-start") }
+            holder.helloFromWorker()
+            holder.bus.openError = { java.io.IOException("refused") }
+            holder.bus.streams.last().end()
+            holder.busClockFake.advance(1_000)
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
 
-            holder.settingsChanged("health-counter-reset")
+            holder.bus.openError = null
+            fake.port = 9202
+            AppSettingsState.instance.xDebugLSPPort = 9202
+            holder.settingsChanged("count-reset")
             waitForLifecycle(holder)
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            holder.helloFromWorker()
 
-            holder.runHealthCheckOnceForTest()
-            holder.runHealthCheckOnceForTest()
-
+            holder.bus.openError = { java.io.IOException("refused") }
+            holder.bus.streams.last().end()
+            holder.busClockFake.advance(1_000)
+            holder.busClockFake.advance(2_000)
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
             assertTrue(holder.isWorking)
-            assertNotNull(holder.baseUrlOrNull())
             assertFalse(holder.hasPendingLifecycleWork())
-            assertEquals(1, fake.openProjectCalls.get())
-            assertEquals(0, fake.detachProjectCalls.get())
+            assertEquals(2, fake.openProjectCalls.get())
         } finally {
             holder.dispose()
         }
     }
 
     @Test
-    fun testFailedHealthProbeClearsStateAndBacksOff() {
+    fun testAnAbandonedFeedClearsStateAndRestartsTheWorker() {
         val root = createTempDir().canonicalPath
         val fake = FakeDaemonClient()
         val holder = TestLspProcessHolder(mockProject(root), fake)
         LSPProcessHolder.BIN_PATH = "/tmp/refact"
         try {
-            runOffEdt { holder.ensureStartedBlockingForTest("health-probe-start") }
+            runOffEdt { holder.ensureStartedBlockingForTest("abandoned-feed-start") }
+            holder.helloFromWorker()
             assertNotNull(holder.baseUrlOrNull())
 
             holder.blockEnsureStartedBlocking = true
-            holder.probeResult = false
-            holder.runHealthCheckOnceForTest()
-            holder.runHealthCheckOnceForTest()
-            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
-            assertTrue(holder.isWorking)
-            assertNotNull(holder.baseUrlOrNull())
-            assertFalse(holder.hasPendingLifecycleWork())
-
-            holder.runHealthCheckOnceForTest()
+            val abandoned = holder.bus.streams.single()
+            holder.bus.openError = { java.io.IOException("connection refused") }
+            abandoned.end()
+            for (expected in listOf(1_000L, 2_000L, 4_000L)) {
+                val delay = holder.busClockFake.delays().single()
+                assertEquals(expected, delay)
+                assertTrue(delay <= RECONNECT_CAP_MS)
+                holder.busClockFake.advance(delay)
+            }
             assertTrue(holder.ensureStartedBlockingEntered.await(2, TimeUnit.SECONDS))
 
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
             assertFalse(holder.isWorking)
             assertNull(holder.baseUrlOrNull())
+            assertEquals(1, fake.detachProjectCalls.get())
+            assertEquals(
+                LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK),
+                holder.connectionIssue(),
+            )
 
-            holder.probeResult = true
-            holder.runHealthCheckOnceForTest()
-            assertEquals(1, fake.openProjectCalls.get())
-
-            holder.advanceHealthClock(1_000)
+            holder.bus.openError = null
             holder.releaseEnsureStartedBlocking.countDown()
             waitForLifecycle(holder)
             assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            holder.helloFromWorker(deadlineMs = 600_001)
+            abandoned.end()
+            abandoned.fail(java.io.IOException("late failure"))
+            holder.busClockFake.advance(600_000)
+            waitForLifecycle(holder)
             assertEquals(2, fake.openProjectCalls.get())
+            assertEquals(1, fake.detachProjectCalls.get())
+            assertEquals(2, fake.statusCalls.get())
+            assertNull(holder.connectionIssue())
         } finally {
             holder.releaseEnsureStartedBlocking.countDown()
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testAWorkerThatReportsItselfOfflineIsRestarted() {
+        val root = createTempDir().canonicalPath
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(root), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("offline-start") }
+            val stream = holder.bus.streams.single()
+            val connection = holder.helloFromWorker(stream)
+            val revision = holder.bus.revisionOf(connection)
+
+            stream.push(frame(key("worker.health"), "snapshot", "0", revision, json("""{"state":"draining","instance_id":"worker-1"}""")))
+            waitForLifecycle(holder)
+            assertEquals("a draining worker is not restarted", 1, fake.openProjectCalls.get())
+
+            stream.push(frame(key("worker.health"), "snapshot", "1", revision, json("""{"state":"offline","instance_id":null}""")))
+            waitForLifecycle(holder)
+            holder.helloFromWorker()
+            stream.push(frame(key("worker.health"), "snapshot", "2", revision, json("""{"state":"offline","instance_id":null}""")))
+            stream.end()
+            holder.busClockFake.advance(44_999)
+            waitForLifecycle(holder)
+            assertEquals(2, fake.openProjectCalls.get())
+            assertEquals(1, fake.detachProjectCalls.get())
+            assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testAuthorityClosingDoesNotRestartAnAttachedWorker() {
+        for (code in listOf("revoked", "unauthorized")) {
+            val root = createTempDir().canonicalPath
+            val fake = FakeDaemonClient()
+            val holder = TestLspProcessHolder(mockProject(root), fake)
+            LSPProcessHolder.BIN_PATH = "/tmp/refact"
+            try {
+                runOffEdt { holder.ensureStartedBlockingForTest("authority-$code") }
+                holder.helloFromWorker()
+                holder.bus.streams.single().push(closing(code))
+                holder.busClockFake.advance(600_000)
+                waitForLifecycle(holder)
+                assertEquals(code, 1, fake.openProjectCalls.get())
+                assertEquals(code, 1, holder.bus.streams.size)
+                assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+                assertEquals(0, holder.busClockFake.pending())
+            } finally {
+                holder.dispose()
+            }
+        }
+    }
+
+    @Test
+    fun testATerminalBusFailureIsRecoveredOnceAndThenStaysFailed() {
+        val root = createTempDir().canonicalPath
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(root), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("terminal-start") }
+            holder.helloFromWorker()
+            assertEquals(1, fake.openProjectCalls.get())
+
+            holder.bus.openError = { com.smallcloud.refactai.eventbus.BusHttpException(401) }
+            holder.bus.streams.last().end()
+            holder.busClockFake.advance(1_000)
+            waitForLifecycle(holder)
+
+            assertEquals("the one recovery re-opens the project", 2, fake.openProjectCalls.get())
+            assertEquals(1, fake.detachProjectCalls.get())
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+            assertEquals(
+                LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK),
+                holder.connectionIssue(),
+            )
+
+            holder.busClockFake.advance(600_000)
+            waitForLifecycle(holder)
+            assertEquals("a feed that never connected is not restarted again", 2, fake.openProjectCalls.get())
+            assertEquals(1, fake.detachProjectCalls.get())
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+            assertEquals(0, holder.busClockFake.pending())
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testStaleRecoveryDoesNotRearmTheCurrentFailureEpisode() {
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(createTempDir().canonicalPath), fake)
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("stale-recovery-start") }
+            holder.helloFromWorker()
+            holder.bus.openError = { com.smallcloud.refactai.eventbus.BusHttpException(401) }
+            // The replacement opens a feed, but it has not yet proved liveness with a hello.
+            holder.onInitializeOnce.set { holder.bus.openError = null }
+            holder.bus.streams.single().end()
+            holder.busClockFake.advance(1_000)
+            waitForLifecycle(holder)
+            assertEquals(2, fake.openProjectCalls.get())
+
+            // Model a recovery already dequeued by the lifecycle worker for the superseded attachment.
+            LSPProcessHolder::class.java.getDeclaredMethod("recoverWorkerNow", Long::class.javaPrimitiveType, DaemonProject::class.java)
+                .apply { isAccessible = true }
+                .invoke(holder, 0L, fake.detachedProjects.single())
+
+            holder.bus.openError = { com.smallcloud.refactai.eventbus.BusHttpException(401) }
+            holder.bus.streams.last().fail(com.smallcloud.refactai.eventbus.BusHttpException(401))
+            waitForLifecycle(holder)
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+            assertEquals("a stale request cannot give the unproven replacement a second recovery", 2, fake.openProjectCalls.get())
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testAnExplicitRestartRearmsTheOneRecoveryOfAFailedFeed() {
+        val root = createTempDir().canonicalPath
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(root), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("explicit-rearm-start") }
+            holder.helloFromWorker()
+            holder.bus.openError = { com.smallcloud.refactai.eventbus.BusHttpException(401) }
+            holder.bus.streams.last().end()
+            holder.busClockFake.advance(1_000)
+            waitForLifecycle(holder)
+            assertEquals(2, fake.openProjectCalls.get())
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+
+            holder.settingsChanged("explicit-retry")
+            waitForLifecycle(holder)
+            assertEquals("the explicit retry opens once and its feed gets its own single recovery", 3, fake.openProjectCalls.get())
+            assertEquals(2, fake.detachProjectCalls.get())
+            assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
+
+            holder.busClockFake.advance(600_000)
+            waitForLifecycle(holder)
+            assertEquals(3, fake.openProjectCalls.get())
+        } finally {
+            holder.dispose()
+        }
+    }
+
+    @Test
+    fun testAFeedThatConnectsRearmsRecoveryForTheNextFailure() {
+        val root = createTempDir().canonicalPath
+        val fake = FakeDaemonClient()
+        val holder = TestLspProcessHolder(mockProject(root), fake)
+        LSPProcessHolder.BIN_PATH = "/tmp/refact"
+        val refusing = java.util.concurrent.atomic.AtomicBoolean(false)
+        holder.bus.openError = { if (refusing.get()) com.smallcloud.refactai.eventbus.BusHttpException(401) else null }
+        try {
+            runOffEdt { holder.ensureStartedBlockingForTest("connected-rearm-start") }
+            holder.helloFromWorker()
+            for (episode in 1..2) {
+                val entered = CountDownLatch(1)
+                val gate = CountDownLatch(1)
+                fake.openGateEntered = entered
+                fake.openGate = gate
+                refusing.set(true)
+                holder.bus.streams.last().end()
+                holder.busClockFake.advance(1_000)
+                assertTrue("episode $episode must recover", entered.await(3, TimeUnit.SECONDS))
+                refusing.set(false)
+                gate.countDown()
+                waitForLifecycle(holder)
+                holder.helloFromWorker()
+                assertEquals(1 + episode, fake.openProjectCalls.get())
+                assertEquals(episode, fake.detachProjectCalls.get())
+                assertEquals(LSPBackendConnectionStatus.READY, holder.backendConnectionStatus())
+            }
+        } finally {
+            fake.openGate?.countDown()
             holder.dispose()
         }
     }
@@ -1771,7 +2082,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(LSPBackendConnectionStatus.FAILED, holder.backendConnectionStatus())
 
             fake.openProjectError = null
-            holder.advanceHealthClock(1_000)
+            holder.advanceClock(1_000)
             holder.blockEnsureStartedBlocking = true
             holder.ensureStartedAsync("failed-config-request")
 
@@ -1812,12 +2123,11 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
                 waitForLifecycle(holder)
                 runOffEdt { holder.ensureStartedBlockingForTest("blocking-$it") }
                 assertFalse(runOffEdt { holder.wakeWorkerForRetry("wake-$it") })
-                holder.runHealthCheckOnceForTest()
                 waitForLifecycle(holder)
             }
-            holder.advanceHealthClock(4_999)
+            holder.advanceClock(4_999)
             holder.ensureStartedAsync("editor-config-request")
-            holder.runHealthCheckOnceForTest()
+            holder.fireStartupRetryForTest()
             waitForLifecycle(holder)
 
             assertEquals(1, fake.openProjectCalls.get())
@@ -1825,19 +2135,19 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(LSPConnectionIssueCode.WORKSPACE_BUSY, holder.connectionIssue()?.code)
             assertEquals(8488, holder.daemonPort())
 
-            holder.advanceHealthClock(1)
+            holder.advanceClock(1)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             assertEquals(2, fake.openProjectCalls.get())
             assertEquals(LSPConnectionIssueCode.WORKSPACE_BUSY, holder.connectionIssue()?.code)
 
-            holder.advanceHealthClock(9_999)
+            holder.advanceClock(9_999)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             assertEquals(2, fake.openProjectCalls.get())
 
             fake.openProjectError = null
-            holder.advanceHealthClock(1)
+            holder.advanceClock(1)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             assertEquals(3, fake.openProjectCalls.get())
@@ -1860,10 +2170,10 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
         try {
             runOffEdt { holder.ensureStartedBlockingForTest("busy-start") }
             listOf(5_000L, 10_000L, 20_000L, 40_000L, 60_000L, 60_000L).forEachIndexed { index, delay ->
-                holder.advanceHealthClock(delay - 1)
+                holder.advanceClock(delay - 1)
                 runOffEdt { holder.ensureStartedBlockingForTest("held-$index") }
                 assertEquals(index + 1, fake.openProjectCalls.get())
-                holder.advanceHealthClock(1)
+                holder.advanceClock(1)
                 runOffEdt { holder.ensureStartedBlockingForTest("retry-$index") }
                 assertEquals(index + 2, fake.openProjectCalls.get())
             }
@@ -1893,7 +2203,7 @@ class LSPProcessHolderTest : BasePlatformTestCase() {
             assertEquals(1, fake.openProjectCalls.get())
 
             fake.openProjectError = DaemonWorkspaceBusyException(WorkspaceBusyConflict(holderPid = 7))
-            holder.advanceHealthClock(1_000)
+            holder.advanceClock(1_000)
             holder.ensureStartedAsync("editor-config-request")
             waitForLifecycle(holder)
             assertEquals(2, fake.openProjectCalls.get())

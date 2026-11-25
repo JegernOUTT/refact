@@ -91,7 +91,7 @@ async fn marker_preparation_failure_reports_authorization_and_keeps_artifacts_wr
 }
 
 #[tokio::test]
-async fn grep_completes_while_the_periodic_privacy_reload_owns_the_lock() {
+async fn grep_completes_while_the_event_driven_privacy_reload_owns_the_lock() {
     use crate::python_tool::workspace::{arm_blocking_pause, arm_pause};
     use tokio_util::task::AbortOnDropHandle;
 
@@ -124,13 +124,7 @@ async fn grep_completes_while_the_periodic_privacy_reload_owns_the_lock() {
         .await;
         assert_eq!(ready, "waiting");
         let reload = arm_pause(&app.gcx.config_dir, "privacy_reload_locked");
-        {
-            let mut current = app.gcx.privacy_settings.write().unwrap();
-            *current = Arc::new(crate::privacy::PrivacySettings::default());
-        }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(1)).await;
-        tokio::time::resume();
+        fs::write(app.gcx.config_dir.join("privacy.yaml"), "privacy_rules: {}\n").unwrap();
         reload.reached().await;
         assert!(app.gcx.privacy_policy_io.try_lock().is_err());
 
@@ -146,7 +140,7 @@ async fn grep_completes_while_the_periodic_privacy_reload_owns_the_lock() {
         reload.release();
         listing.release();
         let message = (&mut writer).await.unwrap();
-        assert!(result(&message)
+        assert!(result(&app, &message).await
             .as_str()
             .unwrap()
             .contains("needle in notes"));
@@ -173,22 +167,6 @@ async fn active_writable_run_reloads_on_disk_privacy_before_its_next_edit() {
         "privacy_rules:\n  blocked: [guarded.txt]\n",
     )
     .unwrap();
-    {
-        let mut current = app.gcx.privacy_settings.write().unwrap();
-        *current = Arc::new(crate::privacy::PrivacySettings {
-            privacy_rules: crate::privacy::FilePrivacySettings {
-                blocked: current.privacy_rules.blocked.clone(),
-                only_send_to_servers_I_control: current
-                    .privacy_rules
-                    .only_send_to_servers_I_control
-                    .clone(),
-            },
-            loaded_ts: 0,
-        });
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(1)).await;
-    tokio::time::resume();
     tokio::time::timeout(BUDGET, async {
         while !app
             .gcx
@@ -234,10 +212,7 @@ async fn writable_session(app: &AppState, chat: &str) -> Events {
     let mut session = session.lock().await;
     session.thread.mode = "agent".into();
     session.thread.auto_approve_editing_tools = true;
-    let command = serde_json::from_value(json!({
-        "type": "user_message", "content": "test fixture", "client_request_id": "typed"
-    }))
-    .unwrap();
+    let command = crate::chat::queued_user_message("typed", json!({"content": "test fixture"}));
     crate::chat::queue::latch_turn_origin(&mut session, &command);
     session.event_tx.subscribe()
 }
@@ -304,12 +279,15 @@ async fn decide(app: &AppState, chat: &str, request: &PythonApprovalRequest, dec
         .unwrap();
 }
 
-fn result(message: &ChatMessage) -> Value {
+async fn result(app: &AppState, message: &ChatMessage) -> Value {
     assert_eq!(message.tool_failed, Some(false), "{message:?}");
     let python = &message.extra["python"];
     assert_eq!(python["status"], "completed", "{python}");
-    let run_dir = Path::new(python["run_dir"].as_str().unwrap());
-    serde_json::from_slice(&fs::read(run_dir.join("result.json")).unwrap()).unwrap()
+    let result_path = Path::new(python["run_dir"].as_str().unwrap()).join("result.json");
+    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &result_path)
+        .await
+        .unwrap();
+    serde_json::from_slice(&fs::read(result_path).unwrap()).unwrap()
 }
 
 fn assert_denied(message: &ChatMessage, reason: &str) {
@@ -431,7 +409,7 @@ async fn tightening_revokes_a_direct_write_in_another_active_chat_worker() {
     .await;
     assert_ne!(barrier.run_id, request.run_id);
     decide(&app, OTHER, &request, Decision::AllowOnce).await;
-    assert_eq!(result(&tighten.await.unwrap())["effective_reloaded"], true);
+    assert_eq!(result(&app, &tighten.await.unwrap()).await["effective_reloaded"], true);
     assert!(!writer.is_finished(), "writer escaped its approval barrier");
     decide(&app, CHAT, &barrier, Decision::Deny).await;
 
@@ -459,7 +437,7 @@ artifact.write_text(after)
 [before, after, artifact.read_text()]"#,
     )
     .await;
-    assert_eq!(result(&message), json!(["before\n", "after\n", "after\n"]));
+    assert_eq!(result(&app, &message).await, json!(["before\n", "after\n", "after\n"]));
     assert_eq!(fs::read_to_string(source).unwrap(), "after\n");
     assert_eq!(
         fs::read_to_string(workspace.artifacts_dir().join("notes.txt")).unwrap(),
@@ -599,7 +577,7 @@ async fn direct_unlink_and_rename_mutate_the_symlink_entry_not_its_target() {
         "Path('remove-link').unlink()\nPath('move-link').rename('moved-link')\n'entry operations completed'",
     )
     .await;
-    assert_eq!(result(&message), "entry operations completed");
+    assert_eq!(result(&app, &message).await, "entry operations completed");
     for removed in ["remove-link", "move-link"] {
         assert_eq!(
             fs::symlink_metadata(root.join(removed)).unwrap_err().kind(),
@@ -659,7 +637,7 @@ async fn enforced_worktree_remaps_an_absolute_source_path_for_write_and_read_aft
         "new worktree bytes"
     );
     assert_eq!(
-        result(&message),
+        result(&app, &message).await,
         json!(["new worktree bytes", "new worktree bytes"])
     );
     assert_eq!(
@@ -712,7 +690,7 @@ async fn enforced_worktree_accesses_the_same_leaf_as_its_writes() {
         let message = run(ccx.clone(), entry, &format!(
             "p = Path({path})\np.write_text({body_json})\n[p.read_text(), p.exists(), p.stat().st_size]"
         )).await;
-        assert_eq!(result(&message), json!([body, true, body.len()]));
+        assert_eq!(result(&app, &message).await, json!([body, true, body.len()]));
         assert_eq!(fs::read_to_string(worktree.join(target)).unwrap(), body);
         assert_eq!(fs::read_link(source.join(entry)).unwrap(), Path::new("a"));
         assert_eq!(
@@ -734,7 +712,7 @@ async fn enforced_worktree_accesses_the_same_leaf_as_its_writes() {
     )
     .await;
     assert_eq!(
-        result(&message),
+        result(&app, &message).await,
         json!(["source bytes", true, "source bytes".len()])
     );
 }
@@ -752,6 +730,34 @@ async fn install_tightened_test_policy(app: &AppState) {
 }
 
 #[tokio::test]
+async fn privacy_revocation_failure_keeps_an_offloaded_run_unpublished() {
+    use crate::python_tool::workspace::{RUN_PRIVACY_PENDING, arm_pause};
+    use refact_python_kernel::write_revocation::WriteRevocation;
+
+    let (dir, app, ccx) = fixture().await;
+    writable_session(&app, CHAT).await;
+    let ws = PythonWorkspace::for_chat(&app, CHAT).await.unwrap();
+    let pause = arm_pause(ws.dir(), "run_privacy_publication");
+    let message = crate::privacy::PYTHON_REVOCATION_MARKER_FACTORY
+        .scope(WriteRevocation::new_read_only_for_test, run(ccx, "publish-revocation", "Path('guarded.txt').write_text('private')"))
+        .await;
+    assert_eq!(message.extra["python"]["status"], "completed");
+    pause.reached().await;
+    let run_id = message.extra["python"]["run_id"].as_str().unwrap();
+    let run_dir = ws.run_dir(run_id);
+    assert!(!run_dir.join("result.json").exists());
+    install_tightened_test_policy(&app).await;
+    pause.release();
+    let result = crate::python_tool::workspace::await_run_output(
+        &app.python_tool.registry, &run_dir.join("result.json"),
+    ).await;
+    assert!(result.is_err());
+    assert!(run_dir.join(RUN_PRIVACY_PENDING).is_file());
+    assert!(!run_dir.join("result.json").exists());
+    assert_eq!(fs::read_to_string(dir.path().join("project/guarded.txt")).unwrap(), "private");
+}
+
+#[tokio::test]
 async fn failed_revocation_after_a_cancelled_suspended_run_keeps_the_cancel_outcome() {
     use refact_python_kernel::write_revocation::WriteRevocation;
     use crate::python_tool::workspace::arm_pause;
@@ -760,7 +766,6 @@ async fn failed_revocation_after_a_cancelled_suspended_run_keeps_the_cancel_outc
     let mut events = writable_session(&app, CHAT).await;
     let root = dunce::canonicalize(dir.path().join("project")).unwrap();
     let settled = arm_pause(&root, "privacy_abort_settled");
-    let abort = ccx.lock().await.abort_flag.clone();
     let run_ccx = ccx.clone();
     let code = format!("kept_value = 41\n{TIGHTEN}");
     let mut task = tokio::spawn(
@@ -776,7 +781,7 @@ async fn failed_revocation_after_a_cancelled_suspended_run_keeps_the_cancel_outc
         "privacy.tighten",
     )
     .await;
-    abort.store(true, std::sync::atomic::Ordering::Release);
+    app.python_tool.stop_run(CHAT, "cancel-revocation").unwrap();
     settled.reached().await;
     install_tightened_test_policy(&app).await;
     settled.release();
@@ -784,9 +789,8 @@ async fn failed_revocation_after_a_cancelled_suspended_run_keeps_the_cancel_outc
     let python = &message.extra["python"];
     assert_eq!(python["status"], "cancelled", "{python}");
     assert_eq!(python["error"]["type"], "CancelledError", "{python}");
-    abort.store(false, std::sync::atomic::Ordering::Release);
     let next = run(ccx, "after-cancel", "kept_value + 1").await;
-    assert_eq!(result(&next), 42);
+    assert_eq!(result(&app, &next).await, 42);
     assert_eq!(next.extra["python"]["state"]["restored"], false);
 }
 
@@ -868,7 +872,7 @@ async fn failed_revocation_after_observing_a_terminal_event_reports_privacy_erro
         assert_eq!(message.extra["python"]["status"], "failed");
         assert!(app.python_tool.registry.session_status(CHAT).live);
         let next = run(ccx, "after-terminal", "terminal_value").await;
-        assert_eq!(result(&next), 37);
+        assert_eq!(result(&app, &next).await, 37);
         assert_eq!(next.extra["python"]["state"]["restored"], false);
     }
 }
@@ -887,7 +891,7 @@ async fn failed_revocation_before_feed_does_not_start_script_or_discard_session(
         "idle_value = 19\nidle_value",
     )
     .await;
-    assert_eq!(result(&first), 19);
+    assert_eq!(result(&app, &first).await, 19);
     let root = dunce::canonicalize(dir.path().join("project")).unwrap();
     let pre_feed = arm_pause(&root, "before_privacy_feed");
     let run_ccx = ccx.clone();
@@ -913,6 +917,6 @@ async fn failed_revocation_before_feed_does_not_start_script_or_discard_session(
     assert!(!root.join("guarded.txt").exists());
     assert!(app.python_tool.registry.session_status(CHAT).live);
     let next = run(ccx, "after-pre-feed", "idle_value").await;
-    assert_eq!(result(&next), 19);
+    assert_eq!(result(&app, &next).await, 19);
     assert_eq!(next.extra["python"]["state"]["restored"], false);
 }

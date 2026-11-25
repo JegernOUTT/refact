@@ -24,8 +24,8 @@ use crate::chat::types::{ChatEvent, ChatSession, DeltaOp, EventEnvelope};
 use crate::chat::generation::batch_stream_delta_ops;
 use crate::knowledge::enrichment::enrich_messages_with_knowledge;
 use crate::chat::trajectories::{
-    find_trajectory_path, load_trajectory_for_chat, persist_trajectory_snapshot_with_intent,
-    trajectory_snapshot_from_session, TrajectoryWriterRolloutGuard,
+    find_trajectory_path, load_trajectory_for_chat, save_trajectory_snapshot,
+    trajectory_snapshot_from_session,
 };
 use crate::chat::trajectory_index::{
     rebuild_trajectory_index_from_disk, upsert_trajectory_index_entry_from_owned_value,
@@ -342,7 +342,6 @@ impl FullSoakWorkload {
 pub struct FullSoakSubsystemFlags {
     pub chat_sessions: bool,
     pub queue_processors: bool,
-    pub trajectory_writer: bool,
     pub trajectory_index_coordinator: bool,
     pub trajectory_watcher: bool,
     pub codegraph: bool,
@@ -357,7 +356,6 @@ pub struct FullSoakSubsystemFlags {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FullSoakRolloutSwitches {
-    pub trajectory_writer_enabled: bool,
     pub trajectory_index_coordinator_enabled: bool,
     pub trajectory_watcher_self_write_enabled: bool,
     pub tool_catalog_snapshots_enabled: bool,
@@ -365,15 +363,13 @@ pub struct FullSoakRolloutSwitches {
 
 impl FullSoakRolloutSwitches {
     fn as_all_disabled(&self) -> bool {
-        !self.trajectory_writer_enabled
-            && !self.trajectory_index_coordinator_enabled
+        !self.trajectory_index_coordinator_enabled
             && !self.trajectory_watcher_self_write_enabled
             && !self.tool_catalog_snapshots_enabled
     }
 
     fn as_all_enabled(&self) -> bool {
-        self.trajectory_writer_enabled
-            && self.trajectory_index_coordinator_enabled
+        self.trajectory_index_coordinator_enabled
             && self.trajectory_watcher_self_write_enabled
             && self.tool_catalog_snapshots_enabled
     }
@@ -1964,7 +1960,6 @@ pub fn validate_full_soak_report_json(json: &str) -> Result<(), String> {
                 .and_then(serde_json::Value::as_object)
                 .ok_or_else(|| "full soak rollout switches must be an object".to_string())?;
             for key in [
-                "trajectory_writer_enabled",
                 "trajectory_index_coordinator_enabled",
                 "trajectory_watcher_self_write_enabled",
                 "tool_catalog_snapshots_enabled",
@@ -1980,7 +1975,6 @@ pub fn validate_full_soak_report_json(json: &str) -> Result<(), String> {
             for key in [
                 "chat_sessions",
                 "queue_processors",
-                "trajectory_writer",
                 "trajectory_index_coordinator",
                 "trajectory_watcher",
                 "codegraph",
@@ -2119,7 +2113,7 @@ impl FullSoakFixture {
     }
 
     async fn shutdown(mut self) {
-        self.base.gcx.shutdown_flag.store(true, Ordering::SeqCst);
+        self.base.gcx.request_shutdown();
         self.background_tasks.abort().await;
     }
 }
@@ -2131,7 +2125,6 @@ struct FullSoakEnvGuard {
 impl FullSoakEnvGuard {
     fn set(optimized: bool) -> Self {
         let values = [
-            crate::chat::trajectories::TRAJECTORY_WRITER_ENV,
             crate::chat::trajectory_index::TRAJECTORY_INDEX_COORDINATOR_ENV,
             crate::chat::trajectories::TRAJECTORY_WATCHER_SELF_WRITE_ENV,
             TOOL_CATALOG_SNAPSHOTS_ENV,
@@ -2253,7 +2246,6 @@ async fn run_full_soak_sample(
         .lock()
         .map_err(|_| "full soak performance recorder lock poisoned".to_string())?;
     let _env = FullSoakEnvGuard::set(optimized);
-    let _writer = TrajectoryWriterRolloutGuard::set(optimized);
     let fixture = FullSoakFixture::new(TOOL_POOL_DESCRIPTOR_COUNT as usize).await?;
     let sink = Arc::new(MemoryPerfSink::new());
     let recorder = Arc::new(PerfRecorder::with_salt(
@@ -2339,12 +2331,10 @@ async fn run_full_soak_sample(
         }
         let checkpoint_return = elapsed_us(checkpoint_started);
         let required_started = Instant::now();
-        crate::chat::trajectories::maybe_save_trajectory_with_intent(
+        crate::chat::trajectories::maybe_save_trajectory_background(
             fixture.base.app.clone(),
             session.clone(),
-            crate::chat::types::TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
         let required_flush = elapsed_us(required_started);
         let catalog = fixture
             .base
@@ -2508,7 +2498,6 @@ async fn run_full_soak_sample(
     let subsystems = FullSoakSubsystemFlags {
         chat_sessions: true,
         queue_processors: counters.queue_processors_started > 0,
-        trajectory_writer: crate::chat::trajectories::trajectory_writer_rollout_enabled(),
         trajectory_index_coordinator:
             crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),
         trajectory_watcher: true,
@@ -2523,8 +2512,6 @@ async fn run_full_soak_sample(
     };
     let sample = FullSoakSample {
         rollout_switches: FullSoakRolloutSwitches {
-            trajectory_writer_enabled: crate::chat::trajectories::trajectory_writer_rollout_enabled(
-            ),
             trajectory_index_coordinator_enabled:
                 crate::chat::trajectory_index::trajectory_index_coordinator_rollout_enabled(),
             trajectory_watcher_self_write_enabled:
@@ -3281,8 +3268,6 @@ async fn run_sample(
     let _diagnostic_lock = perf_diagnostics::PERF_RECORDER_TEST_LOCK
         .lock()
         .map_err(|_| "performance recorder test lock poisoned".to_string())?;
-    let _writer_env_guard = TrajectoryWriterEnvGuard::set(writer_enabled);
-    let _writer = TrajectoryWriterRolloutGuard::set(writer_enabled);
     let sink = Arc::new(MemoryPerfSink::new());
     let recorder = Arc::new(PerfRecorder::with_salt(
         Arc::new(BenchmarkClock::default()),
@@ -3364,33 +3349,6 @@ struct SaveCounts {
     background_flush_elapsed_us: u64,
 }
 
-struct TrajectoryWriterEnvGuard {
-    previous: Option<std::ffi::OsString>,
-}
-
-impl TrajectoryWriterEnvGuard {
-    fn set(enabled: bool) -> Self {
-        let previous = std::env::var_os(crate::chat::trajectories::TRAJECTORY_WRITER_ENV);
-        std::env::set_var(
-            crate::chat::trajectories::TRAJECTORY_WRITER_ENV,
-            if enabled { "1" } else { "0" },
-        );
-        Self {
-            previous,
-        }
-    }
-}
-
-impl Drop for TrajectoryWriterEnvGuard {
-    fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            std::env::set_var(crate::chat::trajectories::TRAJECTORY_WRITER_ENV, previous);
-        } else {
-            std::env::remove_var(crate::chat::trajectories::TRAJECTORY_WRITER_ENV);
-        }
-    }
-}
-
 async fn save_workload_trajectories(
     fixture: &BenchmarkFixture,
     workload: &ConcurrentChatWorkload,
@@ -3430,10 +3388,9 @@ async fn save_workload_trajectories(
     }
     let checkpoint_return_elapsed_us = percentile_us(&checkpoint_return_samples, 95);
     let flush_started = Instant::now();
-    persist_trajectory_snapshot_with_intent(
+    save_trajectory_snapshot(
         fixture.gcx.clone(),
         snapshot_for_payload(&chat_id, &format!("final-{shared_payload}")),
-        crate::chat::types::TrajectoryCommitIntent::Required,
     )
     .await?;
     let background_flush_elapsed_us = elapsed_us(flush_started);
@@ -3471,10 +3428,9 @@ async fn save_real_session_snapshot(
     chat_id: &str,
     payload: &str,
 ) -> Result<(), String> {
-    persist_trajectory_snapshot_with_intent(
+    save_trajectory_snapshot(
         gcx,
         snapshot_for_payload(chat_id, payload),
-        crate::chat::types::TrajectoryCommitIntent::Checkpoint,
     )
     .await
 }
@@ -4189,9 +4145,7 @@ mod tests {
         assert_eq!(report.variants[0].variant, "legacy");
         assert_eq!(report.variants[1].variant, "optimized");
         assert!(report.variants[0].rollout_switches.as_all_disabled());
-        assert!(!report.variants[0].subsystems.trajectory_writer);
         assert!(report.variants[1].rollout_switches.as_all_enabled());
-        assert!(report.variants[1].subsystems.trajectory_writer);
         assert_full_soak_invariants(&report.variants[0].counters, &report.variants[0].subsystems)
             .expect("legacy full soak invariants");
         assert_full_soak_invariants(&report.variants[1].counters, &report.variants[1].subsystems)

@@ -13,7 +13,7 @@ use tokio::sync::Mutex as AMutex;
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::chat::internal_roles::{self, EventSubkind};
-use crate::chat::trajectories::maybe_save_trajectory_background_with_intent;
+use crate::chat::trajectories::maybe_save_trajectory_background;
 use crate::chat::types::*;
 
 pub const GOAL_WAIT_SOURCE: &str = "chat.goal_monitor";
@@ -148,10 +148,9 @@ pub async fn settle_goal_wait(
         if should_resume {
             resume_goal_wait_execution(&app, chat_id).await;
         }
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app,
             session_arc,
-            TrajectoryCommitIntent::Checkpoint,
         );
     }
     settled

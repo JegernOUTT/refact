@@ -33,6 +33,8 @@ use crate::traits::{
 };
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:4000";
+const DISCOVERY_MODEL_PATHS: [&str; 2] = ["/v1/models", "/models"];
+const DISCOVERY_INFO_PATHS: [&str; 2] = ["/v1/model/info", "/model/info"];
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_ENRICHMENT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_DISCOVERY_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -121,6 +123,459 @@ struct DeploymentMetadata {
     mode_conflict: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiteLLMStrictListing {
+    pub aliases: Vec<LiteLLMStrictAlias>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiteLLMStrictAlias {
+    pub id: String,
+    pub evidence: LiteLLMStrictEvidence,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteLLMStrictEvidence {
+    Unverified,
+    NonChat,
+    VerifiedChat {
+        wire_format: WireFormat,
+        context_tokens: usize,
+        output_tokens: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteLLMStrictDiscoveryError {
+    CredentialHelperUnsupported,
+    InvalidApiKey,
+    InvalidEndpoint,
+    InvalidHeader,
+    HeaderOverride,
+    Transport,
+    Timeout,
+    HttpStatus(u16),
+    BodyTooLarge,
+    MalformedListing,
+}
+
+struct StrictJson(Value);
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        struct UniqueKeys;
+        impl<'de> serde::de::Visitor<'de> for UniqueKeys {
+            type Value = StrictJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::from(value)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::from(value)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::from(value)))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::from(value)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::from(value)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<StrictJson, E> {
+                Ok(StrictJson(Value::Null))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StrictJson, A::Error> {
+                let mut values = Vec::new();
+                while let Some(StrictJson(value)) = seq.next_element()? {
+                    values.push(value);
+                }
+                Ok(StrictJson(Value::Array(values)))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<StrictJson, A::Error> {
+                let mut entries = serde_json::Map::new();
+                while let Some((key, StrictJson(value))) = map.next_entry::<String, StrictJson>()? {
+                    if entries.insert(key, value).is_some() {
+                        return Err(serde::de::Error::custom("duplicate JSON key"));
+                    }
+                }
+                Ok(StrictJson(Value::Object(entries)))
+            }
+        }
+        input.deserialize_any(UniqueKeys)
+    }
+}
+
+enum DiscoveryBodyError {
+    TooLarge,
+    Read(reqwest::Error),
+}
+
+async fn read_discovery_body(mut response: reqwest::Response) -> Result<Vec<u8>, DiscoveryBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_DISCOVERY_BODY_BYTES as u64)
+    {
+        return Err(DiscoveryBodyError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(DiscoveryBodyError::Read)? {
+        if body.len().saturating_add(chunk.len()) > MAX_DISCOVERY_BODY_BYTES {
+            return Err(DiscoveryBodyError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn strict_transport_error(error: reqwest::Error) -> LiteLLMStrictDiscoveryError {
+    if error.is_timeout() {
+        LiteLLMStrictDiscoveryError::Timeout
+    } else {
+        LiteLLMStrictDiscoveryError::Transport
+    }
+}
+
+fn strict_discovery_client() -> Result<reqwest::Client, LiteLLMStrictDiscoveryError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| LiteLLMStrictDiscoveryError::Transport)
+}
+
+struct StrictDiscoveryScope<'a> {
+    base: String,
+    headers: reqwest::header::HeaderMap,
+    secrets: Vec<&'a str>,
+}
+
+impl<'a> StrictDiscoveryScope<'a> {
+    fn new(provider: &'a LiteLLMProvider) -> Result<Self, LiteLLMStrictDiscoveryError> {
+        use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, HOST};
+        use LiteLLMStrictDiscoveryError::*;
+
+        if provider.credential.is_some() {
+            return Err(CredentialHelperUnsupported);
+        }
+        let key = provider.api_key.as_str();
+        if key.is_empty()
+            || key.starts_with('$')
+            || key == "***"
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(InvalidApiKey);
+        }
+        let base = provider.validated_base_url().map_err(|_| InvalidEndpoint)?;
+        let mut headers = HeaderMap::new();
+        let mut bearer =
+            HeaderValue::from_str(&format!("Bearer {key}")).map_err(|_| InvalidApiKey)?;
+        bearer.set_sensitive(true);
+        headers.insert(AUTHORIZATION, bearer);
+        let mut secrets = vec![key];
+        for (name, value) in &provider.extra_headers {
+            let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| InvalidHeader)?;
+            if name == AUTHORIZATION
+                || name == HOST
+                || matches!(
+                    name.as_str(),
+                    "proxy-authorization"
+                        | "forwarded"
+                        | "x-forwarded-host"
+                        | "x-original-host"
+                        | "x-forwarded-user"
+                        | "x-remote-user"
+                        | "x-auth-request-user"
+                        | "x-auth-request-email"
+                        | "x-forwarded-access-token"
+                        | "cookie"
+                        | "api-key"
+                        | "apikey"
+                        | "x-api-key"
+                        | "x-apikey"
+                        | "x-auth-token"
+                        | "x-access-token"
+                        | "ocp-apim-subscription-key"
+                )
+                || name.as_str().starts_with("x-litellm")
+                || name.as_str().contains("api-key")
+                || name.as_str().contains("api_key")
+            {
+                return Err(HeaderOverride);
+            }
+            if matches!(
+                name.as_str(),
+                "connection" | "transfer-encoding" | "content-length" | "upgrade"
+            ) {
+                return Err(InvalidHeader);
+            }
+            let mut header = HeaderValue::from_str(value).map_err(|_| InvalidHeader)?;
+            header.set_sensitive(true);
+            if headers.insert(name, header).is_some() {
+                return Err(InvalidHeader);
+            }
+            let value = value.trim();
+            if !value.is_empty() {
+                secrets.push(value);
+            }
+        }
+        Ok(Self {
+            base,
+            headers,
+            secrets,
+        })
+    }
+
+    async fn rows(
+        &self,
+        client: &reqwest::Client,
+        paths: [&str; 2],
+        budget: Duration,
+    ) -> Result<Vec<Value>, LiteLLMStrictDiscoveryError> {
+        use LiteLLMStrictDiscoveryError::*;
+        tokio::time::timeout(budget, async {
+            match self.get_rows(client, paths[0]).await {
+                Err(HttpStatus(404 | 405 | 501)) => self.get_rows(client, paths[1]).await,
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| Timeout)?
+    }
+
+    async fn get_rows(
+        &self,
+        client: &reqwest::Client,
+        path: &str,
+    ) -> Result<Vec<Value>, LiteLLMStrictDiscoveryError> {
+        use LiteLLMStrictDiscoveryError::*;
+        let response = client
+            .get(format!("{}{path}", self.base))
+            .headers(self.headers.clone())
+            .send()
+            .await
+            .map_err(strict_transport_error)?;
+        if response.status() != reqwest::StatusCode::OK {
+            return Err(HttpStatus(response.status().as_u16()));
+        }
+        let body = read_discovery_body(response).await.map_err(|error| match error {
+            DiscoveryBodyError::TooLarge => BodyTooLarge,
+            DiscoveryBodyError::Read(error) => strict_transport_error(error),
+        })?;
+        strict_response_rows(&body)
+    }
+
+    fn list_aliases(
+        &self,
+        rows: Vec<Value>,
+    ) -> Result<Vec<LiteLLMStrictAlias>, LiteLLMStrictDiscoveryError> {
+        use LiteLLMStrictDiscoveryError::MalformedListing;
+        let mut seen = HashSet::new();
+        let mut aliases = Vec::new();
+        for row in rows {
+            let id = strict_agreement([&row], &["id", "model_name"], |value| {
+                let value = value.as_str()?;
+                (!value.is_empty()
+                    && value.trim() == value
+                    && !value.chars().any(char::is_control))
+                .then(|| value.to_owned())
+            })
+            .ok()
+            .flatten()
+            .ok_or(MalformedListing)?;
+            if self.secrets.iter().any(|secret| id.contains(*secret)) {
+                return Err(MalformedListing);
+            }
+            if seen.insert(id.clone()) {
+                aliases.push(LiteLLMStrictAlias {
+                    id,
+                    evidence: LiteLLMStrictEvidence::Unverified,
+                });
+            }
+        }
+        aliases.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+        Ok(aliases)
+    }
+}
+
+fn strict_response_rows(body: &[u8]) -> Result<Vec<Value>, LiteLLMStrictDiscoveryError> {
+    use LiteLLMStrictDiscoveryError::MalformedListing;
+    match serde_json::from_slice::<StrictJson>(body).map_err(|_| MalformedListing)?.0 {
+        Value::Array(rows) => Ok(rows),
+        Value::Object(mut envelope)
+            if envelope.get("error").is_none_or(Value::is_null)
+                && envelope.get("has_more").is_none_or(|value| value.as_bool() == Some(false))
+                && envelope.get("object").is_none_or(|value| value.as_str() == Some("list")) =>
+        {
+            match envelope.remove("data") {
+                Some(Value::Array(rows)) => Ok(rows),
+                _ => Err(MalformedListing),
+            }
+        }
+        _ => Err(MalformedListing),
+    }
+}
+
+fn strict_agreement<'a, T: PartialEq>(
+    objects: impl IntoIterator<Item = &'a Value>,
+    fields: &[&str],
+    parse: impl Fn(&Value) -> Option<T>,
+) -> Result<Option<T>, ()> {
+    let mut agreed = None;
+    for object in objects {
+        for field in fields {
+            if let Some(raw) = object.get(*field) {
+                let next = parse(raw).ok_or(())?;
+                if agreed.as_ref().is_some_and(|previous| *previous != next) {
+                    return Err(());
+                }
+                agreed = Some(next);
+            }
+        }
+    }
+    Ok(agreed)
+}
+
+#[derive(PartialEq, Eq)]
+struct StrictDeployment<'a> {
+    mode: String,
+    routed_model: Option<&'a str>,
+    evidence: LiteLLMStrictEvidence,
+}
+
+fn strict_deployment(row: &Value) -> Option<StrictDeployment<'_>> {
+    use LiteLLMStrictEvidence::{NonChat, VerifiedChat};
+
+    let info = row.get("model_info");
+    let params = row.get("litellm_params");
+    for object in info.into_iter().chain(params) {
+        object.as_object()?;
+    }
+    let mode = strict_agreement(
+        [Some(row), info, params].into_iter().flatten(),
+        &["mode", "api_mode"],
+        |raw| {
+            let value = raw.as_str()?.trim();
+            (!value.is_empty()).then(|| value.to_ascii_lowercase())
+        },
+    )
+    .ok()??;
+    let routed_model = params.and_then(|object| object.get("model"));
+    let routed_model = match routed_model {
+        Some(raw) => Some(raw.as_str().filter(|value| !value.trim().is_empty())?),
+        None => None,
+    };
+    let wire_format = match mode.as_str() {
+        "chat" => WireFormat::OpenaiChatCompletions,
+        "responses" => WireFormat::OpenaiResponses,
+        mode if LiteLLMProvider::excluded_mode(Some(mode)) => {
+            return Some(StrictDeployment {
+                mode: mode.to_owned(),
+                routed_model,
+                evidence: NonChat,
+            });
+        }
+        _ => return None,
+    };
+    let tokens = |names: &[&str], max: usize| {
+        strict_agreement(std::iter::once(row).chain(info), names, |raw| {
+            raw.as_u64()
+                .and_then(|number| usize::try_from(number).ok())
+                .filter(|number| (1..=max).contains(number))
+        })
+        .ok()
+    };
+    let output_tokens = tokens(
+        &["max_output_tokens", "max_completion_tokens"],
+        MAX_DISCOVERED_OUTPUT_TOKENS,
+    )??;
+    let input = tokens(&["max_input_tokens"], MAX_DISCOVERED_CONTEXT_TOKENS)?;
+    let total = tokens(
+        &[
+            "context_length",
+            "max_context_length",
+            "max_context_window",
+            "max_model_len",
+        ],
+        MAX_DISCOVERED_CONTEXT_TOKENS,
+    )?;
+    let context_tokens = match (total, input) {
+        (Some(total), input) if input.is_none_or(|input| input <= total) => total,
+        (None, Some(input)) => input.checked_add(output_tokens)?,
+        _ => return None,
+    };
+    if output_tokens >= context_tokens || context_tokens > MAX_DISCOVERED_CONTEXT_TOKENS {
+        return None;
+    }
+    Some(StrictDeployment {
+        mode,
+        routed_model,
+        evidence: VerifiedChat {
+            wire_format,
+            context_tokens,
+            output_tokens,
+        },
+    })
+}
+
+fn strict_enrich(aliases: &mut [LiteLLMStrictAlias], rows: &[Value]) {
+    let listed = aliases
+        .iter()
+        .map(|alias| alias.id.as_str())
+        .collect::<HashSet<_>>();
+    let mut deployments = HashMap::new();
+    for row in rows {
+        let name = row.get("model_name");
+        let id = row.get("id");
+        let public_name = name.or(id).and_then(Value::as_str);
+        let other_listed = id
+            .and_then(Value::as_str)
+            .filter(|id| listed.contains(id.trim()));
+        let ambiguous_name = other_listed.is_some_and(|other| public_name != Some(other));
+        if let Some(other) = other_listed.filter(|_| ambiguous_name) {
+            deployments.insert(other.trim(), None);
+        }
+        if let Some(name) = public_name.filter(|name| listed.contains(name.trim())) {
+            let next = if ambiguous_name || name != name.trim() {
+                None
+            } else {
+                strict_deployment(row)
+            };
+            deployments
+                .entry(name.trim())
+                .and_modify(|existing| {
+                    if *existing != next {
+                        *existing = None;
+                    }
+                })
+                .or_insert(next);
+        }
+    }
+    for alias in aliases {
+        if let Some(Some(deployment)) = deployments.get(alias.id.as_str()) {
+            alias.evidence = deployment.evidence;
+        }
+    }
+}
+
 struct DiscoveryAuth {
     provider_id: String,
     bearer: String,
@@ -194,23 +649,10 @@ impl LiteLLMProvider {
         if !response.status().is_success() {
             return Err(format!("HTTP {}", response.status().as_u16()));
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_DISCOVERY_BODY_BYTES as u64)
-        {
-            return Err("response body is too large".to_string());
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "failed to read response".to_string())?
-        {
-            if body.len().saturating_add(chunk.len()) > MAX_DISCOVERY_BODY_BYTES {
-                return Err("response body is too large".to_string());
-            }
-            body.extend_from_slice(&chunk);
-        }
+        let body = read_discovery_body(response).await.map_err(|error| match error {
+            DiscoveryBodyError::TooLarge => "response body is too large".to_string(),
+            DiscoveryBodyError::Read(_) => "failed to read response".to_string(),
+        })?;
         let mut value: Value =
             serde_json::from_slice(&body).map_err(|_| "invalid JSON response".to_string())?;
         Self::redact_json_strings(&mut value, &auth.bearer);
@@ -1137,6 +1579,26 @@ impl LiteLLMProvider {
 }
 
 impl LiteLLMProvider {
+    pub async fn discover_models_strict(
+        &self,
+    ) -> Result<LiteLLMStrictListing, LiteLLMStrictDiscoveryError> {
+        let scope = StrictDiscoveryScope::new(self)?;
+        let client = strict_discovery_client()?;
+        let rows = scope
+            .rows(&client, DISCOVERY_MODEL_PATHS, DISCOVERY_TIMEOUT)
+            .await?;
+        let mut aliases = scope.list_aliases(rows)?;
+        if !aliases.is_empty() {
+            if let Ok(rows) = scope
+                .rows(&client, DISCOVERY_INFO_PATHS, METADATA_ENRICHMENT_TIMEOUT)
+                .await
+            {
+                strict_enrich(&mut aliases, &rows);
+            }
+        }
+        Ok(LiteLLMStrictListing { aliases })
+    }
+
     pub fn validated_base_url(&self) -> Result<String, LiteLLMFailure> {
         validate_base_url(&self.endpoint)
     }
@@ -1713,19 +2175,14 @@ available:
             Err(_) => return self.get_custom_models_only(),
         };
         let Some(models) = self
-            .discover_with_fallback(http_client, &["/v1/models", "/models"], &mut auth, true)
+            .discover_with_fallback(http_client, &DISCOVERY_MODEL_PATHS, &mut auth, true)
             .await
         else {
             return self.get_custom_models_only();
         };
         let info = tokio::time::timeout(
             METADATA_ENRICHMENT_TIMEOUT,
-            self.discover_with_fallback(
-                http_client,
-                &["/v1/model/info", "/model/info"],
-                &mut auth,
-                true,
-            ),
+            self.discover_with_fallback(http_client, &DISCOVERY_INFO_PATHS, &mut auth, true),
         )
         .await
         .ok()
@@ -1737,6 +2194,329 @@ available:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use LiteLLMStrictDiscoveryError as StrictError;
+    use LiteLLMStrictEvidence::{NonChat, Unverified, VerifiedChat};
+
+    const STRICT_FIXTURE_KEY: &str = "sk-fixture-proxy-bearer";
+
+    fn strict_fixture_provider(address: std::net::SocketAddr) -> LiteLLMProvider {
+        LiteLLMProvider {
+            endpoint: format!("http://{address}/prefix/v1/chat/completions"),
+            api_key: STRICT_FIXTURE_KEY.into(),
+            ..Default::default()
+        }
+    }
+
+    async fn strict_read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut received = Vec::new();
+        let mut buffer = [0; 1024];
+        while !received.ends_with(b"\r\n\r\n") {
+            let len = socket.read(&mut buffer).await.unwrap();
+            assert!(len > 0 && received.len() + len <= 8192);
+            received.extend_from_slice(&buffer[..len]);
+        }
+        String::from_utf8(received).unwrap()
+    }
+
+    async fn strict_script(
+        provider: &LiteLLMProvider,
+        listener: &tokio::net::TcpListener,
+        replies: &[(&str, &str, &str)],
+    ) -> Result<LiteLLMStrictListing, StrictError> {
+        use tokio::io::AsyncWriteExt;
+        let server = async {
+            for (path, status, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let request = strict_read_request(&mut socket).await;
+                assert!(request.starts_with(&format!("GET /prefix{path} HTTP/1.1\r\n")));
+                let authorization = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.trim())
+                    .collect::<Vec<_>>();
+                let expected = format!("Bearer {}", provider.api_key);
+                assert_eq!(authorization, [expected.as_str()]);
+                for (name, value) in &provider.extra_headers {
+                    assert!(request.lines().any(|line| line.split_once(':').is_some_and(
+                        |(actual_name, actual_value)| actual_name.eq_ignore_ascii_case(name)
+                            && actual_value.trim() == value.as_str()
+                    )));
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(server, provider.discover_models_strict()).1
+        })
+        .await
+        .expect("strict discovery did not complete using the expected fixture requests")
+    }
+
+    #[tokio::test]
+    async fn strict_distinguishes_proven_empty_from_malformed_listing() {
+        use tokio::net::TcpListener;
+        for (body, valid) in [
+            (r#"{"object":"list","data":[]}"#, true),
+            (r#"[]"#, true),
+            (r#"{"data":[null]}"#, false),
+            (r#"{"data":[{"id":"live"},{"id":"   "}]}"#, false),
+            (r#"{"data":[{"id":"live","model_name":"other"}]}"#, false),
+            (r#"{"data":[{"id":"other","id":"live"}]}"#, false),
+            (r#"{"data":[{}],"data":[]}"#, false),
+            (r#"{"data":[],"error":{"message":"credential rejected"}}"#, false),
+            (r#"{"data":[],"has_more":true}"#, false),
+            (r#"{"object":"list"}"#, false),
+            (r#"{"data":{}}"#, false),
+            (r#"{"data":["#, false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
+            provider.custom_models.insert("custom-only".into(), CustomModelConfig::default());
+            let result = strict_script(&provider, &listener, &[("/v1/models", "200 OK", body)]).await;
+            if valid {
+                assert!(result.unwrap().aliases.is_empty());
+            } else {
+                assert_eq!(result, Err(StrictError::MalformedListing), "{body}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_separates_list_authority_from_complete_matching_metadata() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
+        provider.custom_models.insert("custom-only".into(), CustomModelConfig::default());
+        provider.disabled_models.push("chat-alias".into());
+        let body = json!({"data": [
+            {"id":"text-embedding-3-small"}, {"id":"chat-alias"}, {"id":"chat-alias"},
+            {"id":"responses-alias"}, {"id":"listed-only", "mode":"chat", "context_length":4096, "max_output_tokens":256},
+            {"id":"explicit-non-chat"}, {"id":"conflicting"}, {"id":"partial"}, {"id":"odd-mode"},
+            {"id":"route-conflict"}
+        ]}).to_string();
+        let info = json!({"data": [
+            {"model_name":"not-listed", "mode":"chat", "context_length":4096, "max_output_tokens":256},
+            {"model_name":"chat-alias", "litellm_params":{"model":"openai/some-upstream"},
+              "model_info":{"mode":"chat", "context_length":4096, "max_output_tokens":256}},
+            {"model_name":"responses-alias", "litellm_params":{"api_mode":"responses"},
+              "model_info":{"max_input_tokens":8192, "max_completion_tokens":512}},
+            {"model_name":"explicit-non-chat", "model_info":{"mode":"embedding"}},
+            {"model_name":"conflicting", "mode":"chat", "context_length":4096, "max_output_tokens":256},
+            {"model_name":"conflicting", "mode":"chat", "context_length":4096, "max_output_tokens":128},
+            {"model_name":"partial", "mode":"chat", "context_length":4096},
+            {"model_name":"partial", "mode":"chat", "max_output_tokens":256},
+            {"model_name":"odd-mode", "mode":"future_mode", "context_length":4096, "max_output_tokens":256},
+            {"model_name":"route-conflict", "litellm_params":{"model":"upstream/a"},
+              "model_info":{"mode":"chat", "context_length":4096, "max_output_tokens":256}},
+            {"model_name":"route-conflict", "litellm_params":{"model":"upstream/b"},
+              "model_info":{"mode":"chat", "context_length":4096, "max_output_tokens":256}}
+        ]}).to_string();
+        let listing = strict_script(&provider, &listener, &[
+            ("/v1/models", "200 OK", &body),
+            ("/v1/model/info", "200 OK", &info),
+        ]).await.unwrap();
+        let actual = listing.aliases.iter().map(|alias| (alias.id.as_str(), alias.evidence)).collect::<Vec<_>>();
+        assert_eq!(actual, [
+            ("chat-alias", VerifiedChat { wire_format: WireFormat::OpenaiChatCompletions, context_tokens: 4096, output_tokens: 256 }),
+            ("conflicting", Unverified),
+            ("explicit-non-chat", NonChat),
+            ("listed-only", Unverified),
+            ("odd-mode", Unverified),
+            ("partial", Unverified),
+            ("responses-alias", VerifiedChat { wire_format: WireFormat::OpenaiResponses, context_tokens: 8704, output_tokens: 512 }),
+            ("route-conflict", Unverified),
+            ("text-embedding-3-small", Unverified),
+        ]);
+    }
+
+    #[test]
+    fn strict_rejects_incomplete_conflicting_or_out_of_range_route_proofs() {
+        for patch in [
+            json!({"model_info":{"mode":"responses"}}),
+            json!({"litellm_params":{"api_mode":"embedding"}}),
+            json!({"litellm_params":{"api_mode":null}}),
+            json!({"max_context_length":8192}),
+            json!({"max_input_tokens":8192}),
+            json!({"max_output_tokens":0}),
+            json!({"max_output_tokens":1.5}),
+            json!({"max_output_tokens":"256"}),
+            json!({"max_output_tokens":4096}),
+            json!({"context_length":MAX_DISCOVERED_CONTEXT_TOKENS + 1}),
+            json!({"max_output_tokens":MAX_DISCOVERED_OUTPUT_TOKENS + 1}),
+            json!({"mode":null}),
+        ] {
+            let mut row = json!({"mode":"chat", "context_length":4096, "max_output_tokens":256});
+            row.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
+            assert!(strict_deployment(&row).is_none(), "{row}");
+        }
+        assert!(strict_deployment(&json!({
+            "mode":"chat", "context_length":4096, "litellm_params":{"max_tokens":256}
+        })).is_none());
+    }
+
+    #[tokio::test]
+    async fn strict_preflight_refuses_env_helpers_and_auth_or_host_overrides() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = strict_fixture_provider(listener.local_addr().unwrap());
+        for key in ["", "  ", "$PATH", "***", "bad\r\nkey"] {
+            let candidate = LiteLLMProvider { api_key: key.into(), ..provider.clone() };
+            assert_eq!(candidate.discover_models_strict().await, Err(StrictError::InvalidApiKey));
+        }
+        let candidate = LiteLLMProvider {
+            credential: Some(serde_yaml::from_str("type: command\ncommand: never-called-fixture-helper").unwrap()),
+            ..provider.clone()
+        };
+        assert_eq!(candidate.discover_models_strict().await, Err(StrictError::CredentialHelperUnsupported));
+        for header in ["aUtHoRiZaTiOn", "HOST", "Proxy-Authorization", "Cookie", "X-Api-Key", "X-LiteLLM-API-Key", "X-Forwarded-Host"] {
+            let candidate = LiteLLMProvider {
+                extra_headers: HashMap::from([(header.into(), "opaque-override".into())]),
+                ..provider.clone()
+            };
+            assert_eq!(candidate.discover_models_strict().await, Err(StrictError::HeaderOverride));
+        }
+        let candidate = LiteLLMProvider {
+            endpoint: format!("{}?auth=endpoint-secret", provider.endpoint),
+            ..provider
+        };
+        assert_eq!(candidate.discover_models_strict().await, Err(StrictError::InvalidEndpoint));
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_fallback_is_fixed_and_unsupported_only() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
+        provider.extra_headers.insert("X-Gateway-Region".into(), "owned-fixture-region".into());
+        let listing = strict_script(&provider, &listener, &[
+            ("/v1/models", "404 Not Found", ""),
+            ("/models", "200 OK", r#"[{"id":"fallback"}]"#),
+            ("/v1/model/info", "405 Method Not Allowed", ""),
+            ("/model/info", "200 OK", r#"{"data":[{"model_name":"fallback","mode":"embedding"}]}"#),
+        ]).await.unwrap();
+        assert_eq!(listing.aliases, [LiteLLMStrictAlias { id: "fallback".into(), evidence: NonChat }]);
+        let unauthorized = strict_script(&provider, &listener, &[
+            ("/v1/models", "401 Unauthorized", STRICT_FIXTURE_KEY),
+        ]).await;
+        assert_eq!(unauthorized, Err(StrictError::HttpStatus(401)));
+        assert!(!format!("{unauthorized:?}").contains(STRICT_FIXTURE_KEY));
+        for body in [
+            r#"{"data":"malformed"}"#,
+            r#"{"data":[{"model_name":"listed","mode":"embedding","mode":"chat","context_length":4096,"max_output_tokens":256}]}"#,
+        ] {
+            let result = strict_script(&provider, &listener, &[
+                ("/v1/models", "200 OK", r#"[{"id":"listed"}]"#),
+                ("/v1/model/info", "200 OK", body),
+            ]).await.unwrap();
+            assert_eq!(result.aliases, [LiteLLMStrictAlias { id: "listed".into(), evidence: Unverified }]);
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_refuses_reflected_bearer_or_extra_header_aliases() {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = strict_fixture_provider(listener.local_addr().unwrap());
+        let header_value = "scope-value-fixture";
+        provider.extra_headers.insert("X-Gateway-Region".into(), header_value.into());
+        for secret in [STRICT_FIXTURE_KEY, header_value] {
+            let body = json!({"data":[{"id":"valid"},{"id":format!("alias-{secret}")}]}).to_string();
+            let result = strict_script(&provider, &listener, &[("/v1/models", "200 OK", &body)]).await;
+            assert_eq!(result, Err(StrictError::MalformedListing));
+            assert!(!format!("{result:?}").contains(secret));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_bounds_declared_and_streamed_bodies() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        for chunked in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let provider = strict_fixture_provider(listener.local_addr().unwrap());
+            let server = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = strict_read_request(&mut socket).await;
+                let size = MAX_DISCOVERY_BODY_BYTES + 1;
+                if chunked {
+                    let head = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size:X}\r\n");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&vec![b' '; size]).await.unwrap();
+                    let _ = socket.write_all(b"\r\n0\r\n\r\n").await;
+                } else {
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                }
+            };
+            let result = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(server, provider.discover_models_strict()).1
+            }).await.unwrap();
+            assert_eq!(result, Err(StrictError::BodyTooLarge));
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_does_not_follow_same_or_cross_origin_redirects() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = strict_fixture_provider(origin.local_addr().unwrap());
+        for location in ["/reflected-destination".to_owned(), format!("http://{}/reflected-destination", target.local_addr().unwrap())] {
+            let server = async {
+                let (mut socket, _) = origin.accept().await.unwrap();
+                let _ = strict_read_request(&mut socket).await;
+                let response = format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            };
+            let result = tokio::time::timeout(Duration::from_secs(4), async {
+                tokio::join!(server, provider.discover_models_strict()).1
+            }).await.unwrap();
+            assert_eq!(result, Err(StrictError::HttpStatus(302)));
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(30), origin.accept()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(30), target.accept()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn strict_timeout_covers_the_body_after_unsupported_fallback() {
+        use tokio::{io::AsyncWriteExt, net::TcpListener};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let provider = strict_fixture_provider(listener.local_addr().unwrap());
+        let scope = StrictDiscoveryScope::new(&provider).unwrap();
+        let client = strict_discovery_client().unwrap();
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(strict_read_request(&mut socket).await.starts_with("GET /prefix/v1/models "));
+            socket
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            drop(socket);
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert!(strict_read_request(&mut socket).await.starts_with("GET /prefix/models "));
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n[")
+                .await
+                .unwrap();
+            socket
+        };
+        let (_, result) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(
+                server,
+                scope.rows(&client, DISCOVERY_MODEL_PATHS, Duration::from_millis(500))
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, Err(StrictError::Timeout));
+    }
 
     #[test]
     fn schema_and_config_validate_and_redact() {

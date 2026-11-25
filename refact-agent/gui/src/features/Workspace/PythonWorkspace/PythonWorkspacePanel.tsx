@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useId, useMemo, useState } from "react";
-import { skipToken } from "@reduxjs/toolkit/query";
 import {
   ChevronRight,
   Copy,
@@ -23,9 +22,8 @@ import {
   Tooltip,
 } from "../../../components/ui";
 import {
-  useGetPythonWorkspaceQuery,
+  usePythonWorkspace,
   type PythonWorkspace,
-  type PythonWorkspaceDisplay,
 } from "../../../services/refact/pythonWorkspace";
 import { useOpenFileInApp } from "../../../hooks/useOpenFileInApp";
 import { useCopyToClipboard } from "../../../hooks/useCopyToClipboard";
@@ -41,22 +39,10 @@ import {
   runTitle,
   splitDisplayPath,
 } from "../../../components/ChatContent/ToolCard/pythonDisplay";
-import {
-  DisplayBody,
-  OpenFullDataButton,
-} from "../../../components/ChatContent/ToolCard/ScriptDisplays";
-import {
-  chartData,
-  displayKindView,
-  displaySize,
-  displayTitle,
-} from "../../../components/ChatContent/ToolCard/scriptDisplayHelpers";
-import { visibleText } from "../../../components/ChatContent/ToolCard/safeText";
 import { ReadOnlyChip } from "../../../components/ChatContent/ToolCard/ReadOnlyChip";
 import styles from "./PythonWorkspacePanel.module.css";
 
 const RUNS_SHOWN = 5;
-const DISPLAYS_SHOWN = 4;
 const ARTIFACTS_SHOWN = 8;
 const VARIABLES_SHOWN = 12;
 const VARIABLES_OPEN_MAX = 12;
@@ -68,7 +54,7 @@ const SAFE_RUN_ID = /^[A-Za-z0-9_-]+$/;
 const NOT_IN_CHAT = "This run's card is not loaded in the chat";
 
 type Run = PythonWorkspace["runs"][number];
-type SectionId = "session" | "runs" | "displays" | "artifacts" | "variables";
+type SectionId = "session" | "runs" | "artifacts" | "variables";
 
 const SESSION_STATUS: Record<
   PythonWorkspace["session"]["status"],
@@ -100,7 +86,7 @@ function sessionLabel(session: PythonWorkspace["session"]) {
   return "No saved state";
 }
 
-/** Re-renders once a minute so relative times stay current without a refetch. */
+/** Re-renders once a minute so relative times stay current. */
 function useMinuteTick() {
   const [, setTick] = useState(0);
   useEffect(() => {
@@ -311,10 +297,12 @@ function ActionIcon({
   label,
   icon,
   onClick,
+  disabled,
 }: {
   label: string;
   icon: React.ComponentProps<typeof IconButton>["icon"];
   onClick: () => void;
+  disabled?: boolean;
 }) {
   return (
     <Tooltip content={label}>
@@ -323,115 +311,10 @@ function ActionIcon({
         icon={icon}
         size="sm"
         variant="ghost"
+        disabled={disabled}
         onClick={onClick}
       />
     </Tooltip>
-  );
-}
-
-function DisplayRow({
-  display,
-  workspaceDir,
-}: {
-  display: PythonWorkspaceDisplay;
-  workspaceDir: string;
-}) {
-  const [open, setOpen] = useState(false);
-  const [inChat, setInChat] = useState(() => hasRunCard(display.run_id));
-  const recheck = () => setInChat(hasRunCard(display.run_id));
-  const bodyId = useId();
-  const reasonId = useId();
-  const kind = displayKindView(display.kind);
-  const title = visibleText(displayTitle(display));
-  const size = displaySize(display);
-  const data = useMemo(() => chartData(display), [display]);
-  return (
-    <li className={styles.display}>
-      <button
-        type="button"
-        className={styles.displayRow}
-        aria-expanded={open}
-        aria-controls={open ? bodyId : undefined}
-        onClick={() => setOpen((value) => !value)}
-      >
-        <ChevronRight
-          aria-hidden
-          className={classNames(styles.chevron, open && styles.chevronOpen)}
-        />
-        <Icon icon={kind.icon} size="sm" tone="muted" />
-        <span className={styles.displayText}>
-          <span className={styles.displayTitle}>{title}</span>
-          <span className={styles.displayMeta}>
-            {size && `${size} · `}
-            <time title={formatTimestamp(display.started_at_ms)}>
-              {relative(display.started_at_ms)}
-            </time>
-          </span>
-        </span>
-      </button>
-      {open && (
-        <div id={bodyId} className={styles.displayBody}>
-          <DisplayBody display={display} data={data} density="rail" />
-          <div className={styles.displayActions}>
-            <Button
-              size="sm"
-              variant="ghost"
-              leftIcon={LocateFixed}
-              aria-disabled={!inChat || undefined}
-              aria-describedby={inChat ? undefined : reasonId}
-              title={inChat ? undefined : NOT_IN_CHAT}
-              onPointerEnter={recheck}
-              onFocus={recheck}
-              onClick={() => setInChat(revealScriptRun(display.run_id))}
-            >
-              Show in chat
-            </Button>
-            {!inChat && (
-              <span id={reasonId} className={styles.srOnly}>
-                {NOT_IN_CHAT}
-              </span>
-            )}
-            <OpenFullDataButton
-              display={display}
-              title={title}
-              baseDir={workspaceDir || undefined}
-            />
-          </div>
-        </div>
-      )}
-    </li>
-  );
-}
-
-function Displays({
-  displays,
-  truncated,
-  workspaceDir,
-}: {
-  displays: PythonWorkspaceDisplay[];
-  truncated: boolean;
-  workspaceDir: string;
-}) {
-  const [all, setAll] = useState(false);
-  const shown = all ? displays : displays.slice(0, DISPLAYS_SHOWN);
-  return (
-    <>
-      <ul className={styles.list}>
-        {shown.map((display) => (
-          <DisplayRow
-            key={`${display.run_id}:${display.index}`}
-            display={display}
-            workspaceDir={workspaceDir}
-          />
-        ))}
-      </ul>
-      <ShowAll
-        hidden={displays.length - shown.length}
-        label={`Show all ${displays.length} displays`}
-        onClick={() => setAll(true)}
-      />
-      {truncated && <p className={styles.meta}>Older displays not shown</p>}
-    </>
   );
 }
 
@@ -440,26 +323,12 @@ function VariableRow({
 }: {
   variable: PythonWorkspace["session"]["variables"][number];
 }) {
-  const [open, setOpen] = useState(false);
-  const detailId = useId();
   return (
     <li className={styles.variable}>
-      <button
-        type="button"
-        className={styles.variableRow}
-        aria-expanded={open}
-        aria-controls={open ? detailId : undefined}
-        onClick={() => setOpen((value) => !value)}
-      >
+      <div className={styles.variableRow}>
         <code className={styles.variableName}>{variable.name}</code>
         <span className={styles.variableType}>{variable.type_name}</span>
-        <code className={styles.variablePreview}>{variable.preview}</code>
-      </button>
-      {open && (
-        <pre id={detailId} className={styles.variableDetail}>
-          {variable.preview}
-        </pre>
-      )}
+      </div>
     </li>
   );
 }
@@ -537,24 +406,15 @@ export function PythonWorkspacePanel({ chatId }: { chatId: string | null }) {
     isLoading,
     isError,
     isFetching,
-    refetch,
-  } = useGetPythonWorkspaceQuery(chatId ? { chatId } : skipToken, {
-    refetchOnMountOrArgChange: true,
-  });
+    refresh,
+  } = usePythonWorkspace(chatId);
   useMinuteTick();
-  const { openFile, canOpen } = useOpenFileInApp();
+  const { openFile, canOpen: hostCanOpen } = useOpenFileInApp();
+  const canOpen = hostCanOpen && !isFetching;
   const copy = useCopyToClipboard();
   const [stored, toggle] = useSectionState();
   const [allRuns, setAllRuns] = useState(false);
   const [allArtifacts, setAllArtifacts] = useState(false);
-  useEffect(() => {
-    if (!chatId) return;
-    const refresh = () => {
-      void refetch();
-    };
-    window.addEventListener("focus", refresh);
-    return () => window.removeEventListener("focus", refresh);
-  }, [chatId, refetch]);
   const runs = useMemo(
     () =>
       data
@@ -580,9 +440,7 @@ export function PythonWorkspacePanel({ chatId }: { chatId: string | null }) {
           size="sm"
           variant="ghost"
           disabled={!chatId || isFetching}
-          onClick={() => {
-            void refetch();
-          }}
+          onClick={refresh}
         />
       </header>
       <div className={styles.body} aria-busy={isFetching || undefined}>
@@ -594,13 +452,7 @@ export function PythonWorkspacePanel({ chatId }: { chatId: string | null }) {
           <ErrorState
             title="Couldn't load workspace"
             retry={
-              <Button
-                size="sm"
-                variant="soft"
-                onClick={() => {
-                  void refetch();
-                }}
-              >
+              <Button size="sm" variant="soft" onClick={refresh}>
                 Try again
               </Button>
             }
@@ -652,21 +504,6 @@ export function PythonWorkspacePanel({ chatId }: { chatId: string | null }) {
                 <p className={styles.meta}>Older runs not shown</p>
               )}
             </Disclosure>
-            {data.displays && data.displays.length > 0 && (
-              <Disclosure
-                id="displays"
-                title="Displays"
-                count={data.displays.length}
-                open={isOpen("displays", true)}
-                onToggle={toggle}
-              >
-                <Displays
-                  displays={data.displays}
-                  truncated={data.displays_truncated ?? false}
-                  workspaceDir={data.workspace_dir}
-                />
-              </Disclosure>
-            )}
             <Disclosure
               id="artifacts"
               title="Artifacts"
@@ -721,6 +558,7 @@ export function PythonWorkspacePanel({ chatId }: { chatId: string | null }) {
                           <ActionIcon
                             label={`Copy path of ${name}`}
                             icon={Copy}
+                            disabled={isFetching}
                             onClick={() => copy(artifact.path)}
                           />
                         </div>

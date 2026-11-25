@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,7 +9,7 @@ use refact_python_kernel::client::{
     running_image_program, ClientEvent, ClientOptions, KernelClient, RunningImageError,
     WorkerCommand,
 };
-use refact_python_kernel::protocol::{KernelCommand, KernelEvent, VariableSize};
+use refact_python_kernel::protocol::{KernelCommand, KernelEvent, VariableSize, MAX_CAPTURE_BYTES, SNAPSHOT_CHUNK_BYTES};
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
@@ -69,6 +69,7 @@ struct Session {
     last_bytes: Option<u64>,
     /// A run reached the worker since the last save.
     dirty: bool,
+    oversize_capture: Option<u64>,
     /// State size at the last large-state note.
     noted_bytes: Option<u64>,
     /// Notes the next start reports.
@@ -83,9 +84,27 @@ impl Session {
         self.taint.clear();
         self.last_run_id.clear();
         self.last_bytes = None;
+        self.oversize_capture = None;
         self.noted_bytes = None;
     }
 }
+struct CapturedState {
+    workspace: PythonWorkspace,
+    generation: u64,
+    epoch: u64,
+    data: Vec<u8>,
+    state: NewState,
+}
+
+#[derive(Default)]
+struct StatePublication {
+    pending: Option<CapturedState>,
+    running: bool,
+    latest: Option<u64>,
+    saved: Option<u64>,
+    failed: bool,
+}
+
 struct Slot {
     deleted: std::sync::atomic::AtomicBool,
     live: std::sync::atomic::AtomicBool,
@@ -95,8 +114,21 @@ struct Slot {
     last_reset: Mutex<Option<String>>,
     start_failure: Mutex<Option<(Instant, String)>>,
     last_restored: std::sync::atomic::AtomicBool,
+    projection_owner: Mutex<Option<(uuid::Uuid, PathBuf)>>,
+    state_epoch: AtomicU64,
+    state_publication: Mutex<StatePublication>,
+    state_changed: tokio::sync::Notify,
 }
 impl Slot {
+    fn invalidate_publication(&self) {
+        self.state_epoch.fetch_add(1, Ordering::AcqRel);
+        let mut state = self.state_publication.lock().unwrap();
+        state.pending = None;
+        state.latest = None;
+        state.saved = None;
+        state.failed = false;
+    }
+
     fn is_idle_worker(&self, queue: &Queue) -> bool {
         queue.active.is_none() && self.has_live_worker()
     }
@@ -131,6 +163,9 @@ struct Inner {
     idle_cap: AtomicUsize,
     worker_start_failure: Mutex<Option<String>>,
     backend: WorkerBackend,
+    changes: super::approvals::WorkspaceChanges,
+    workspace_writers: tokio::sync::Semaphore,
+    run_writers: Arc<tokio::sync::Semaphore>,
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SessionStatus {
@@ -154,7 +189,49 @@ impl KernelRegistry {
             idle_cap: AtomicUsize::new(0),
             worker_start_failure: Mutex::new(None),
             backend,
+            changes: Default::default(),
+            workspace_writers: tokio::sync::Semaphore::new(4),
+            run_writers: Arc::new(tokio::sync::Semaphore::new(32)),
         }))
+    }
+    pub(crate) fn workspace_changes(&self) -> &super::approvals::WorkspaceChanges {
+        &self.0.changes
+    }
+    pub(crate) fn workspace_changed(&self, chat_id: &str) {
+        let _ = self.workspace_changes().0.send(chat_id.into());
+    }
+
+    pub(crate) fn run_publication_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.0.run_writers.clone().try_acquire_owned().ok()
+    }
+
+    pub(crate) fn state_save_status(&self, chat_id: &str) -> Option<&'static str> {
+        let slot = self.0.slots.lock().unwrap().get(chat_id).cloned()?;
+        let status = slot.state_publication.lock().unwrap();
+        let latest = status.latest?;
+        Some(if status.failed {
+            "failed"
+        } else if status.saved == Some(latest) {
+            "saved"
+        } else {
+            "pending"
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_state_publication(&self, chat_id: &str) -> &'static str {
+        let slot = self.0.slots.lock().unwrap().get(chat_id).cloned().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let changed = slot.state_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if let Some(status @ ("saved" | "failed")) = self.state_save_status(chat_id) {
+                    return status;
+                }
+                changed.await;
+            }
+        }).await.unwrap()
     }
     pub fn worker_start_failure(&self) -> Option<String> {
         self.0.worker_start_failure.lock().unwrap().clone()
@@ -216,23 +293,23 @@ impl KernelRegistry {
         let _ = signal.try_send(());
     }
     async fn recycle_idle(&self) {
-        let slots: Vec<_> = self.0.slots.lock().unwrap().values().cloned().collect();
+        let slots: Vec<_> = self.0.slots.lock().unwrap().iter().map(|(id, slot)| (id.clone(), slot.clone())).collect();
         let mut idle = Vec::new();
-        for slot in &slots {
+        for (id, slot) in &slots {
             let q = slot.queue.lock().unwrap();
             if slot.is_idle_worker(&q) {
-                idle.push((q.used, slot.clone()));
+                idle.push((q.used, id.clone(), slot.clone()));
             }
         }
-        idle.sort_by_key(|(used, _)| *used);
-        for (used, slot) in idle {
+        idle.sort_by_key(|(used, _, _)| *used);
+        for (used, id, slot) in idle {
             let Ok(mut session) = slot.session.clone().try_lock_owned() else {
                 continue;
             };
             let cap = self.0.idle_cap.load(Ordering::Relaxed);
             let other_idle = slots
                 .iter()
-                .filter(|other| {
+                .filter(|(_, other)| {
                     if Arc::ptr_eq(other, &slot) {
                         return false;
                     }
@@ -248,12 +325,19 @@ impl KernelRegistry {
             }
             {
                 let q = slot.queue.lock().unwrap();
-                if !slot.is_idle_worker(&q) || q.used != used {
+                let publication = slot.state_publication.lock().unwrap();
+                if !slot.is_idle_worker(&q) || q.used != used
+                    || publication.running
+                    || publication.failed
+                {
                     continue;
                 }
                 slot.live.store(false, Ordering::SeqCst);
             }
             recycle_worker(&mut session, &slot).await;
+            if slot.projection_owner.lock().unwrap().is_some() {
+                self.workspace_changed(&id);
+            }
         }
     }
     fn spawn_worker(
@@ -312,6 +396,10 @@ impl KernelRegistry {
                     last_reset: Mutex::new(None),
                     start_failure: Mutex::new(None),
                     last_restored: std::sync::atomic::AtomicBool::new(false),
+                    projection_owner: Mutex::new(None),
+                    state_epoch: AtomicU64::new(0),
+                    state_publication: Mutex::default(),
+                    state_changed: tokio::sync::Notify::new(),
                     session: Arc::new(AsyncMutex::new(Session {
                         client: None,
                         workspace: None,
@@ -322,6 +410,7 @@ impl KernelRegistry {
                         project_root: PathBuf::new(),
                         last_bytes: None,
                         dirty: false,
+                        oversize_capture: None,
                         noted_bytes: None,
                         notes: vec![],
                         keep_saved: false,
@@ -369,9 +458,29 @@ impl KernelRegistry {
     }
     pub fn session_status(&self, chat_id: &str) -> SessionStatus {
         let slot = self.0.slots.lock().unwrap().get(chat_id).cloned();
-        let Some(slot) = slot else {
-            return SessionStatus::default();
-        };
+        slot.as_deref()
+            .map_or_else(SessionStatus::default, Self::slot_status)
+    }
+    pub(crate) fn bus_status(
+        &self,
+        chat_id: &str,
+        incarnation: uuid::Uuid,
+        workspace: &Path,
+    ) -> Option<(SessionStatus, bool, bool)> {
+        let slot = self.0.slots.lock().unwrap().get(chat_id).cloned()?;
+        let owner = slot.projection_owner.lock().unwrap();
+        if !owner
+            .as_ref()
+            .is_some_and(|(id, path)| *id == incarnation && path == workspace)
+        {
+            return None;
+        }
+        let status = Self::slot_status(&slot);
+        let reset = slot.last_reset.lock().unwrap().is_some();
+        let restored = slot.last_restored.load(std::sync::atomic::Ordering::SeqCst);
+        Some((status, reset, restored))
+    }
+    fn slot_status(slot: &Slot) -> SessionStatus {
         let q = slot.queue.lock().unwrap();
         SessionStatus {
             live: slot.has_live_worker(),
@@ -392,10 +501,8 @@ impl KernelRegistry {
         let Some(slot) = slot else {
             return;
         };
-        slot.deleted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        slot.deleted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        slot.deleted.store(true, Ordering::Release);
+        slot.invalidate_publication();
         slot.live.store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(kill) = slot.kill.lock().unwrap().take() {
             let _ = kill.send(());
@@ -532,6 +639,9 @@ impl Drop for SessionLease {
         if release(&self.slot, self.id) {
             self.registry.schedule_idle_recycle();
         }
+        if self.slot.projection_owner.lock().unwrap().is_some() {
+            self.registry.workspace_changed(&self.chat_id);
+        }
     }
 }
 impl SessionLease {
@@ -562,9 +672,14 @@ impl SessionLease {
             job_id: job_id.into(),
             tool_call_id: self.tool_call_id.clone(),
         };
+        let changed = q.background.as_ref() != Some(&busy);
         q.background = Some(busy.clone());
         for (_, tx) in q.waiting.drain(..) {
             let _ = tx.send(Err(busy.clone()));
+        }
+        drop(q);
+        if changed {
+            self.registry.workspace_changed(&self.chat_id);
         }
     }
     pub fn client(&mut self) -> &mut KernelClient {
@@ -590,6 +705,11 @@ impl SessionLease {
         restart: bool,
         root: PathBuf,
     ) -> Result<SessionStart, String> {
+        let session = app.chat.sessions.read().await.get(&self.chat_id).cloned();
+        let incarnation = match session {
+            Some(session) => Some(session.lock().await.delivery_save_id),
+            None => None,
+        };
         let workspace = PythonWorkspace::for_chat(app, &self.chat_id).await?;
         workspace.ensure_dirs().await?;
         let settings = crate::runtime_settings::coordination_for_project(&root).await?;
@@ -598,11 +718,23 @@ impl SessionLease {
             .idle_cap
             .store(settings.python_max_live_sessions, Ordering::Relaxed);
         let s = self.session.as_mut().unwrap();
+        {
+            let mut owner = self.slot.projection_owner.lock().unwrap();
+            let next_owner = incarnation.map(|id| (id, workspace.dir().to_path_buf()));
+            if *owner != next_owner {
+                *self.slot.last_reset.lock().unwrap() = None;
+                self.slot
+                    .last_restored
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                *owner = if s.client.is_none() { next_owner } else { None };
+            }
+        }
         s.workspace = Some(workspace.clone());
         s.max_state_bytes = settings.python_max_state_bytes;
         s.project_root = root.clone();
         if restart {
-            workspace.clear_state().await?;
+            self.slot.invalidate_publication();
+            crate::chat::trajectory_archive::with_trajectory_mutation_lock(workspace.clear_state()).await?;
             s.forget_generation();
             s.dirty = false;
         }
@@ -652,8 +784,10 @@ impl SessionLease {
                 .collect(),
         };
         *self.slot.last_reset.lock().unwrap() = start.reset_reason.clone();
+        self.registry.workspace_changed(&self.chat_id);
         Ok(start)
     }
+    #[cfg(test)]
     pub async fn persist(
         &mut self,
         _app: &AppState,
@@ -665,6 +799,40 @@ impl SessionLease {
         s.taint = taint;
         persist_session(s, &self.slot).await
     }
+    pub(crate) async fn capture_state(&mut self, run_id: &str, taint: Vec<Value>) -> Result<PersistOutcome, String> {
+        let session = self.session.as_mut().unwrap();
+        if session.keep_saved {
+            retire(session, &self.slot).await;
+            return Ok(PersistOutcome::default());
+        }
+        session.last_run_id = run_id.into();
+        session.taint = taint;
+        let epoch = self.slot.state_epoch.load(Ordering::Acquire);
+        let captured = capture_state(session, self.id, epoch).await;
+        let (state, outcome) = match captured {
+            Ok(value) => value,
+            Err(reason) => {
+                retire(session, &self.slot).await;
+                return Err(reason);
+            }
+        };
+        if let Some(state) = state {
+            session.oversize_capture = None;
+            let mut publication = self.slot.state_publication.lock().unwrap();
+            if self.slot.deleted.load(Ordering::Acquire) || self.slot.state_epoch.load(Ordering::Acquire) != state.epoch {
+                return Err("Python workspace was replaced".into());
+            }
+            publication.latest = Some(state.generation);
+            publication.pending = Some(state);
+            if !publication.running {
+                publication.running = true;
+                tokio::spawn(publish_states(self.registry.clone(), self.slot.clone(), self.chat_id.clone()));
+            }
+            session.dirty = false;
+        }
+        Ok(outcome)
+    }
+
     /// The run that hit the limit reports `reason` itself; the next start restores the
     /// saved snapshot without repeating it.
     pub async fn discard_worker_for_rollback(&mut self, reason: &str) {
@@ -689,24 +857,11 @@ async fn recycle_worker(session: &mut Session, slot: &Slot) {
         pause_point(workspace.dir(), "idle_recycle").await;
     }
     if session.dirty {
-        let unsaved = match persist_session(session, slot).await {
-            Err(reason) => Some(reason),
-            Ok(outcome) if outcome.not_saved.is_some() => {
-                Some(over_limit(outcome.bytes, session.max_state_bytes))
-            }
-            Ok(_) => None,
+        let note = match session.oversize_capture.take() {
+            Some(bytes) => format!("the session was closed to free a worker and its last changes were not saved ({}); variables come from the last successful save", over_limit(bytes, session.max_state_bytes)),
+            None => "the session was closed to free a worker before its last variables could be captured".into(),
         };
-        if let Some(reason) = unsaved {
-            let fallback = match &session.workspace {
-                Some(saved) if matches!(saved.pin(false, false).await, Pin::Pinned(_)) => {
-                    "variables come from the last successful save"
-                }
-                _ => "the session starts empty",
-            };
-            session.notes.push(format!(
-                "the session was closed to free a worker and its last changes were not saved ({reason}); {fallback}"
-            ));
-        }
+        session.notes.push(note);
     }
     *slot.kill.lock().unwrap() = None;
     if let Some(mut client) = session.client.take() {
@@ -1080,6 +1235,7 @@ async fn retire(s: &mut Session, slot: &Slot) {
 /// A save that fails or gets no answer in time retires the worker, so a late answer can never
 /// be read as the reply to a later command, and removes the generation it was writing; the next
 /// start loads the last published state. A worker that started empty is never saved.
+#[cfg(test)]
 async fn persist_session(s: &mut Session, slot: &Slot) -> Result<PersistOutcome, String> {
     if s.keep_saved {
         retire(s, slot).await;
@@ -1097,6 +1253,7 @@ async fn persist_session(s: &mut Session, slot: &Slot) -> Result<PersistOutcome,
     }
     saved
 }
+#[cfg(test)]
 async fn save(
     s: &mut Session,
     slot: &Slot,
@@ -1136,6 +1293,7 @@ async fn save(
         return Err("interrupted".into());
     }
     if bytes > s.max_state_bytes {
+        s.oversize_capture = Some(bytes);
         workspace.discard_generation(generation).await;
         return Ok(PersistOutcome {
             persisted: false,
@@ -1196,6 +1354,7 @@ async fn save(
         .await?;
     s.last_bytes = Some(bytes);
     s.dirty = false;
+    s.oversize_capture = None;
     if bytes < LARGE_STATE_BYTES {
         s.noted_bytes = None;
     }
@@ -1209,6 +1368,118 @@ async fn save(
         note: due.then(|| large_state_note(bytes, variables_unknown, &largest, unmeasured)),
         ..outcome
     })
+}
+
+async fn capture_state(
+    s: &mut Session,
+    generation: u64,
+    epoch: u64,
+) -> Result<(Option<CapturedState>, PersistOutcome), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
+    let workspace = s.workspace.clone().ok_or("Python workspace not initialized")?;
+    let client = s.client.as_mut().ok_or("Python worker not initialized")?;
+    let max_bytes = s.max_state_bytes.min(MAX_CAPTURE_BYTES);
+    client.send(KernelCommand::CaptureSnapshot { generation, max_bytes }).await.map_err(|e| e.to_string())?;
+    let wait = snapshot_timeout([s.last_bytes, client.rss_bytes()].into_iter().flatten().max());
+    let capture = async {
+        let mut data = Vec::new();
+        loop {
+            match reply(client, wait).await? {
+                KernelEvent::SnapshotChunk { generation: reply, data: chunk } if reply == generation => {
+                    if chunk.len() > SNAPSHOT_CHUNK_BYTES.div_ceil(3) * 4 {
+                        return Err("Python capture chunk exceeds the frame limit".into());
+                    }
+                    let bytes = STANDARD.decode(chunk).map_err(|_| "Invalid Python capture encoding")?;
+                    if bytes.len() > SNAPSHOT_CHUNK_BYTES || (data.len() + bytes.len()) as u64 > max_bytes {
+                        return Err("Python capture exceeds the state limit".into());
+                    }
+                    data.extend(bytes);
+                }
+                KernelEvent::CaptureDone { generation: reply, bytes, sha256, error } if reply == generation => {
+                    if let Some(error) = error { return Err(error); }
+                    return Ok::<_, String>((data, bytes, sha256));
+                }
+                _ => return Err("Unexpected Python snapshot capture reply".into()),
+            }
+        }
+    };
+    let (data, bytes, digest) = if interrupted(workspace.dir(), "snapshot_timeout") {
+        return Err(format!("Python worker gave no answer within {} s", wait.as_secs()));
+    } else {
+        tokio::time::timeout(wait, capture).await.map_err(|_| format!("Python worker gave no answer within {} s", wait.as_secs()))??
+    };
+    if bytes > max_bytes && digest.is_none() && data.is_empty() {
+        s.oversize_capture = Some(bytes);
+        return Ok((None, PersistOutcome { bytes, not_saved: Some(format!("not saved ({}); variables stay in memory", over_limit(bytes, max_bytes))), ..Default::default() }));
+    }
+    let digest = digest.ok_or("Python capture reply has no digest")?;
+    if bytes != data.len() as u64 || hex::encode(Sha256::digest(&data)) != digest {
+        return Err("Python snapshot capture is incomplete".into());
+    }
+    client.send(KernelCommand::Inspect).await.map_err(|e| e.to_string())?;
+    let KernelEvent::Variables { items, truncated, total, unknown, largest, unmeasured, .. } = event(client).await? else {
+        return Err("Unexpected Python variable inspection reply".into());
+    };
+    let due = bytes >= LARGE_STATE_BYTES && s.noted_bytes.is_none_or(|last| bytes as f64 >= last as f64 * 1.5);
+    s.last_bytes = Some(bytes);
+    if due { s.noted_bytes = Some(bytes); } else if bytes < LARGE_STATE_BYTES { s.noted_bytes = None; }
+    Ok((Some(CapturedState {
+        generation, epoch, data,
+        state: NewState {
+            generation: workspace.new_generation_path(), sha256: digest, bytes,
+            last_run_id: s.last_run_id.clone(), taint: s.taint.clone(), variables: items,
+            variables_truncated: truncated, variables_total: total, variables_unknown: unknown,
+        },
+        workspace,
+    }), PersistOutcome { pending: true, bytes, note: due.then(|| large_state_note(bytes, unknown, &largest, unmeasured)), ..Default::default() }))
+}
+
+async fn publish_states(registry: KernelRegistry, slot: Arc<Slot>, chat_id: String) {
+    loop {
+        let permit = registry.0.workspace_writers.acquire().await.expect("workspace lane remains open");
+        let captured = {
+            let mut state = slot.state_publication.lock().unwrap();
+            match state.pending.take() {
+                Some(capture) => capture,
+                None => {
+                    state.running = false;
+                    drop(state);
+                    registry.schedule_idle_recycle();
+                    return;
+                }
+            }
+        };
+        let CapturedState { workspace, generation, epoch, data, state } = captured;
+        let candidate = state.generation.clone();
+        let current = || !slot.deleted.load(Ordering::Acquire)
+            && slot.state_epoch.load(Ordering::Acquire) == epoch
+            && slot.state_publication.lock().unwrap().latest == Some(generation);
+        let result = async {
+            if !current() { return Ok(false); }
+            #[cfg(test)]
+            pause_point(workspace.dir(), "state_publication").await;
+            if !current() { return Ok(false); }
+            workspace.write_capture(&candidate, &data).await?;
+            workspace.record_snapshot_when(state, data.len() as u64, &current).await.map(|outcome| outcome.persisted)
+        }.await;
+        if !matches!(result, Ok(true)) {
+            workspace.discard_generation(&candidate).await;
+        }
+        drop(permit);
+        {
+            let mut status = slot.state_publication.lock().unwrap();
+            if slot.state_epoch.load(Ordering::Acquire) == epoch && status.latest == Some(generation) {
+                match result {
+                    Ok(true) => { status.saved = Some(generation); status.failed = false; }
+                    Ok(false) => {}
+                    Err(ref reason) => { status.failed = true; tracing::warn!(%chat_id, %reason, "Python state publication failed; live interpreter retained"); }
+                }
+            }
+        }
+        slot.state_changed.notify_waiters();
+        registry.workspace_changed(&chat_id);
+    }
 }
 
 /// From this size on a run tells what holds the state, again each time it grows by half.

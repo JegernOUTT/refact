@@ -1,11 +1,28 @@
-import { describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AppStore } from "../../../../app/store";
+import { catalogEventBus } from "../../../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../../services/refact/eventBus/store";
+import type { act as domAct } from "react-dom/test-utils";
+import {
+  act as testingAct,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 
 import { render } from "../../../../utils/test-utils";
 import { server } from "../../../../utils/mockServer";
 import { LiteLLMSections } from "./LiteLLMSections";
+import { setApiKey } from "../../../Config/configSlice";
+import { providersApi } from "../../../../services/refact/providers";
 import { formatUsd, validateDateRange } from "./litellmFormat";
+
+const act = testingAct as typeof domAct;
 
 const preloadedState = {
   config: {
@@ -44,15 +61,68 @@ const baseAccount = {
   ],
 };
 
-function renderSections(providerName = "litellm_a", hasCredentials = true) {
-  return render(
+const oauthStores: AppStore[] = [];
+afterEach(() => {
+  for (const store of oauthStores.splice(0)) store.dispatch(stopEventBus());
+});
+
+function renderSections(
+  providerName = "litellm_a",
+  hasCredentials = true,
+  oauthAuthenticated?: boolean,
+) {
+  if (oauthAuthenticated !== undefined) {
+    catalogEventBus({
+      "mcp.status": {
+        servers: [
+          {
+            config_path: "/cfg/mcp_slack.yaml",
+            oauth_resource_id: "1".repeat(64),
+            status: { status: oauthAuthenticated ? "connected" : "needs_auth" },
+            auth_status: oauthAuthenticated ? "authenticated" : "needs_login",
+            tool_count: 0,
+            resource_count: 0,
+            prompt_count: 0,
+            details_revision: 1,
+            logs_revision: 1,
+          },
+        ],
+      },
+      "mcp.oauth": {
+        authenticated: oauthAuthenticated,
+        expires_at: 0,
+        needs_login: !oauthAuthenticated,
+        oauth_available: true,
+        auth_type: "oauth2_pkce",
+      },
+    });
+  }
+  const testConfig =
+    oauthAuthenticated === undefined
+      ? preloadedState
+      : {
+          config: {
+            ...preloadedState.config,
+            host: "web" as const,
+            lspUrl: "http://127.0.0.1:8001",
+          },
+        };
+
+  const result = render(
     <LiteLLMSections
       providerName={providerName}
       hasCredentials={hasCredentials}
       models={<div>models-list</div>}
     />,
-    { preloadedState },
+    { preloadedState: testConfig },
   );
+  if (oauthAuthenticated !== undefined) {
+    oauthStores.push(result.store);
+    act(() => {
+      result.store.dispatch(startEventBus());
+    });
+  }
+  return result;
 }
 
 describe("LiteLLM section tabs", () => {
@@ -115,6 +185,81 @@ describe("LiteLLM sections navigation and quotas", () => {
     await user.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
     expect(await screen.findByTestId("litellm-subject-key")).toBeVisible();
     expect(accountCalls).toBe(1);
+  });
+
+  it("does not poll account observations and explicitly bypasses the server cache", async () => {
+    const refreshes: (string | null)[] = [];
+    server.use(
+      http.get("*/v1/providers/litellm_a/litellm/account", ({ request }) => {
+        refreshes.push(new URL(request.url).searchParams.get("refresh"));
+        return HttpResponse.json(baseAccount);
+      }),
+      http.get("*/v1/providers/litellm_a/litellm/usage", () =>
+        HttpResponse.json({ state: "unsupported" }),
+      ),
+    );
+    vi.useFakeTimers();
+    try {
+      renderSections();
+      fireEvent.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
+      await vi.waitFor(() =>
+        expect(screen.getByTestId("litellm-subject-key")).toBeVisible(),
+      );
+      expect(refreshes).toEqual([null]);
+      await act(async () => vi.advanceTimersByTimeAsync(180_000));
+      expect(refreshes).toEqual([null]);
+      fireEvent.click(screen.getAllByRole("button", { name: "Refresh" })[0]);
+      await vi.waitFor(() => expect(refreshes).toEqual([null, "true"]));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not restore a held account observation after engine credentials change", async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let calls = 0;
+    const label = (name: string) => ({
+      ...baseAccount,
+      subjects: [{ ...baseAccount.subjects[0], label: name }],
+    });
+    server.use(
+      http.get(
+        "*/v1/providers/litellm_a/litellm/account",
+        async ({ request }) => {
+          calls++;
+          if (request.headers.get("Authorization") === "Bearer second")
+            return HttpResponse.json(label("Current account"));
+          if (calls === 1) return HttpResponse.json(label("Old account"));
+          await held;
+          return HttpResponse.json(label("Late old account"));
+        },
+      ),
+      http.get("*/v1/providers/litellm_a/litellm/usage", () =>
+        HttpResponse.json({ state: "unsupported" }),
+      ),
+    );
+    const { user, store } = renderSections();
+    await user.click(screen.getByRole("radio", { name: "Quotas & Usage" }));
+    expect(await screen.findByText(/· Old account$/u)).toBeVisible();
+    fireEvent.click(screen.getAllByRole("button", { name: "Refresh" })[0]);
+    await waitFor(() => expect(calls).toBe(2));
+    act(() => {
+      store.dispatch(setApiKey("second"));
+    });
+    expect(screen.queryByText(/· Old account$/u)).not.toBeInTheDocument();
+    expect(await screen.findByText(/· Current account$/u)).toBeVisible();
+    await act(async () => {
+      release();
+      await Promise.all(
+        store.dispatch(providersApi.util.getRunningQueriesThunk()),
+      );
+    });
+    expect(screen.queryByText(/· Late old account$/u)).not.toBeInTheDocument();
+    expect(screen.getByText(/· Current account$/u)).toBeVisible();
+    expect(calls).toBe(3);
   });
 
   it("keeps independent scopes, unlimited vs denied, and tiny spend", async () => {
@@ -644,6 +789,36 @@ describe("LiteLLM MCP servers", () => {
     ).toBeDisabled();
   });
 
+  it("loads MCP inventory on open and on explicit refresh, not on an idle timer", async () => {
+    let requests = 0;
+    server.use(
+      http.get("*/v1/providers/litellm_a/litellm/mcp", () => {
+        requests += 1;
+        return HttpResponse.json({ ...mcp, stale: requests === 1 });
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      renderSections();
+      expect(requests).toBe(0);
+      fireEvent.click(screen.getByRole("radio", { name: "MCP Servers" }));
+      await vi.waitFor(() =>
+        expect(screen.getByText("Inventory stale")).toBeVisible(),
+      );
+      expect(requests).toBe(1);
+      await act(async () => vi.advanceTimersByTimeAsync(95_000));
+      expect(requests).toBe(1);
+      fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+      await vi.waitFor(() => {
+        expect(requests).toBe(2);
+        expect(screen.queryByText("Inventory stale")).not.toBeInTheDocument();
+        expect(screen.getByTestId("litellm-mcp-slack")).toBeVisible();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("enables only on explicit click and keeps state when the request fails", async () => {
     const posts: string[] = [];
     server.use(
@@ -777,17 +952,6 @@ describe("LiteLLM MCP servers", () => {
         enabled = true;
         return HttpResponse.json(inventory());
       }),
-      http.get("*/v1/mcp/oauth/status", ({ request }) => {
-        expect(new URL(request.url).searchParams.get("config_path")).toBe(
-          "/cfg/mcp_slack.yaml",
-        );
-        return HttpResponse.json({
-          authenticated: false,
-          needs_login: true,
-          oauth_available: true,
-          auth_type: "oauth2_pkce",
-        });
-      }),
       http.post("*/v1/mcp/oauth/start", async ({ request }) => {
         oauthStarts.push(await request.json());
         return HttpResponse.json({
@@ -797,7 +961,7 @@ describe("LiteLLM MCP servers", () => {
       }),
     );
     const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
-    const { user } = renderSections();
+    const { user } = renderSections("litellm_a", true, false);
     await user.click(screen.getByRole("radio", { name: "MCP Servers" }));
     const slack = await screen.findByTestId("litellm-mcp-slack");
     expect(oauthStarts).toEqual([]);
@@ -866,20 +1030,12 @@ describe("LiteLLM MCP servers", () => {
           ],
         }),
       ),
-      http.get("*/v1/mcp/oauth/status", () =>
-        HttpResponse.json({
-          authenticated: true,
-          needs_login: false,
-          oauth_available: true,
-          auth_type: "oauth2_pkce",
-        }),
-      ),
       http.post("*/v1/mcp/oauth/logout", async ({ request }) => {
         logouts.push(await request.json());
         return HttpResponse.json({ success: true });
       }),
     );
-    const { user } = renderSections();
+    const { user } = renderSections("litellm_a", true, true);
     await user.click(screen.getByRole("radio", { name: "MCP Servers" }));
     const slack = await screen.findByTestId("litellm-mcp-slack");
     expect(await within(slack).findByText("Authenticated")).toBeVisible();

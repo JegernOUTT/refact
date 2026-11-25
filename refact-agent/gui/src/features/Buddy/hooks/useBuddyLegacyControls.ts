@@ -1,8 +1,4 @@
-import { useAppSelector } from "../../../hooks";
-import {
-  buddyOperatorIdentity,
-  useGetBuddyOperatorStatusQuery,
-} from "../../../services/refact/buddyOperator";
+import { useBuddyOperatorStatus } from "../bus/operatorStatus";
 import type { BuddyControl } from "../types";
 
 /** Exact migrated controls emitted by jobs/proactive_suggestions.rs.
@@ -16,7 +12,6 @@ export function isLegacyWorkControl(control: BuddyControl): boolean {
 }
 
 export function useBuddyLegacyControls() {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const authority = useGetBuddyOperatorStatusQuery(identity);
+  const authority = useBuddyOperatorStatus();
   return !authority.error && authority.currentData?.mode === "disabled";
 }

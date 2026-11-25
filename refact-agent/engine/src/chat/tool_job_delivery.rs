@@ -1,8 +1,11 @@
 //! One runtime-owned completion bridge. Results remain native messages, never parsed as JSON.
 use std::sync::Arc;
+
 use crate::app_state::AppState;
-use crate::call_validation::ChatMessage;
-use crate::tool_jobs::{JobSnapshot, JobStatus, JobReceipt};
+use crate::call_validation::{ChatContent, ChatMessage};
+use crate::privacy::classification_cache::ClearanceStamp;
+use crate::tool_jobs::{JobReceipt, JobSnapshot, JobStatus};
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -14,6 +17,7 @@ pub(crate) mod tests {
     type LandingHook = Box<dyn FnMut(&str, &super::super::types::ChatSession)>;
     thread_local! {
         static LANDING_HOOK: RefCell<Option<LandingHook>> = RefCell::new(None);
+        static BEFORE_FINAL_AUDIT: RefCell<Option<Box<dyn FnOnce() + Send>>> = RefCell::new(None);
         static LOSE_LANDING_ACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static BRIDGE_SCAN_DONE: RefCell<Option<Arc<tokio::sync::Notify>>> = RefCell::new(None);
     }
@@ -21,6 +25,7 @@ pub(crate) mod tests {
     impl Drop for HookReset {
         fn drop(&mut self) {
             LANDING_HOOK.with(|hook| *hook.borrow_mut() = None);
+            BEFORE_FINAL_AUDIT.with(|hook| *hook.borrow_mut() = None);
             BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = None);
             LOSE_LANDING_ACK.with(|lose| lose.set(false));
         }
@@ -31,6 +36,10 @@ pub(crate) mod tests {
                 hook(stage, session);
             }
         });
+    }
+
+    pub(super) fn before_final_audit() -> Option<Box<dyn FnOnce() + Send>> {
+        BEFORE_FINAL_AUDIT.with(|hook| hook.borrow_mut().take())
     }
 
     pub(super) fn lose_landing_ack() -> bool {
@@ -97,7 +106,6 @@ pub(crate) mod tests {
         .await
         .unwrap();
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.clone()];
-        let (project_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "model".into(),
@@ -112,13 +120,15 @@ pub(crate) mod tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(project_root);
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         AppState::from_gcx(gcx).await
     }
@@ -131,9 +141,32 @@ pub(crate) mod tests {
         Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
         JobReceipt,
     ) {
+        policy_fixture_with_path(chat_id, false).await
+    }
+
+    async fn policy_fixture_with_path(
+        chat_id: &str,
+        include_path: bool,
+    ) -> (
+        tempfile::TempDir,
+        AppState,
+        Arc<tokio::sync::Mutex<super::super::types::ChatSession>>,
+        JobReceipt,
+    ) {
         let temp = tempfile::tempdir().unwrap();
         let app = app_in(&temp).await;
         let root = temp.path().join("workspace");
+        let context_files = if include_path {
+            let path = root.join("readme.txt");
+            std::fs::write(&path, "context fixture").unwrap();
+            vec![serde_json::from_value(serde_json::json!({
+                "file_name": path.to_string_lossy(),
+                "file_content": "context fixture",
+            }))
+            .unwrap()]
+        } else {
+            vec![]
+        };
         let mut session = super::super::types::ChatSession::new(chat_id.into());
         session.thread.mode = "agent".into();
         session.thread.model = "model".into();
@@ -156,7 +189,7 @@ pub(crate) mod tests {
                     model: "model".into(),
                     turn_id: "turn".into(),
                 },
-                |_| async {
+                |_| async move {
                     (
                         JobStatus::Succeeded,
                         crate::tool_jobs::JobResult {
@@ -165,7 +198,7 @@ pub(crate) mod tests {
                                 "tool".into(),
                                 "native race result".into(),
                             )],
-                            context_files: vec![],
+                            context_files,
                         },
                     )
                 },
@@ -250,13 +283,7 @@ pub(crate) mod tests {
                     .delivered_delivery_ids
                     .contains(&delivery_id));
             }
-            super::super::trajectories::try_save_trajectory_with_intent(
-                app.clone(),
-                session.clone(),
-                super::super::types::TrajectoryCommitIntent::Required,
-            )
-            .await
-            .unwrap();
+            crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
             assert_eq!(app.runtime.tool_jobs.background_terminals().len(), 1);
             let restored = session.clone();
             assert_eq!(
@@ -302,6 +329,7 @@ pub(crate) mod tests {
                 usize::from(!lost_ack)
             );
             drop(locked);
+            crate::chat::trajectories::wait_live_writer_for_test(&app, &restored).await;
             let persisted =
                 super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat)
                     .await
@@ -309,7 +337,7 @@ pub(crate) mod tests {
             assert_eq!(
                 persisted.messages.len(),
                 2,
-                "ACK must follow actual durable append"
+                "the accepted live append must eventually be saved"
             );
             app.runtime
                 .shutdown_flag
@@ -329,7 +357,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn dropped_tool_job_delivery_is_acknowledged_after_save() {
+    async fn dropped_tool_job_delivery_is_acknowledged_and_eventually_saved() {
         let chat = "dropped-delivery";
         let (_temp, app, session, receipt) = policy_fixture(chat).await;
         let revision = app
@@ -353,11 +381,14 @@ pub(crate) mod tests {
         {
             let locked = session.lock().await;
             assert!(locked.messages.is_empty());
-            assert!(!locked.trajectory_dirty);
         }
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
         assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+        assert!(!session.lock().await.trajectory_dirty);
         let done = Arc::new(tokio::sync::Notify::new());
         BRIDGE_SCAN_DONE.with(|hook| *hook.borrow_mut() = Some(done.clone()));
+        app.runtime.tool_jobs.delivery_destinations.send(chat.into()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), done.notified())
             .await
             .unwrap();
@@ -390,6 +421,7 @@ pub(crate) mod tests {
             assert!(locked.delivery_wake_sources.is_empty());
             assert!(locked.pending_deliveries.is_empty());
         }
+        app.runtime.tool_jobs.wait_background_ack_for_test(chat, &receipt.job_id).await;
         assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
         let _reset = HookReset;
         bridge_scan(&app).await;
@@ -466,6 +498,7 @@ pub(crate) mod tests {
                 super::super::types::DeliveryStatus::Delivered
             );
         }
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let stored = super::super::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat)
             .await
             .unwrap();
@@ -566,13 +599,7 @@ pub(crate) mod tests {
         let chat = "restored-stale-envelope";
         let (temp, app, session, receipt) = policy_fixture(chat).await;
         session.lock().await.add_message(receipt_message(&receipt));
-        super::super::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session.clone(),
-            super::super::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         assert_eq!(session.lock().await.pending_deliveries.len(), 1);
         drop(session);
         forget(&app, chat).await;
@@ -593,6 +620,7 @@ pub(crate) mod tests {
             );
             assert_eq!(not_kept_notices(&locked, &receipt.job_id), 0);
         }
+        crate::chat::trajectories::wait_live_writer_for_test(&fresh, &restored).await;
         let stored = super::super::trajectories::load_trajectory_for_chat(fresh.gcx.clone(), chat)
             .await
             .unwrap();
@@ -648,13 +676,7 @@ pub(crate) mod tests {
                 locked.pending_deliveries.push_back(filler);
             }
         }
-        super::super::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session.clone(),
-            super::super::types::TrajectoryCommitIntent::Required,
-        )
-        .await
-        .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         drop(session);
         forget(&app, chat).await;
         drop(app);
@@ -717,7 +739,7 @@ pub(crate) mod tests {
         let receipt = app
             .runtime
             .tool_jobs
-            .submit_readiness(
+            .submit_readiness_with_token(
                 crate::tool_jobs::JobBinding {
                     scope_keys: vec![],
                     chat_id: chat.into(),
@@ -726,7 +748,7 @@ pub(crate) mod tests {
                     model: String::new(),
                     turn_id: "original-nonce".into(),
                 },
-                |_| async {
+                |_, _| async {
                     (
                         JobStatus::Succeeded,
                         crate::tool_jobs::JobResult {
@@ -789,6 +811,177 @@ pub(crate) mod tests {
             .await
             .unwrap();
         app.runtime.tool_jobs.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn parked_final_audit_leaves_chat_and_map_unlocked_and_rechecks_before_append() {
+        for change in ["thread-model", "caps", "session-map", "cancel-delivery"] {
+            let chat = format!("parked-job-audit-{change}");
+            let (_temp, app, session, receipt) = policy_race_fixture(&chat).await;
+            let _reset = HookReset;
+            let (entered, entered_rx) = tokio::sync::oneshot::channel();
+            let (release, release_rx) = std::sync::mpsc::channel();
+            BEFORE_FINAL_AUDIT.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    entered.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }));
+            });
+
+            let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
+                tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                    .await
+                    .expect("final audit must be reached")
+                    .unwrap();
+                assert!(session.try_lock().is_ok());
+                let mut sessions = app.chat.sessions.try_write().expect("chat map unlocked");
+                match change {
+                    "thread-model" => session.try_lock().unwrap().thread.model = "other".into(),
+                    "caps" => {
+                        let mut state = app.gcx.caps_state.try_write().unwrap();
+                        let updated = Arc::new((**state.caps.as_ref().unwrap()).clone());
+                        state.caps = Some(updated);
+                    }
+                    "session-map" => {
+                        let replacement = super::super::types::ChatSession::new(chat.clone());
+                        sessions
+                            .insert(chat.clone(), Arc::new(tokio::sync::Mutex::new(replacement)));
+                    }
+                    "cancel-delivery" => {
+                        let mut locked = session.try_lock().unwrap();
+                        let id = locked.pending_deliveries[0].id.clone();
+                        locked.update_pending_delivery(&id, None, true).unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+                release.send(()).unwrap();
+            });
+
+            let locked = session.lock().await;
+            assert!(
+                locked.messages.is_empty(),
+                "stale result landed after {change}"
+            );
+            assert_eq!(
+                locked.pending_deliveries.len(),
+                usize::from(change != "cancel-delivery")
+            );
+            assert!(locked
+                .pending_deliveries
+                .iter()
+                .all(|d| d.messages.is_empty()));
+            drop(locked);
+            assert!(app
+                .runtime
+                .tool_jobs
+                .get(&chat, &receipt.job_id)
+                .unwrap()
+                .result
+                .is_some());
+            app.runtime.tool_jobs.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn held_file_backed_clearance_allows_in_memory_action_and_rejects_stale_ownership() {
+        for change in [
+            "unrelated",
+            "policy",
+            "attachment",
+            "receipt",
+            "privacy-epoch",
+            "evicted",
+            "released",
+        ] {
+            let chat = format!("file-backed-job-audit-{change}");
+            let (_temp, app, session, receipt) = policy_fixture_with_path(&chat, true).await;
+            session.lock().await.add_message(receipt_message(&receipt));
+            let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let mut entered = Some(entered_tx);
+            let mut clearances = 0;
+            *app.gcx.privacy_classification.observer.lock().unwrap() =
+                Some(Box::new(move |_, event| {
+                    if event == "clearance" {
+                        clearances += 1;
+                        if clearances == 2 {
+                            entered.take().unwrap().send(()).unwrap();
+                            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                        }
+                    }
+                }));
+            let ((), ()) = tokio::join!(land_deferred_jobs(&app, &session), async {
+                tokio::time::timeout(Duration::from_secs(10), entered_rx)
+                    .await
+                    .expect("must reach the real final path audit")
+                    .unwrap();
+                let _sessions = app.chat.sessions.try_write().expect("chat map unlocked");
+                let mut locked = session
+                    .try_lock()
+                    .expect("chat unlocked during real clearance");
+                assert_eq!(locked.messages.len(), 1);
+                assert!(locked.pending_deliveries[0].messages.is_empty());
+                let inserted = locked.try_add_event_at_boundary(ChatMessage::new(
+                    "event".into(),
+                    "unrelated in-memory action".into(),
+                ));
+                assert!(inserted.is_some());
+                match change {
+                    "unrelated" => (),
+                    "policy" => {
+                        app.gcx.privacy_policy_load.try_write().unwrap().policy =
+                            Arc::new(refact_privacy::PrivacyPolicy::default());
+                    }
+                    "attachment" => locked.work_project_root = None,
+                    "receipt" => {
+                        assert!(locked.messages[0].extra.remove("tool_job").is_some());
+                    }
+                    "privacy-epoch" => crate::privacy::classification_cache::invalidate(&app.gcx),
+                    "evicted" => app.runtime.tool_jobs.evict_record_for_test(&receipt.job_id),
+                    "released" => app.runtime.tool_jobs.release_results_over(0),
+                    _ => unreachable!(),
+                }
+                release_tx.send(()).unwrap();
+            });
+            let locked = session.lock().await;
+            assert_eq!(
+                locked.messages[1].content.content_text_only(),
+                "unrelated in-memory action"
+            );
+            if change == "unrelated" {
+                assert_eq!(locked.messages.len(), 4);
+                assert_eq!(
+                    locked.messages[2].content.content_text_only(),
+                    "native race result"
+                );
+                assert!(locked.messages[3].extra.contains_key("privacy"));
+                assert!(locked.pending_deliveries.is_empty());
+
+            } else {
+                assert_eq!(
+                    locked.messages.len(),
+                    2,
+                    "stale clearance landed after {change}"
+                );
+                assert_eq!(locked.pending_deliveries.len(), 1);
+                assert!(locked.pending_deliveries[0].messages.is_empty());
+                if !matches!(change, "evicted" | "released") {
+                    assert!(app
+                        .runtime
+                        .tool_jobs
+                        .get(&chat, &receipt.job_id)
+                        .unwrap()
+                        .result
+                        .is_some());
+                }
+            }
+            drop(locked);
+            if change == "unrelated" {
+                app.runtime.tool_jobs.wait_background_ack_for_test(&chat, &receipt.job_id).await;
+                assert!(app.runtime.tool_jobs.background_terminal_refs().is_empty());
+            }
+            app.runtime.tool_jobs.shutdown().await;
+        }
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -1350,8 +1543,109 @@ pub(crate) async fn checked_snapshot(
         .get_result(chat_id, job_id)
         .await?
         .ok_or("tool job not found")?;
-    let thread = current_tool_authority(app, chat_id, &snapshot.receipt.binding.tool_name).await?;
-    for key in &snapshot.receipt.binding.scope_keys {
+    let session_arc = open_session(app, chat_id).await.ok_or("chat unavailable")?;
+    let (thread, owner) = {
+        let session = session_arc.lock().await;
+        if session.closed || session.chat_id != chat_id {
+            return Err("chat unavailable".into());
+        }
+        (session.thread.clone(), DeliveryOwner::capture(&session)?)
+    };
+    let stamp = capture_current_clearance(app).await?;
+    let caps = if snapshot.result.is_some() {
+        Some(
+            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0)
+                .await
+                .map_err(|_| "result destination unresolved")?,
+        )
+    } else {
+        None
+    };
+    let customization =
+        crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
+    let agent_id = app.agents.find_agent_id_by_child_chat_id(chat_id).await;
+    current_tool_authority(
+        app,
+        &thread,
+        agent_id.as_deref(),
+        &snapshot.receipt.binding.tool_name,
+    )
+    .await?;
+    let gcx = app.gcx.clone();
+    let audit_caps = caps.clone();
+    let (checked, stamp) = tokio::task::spawn_blocking(move || {
+        check_execution_scope(&thread, &snapshot.receipt.binding, &stamp)?;
+        if let Some(result) = snapshot.result.as_mut() {
+            let model = crate::caps::resolve_chat_model(
+                audit_caps.ok_or("result destination unresolved")?,
+                &thread.model,
+            )
+            .map_err(|_| "result destination unresolved")?;
+            audit_native_result(&gcx, result, &model.base)?;
+        }
+        stamp.finish_audit(&gcx)?;
+        Ok::<_, String>((snapshot, stamp))
+    })
+    .await
+    .map_err(|_| "job clearance unavailable")??;
+    if app.agents.find_agent_id_by_child_chat_id(chat_id).await != agent_id {
+        return Err("job destination changed".into());
+    }
+    let (_sessions, session) = lock_current_session(app, chat_id, &session_arc)
+        .await
+        .ok_or("chat unavailable")?;
+    let validate = |config: Option<&crate::subchat::SubchatConfig>| {
+        if agent_id.is_some() && !config_allows(config, &checked.receipt.binding.tool_name) {
+            return Err("job authority changed".into());
+        }
+        let _customization = app
+            .gcx
+            .project_registry_cache
+            .try_read()
+            .map_err(|_| "job authority changed")?;
+        if app
+            .gcx
+            .tool_catalog_generations
+            .customization
+            .load(std::sync::atomic::Ordering::Acquire)
+            != customization
+        {
+            return Err("job authority changed".into());
+        }
+        let _caps = app
+            .gcx
+            .caps_state
+            .try_read()
+            .map_err(|_| "result destination changed")?;
+        if session.closed
+            || !owner.matches(&session)
+            || caps.as_ref().is_some_and(|caps| {
+                !_caps
+                    .caps
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(caps, current))
+            })
+            || !owner.allows(&checked.receipt.binding.tool_name)
+        {
+            return Err("job destination changed".into());
+        }
+        let _privacy = stamp
+            .try_commit_scope(&app.gcx)
+            .ok_or("job clearance changed")?;
+        Ok(checked)
+    };
+    match agent_id.as_deref() {
+        Some(id) => app.agent_executions.with_config_read_scope(id, validate),
+        None => validate(None),
+    }
+}
+
+fn check_execution_scope(
+    thread: &super::types::ThreadParams,
+    binding: &crate::tool_jobs::JobBinding,
+    stamp: &ClearanceStamp,
+) -> Result<(), String> {
+    for key in &binding.scope_keys {
         if let crate::tool_jobs::ScopeKey::Worktree {
             project,
             root,
@@ -1361,67 +1655,54 @@ pub(crate) async fn checked_snapshot(
                 Some(worktree) => {
                     &worktree.source_workspace_root == project && &worktree.root == root
                 }
-                None => app
-                    .gcx
-                    .documents_state
-                    .workspace_folders
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|configured| {
-                        std::fs::canonicalize(configured)
-                            .ok()
-                            .is_some_and(|canonical| {
-                                let canonical = dunce::simplified(&canonical);
-                                canonical == project && canonical == root
-                            })
-                    }),
+                None => stamp.workspaces().iter().any(|configured| {
+                    std::fs::canonicalize(configured)
+                        .ok()
+                        .is_some_and(|canonical| {
+                            let canonical = dunce::simplified(&canonical);
+                            canonical == project && canonical == root
+                        })
+                }),
             };
             if !scope_matches {
                 return Err("job execution scope no longer attached".into());
             }
         }
     }
-    if let Some(result) = snapshot.result.as_mut() {
-        let model = crate::agents::handoff::parent_destination(app, chat_id)
-            .await
-            .ok_or("result destination unresolved")?;
-        crate::privacy::records::attach_declared_output_files(&app.gcx, &mut result.messages)?;
-        let mut audit_messages = result.messages.clone();
-        if !result.context_files.is_empty() {
-            let mut files_message = ChatMessage::default();
-            files_message.role = "context_file".into();
-            files_message.content =
-                crate::call_validation::ChatContent::ContextFiles(result.context_files.clone());
-            audit_messages.push(files_message);
-        }
-        crate::privacy::records::attach_declared_output_files(&app.gcx, &mut audit_messages)?;
-        crate::agents::launch_spec::clear_current_context(&app.gcx, &audit_messages, &model)?;
-    }
-    Ok(snapshot)
+    Ok(())
 }
 
-/// Present tool authority of the open chat for `tool_name`, independent of any job record.
+fn audit_native_result(
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    result: &mut crate::tool_jobs::JobResult,
+    model: &crate::caps::BaseModelRecord,
+) -> Result<(), String> {
+    crate::privacy::records::attach_declared_output_files(gcx, &mut result.messages)?;
+    let mut audit_messages = result.messages.clone();
+    if !result.context_files.is_empty() {
+        let mut files_message = ChatMessage::default();
+        files_message.role = "context_file".into();
+        files_message.content = ChatContent::ContextFiles(result.context_files.clone());
+        audit_messages.push(files_message);
+    }
+    clear_landing_messages(gcx, &mut audit_messages, model)
+}
+
+async fn capture_current_clearance(app: &AppState) -> Result<ClearanceStamp, String> {
+    crate::privacy::load_privacy_if_needed(app.gcx.clone()).await;
+    let gcx = app.gcx.clone();
+    tokio::task::spawn_blocking(move || ClearanceStamp::capture(&gcx))
+        .await
+        .map_err(|_| "job clearance unavailable")?
+}
+
+/// Present tool authority for the exact captured chat destination.
 async fn current_tool_authority(
     app: &AppState,
-    chat_id: &str,
+    thread: &super::types::ThreadParams,
+    agent_id: Option<&str>,
     tool_name: &str,
-) -> Result<super::types::ThreadParams, String> {
-    let session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(chat_id)
-        .cloned()
-        .ok_or("chat unavailable")?;
-    let thread = {
-        let session = session.lock().await;
-        if session.closed {
-            return Err("chat closed".into());
-        }
-        session.thread.clone()
-    };
+) -> Result<(), String> {
     let catalog = app
         .tool_registry
         .acquire_tool_catalog(
@@ -1437,50 +1718,44 @@ async fn current_tool_authority(
     if !catalog.index.tools.iter().any(|t| t.name == tool_name) {
         return Err("tool result withheld by current tool authority".into());
     }
-    let context = Arc::new(tokio::sync::Mutex::new(
-        crate::at_commands::at_commands::AtCommandsContext::new_from_app(
-            app.clone(),
-            8192,
-            1,
-            false,
-            Vec::new(),
-            chat_id.into(),
-            thread.root_chat_id.clone(),
-            thread.model.clone(),
-            thread.task_meta.clone(),
-            thread.worktree.clone(),
-        )
-        .await,
-    ));
-    crate::agents::tool_authority::ensure_context_tool(&context, tool_name).await?;
-    Ok(thread)
+    if let Some(agent_id) = agent_id {
+        let config = app.agent_executions.saved_config(agent_id);
+        if !config_allows(config.as_ref(), tool_name) {
+            return Err("tool is outside accepted child authority".into());
+        }
+    }
+    Ok(())
+}
+
+fn config_allows(config: Option<&crate::subchat::SubchatConfig>, name: &str) -> bool {
+    config.is_some_and(|config| {
+        !matches!(config.tools, crate::subchat::ToolsPolicy::All)
+            && (config.tools.allows_tool(name)
+                || (matches!(name, "mcp_call" | "mcp_tool_search")
+                    && crate::agents::tool_authority::allows_dispatch(&config.tools, name)))
+    })
 }
 
 pub(crate) fn ensure_bridge(app: &AppState) {
     let mut events = app.runtime.tool_jobs.subscribe();
+    let mut destinations = app.runtime.tool_jobs.delivery_destinations.subscribe();
     let app = app.clone();
     app.runtime
         .tool_jobs
         .clone()
         .install_completion_bridge(move |mut stop| {
             tokio::spawn(async move {
+                let mut ready: std::collections::VecDeque<_> = app.runtime.tool_jobs.background_terminal_refs().into();
+                let mut blocked: std::collections::HashMap<String, std::collections::HashMap<String, crate::tool_jobs::TerminalRef>> = Default::default();
                 loop {
-                    for snapshot in app.runtime.tool_jobs.background_terminal_refs() {
+                    while let Some(snapshot) = ready.pop_front() {
                         let binding = &snapshot.receipt.binding;
                         let job_id = &snapshot.receipt.job_id;
                         let id = format!("tool_job:{}:{}", job_id, snapshot.revision);
                         if let Some(session) = open_session(&app, &binding.chat_id).await {
                             let dropped = dropped_delivery(&*session.lock().await, &id);
                             if dropped {
-                                if matches!(
-                                    super::trajectories::try_save_trajectory_with_intent(
-                                        app.clone(),
-                                        session.clone(),
-                                        super::types::TrajectoryCommitIntent::Required
-                                    )
-                                    .await,
-                                    Ok(true)
-                                ) {
+                                {
                                     let _ = app
                                         .runtime
                                         .tool_jobs
@@ -1489,6 +1764,9 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                                 }
                                 continue;
                             }
+                        } else {
+                            blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
+                            continue;
                         }
                         let mut delivery = super::types::PendingDelivery::with_id(
                             id,
@@ -1517,6 +1795,7 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                         .await
                         {
                             tracing::debug!(%job_id, %error, "tool job reference remains retained");
+                            blocked.entry(binding.chat_id.clone()).or_default().insert(job_id.clone(), snapshot);
                             continue;
                         }
                         let session = open_session(&app, &binding.chat_id).await;
@@ -1553,17 +1832,7 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                                 .await
                                 .delivered_delivery_ids
                                 .contains(&format!("tool_job:{}:{}", job_id, snapshot.revision));
-                            if delivered
-                                && matches!(
-                                    super::trajectories::try_save_trajectory_with_intent(
-                                        app.clone(),
-                                        session.clone(),
-                                        super::types::TrajectoryCommitIntent::Required
-                                    )
-                                    .await,
-                                    Ok(true)
-                                )
-                            {
+                            if delivered {
                                 let _ = app
                                     .runtime
                                     .tool_jobs
@@ -1576,16 +1845,122 @@ pub(crate) fn ensure_bridge(app: &AppState) {
                     tests::bridge_scan_done();
                     tokio::select! {
                         event = events.recv() => match event {
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                            Ok(event) => {
+                                if let Some(snapshot) = app.runtime.tool_jobs.background_terminal_ref(&event) {
+                                    if let Some(jobs) = blocked.get_mut(&event.binding.chat_id) {
+                                        jobs.remove(&event.job_id);
+                                    }
+                                    ready.push_back(snapshot);
+                                }
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                blocked.clear();
+                                ready.extend(app.runtime.tool_jobs.background_terminal_refs());
+                            },
                             Err(_) => break,
                         },
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
+                        destination = destinations.recv() => match destination {
+                            Ok(chat) => {
+                                if let Some(jobs) = blocked.remove(&chat) {
+                                    ready.extend(jobs.into_values());
+                                }
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                blocked.clear();
+                                ready.extend(app.runtime.tool_jobs.background_terminal_refs());
+                            },
+                            Err(_) => break,
+                        },
                         _ = stop.changed() => break,
-                        _ = crate::background_tasks::wait_for_shutdown(app.gcx.clone()) => break,
+                        _ = app.gcx.shutdown.cancelled() => break,
                     }
                 }
             })
         });
+}
+
+fn clear_landing_messages(
+    gcx: &Arc<crate::global_context::GlobalContext>,
+    messages: &mut [ChatMessage],
+    model: &crate::caps::BaseModelRecord,
+) -> Result<(), String> {
+    crate::privacy::records::attach_declared_output_files(gcx, messages)?;
+    crate::agents::launch_spec::clear_current_context(gcx, messages, model)
+}
+
+struct DeliveryOwner {
+    chat_id: String,
+    thread: serde_json::Value,
+    work_project_root: Option<std::path::PathBuf>,
+    allowed_tools: Vec<String>,
+}
+
+impl DeliveryOwner {
+    fn capture(session: &super::types::ChatSession) -> Result<Self, String> {
+        Ok(Self {
+            chat_id: session.chat_id.clone(),
+            thread: serde_json::to_value(&session.thread)
+                .map_err(|_| "job destination unavailable")?,
+            work_project_root: session.work_project_root.clone(),
+            allowed_tools: session.active_command.allowed_tools.clone(),
+        })
+    }
+
+    fn matches(&self, session: &super::types::ChatSession) -> bool {
+        session.chat_id == self.chat_id
+            && session.work_project_root == self.work_project_root
+            && session.active_command.allowed_tools == self.allowed_tools
+            && serde_json::to_value(&session.thread).ok().as_ref() == Some(&self.thread)
+    }
+
+    fn allows(&self, tool: &str) -> bool {
+        self.allowed_tools.is_empty() || self.allowed_tools.iter().any(|name| name == tool)
+    }
+}
+
+async fn lock_current_session<'a>(
+    app: &'a AppState,
+    chat_id: &str,
+    session_arc: &'a Arc<tokio::sync::Mutex<super::types::ChatSession>>,
+) -> Option<(
+    tokio::sync::RwLockReadGuard<
+        'a,
+        std::collections::HashMap<String, Arc<tokio::sync::Mutex<super::types::ChatSession>>>,
+    >,
+    tokio::sync::MutexGuard<'a, super::types::ChatSession>,
+)> {
+    loop {
+        let sessions = app.chat.sessions.read().await;
+        if !sessions
+            .get(chat_id)
+            .is_some_and(|current| Arc::ptr_eq(current, session_arc))
+        {
+            return None;
+        }
+        if let Ok(session) = session_arc.try_lock() {
+            return Some((sessions, session));
+        }
+        drop(sessions);
+        drop(session_arc.lock().await);
+    }
+}
+
+fn receipt_ownership(
+    session: &super::types::ChatSession,
+    reference: &refact_core::chat_types::DeferredJobRef,
+) -> Vec<(String, serde_json::Value)> {
+    session
+        .messages
+        .iter()
+        .filter_map(|message| {
+            let meta = message.extra.get("tool_job")?;
+            (message.role == "tool"
+                && message.tool_call_id == reference.tool_call_id
+                && meta["job_id"] == reference.job_id
+                && meta["status"] == "accepted")
+                .then(|| (message.message_id.clone(), meta.clone()))
+        })
+        .collect()
 }
 
 /// Resolve source-free references only at an open boundary. The session/map
@@ -1617,87 +1992,109 @@ pub(crate) async fn land_deferred_jobs(
             .agents
             .find_agent_id_by_child_chat_id(&reference.chat_id)
             .await;
-        let (thread, allowed) = {
+        let (thread, owner, accepted_receipt) = {
             let session = session_arc.lock().await;
+            if session.closed
+                || session.chat_id != reference.chat_id
+                || !session.delivery_envelope_boundary_open(&pending)
+                || !session.pending_deliveries.iter().any(|d| d == &pending)
+            {
+                continue;
+            }
+            let Ok(owner) = DeliveryOwner::capture(&session) else {
+                continue;
+            };
             (
-                serde_json::to_value(&session.thread).ok(),
-                session.active_command.allowed_tools.clone(),
+                session.thread.clone(),
+                owner,
+                receipt_ownership(&session, reference),
             )
         };
-        let policy = app
-            .gcx
-            .privacy_policy_load
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .policy
-            .clone();
-        let customization =
-            crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
-        let (released, stranded, mut result) =
-            match checked_snapshot(app, &reference.chat_id, &reference.job_id).await {
-                Ok(snapshot) => {
-                    let binding = &snapshot.receipt.binding;
-                    if snapshot.receipt.job_id != reference.job_id
-                        || snapshot.revision != reference.revision
-                        || binding.chat_id != reference.chat_id
-                        || binding.tool_call_id != reference.tool_call_id
-                        || binding.tool_name != reference.tool_name
-                        || binding.model != reference.model
-                        || binding.turn_id != reference.turn_id
-                        || !matches!(
-                            snapshot.status,
-                            JobStatus::Succeeded
-                                | JobStatus::Failed
-                                | JobStatus::Cancelled
-                                | JobStatus::Unknown
-                        )
-                    {
-                        continue;
-                    }
-                    let released = snapshot.result.is_none() && snapshot.result_released;
-                    let Some(result) = snapshot
-                        .result
-                        .or_else(|| released.then(|| not_kept_notice(reference, RELEASED_REASON)))
-                    else {
-                        continue;
-                    };
-                    (released, false, result)
-                }
-                Err(_)
-                    if !app
-                        .runtime
-                        .tool_jobs
-                        .knows(&reference.chat_id, &reference.job_id) =>
-                {
-                    if settled_job_ids(&*session_arc.lock().await, false)
-                        .contains(&reference.job_id)
-                    {
-                        retire_reported_envelopes(app, session_arc).await;
-                        continue;
-                    }
-                    if current_tool_authority(app, &reference.chat_id, &reference.tool_name)
-                        .await
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    tracing::warn!(
-                        delivery_id = %pending.id,
-                        "tool job record no longer kept; landing a not-kept notice"
-                    );
-                    (true, true, not_kept_notice(reference, STRANDED_REASON))
-                }
-                Err(_) => continue,
-            };
-        let Some(model) = crate::agents::handoff::parent_destination(app, &reference.chat_id).await
+        if !owner.allows(&reference.tool_name) || thread.model.trim().is_empty() {
+            continue;
+        }
+        let Ok(caps) =
+            crate::global_context::try_load_caps_quickly_if_not_present(app.gcx.clone(), 0).await
         else {
             continue;
         };
+        let Ok(model) = crate::caps::resolve_chat_model(caps.clone(), &thread.model) else {
+            continue;
+        };
+        let model = model.base.clone();
+        let customization =
+            crate::yaml_configs::customization_registry::customization_generation(&app.gcx);
+        let Ok(stamp) = capture_current_clearance(app).await else {
+            continue;
+        };
+        if current_tool_authority(app, &thread, agent_id.as_deref(), &reference.tool_name)
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let snapshot = app
+            .runtime
+            .tool_jobs
+            .get(&reference.chat_id, &reference.job_id);
+        let (released, stranded, binding, mut result) = match snapshot {
+            Some(snapshot) => {
+                let binding = snapshot.receipt.binding;
+                if snapshot.receipt.job_id != reference.job_id
+                    || snapshot.revision != reference.revision
+                    || binding.chat_id != reference.chat_id
+                    || binding.tool_call_id != reference.tool_call_id
+                    || binding.tool_name != reference.tool_name
+                    || binding.model != reference.model
+                    || binding.turn_id != reference.turn_id
+                    || !snapshot.status.is_terminal()
+                {
+                    continue;
+                }
+                let released = snapshot.result.is_none() && snapshot.result_released;
+                let Some(result) = snapshot
+                    .result
+                    .or_else(|| released.then(|| not_kept_notice(reference, RELEASED_REASON)))
+                else {
+                    continue;
+                };
+                (released, false, Some(binding), result)
+            }
+            None => {
+                if settled_job_ids(&*session_arc.lock().await, false).contains(&reference.job_id) {
+                    retire_reported_envelopes(app, session_arc).await;
+                    continue;
+                }
+                tracing::warn!(delivery_id = %pending.id, "tool job record no longer kept; landing a not-kept notice");
+                (
+                    true,
+                    true,
+                    None,
+                    not_kept_notice(reference, STRANDED_REASON),
+                )
+            }
+        };
+        let gcx = app.gcx.clone();
+        let audit_model = model.clone();
+        let runtime_binding = binding.clone();
+        let Ok(Ok((audited, stamp))) = tokio::task::spawn_blocking(move || {
+            if let Some(binding) = runtime_binding {
+                check_execution_scope(&thread, &binding, &stamp)?;
+            }
+            if !released {
+                audit_native_result(&gcx, &mut result, &audit_model)?;
+            }
+            Ok::<_, String>((result, stamp))
+        })
+        .await
+        else {
+            continue;
+        };
+        result = audited;
         if !result.context_files.is_empty() {
             let mut message = ChatMessage::default();
             message.role = "context_file".into();
-            message.content =
-                crate::call_validation::ChatContent::ContextFiles(result.context_files);
+            message.content = ChatContent::ContextFiles(result.context_files);
             result.messages.push(message);
         }
         for (index, message) in result.messages.iter_mut().enumerate() {
@@ -1730,36 +2127,41 @@ pub(crate) async fn land_deferred_jobs(
         if result.messages.is_empty() {
             continue;
         }
-        let sessions = app.chat.sessions.read().await;
-        if !sessions
-            .get(&reference.chat_id)
-            .is_some_and(|current| Arc::ptr_eq(current, session_arc))
+        let gcx = app.gcx.clone();
+        let mut messages = result.messages;
+        #[cfg(test)]
+        let before_audit = tests::before_final_audit();
+        let Ok(Ok((messages, stamp))) = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(before_audit) = before_audit {
+                before_audit();
+            }
+            clear_landing_messages(&gcx, &mut messages, &model)?;
+            stamp.finish_audit(&gcx)?;
+            Ok::<_, String>((messages, stamp))
+        })
+        .await
+        else {
+            continue;
+        };
+        if app
+            .agents
+            .find_agent_id_by_child_chat_id(&reference.chat_id)
+            .await
+            != agent_id
         {
             continue;
         }
-        let mut session = session_arc.lock().await;
+        let Some((sessions, mut session)) =
+            lock_current_session(app, &reference.chat_id, session_arc).await
+        else {
+            continue;
+        };
         if session.closed
-            || serde_json::to_value(&session.thread).ok() != thread
-            || session.active_command.allowed_tools != allowed
-            || (!allowed.is_empty() && !allowed.contains(&reference.tool_name))
+            || !owner.matches(&session)
+            || receipt_ownership(&session, reference) != accepted_receipt
             || !session.delivery_envelope_boundary_open(&pending)
             || !session.pending_deliveries.iter().any(|d| d == &pending)
-            || !Arc::ptr_eq(
-                &policy,
-                &app.gcx
-                    .privacy_policy_load
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .policy,
-            )
-        {
-            continue;
-        }
-        // No await from this fresh full native-payload clearance through append.
-        if crate::privacy::records::attach_declared_output_files(&app.gcx, &mut result.messages)
-            .is_err()
-            || crate::agents::launch_spec::clear_current_context(&app.gcx, &result.messages, &model)
-                .is_err()
         {
             continue;
         }
@@ -1768,22 +2170,12 @@ pub(crate) async fn land_deferred_jobs(
         // Preserve the existing Session -> configs lock order (custody rebind
         // and session_runtime). No await or session acquisition in this callback.
         let append = |config: Option<&crate::subchat::SubchatConfig>| {
-            if agent_id.is_some()
-                && !config.is_some_and(|config| {
-                    !matches!(config.tools, crate::subchat::ToolsPolicy::All)
-                        && crate::agents::tool_authority::allows_dispatch(
-                            &config.tools,
-                            &reference.tool_name,
-                        )
-                })
-            {
+            if agent_id.is_some() && !config_allows(config, &reference.tool_name) {
                 return false;
             }
-            let _customization_guard = app
-                .gcx
-                .project_registry_cache
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
+            let Ok(_customization_guard) = app.gcx.project_registry_cache.try_read() else {
+                return false;
+            };
             if app
                 .gcx
                 .tool_catalog_generations
@@ -1793,19 +2185,47 @@ pub(crate) async fn land_deferred_jobs(
             {
                 return false;
             }
-            let current_policy = app
-                .gcx
-                .privacy_policy_load
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if !Arc::ptr_eq(&policy, &current_policy.policy) {
+            let Ok(current_caps) = app.gcx.caps_state.try_read() else {
+                return false;
+            };
+            if !current_caps
+                .caps
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &caps))
+            {
+                return false;
+            }
+            let Some(_privacy) = stamp.try_commit_scope(&app.gcx) else {
+                return false;
+            };
+            let jobs = &app.runtime.tool_jobs;
+            let current = match binding.as_ref() {
+                Some(binding) => {
+                    jobs.background_terminal_refs().iter().any(|current| {
+                        current.receipt.job_id == reference.job_id
+                            && current.revision == reference.revision
+                            && &current.receipt.binding == binding
+                    }) && jobs
+                        .list(Some(&reference.chat_id))
+                        .iter()
+                        .any(|(current, available)| {
+                            current.receipt.job_id == reference.job_id
+                                && current.revision == reference.revision
+                                && &current.receipt.binding == binding
+                                && *available != released
+                                && current.result_released == released
+                        })
+                }
+                None => !jobs.knows(&reference.chat_id, &reference.job_id),
+            };
+            if !current {
                 return false;
             }
             #[cfg(test)]
             tests::landing_hook("compared", &session);
             let mut landed = pending.clone();
             landed.deferred_job = None;
-            landed.messages = result.messages;
+            landed.messages = messages;
             if stranded && settled_job_ids(&session, false).contains(&reference.job_id) {
                 landed.messages.clear();
             }
@@ -1813,6 +2233,7 @@ pub(crate) async fn land_deferred_jobs(
                 landed.wake = false;
             }
             session.pending_deliveries.retain(|d| d.id != pending.id);
+            session.delivery_capacity.notify_waiters();
             session.append_delivery(&landed);
             #[cfg(test)]
             tests::landing_hook("appended", &session);
@@ -1831,28 +2252,25 @@ pub(crate) async fn land_deferred_jobs(
         let notify = session.queue_notify.clone();
         drop(session);
         drop(sessions);
-        let save = super::delivery::schedule_delivery_save(
+        super::delivery::persist_delivery_observation(
             app.clone(),
             session_arc.clone(),
             source_root,
             vec![(pending.id.clone(), super::types::DeliveryStatus::Delivered)],
             vec![],
-        )
-        .await;
-        if matches!(save.await, Ok(true)) {
-            #[cfg(test)]
-            if tests::lose_landing_ack() {
-                return;
-            }
-            let _ = app
-                .runtime
-                .tool_jobs
-                .ack_delivered(&reference.chat_id, &reference.job_id, reference.revision)
-                .await;
-        }
+        );
         if pending.wake && !released {
             notify.notify_one();
         }
+        #[cfg(test)]
+        if tests::lose_landing_ack() {
+            return;
+        }
+        let runtime = app.runtime.tool_jobs.clone();
+        let reference = reference.clone();
+        tokio::spawn(async move {
+            let _ = runtime.ack_delivered(&reference.chat_id, &reference.job_id, reference.revision).await;
+        });
     }
 }
 
@@ -2078,17 +2496,7 @@ async fn retire_reported_envelopes(
     if retired.is_empty() {
         return;
     }
-    let save = super::delivery::schedule_delivery_save(
-        app.clone(),
-        session_arc.clone(),
-        source_root,
-        retired,
-        vec![],
-    )
-    .await;
-    if !matches!(save.await, Ok(true)) {
-        tracing::warn!("retired tool job envelopes not yet saved");
-    }
+    super::delivery::persist_delivery_observation(app.clone(), session_arc.clone(), source_root, retired, vec![]);
 }
 
 async fn deliver_orphan_notice(app: &AppState, chat_id: &str, orphans: &[OrphanReceipt]) {

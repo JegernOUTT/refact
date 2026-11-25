@@ -1468,6 +1468,14 @@ pub(crate) mod tests {
             Ok(*self.state.lock().unwrap())
         }
 
+        async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
+            if matches!(self.session_state(chat_id).await?, Some(SessionState::Generating | SessionState::ExecutingTools)) {
+                std::future::pending().await
+            } else {
+                Ok(())
+            }
+        }
+
         async fn maybe_save_session(&self, _chat_id: &str) -> Result<(), String> {
             Ok(())
         }

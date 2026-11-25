@@ -119,33 +119,11 @@ async fn ready(value: Option<Finding>) -> Option<Finding> {
 
 async fn port_conflict_check(state: Arc<DaemonState>, daemon_port: u16) -> Option<Finding> {
     let workers = state.supervisor.worker_infos().await;
-    let client = match reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(250))
-        .timeout(Duration::from_millis(500))
-        .no_proxy()
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => {
-            return Some(finding(
-                "port_conflict",
-                FindingSeverity::Warning,
-                format!("Daemon control port {daemon_port} is healthy"),
-                Some(format!("Worker port checks could not start: {error}")),
-                None,
-            ));
-        }
-    };
     let probes = workers.into_iter().map(|worker| {
-        let client = client.clone();
+        let state = &state;
         async move {
-            let responsive = client
-                .get(format!("http://127.0.0.1:{}/v1/ping", worker.http_port))
-                .send()
-                .await
-                .map(|response| response.status().is_success())
-                .unwrap_or(false);
-            (worker, responsive)
+            let live = state.supervisor.bus_live(&worker.project_id).await;
+            (worker, live)
         }
     });
     let mismatches = join_all(probes)
@@ -184,16 +162,13 @@ async fn port_conflict_check(state: Arc<DaemonState>, daemon_port: u16) -> Optio
 #[derive(Debug, Default, PartialEq, Eq)]
 struct DiskUsage {
     worktrees: u64,
-    shadow_repos: u64,
     logs: u64,
     capped: bool,
 }
 
 impl DiskUsage {
     fn total(&self) -> u64 {
-        self.worktrees
-            .saturating_add(self.shadow_repos)
-            .saturating_add(self.logs)
+        self.worktrees.saturating_add(self.logs)
     }
 }
 
@@ -220,8 +195,8 @@ async fn disk_cache_usage_check(cache_root: PathBuf) -> Option<Finding> {
         },
         format!("Refact caches use {} bytes", total),
         Some(format!(
-            "worktrees={} shadow_repos={} logs={} capped={}",
-            usage.worktrees, usage.shadow_repos, usage.logs, usage.capped
+            "worktrees={} logs={} capped={}",
+            usage.worktrees, usage.logs, usage.capped
         )),
         (total > DISK_WARNING_BYTES).then(|| "prune_caches".to_string()),
     ))
@@ -232,11 +207,6 @@ fn cache_usage(cache_root: &Path) -> DiskUsage {
     let mut remaining_bytes = DISK_SCAN_BYTE_CAP;
     let (worktrees, worktrees_capped) = directory_size(
         &cache_root.join("worktrees"),
-        &mut remaining_entries,
-        &mut remaining_bytes,
-    );
-    let (shadow_repos, shadow_capped) = directory_size(
-        &cache_root.join("shadow_git"),
         &mut remaining_entries,
         &mut remaining_bytes,
     );
@@ -252,9 +222,8 @@ fn cache_usage(cache_root: &Path) -> DiskUsage {
     );
     DiskUsage {
         worktrees,
-        shadow_repos,
         logs: root_logs.saturating_add(daemon_logs),
-        capped: worktrees_capped || shadow_capped || root_logs_capped || daemon_logs_capped,
+        capped: worktrees_capped || root_logs_capped || daemon_logs_capped,
     }
 }
 

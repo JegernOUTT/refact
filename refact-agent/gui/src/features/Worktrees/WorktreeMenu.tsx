@@ -18,9 +18,9 @@ import {
   type WorktreeMeta,
   type WorktreeRecordView,
 } from "../../services/refact";
-import { sendUserMessage } from "../../services/refact/chatCommands";
+import { sendChatSubmission } from "../Chat/Thread/actions";
 import { useAppDispatch, useAppSelector } from "../../hooks";
-import { selectApiKey, selectConfig, selectHost } from "../Config/configSlice";
+import { selectHost } from "../Config/configSlice";
 import { WorktreeCard } from "./WorktreeCard";
 import {
   sameWorktree,
@@ -102,10 +102,8 @@ export const WorktreeMenu: React.FC<WorktreeMenuProps> = ({
   onOpenInNewWindow,
   onCopyPath,
 }) => {
-  const config = useAppSelector(selectConfig);
   const host = useAppSelector(selectHost);
   const openCopiesPath = !["vscode", "jetbrains", "ide"].includes(host);
-  const apiKey = useAppSelector(selectApiKey) ?? undefined;
   const dispatch = useAppDispatch();
   const alive = useRef(true);
   useEffect(() => {
@@ -154,10 +152,12 @@ export const WorktreeMenu: React.FC<WorktreeMenuProps> = ({
         sync: handoff.sync,
         files,
       });
-      await sendUserMessage(chatId, prompt, config, apiKey, true);
+      await dispatch(
+        sendChatSubmission({ chatId, content: prompt, priority: true }),
+      );
       setLocalFeedback("Conflict resolution request sent to Refact.");
     },
-    [apiKey, chatId, config, targetRecord, targetMeta, targetAttached, valid],
+    [chatId, dispatch, targetRecord, targetMeta, targetAttached, valid],
   );
 
   const handleDelete = useCallback(async () => {

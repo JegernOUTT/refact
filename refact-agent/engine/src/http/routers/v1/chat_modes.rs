@@ -30,7 +30,6 @@ pub struct ChatModeInfo {
 #[derive(Serialize)]
 pub struct ChatModeThreadDefaults {
     pub include_project_info: bool,
-    pub checkpoints_enabled: bool,
     pub auto_approve_editing_tools: bool,
     pub auto_approve_dangerous_commands: bool,
 }
@@ -95,7 +94,6 @@ pub async fn handle_v1_chat_modes(
             tools_count: m.tools.len(),
             thread_defaults: ChatModeThreadDefaults {
                 include_project_info: m.thread_defaults.include_project_info.unwrap_or(true),
-                checkpoints_enabled: m.thread_defaults.checkpoints_enabled.unwrap_or(true),
                 auto_approve_editing_tools: m
                     .thread_defaults
                     .auto_approve_editing_tools

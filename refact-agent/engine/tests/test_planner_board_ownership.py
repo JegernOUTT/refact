@@ -6,6 +6,7 @@ REFACT_TEST_BINARY=/absolute/path/to/refact-lsp REFACT_TEST_BINARY_SHA256=<sha25
 Requires Python 3.11+, git, aiohttp, and pytest-asyncio. No running daemon or credentials needed.
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 import json
 import os
@@ -16,6 +17,7 @@ import aiohttp
 from aiohttp import web
 import pytest
 
+from event_bus_test_client import worker_bus
 from owned_chat_sessions import Chat
 from owned_engine import Engine, HTTP, MODEL, StubProvider, verified_copy, write_fixture
 
@@ -87,7 +89,7 @@ async def running_engine(binary, workspace, config, cache, phase):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30),
                                          read_bufsize=4 * 1024 * 1024) as session:
             http = HTTP(session, engine.port)
-            await http.request("GET", "/ping")
+            await http.ready()
             await http.request("POST", "/lsp-initialize", {"project_roots": [workspace.as_uri()]})
             yield engine, http
     finally:
@@ -96,8 +98,8 @@ async def running_engine(binary, workspace, config, cache, phase):
             engine.log_path.rename(engine.log_path.with_name(f"engine-{phase}.log"))
 
 
-async def open_bound_chat(engine, http, chat_id, task_id, mode, role):
-    chat = Chat(engine, http.session, chat_id)
+async def open_bound_chat(engine, http, chat_id, task_id, mode, role, *, chat_type=Chat):
+    chat = chat_type(engine, http.session, chat_id)
     snapshot = await chat.snapshot()
     assert snapshot["chat_id"] == chat_id
     thread = snapshot["thread"]
@@ -108,7 +110,7 @@ async def open_bound_chat(engine, http, chat_id, task_id, mode, role):
         patch = {"code_mode_enabled": False}
         if thread["model"] != MODEL:
             patch["model"] = MODEL
-        await chat.command("set_params", expected=200, patch=patch)
+        await chat.command("set_params_versioned", expected=200, patch=patch)
     return chat
 
 
@@ -118,7 +120,7 @@ async def native_call(chat, provider, label, name, **args):
     provider.turn = (call_id, prompt, name, args)
     async with chat.subscribe():
         await chat.next("snapshot")
-        await chat.command("user_message", content=prompt)
+        await chat.command("user_message_versioned", content=prompt)
         event = await chat.next("message_added", lambda e: (
             e["message"]["role"] == "tool" and e["message"].get("tool_call_id") == call_id
         ))
@@ -139,6 +141,43 @@ def card_title(board):
     (card,) = board["cards"]
     assert card["id"] == "T-1", card
     return card["title"]
+
+
+@asynccontextmanager
+async def task_board(http, task_id, *, connect=worker_bus):
+    async with connect(http.session, http.base.removesuffix("/v1"), timeout=300) as bus:
+        async with asyncio.timeout(20):
+            await bus.subscribe(("tasks.list", None))
+            while True:
+                snapshot = await bus.snapshot("tasks.list")
+                if any(task["id"] == task_id for task in snapshot["tasks"]):
+                    break
+                # tasks.list carries deltas after its initial snapshot.
+                await asyncio.sleep(0.05)
+                await bus.reset(("tasks.list", None))
+            await bus.subscribe(("task.board", None, task_id), ("task.detail", None, task_id))
+        yield bus
+
+
+async def next_board(bus, task_id, *, at_least=0):
+    async with asyncio.timeout(20):
+        while True:
+            board = await bus.snapshot("task.board", resource_id=task_id)
+            if board["rev"] >= at_least:
+                return board
+
+
+async def board_checkpoint(http, bus, task_id):
+    # A worker reset alone can replay cached state. Touch only the metadata
+    # timestamp and wait for task.detail, published after the board is read.
+    meta = await http.request("PATCH", f"/tasks/{task_id}/meta", {})
+    async with asyncio.timeout(20):
+        while True:
+            detail = await bus.snapshot("task.detail", resource_id=task_id)
+            if detail["meta"]["updated_at"] == meta["updated_at"]:
+                break
+        await bus.reset(("task.board", None, task_id))
+        return await bus.snapshot("task.board", resource_id=task_id)
 
 
 async def update_card(chat, provider, label, title, *, accepted):
@@ -167,70 +206,71 @@ async def test_planner_board_ownership_survives_cold_restart(tmp_path):
             task = await http.request("POST", "/tasks", {"name": "Cold ownership regression"})
             assert task["base_commit"] == head, task
             task_id = task["id"]
-            board_path = f"/tasks/{task_id}/board"
             create_chat = f"/tasks/{task_id}/planner-chats"
             a = (await http.request("POST", create_chat, {"mode": "task_planner"}))["chat_id"]
-            initial = await http.request("GET", board_path)
-            epoch = initial["owner_epoch"]
-            assert epoch > 0
-            assert_owner(initial, a, epoch)
+            async with task_board(http, task_id) as board:
+                initial = await next_board(board, task_id, at_least=1)
+                epoch = initial["owner_epoch"]
+                assert epoch > 0
+                assert_owner(initial, a, epoch)
 
-            planner_a = await open_bound_chat(first, http, a, task_id, "task_planner", "planner")
-            result = await native_call(planner_a, provider, "seed-card", "board_create",
-                                       card_id="T-1", title="Original title")
-            assert not result.get("tool_failed"), result
-            seeded = await http.request("GET", board_path)
-            assert card_title(seeded) == "Original title"
+                planner_a = await open_bound_chat(first, http, a, task_id, "task_planner", "planner")
+                result = await native_call(planner_a, provider, "seed-card", "board_create",
+                                           card_id="T-1", title="Original title")
+                assert not result.get("tool_failed"), result
+                seeded = await next_board(board, task_id, at_least=initial["rev"] + 1)
+                assert card_title(seeded) == "Original title"
 
-            linked = (await http.request("POST", create_chat, {"mode": "agent"}))["chat_id"]
-            after_link = await http.request("GET", board_path)
-            b = (await http.request("POST", create_chat, {"mode": "task_planner"}))["chat_id"]
-            assert len({a, b, linked}) == 3
-            before_restart = await http.request("GET", board_path)
-            assert before_restart["cards"] == seeded["cards"]
+                linked = (await http.request("POST", create_chat, {"mode": "agent"}))["chat_id"]
+                after_link = await board_checkpoint(http, board, task_id)
+                b = (await http.request("POST", create_chat, {"mode": "task_planner"}))["chat_id"]
+                assert len({a, b, linked}) == 3
+                before_restart = await board_checkpoint(http, board, task_id)
+                assert before_restart["cards"] == seeded["cards"]
 
         assert first.process.poll() == 0, "first engine did not stop cleanly"
         async with running_engine(binary, workspace, config, cache, "after") as (second, http):
             assert second.process.pid != first.process.pid
-            restored = await http.request("GET", board_path)
-            observed = {
-                "linked chat created": board_owner(after_link),
-                "+Planner B created": board_owner(before_restart),
-                "cold restart": board_owner(restored),
-            }
-            assert observed == dict.fromkeys(observed, (a, epoch))
-            assert restored == before_restart
-            planner_a = await open_bound_chat(second, http, a, task_id, "task_planner", "planner")
-            planner_b = await open_bound_chat(second, http, b, task_id, "task_planner", "planner")
-            await open_bound_chat(second, http, linked, task_id, "agent", "linked")
-            assert await http.request("GET", board_path) == before_restart
+            async with task_board(http, task_id) as board:
+                restored = await next_board(board, task_id)
+                observed = {
+                    "linked chat created": board_owner(after_link),
+                    "+Planner B created": board_owner(before_restart),
+                    "cold restart": board_owner(restored),
+                }
+                assert observed == dict.fromkeys(observed, (a, epoch))
+                assert restored == before_restart
+                planner_a = await open_bound_chat(second, http, a, task_id, "task_planner", "planner")
+                planner_b = await open_bound_chat(second, http, b, task_id, "task_planner", "planner")
+                await open_bound_chat(second, http, linked, task_id, "agent", "linked")
+                assert await board_checkpoint(http, board, task_id) == before_restart
 
-            await update_card(planner_a, provider, "a-after-restart", "Written by A", accepted=True)
-            written_a = await http.request("GET", board_path)
-            assert_owner(written_a, a, epoch)
-            assert written_a["rev"] == before_restart["rev"] + 1
-            assert card_title(written_a) == "Written by A"
-            await update_card(planner_b, provider, "b-before-handoff", "Rejected B write", accepted=False)
-            assert await http.request("GET", board_path) == written_a
+                await update_card(planner_a, provider, "a-after-restart", "Written by A", accepted=True)
+                written_a = await next_board(board, task_id, at_least=before_restart["rev"] + 1)
+                assert_owner(written_a, a, epoch)
+                assert written_a["rev"] == before_restart["rev"] + 1
+                assert card_title(written_a) == "Written by A"
+                await update_card(planner_b, provider, "b-before-handoff", "Rejected B write", accepted=False)
+                assert await board_checkpoint(http, board, task_id) == written_a
 
-            result = await native_call(planner_a, provider, "transfer-to-b", "task_board_authority",
-                                       action="transfer_owner", target_chat_id=b)
-            assert not result.get("tool_failed"), result
-            receipt = json.loads(result["content"])
-            assert receipt["action"] == "transfer_owner" and receipt["changed"] is True, receipt
-            assert (receipt["task_id"], receipt["target_chat_id"], receipt["owner_chat_id"]) == (task_id, b, b)
-            transferred = await http.request("GET", board_path)
-            assert_owner(transferred, b, epoch + 1)
-            assert transferred["rev"] == receipt["rev"] == written_a["rev"] + 1
-            assert transferred["cards"] == written_a["cards"]
+                result = await native_call(planner_a, provider, "transfer-to-b", "task_board_authority",
+                                           action="transfer_owner", target_chat_id=b)
+                assert not result.get("tool_failed"), result
+                receipt = json.loads(result["content"])
+                assert receipt["action"] == "transfer_owner" and receipt["changed"] is True, receipt
+                assert (receipt["task_id"], receipt["target_chat_id"], receipt["owner_chat_id"]) == (task_id, b, b)
+                transferred = await next_board(board, task_id, at_least=written_a["rev"] + 1)
+                assert_owner(transferred, b, epoch + 1)
+                assert transferred["rev"] == receipt["rev"] == written_a["rev"] + 1
+                assert transferred["cards"] == written_a["cards"]
 
-            await update_card(planner_a, provider, "a-after-handoff", "Rejected A write", accepted=False)
-            assert await http.request("GET", board_path) == transferred
-            await update_card(planner_b, provider, "b-after-handoff", "Written by B", accepted=True)
-            written_b = await http.request("GET", board_path)
-            assert_owner(written_b, b, epoch + 1)
-            assert written_b["rev"] == transferred["rev"] + 1
-            assert card_title(written_b) == "Written by B"
+                await update_card(planner_a, provider, "a-after-handoff", "Rejected A write", accepted=False)
+                assert await board_checkpoint(http, board, task_id) == transferred
+                await update_card(planner_b, provider, "b-after-handoff", "Written by B", accepted=True)
+                written_b = await next_board(board, task_id, at_least=transferred["rev"] + 1)
+                assert_owner(written_b, b, epoch + 1)
+                assert written_b["rev"] == transferred["rev"] + 1
+                assert card_title(written_b) == "Written by B"
     finally:
         await provider.stop()
         binary.unlink()

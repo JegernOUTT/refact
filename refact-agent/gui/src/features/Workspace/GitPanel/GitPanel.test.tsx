@@ -1,14 +1,24 @@
-import { beforeEach, describe, expect, test } from "vitest";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { http, HttpResponse } from "msw";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 
-import { render } from "../../../utils/test-utils";
+import { render as renderWithStore } from "../../../utils/test-utils";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { server } from "../../../utils/mockServer";
+import {
+  variantParams,
+  workspaceBusFixture,
+} from "../FilesPanel/workspaceBusFixture";
 import type {
   GitChange,
   GitFileChange,
   GitStatusRoot,
 } from "../../../services/refact/gitRead";
+import { encodeVariant } from "../../../services/refact/eventBus/variant";
 import type { WorktreeRecordView } from "../../../services/refact/worktrees";
 import { GitDock } from "./GitDock";
 import { GitPanel } from "./GitPanel";
@@ -169,9 +179,30 @@ function renderPanel(workspaceRoots = ["/repo"]) {
   );
 }
 
+let bus: ReturnType<typeof workspaceBusFixture> | undefined;
+
+let store: ReturnType<typeof renderWithStore>["store"] | undefined;
+
+function render(...args: Parameters<typeof renderWithStore>) {
+  const view = renderWithStore(...args);
+  store = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return view;
+}
+
+afterEach(() => {
+  store?.dispatch(stopEventBus());
+  store = undefined;
+  bus?.close();
+  bus = undefined;
+});
+
 function installHandlers(options?: {
   status?: () => GitStatusRoot[];
-  statusCalls?: (string | null)[];
+  statusCalls?: string[];
+  branchRoots?: (string | null)[];
   diffCalls?: URLSearchParams[];
   commitBodies?: unknown[];
   rollbackBodies?: unknown[];
@@ -184,13 +215,92 @@ function installHandlers(options?: {
   deleteCalls?: { id: string; sourceWorkspaceRoot: string | null }[];
 }) {
   const record = worktreeRecord();
+  bus?.close();
+  const fixture = workspaceBusFixture(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic === "workspace.git") {
+      if (kind === "" || kind === "status") {
+        const roots = params.getAll("roots");
+        options?.statusCalls?.push(...roots);
+        return {
+          roots:
+            options?.status?.() ??
+            (roots.length
+              ? roots.map((root) => statusRoot(root))
+              : [statusRoot("/repo")]),
+        };
+      }
+      if (kind === "diff") {
+        options?.diffCalls?.push(params);
+        return {
+          roots: [
+            {
+              root: params.get("root"),
+              patch: "diff --git a/src/app.ts b/src/app.ts\n+const value = 1;",
+              truncated: false,
+            },
+          ],
+        };
+      }
+      if (kind === "branches") {
+        const root = params.get("root");
+        options?.branchRoots?.push(root);
+        return {
+          roots: [
+            {
+              root,
+              current: "main",
+              branches: [
+                { name: "main", is_head: true, upstream: "origin/main" },
+                { name: "feature/docs", is_head: false, upstream: null },
+              ],
+            },
+          ],
+        };
+      }
+    }
+    if (topic === "workspace.worktrees") {
+      if (kind === "" || kind === "list") {
+        options?.worktreeCalls?.push(params);
+        const source = params.get("source_workspace_root") ?? "/repo";
+        return {
+          list: {
+            project_hash: "project",
+            source_workspace_root: source,
+            source_current_branch: "main",
+            source_branches: ["main"],
+            worktrees: [
+              {
+                ...record,
+                meta: { ...record.meta, source_workspace_root: source },
+              },
+            ],
+          },
+          summary: { source_workspace_root: source, worktrees: [] },
+        };
+      }
+      if (kind === "diff" && params.get("id") === record.meta.id) {
+        return {
+          id: record.meta.id,
+          status: record.status,
+          files: [],
+          stats: {
+            committed_files: 0,
+            staged_files: 0,
+            unstaged_files: 0,
+            untracked_files: 0,
+            files_changed: 0,
+          },
+          patch: "diff --git a/wt.txt b/wt.txt\n+worktree",
+          patch_truncated: false,
+        };
+      }
+    }
+    return undefined;
+  });
+  bus = fixture;
   server.use(
-    http.get("*/v1/git/status", ({ request }) => {
-      options?.statusCalls?.push(new URL(request.url).searchParams.get("root"));
-      return HttpResponse.json({
-        roots: options?.status?.() ?? [statusRoot("/repo")],
-      });
-    }),
+    ...fixture.handlers,
     http.post("*/v1/git/stage", async ({ request }) => {
       options?.stageBodies?.push(await request.json());
       return HttpResponse.json({ staged: 1, skipped: 0 });
@@ -219,32 +329,6 @@ function installHandlers(options?: {
         skipped: [],
       });
     }),
-    http.get("*/v1/git/diff", ({ request }) => {
-      options?.diffCalls?.push(new URL(request.url).searchParams);
-      return HttpResponse.json({
-        roots: [
-          {
-            root: new URL(request.url).searchParams.get("root"),
-            patch: "diff --git a/src/app.ts b/src/app.ts\n+const value = 1;",
-            truncated: false,
-          },
-        ],
-      });
-    }),
-    http.get("*/v1/git/branches", ({ request }) =>
-      HttpResponse.json({
-        roots: [
-          {
-            root: new URL(request.url).searchParams.get("root"),
-            current: "main",
-            branches: [
-              { name: "main", is_head: true, upstream: "origin/main" },
-              { name: "feature/docs", is_head: false, upstream: null },
-            ],
-          },
-        ],
-      }),
-    ),
     http.get("*/v1/git/log", ({ request }) =>
       HttpResponse.json({
         roots: [
@@ -307,51 +391,6 @@ function installHandlers(options?: {
         options?.generatedMessage ?? "Generated commit message",
       );
     }),
-    http.get("*/v1/worktrees/summary", ({ request }) =>
-      HttpResponse.json({
-        source_workspace_root: new URL(request.url).searchParams.get(
-          "source_workspace_root",
-        ),
-        worktrees: [],
-      }),
-    ),
-    http.get("*/v1/worktrees", ({ request }) => {
-      options?.worktreeCalls?.push(new URL(request.url).searchParams);
-      return HttpResponse.json({
-        project_hash: "project",
-        source_workspace_root: "/repo",
-        source_current_branch: "main",
-        source_branches: ["main"],
-        worktrees: [
-          {
-            ...record,
-            meta: {
-              ...record.meta,
-              source_workspace_root:
-                new URL(request.url).searchParams.get(
-                  "source_workspace_root",
-                ) ?? "/repo",
-            },
-          },
-        ],
-      });
-    }),
-    http.get("*/v1/worktrees/:id/diff", () =>
-      HttpResponse.json({
-        id: "wt-1",
-        status: record.status,
-        files: [],
-        stats: {
-          committed_files: 0,
-          staged_files: 0,
-          unstaged_files: 0,
-          untracked_files: 0,
-          files_changed: 0,
-        },
-        patch: "diff --git a/wt.txt b/wt.txt\n+worktree",
-        patch_truncated: false,
-      }),
-    ),
     http.post("*/v1/worktrees/:id/open", ({ params }) => {
       options?.openCalls?.push(String(params.id));
       return HttpResponse.json({
@@ -377,6 +416,7 @@ function installHandlers(options?: {
       });
     }),
   );
+  return fixture;
 }
 
 const messageBox = () =>
@@ -407,7 +447,9 @@ describe("GitDock commit tool window", () => {
     expect(
       await screen.findByRole("heading", { name: "Commit" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("main")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Git branch: main" }),
+    ).toBeInTheDocument();
     expect(screen.getByText("↑2 ↓1")).toBeInTheDocument();
     expect(screen.getByText("Merging")).toBeInTheDocument();
     expect(
@@ -465,10 +507,8 @@ describe("GitDock commit tool window", () => {
 
   test("commits included paths with rename sources and included unversioned files", async () => {
     const commitBodies: unknown[] = [];
-    const statusCalls: (string | null)[] = [];
-    installHandlers({
+    const fixture = installHandlers({
       commitBodies,
-      statusCalls,
       status: () => [RICH_STATUS],
     });
     const { user } = renderPanel();
@@ -486,7 +526,6 @@ describe("GitDock commit tool window", () => {
     ).toHaveProperty("indeterminate", true);
     expect(commitButton()).toBeDisabled();
     await user.type(messageBox(), "Update docs");
-    const callsBefore = statusCalls.length;
     await user.click(commitButton());
 
     await waitFor(() => expect(commitBodies).toHaveLength(1));
@@ -499,9 +538,24 @@ describe("GitDock commit tool window", () => {
       await screen.findByText("Committed 0123456: Update docs"),
     ).toBeInTheDocument();
     expect(messageBox()).toHaveValue("");
-    await waitFor(() =>
-      expect(statusCalls.length).toBeGreaterThan(callsBefore),
-    );
+    await act(() => {
+      fixture.push(
+        "workspace.git",
+        encodeVariant("status", { roots: ["/repo"] }),
+        {
+          roots: [statusRoot("/repo", { changes: [change("src/app.ts")] })],
+        },
+      );
+      return Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("treeitem", { name: "src/new.ts" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole("treeitem", { name: "src/app.ts" }),
+    ).toBeInTheDocument();
   });
 
   test("Ctrl+Enter commits and hook failures show their output", async () => {
@@ -609,8 +663,11 @@ describe("GitDock commit tool window", () => {
       diff: "diff --git a/src/app.ts b/src/app.ts\n+const value = 1;",
       text: "Use conventional commits",
     });
-    const call = diffCalls.find((params) => params.get("against") === "head");
-    expect(call?.getAll("path")).toEqual(["src/app.ts"]);
+    const call = diffCalls.find(
+      (params) => params.get("against_head") === "true",
+    );
+    expect(call?.get("root")).toBe("/repo");
+    expect(call?.getAll("paths")).toEqual(["src/app.ts"]);
     await waitFor(() => expect(messageBox()).toHaveValue("feat: generated"));
   });
 
@@ -864,8 +921,8 @@ describe("GitDock commit tool window", () => {
     );
   });
 
-  test("refetches status for the focused chat worktree", async () => {
-    const statusCalls: (string | null)[] = [];
+  test("subscribes to status for the focused chat worktree", async () => {
+    const statusCalls: string[] = [];
     installHandlers({ statusCalls });
     const { store } = renderPanel();
     store.dispatch(
@@ -945,20 +1002,10 @@ describe("GitDock commit tool window", () => {
     const worktreeCalls: URLSearchParams[] = [];
     installHandlers({
       worktreeCalls,
+      branchRoots,
+      status: () => [statusRoot("/repo")],
     });
     server.use(
-      http.get("*/v1/git/branches", ({ request }) => {
-        branchRoots.push(new URL(request.url).searchParams.get("root"));
-        return HttpResponse.json({
-          roots: [
-            {
-              root: "/repo",
-              current: "main",
-              branches: [{ name: "main", is_head: true, upstream: null }],
-            },
-          ],
-        });
-      }),
       http.get("*/v1/git/log", ({ request }) => {
         logRoots.push(new URL(request.url).searchParams.get("root"));
         return HttpResponse.json({ roots: [{ root: "/repo", commits: [] }] });

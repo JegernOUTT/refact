@@ -64,7 +64,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function DaemonSection() {
-  const { data, isLoading } = useGetDaemonSettingsQuery(undefined);
+  const { data, error, isLoading } = useGetDaemonSettingsQuery();
   const [updateSettings, updateState] = useUpdateDaemonSettingsMutation();
   const [form, setForm] = useState<DaemonSettingsForm | null>(null);
   const [guardError, setGuardError] = useState<string | null>(null);
@@ -75,7 +75,10 @@ export function DaemonSection() {
   const authHidden = data?.access === "auth_hidden";
 
   useEffect(() => {
-    if (settings) setForm(settingsToForm(settings));
+    if (settings) {
+      setForm(settingsToForm(settings));
+      setSaved(false);
+    }
   }, [settings]);
 
   const reachableUrls = useMemo(() => {
@@ -92,7 +95,7 @@ export function DaemonSection() {
   function hasLanCredentials(next: DaemonSettingsForm): boolean {
     return (
       next.auth_enabled &&
-      next.username.trim().length > 0 &&
+      (next.username.trim().length > 0 || settings?.has_username === true) &&
       (next.password.length > 0 || settings?.has_password === true)
     );
   }
@@ -121,6 +124,9 @@ export function DaemonSection() {
     setSaveError(null);
     setForm((current) => (current ? { ...current, ...patch } : current));
   }
+
+  if (error)
+    return <FieldError>Live daemon settings are unavailable.</FieldError>;
 
   if (isLoading || !data) {
     return <LoadingState kind="skeleton" label="Loading daemon settings" />;
@@ -206,10 +212,15 @@ export function DaemonSection() {
         <SettingItem
           layout="stack"
           title="Username"
-          description="Saved when the field loses focus."
+          description={
+            settings.has_username
+              ? "Leave empty to keep the current username."
+              : "Saved when the field loses focus."
+          }
           control={
             <FieldText
               aria-label="Basic-auth username"
+              placeholder={settings.has_username ? "unchanged" : undefined}
               value={form.username}
               onChange={(username) => changeForm({ username })}
               onCommit={(username) => void save({ ...form, username })}

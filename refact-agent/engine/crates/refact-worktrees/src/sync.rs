@@ -57,7 +57,7 @@ struct SyncCacheInvalidation(WorktreeService);
 
 impl Drop for SyncCacheInvalidation {
     fn drop(&mut self) {
-        self.0.invalidate_registry_cache();
+        self.0.invalidate_registry_cache_blocking();
     }
 }
 

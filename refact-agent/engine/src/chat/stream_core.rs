@@ -1,12 +1,20 @@
 #[cfg(test)]
 #[path = "claude_cloud_tests.rs"]
 mod claude_cloud_tests;
+#[cfg(test)]
+#[path = "stream_core_retry_boundary_tests.rs"]
+mod retry_boundary_tests;
+#[cfg(test)]
+#[path = "stream_core_versioned_settings_tests.rs"]
+mod versioned_settings_tests;
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
-use futures::{SinkExt, StreamExt};
+use futures::{FutureExt, SinkExt, StreamExt};
 use eventsource_stream::Eventsource;
 use serde_json::{json, Value};
 use tokio_tungstenite::connect_async_tls_with_config;
@@ -19,13 +27,22 @@ use crate::chat::diagnostics::safe_provider_error_diagnostic;
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use crate::llm::{LlmRequest, LlmStreamDelta, WireFormat, get_adapter, safe_truncate};
 use crate::llm::adapter::{AdapterSettings, HttpParts, StreamParseError};
-use crate::privacy::destinations::clear_for_model;
-use refact_providers::pressure::{
-    FailureReport, Outcome as ProviderPressureOutcome, Permit, RequestPriority,
+use crate::privacy::{
+    classification_cache::ClearanceStamp,
+    destinations::{clear_for_model, clear_for_model_at_handoff, clear_for_model_stamped},
 };
+use crate::providers::ProviderRegistry;
+use crate::providers::xai_oauth::{XAIOAuthProvider, XAIQuotaRequestAuth};
+use refact_chat_api::TurnProgressStage;
 
-use super::openai_codex_ws::{OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession};
-use super::types::{DeltaOp, stream_heartbeat, stream_idle_timeout, stream_total_timeout};
+use super::openai_codex_ws::{
+    CodexWebSocketConnection, OpenAICodexWebSocketResponseTracker, OpenAICodexWebSocketSession,
+};
+use super::handlers::instant_settings::{
+    admit_provider_request_checked, capture_provider_scope, verify_provider_request,
+    verify_provider_retry, with_provider_scope,
+};
+use super::types::{ChatSession, DeltaOp};
 use super::retry_policy::{classify_llm_error_for_retry, should_retry_llm_error, RetryDecision};
 use super::openai_merge::ToolCallAccumulator;
 
@@ -118,18 +135,18 @@ fn merge_usage(existing: Option<ChatUsage>, incoming: ChatUsage) -> ChatUsage {
     }
 }
 
+#[derive(Clone)]
 pub struct StreamRunParams {
     pub llm_request: LlmRequest,
     pub model_rec: BaseModelRecord,
     pub chat_id: Option<String>,
     pub allow_websocket: bool,
     pub abort_flag: Option<Arc<AtomicBool>>,
-    pub abort_notify: Option<Arc<tokio::sync::Notify>>,
+    pub abort_token: Option<tokio_util::sync::CancellationToken>,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
     pub reasoning_type: Option<String>,
     pub supports_temperature: bool,
-    pub priority: RequestPriority,
     pub recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
 }
 
@@ -137,8 +154,6 @@ pub struct StreamRunParams {
 pub struct LlmStreamError {
     pub message: String,
     pub partial_output_emitted: bool,
-    pub pressure_failure: Option<(String, FailureReport)>,
-    pub admission_refusal: Option<refact_providers::pressure::AdmissionRefusal>,
 }
 
 impl LlmStreamError {
@@ -146,48 +161,32 @@ impl LlmStreamError {
         Self {
             message: message.into(),
             partial_output_emitted,
-            pressure_failure: None,
-            admission_refusal: None,
         }
     }
 
-    fn with_pressure_failure(mut self, bucket: &str, report: FailureReport) -> Self {
-        self.pressure_failure = Some((bucket.to_string(), report));
-        self
+    pub(crate) fn retry_after_ms(&self) -> u64 {
+        self.message
+            .split_once(" [retry_after_ms=")
+            .and_then(|(_, value)| value.strip_suffix(']'))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
     }
 
     pub fn retry_decision(&self) -> RetryDecision {
-        if self.is_cooldown() {
-            return RetryDecision::Retry {
-                reason: "provider_cooldown",
-            };
-        }
         classify_llm_error_for_retry(&self.message)
     }
 
-    pub fn is_cooldown(&self) -> bool {
-        matches!(
-            self.admission_refusal,
-            Some(refact_providers::pressure::AdmissionRefusal::CoolingDown { .. })
-        )
+    pub(crate) fn permits_automatic_retry(&self) -> bool {
+        !self.partial_output_emitted
+            && self.message != DELIVERY_UNKNOWN
+            && !self.retry_decision().is_user_cancelled()
     }
 
     pub fn should_retry(&self, attempt: usize, abort: &AtomicBool) -> bool {
-        if self.retry_decision().is_user_cancelled() {
+        if !self.permits_automatic_retry() {
             return false;
         }
         should_retry_llm_error(&self.message, attempt, abort)
-    }
-
-    pub fn retry_not_before_ms(&self) -> Option<u64> {
-        if let Some(refact_providers::pressure::AdmissionRefusal::CoolingDown {
-            until_ms, ..
-        }) = &self.admission_refusal
-        {
-            return Some(*until_ms);
-        }
-        let (bucket, report) = self.pressure_failure.as_ref()?;
-        crate::llm::pressure::retry_not_before_ms(bucket, Some(report))
     }
 }
 
@@ -219,57 +218,22 @@ impl From<String> for LlmStreamError {
     }
 }
 
-async fn wait_for_abort_signal(
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
+pub(super) async fn wait_for_abort_signal(
+    cancellation: Option<tokio_util::sync::CancellationToken>,
 ) {
-    let Some(abort_flag) = abort_flag else {
-        std::future::pending::<()>().await;
-        return;
-    };
-
-    if abort_flag.load(Ordering::SeqCst) {
-        return;
-    }
-
-    if let Some(notify) = abort_notify {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(50));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = &mut notified => return,
-                _ = heartbeat.tick() => {
-                    if abort_flag.load(Ordering::SeqCst) {
-                        return;
-                    }
-                }
-            }
-        }
+    if let Some(cancellation) = cancellation {
+        cancellation.cancelled().await;
     } else {
-        let mut heartbeat = tokio::time::interval(std::time::Duration::from_millis(50));
-        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            heartbeat.tick().await;
-            if abort_flag.load(Ordering::SeqCst) {
-                return;
-            }
-        }
+        std::future::pending::<()>().await;
     }
 }
 
 async fn wait_for_recovery_stop(
     budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
 ) -> String {
-    let Some(budget) = budget else {
-        return std::future::pending::<String>().await;
-    };
-    loop {
-        if let Err(error) = budget.check() {
-            return error;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    match budget {
+        Some(budget) => budget.stopped().await,
+        None => std::future::pending::<String>().await,
     }
 }
 
@@ -278,24 +242,6 @@ fn abort_requested(abort_flag: Option<&Arc<AtomicBool>>) -> bool {
 }
 
 pub(crate) const ABORT_ERROR_MESSAGE: &str = "Aborted";
-
-fn provider_pressure_bucket(model_rec: &BaseModelRecord) -> String {
-    let provider_id = model_rec
-        .id
-        .split_once('/')
-        .map(|(provider, _)| provider)
-        .unwrap_or(&model_rec.id);
-    let credential = [
-        &model_rec.api_key,
-        &model_rec.auth_token,
-        &model_rec.endpoint,
-    ]
-    .into_iter()
-    .find(|value| !value.trim().is_empty())
-    .map(String::as_str)
-    .unwrap_or("");
-    refact_providers::pressure::bucket_key(provider_id, credential)
-}
 
 fn reserve_model_send(
     budget: Option<&Arc<refact_core::recovery::RecoveryBudget>>,
@@ -306,130 +252,153 @@ fn reserve_model_send(
     }
 }
 
-fn is_known_permanent_failure(message: &str) -> bool {
-    match classify_llm_error_for_retry(message) {
-        RetryDecision::ContextLimit {
-            ..
-        } => true,
-        RetryDecision::DoNotRetry {
-            reason,
-        } => reason != "unknown_error",
-        RetryDecision::Retry {
-            ..
-        }
-        | RetryDecision::UserCancelled {
-            ..
-        } => false,
-    }
-}
-
 fn is_abort_error(error: &str) -> bool {
     error == ABORT_ERROR_MESSAGE
+}
+
+type LlmHttpAttemptResponse = (reqwest::Response, Option<XaiQuotaOrigin>);
+type XaiQuotaSource<'a> = (&'a tokio::sync::RwLock<ProviderRegistry>, &'a str);
+
+#[cfg(test)]
+tokio::task_local! {
+    static HTTP_ATTEMPT_HOOK: tests::HttpAttemptHook;
+    static CONNECT_EXECUTIONS: Arc<AtomicU64>;
 }
 
 async fn send_llm_http_request(
     client: &reqwest::Client,
     http_parts: &HttpParts,
+    body: hyper::body::Bytes,
     wire_format: WireFormat,
     abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-) -> Result<reqwest::Response, String> {
+    abort_token: Option<tokio_util::sync::CancellationToken>,
+    progress: Option<&StreamProgress>,
+    quota_source: Option<XaiQuotaSource<'_>>,
+) -> Result<LlmHttpAttemptResponse, String> {
+    let request = build_llm_http_request(client, http_parts, body, wire_format)
+        .map_err(|error| format!("LLM request failed: {error}"))?;
+    admit_model_send(progress, abort_flag.as_ref()).await?;
+    let quota_origin = quota_source.and_then(|(registry, instance_id)| {
+        // Passive sampling must not delay the send behind a config writer.
+        let registry = registry.try_read().ok()?;
+        xai_quota_request_origin(&registry, instance_id, &request)
+    });
+    tokio::select! {
+        result = async {
+            if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::ProviderSend); }
+            #[cfg(test)]
+            if let Ok(hook) = HTTP_ATTEMPT_HOOK.try_with(Clone::clone) {
+                let (release, response) = tokio::sync::oneshot::channel();
+                assert!(
+                    hook.send((request, release)).is_ok(),
+                    "HTTP attempt receiver closed"
+                );
+                return Ok(response.await.expect("HTTP attempt response dropped"));
+            }
+            let retry = request.try_clone();
+            #[cfg(test)]
+            let _ = CONNECT_EXECUTIONS.try_with(|counter| counter.fetch_add(1, Ordering::SeqCst));
+            let mut response = client.execute(request).await;
+            if response.as_ref().is_err_and(reqwest::Error::is_connect) {
+                if let Some(retry) = retry {
+                    invalidate_count_handoff();
+                    AUTH_RETRY.scope((), admit_model_send(None, abort_flag.as_ref())).await?;
+                    #[cfg(test)]
+                    let _ = CONNECT_EXECUTIONS.try_with(|counter| counter.fetch_add(1, Ordering::SeqCst));
+                    response = client.execute(retry).await;
+                }
+            }
+            response.map_err(transport_request_error)
+        } => result.map(|response| (response, quota_origin)),
+        _ = wait_for_abort_signal(abort_token) => Err(ABORT_ERROR_MESSAGE.to_string()),
+    }
+}
+
+fn build_llm_http_request(
+    client: &reqwest::Client,
+    http_parts: &HttpParts,
+    body: hyper::body::Bytes,
+    wire_format: WireFormat,
+) -> Result<reqwest::Request, reqwest::Error> {
     let accept = match wire_format {
         WireFormat::OllamaNative => "application/x-ndjson",
         _ => "text/event-stream",
     };
-
-    let request = client
+    let mut headers = http_parts.headers.clone();
+    headers.entry(reqwest::header::CONTENT_TYPE).or_insert(reqwest::header::HeaderValue::from_static("application/json"));
+    client
         .post(&http_parts.url)
-        .headers(http_parts.headers.clone())
+        .headers(headers)
         .header(reqwest::header::ACCEPT, accept)
-        .json(&http_parts.body)
-        .send();
+        .body(body)
+        .build()
+}
 
-    tokio::select! {
-        result = request => result.map_err(|e| format!("LLM request failed: {}", e)),
-        _ = wait_for_abort_signal(abort_flag, abort_notify) => Err(ABORT_ERROR_MESSAGE.to_string()),
+pub(super) const DELIVERY_UNKNOWN: &str = "Provider delivery is unknown; generation interrupted";
+
+fn after_prompt_handoff(unscoped_error: impl Into<String>) -> String {
+    if capture_provider_scope().is_some() {
+        DELIVERY_UNKNOWN.into()
+    } else {
+        unscoped_error.into()
+    }
+}
+
+fn transport_request_error(error: reqwest::Error) -> String {
+    if capture_provider_scope().is_some() && !error.is_connect() && !error.is_builder() {
+        DELIVERY_UNKNOWN.into()
+    } else {
+        format!("LLM request failed: {}", error.without_url())
     }
 }
 
 fn llm_http_response_header_timeout_message(timeout: Duration) -> String {
+    if capture_provider_scope().is_some() {
+        return DELIVERY_UNKNOWN.into();
+    }
     format!(
         "LLM HTTP SSE response header timeout after {}s",
         timeout.as_secs()
     )
 }
 
-async fn wait_before_llm_transport_retry(
-    attempt: usize,
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-) -> Result<(), String> {
-    let shift = std::cmp::min(attempt, 3) as u32;
-    let delay = Duration::from_millis(200 * 2u64.pow(shift));
-    tokio::select! {
-        _ = tokio::time::sleep(delay) => Ok(()),
-        _ = wait_for_abort_signal(abort_flag, abort_notify) => Err(ABORT_ERROR_MESSAGE.to_string()),
+async fn with_response_header_deadline<T>(
+    timeout: Option<Duration>,
+    send: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match timeout {
+        Some(timeout) => tokio::time::timeout(timeout, send)
+            .await
+            .map_err(|_| llm_http_response_header_timeout_message(timeout))?,
+        None => send.await,
     }
 }
 
-async fn send_llm_http_request_with_header_timeout(
-    client: &reqwest::Client,
+async fn send_llm_http_stream_attempts(
+    prepared: &PreparedLlmStreamRequest,
+    params: &StreamRunParams,
     http_parts: &HttpParts,
-    wire_format: WireFormat,
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-    response_header_timeout: Duration,
-    max_attempts: usize,
-) -> Result<reqwest::Response, String> {
-    let max_attempts = std::cmp::max(1, max_attempts);
-    let mut last_error = String::new();
-
-    for attempt in 0..max_attempts {
-        let request = send_llm_http_request(
-            client,
+    progress: Option<&StreamProgress>,
+    quota_source: Option<XaiQuotaSource<'_>>,
+) -> Result<LlmHttpAttemptResponse, String> {
+    with_response_header_deadline(
+        if http_parts.url == prepared.http_parts.url {
+            prepared.header_deadline
+        } else {
+            llm_http_header_deadline(&params.model_rec, &http_parts.url)
+        },
+        send_llm_http_request(
+            &prepared.client,
             http_parts,
-            wire_format,
-            abort_flag.clone(),
-            abort_notify.clone(),
-        );
-        let result = tokio::time::timeout(response_header_timeout, request).await;
-        match result {
-            Ok(Ok(response)) => {
-                if attempt > 0 {
-                    tracing::info!(
-                        attempt = attempt + 1,
-                        max_attempts,
-                        "LLM HTTP SSE request recovered after retry"
-                    );
-                }
-                return Ok(response);
-            }
-            Ok(Err(error)) if is_abort_error(&error) => return Err(error),
-            Ok(Err(error)) => {
-                last_error = error;
-                if !classify_llm_error_for_retry(&last_error).is_retryable_transient() {
-                    return Err(last_error);
-                }
-            }
-            Err(_) => {
-                last_error = llm_http_response_header_timeout_message(response_header_timeout);
-            }
-        }
-
-        if attempt + 1 == max_attempts {
-            break;
-        }
-
-        tracing::warn!(
-            attempt = attempt + 1,
-            max_attempts,
-            error = %last_error,
-            "LLM HTTP SSE request did not receive response headers; retrying"
-        );
-        wait_before_llm_transport_retry(attempt, abort_flag.clone(), abort_notify.clone()).await?;
-    }
-
-    Err(last_error)
+            prepared.http_body.clone(),
+            prepared.wire_format,
+            params.abort_flag.clone(),
+            params.abort_token.clone(),
+            progress,
+            quota_source,
+        ),
+    )
+    .await
 }
 
 fn should_commit_cache_guard_after_http_success(status: reqwest::StatusCode, text: &str) -> bool {
@@ -502,7 +471,7 @@ fn is_litellm_model(model_rec: &BaseModelRecord) -> bool {
 }
 
 fn xai_rate_limit_headers(headers: &reqwest::header::HeaderMap) -> HashMap<String, String> {
-    crate::providers::xai_oauth::XAIOAuthProvider::filter_rate_limit_headers(
+    XAIOAuthProvider::filter_rate_limit_headers(
         headers
             .iter()
             .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
@@ -523,7 +492,9 @@ async fn capture_litellm_response_headers(
         return;
     };
     let provider = {
-        let registry = app.model.providers.read().await;
+        let Ok(registry) = app.model.providers.try_read() else {
+            return;
+        };
         registry
             .get(instance)
             .filter(|provider| provider.base_provider_name() == "litellm")
@@ -551,10 +522,7 @@ async fn capture_litellm_response_headers(
     {
         return;
     }
-    let Ok(current_bearer) = provider.resolve_bearer(instance).await else {
-        return;
-    };
-    if current_bearer.expose() != bearer {
+    if bearer != model_rec.api_key && model_rec.credential.is_none() {
         return;
     }
     crate::providers::litellm_observed::capture(
@@ -566,92 +534,128 @@ async fn capture_litellm_response_headers(
     );
 }
 
+struct XaiQuotaOrigin {
+    instance_id: String,
+    revision: u64,
+    auth: XAIQuotaRequestAuth,
+}
+
+fn xai_quota_request_origin(
+    registry: &ProviderRegistry,
+    instance_id: &str,
+    request: &reqwest::Request,
+) -> Option<XaiQuotaOrigin> {
+    let revision = *registry.instance_revisions().get(instance_id)?;
+    let provider = registry
+        .get(instance_id)?
+        .as_any()
+        .downcast_ref::<XAIOAuthProvider>()?;
+    Some(XaiQuotaOrigin {
+        instance_id: instance_id.to_owned(),
+        revision,
+        auth: provider.quota_request_auth(request)?,
+    })
+}
+
 async fn capture_xai_oauth_rate_limit_headers(
-    app: &AppState,
-    model_rec: &BaseModelRecord,
+    registry: &tokio::sync::RwLock<ProviderRegistry>,
+    origin: Option<XaiQuotaOrigin>,
+    response_url: &reqwest::Url,
     headers: &reqwest::header::HeaderMap,
 ) {
-    let Some(provider_instance_id) = xai_oauth_instance_id(model_rec) else {
+    let Some(origin) = origin else {
         return;
     };
+    if !XAIOAuthProvider::is_quota_destination(response_url) {
+        return;
+    }
     let rate_limit_headers = xai_rate_limit_headers(headers);
     if rate_limit_headers.is_empty() {
         return;
     }
 
     let captured = {
-        let mut registry = app.model.providers.write().await;
+        let Ok(registry) = registry.try_read() else {
+            return;
+        };
+        if registry.instance_revisions().get(&origin.instance_id) != Some(&origin.revision) {
+            return;
+        }
         registry
-            .get_mut(provider_instance_id)
-            .and_then(|provider| {
-                provider
-                    .as_any_mut()
-                    .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
+            .get(&origin.instance_id)
+            .and_then(|provider| provider.as_any().downcast_ref::<XAIOAuthProvider>())
+            .is_some_and(|provider| {
+                provider.capture_rate_limit_headers(&origin.auth, &rate_limit_headers)
             })
-            .is_some_and(|provider| provider.capture_rate_limit_headers(&rate_limit_headers))
     };
     if captured {
-        // Keep follow-up work after the provider registry guard is dropped.
-        // ProviderQuotaCache currently has no targeted invalidation API.
         tracing::debug!(
-            provider = provider_instance_id,
+            provider = origin.instance_id,
             "captured xAI quota response headers"
         );
     }
-}
-
-fn claude_code_request_expires_at(model_rec: &BaseModelRecord) -> Option<i64> {
-    model_rec
-        .extra_headers
-        .get(crate::providers::claude_code::CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER)
-        .and_then(|expires_at| expires_at.parse::<i64>().ok())
 }
 
 fn is_openai_codex_chatgpt_backend(model_rec: &BaseModelRecord) -> bool {
     openai_codex_instance_id(model_rec).is_some()
 }
 
-fn llm_http_header_retry_config(model_rec: &BaseModelRecord) -> Option<(Duration, usize)> {
+fn llm_http_header_deadline(model_rec: &BaseModelRecord, endpoint: &str) -> Option<Duration> {
+    use crate::providers::llm_http_retry::{
+        LLM_HTTP_HEADER_RETRY_ENABLED_HEADER, LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
+        LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_HEADER,
+    };
     let headers = &model_rec.extra_headers;
-    let retry_enabled = headers
-        .get(crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_ENABLED_HEADER)
-        .map(|value| value.eq_ignore_ascii_case("true") || value == "1");
-    match retry_enabled {
-        Some(true) => {}
-        Some(false) => return None,
-        None => return None,
+    if headers
+        .get(LLM_HTTP_HEADER_RETRY_ENABLED_HEADER)
+        .is_some_and(|value| value.eq_ignore_ascii_case("false") || value == "0")
+    {
+        return None;
     }
-    let timeout = headers
-        .get(crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_HEADER)
+    if let Some(seconds) = headers
+        .get(LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_HEADER)
         .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(Duration::from_secs)
-        .unwrap_or_else(|| {
-            Duration::from_secs(
-                crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-            )
+    {
+        return (seconds != 0).then(|| Duration::from_secs(seconds));
+    }
+    fn local_v4(ip: std::net::Ipv4Addr) -> bool {
+        ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()
+    }
+    let local = reqwest::Url::parse(endpoint)
+        .ok()
+        .is_some_and(|url| match url.host() {
+            Some(url::Host::Ipv4(ip)) => local_v4(ip),
+            Some(url::Host::Ipv6(ip)) => {
+                ip.is_loopback()
+                    || ip.is_unique_local()
+                    || ip.is_unicast_link_local()
+                    || ip.to_ipv4_mapped().is_some_and(local_v4)
+            }
+            Some(url::Host::Domain(name)) => {
+                let name = name.trim_end_matches('.');
+                matches!(name, "localhost" | "host.docker.internal") || name.ends_with(".local")
+            }
+            None => false,
         });
-    let max_attempts = headers
-        .get(crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_HEADER)
-        .and_then(|value| value.parse::<usize>().ok())
-        .filter(|value| *value > 0)
-        .unwrap_or(crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT);
-    Some((timeout, max_attempts))
+    (!local).then(|| Duration::from_secs(LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT))
 }
 
 fn openai_codex_websocket_auth_rejection_status(error: &str) -> Option<reqwest::StatusCode> {
-    let lower = error.to_lowercase();
-    if lower.contains("status=401")
-        || lower.contains("status 401")
-        || lower.contains("401 unauthorized")
-    {
-        return Some(reqwest::StatusCode::UNAUTHORIZED);
-    }
-    if lower.contains("status=403")
-        || lower.contains("status 403")
-        || lower.contains("403 forbidden")
-    {
-        return Some(reqwest::StatusCode::FORBIDDEN);
+    for (status, description) in [
+        (reqwest::StatusCode::UNAUTHORIZED, "401 Unauthorized"),
+        (reqwest::StatusCode::FORBIDDEN, "403 Forbidden"),
+    ] {
+        if error.starts_with(&format!(
+            "LLM error ({description}): OpenAI Codex WebSocket handshake rejected"
+        )) || error
+            .strip_prefix(&format!(
+                "OpenAI Codex WebSocket error status={}",
+                status.as_u16()
+            ))
+            .is_some_and(|rest| rest.starts_with(':') || rest.starts_with(" code="))
+        {
+            return Some(status);
+        }
     }
     None
 }
@@ -664,129 +668,6 @@ fn set_bearer_authorization_header(
         .map_err(|e| format!("Bearer credential cannot be used: {e}"))?;
     headers.insert(reqwest::header::AUTHORIZATION, auth_value);
     Ok(())
-}
-
-async fn force_refresh_openai_codex_for_retry(
-    app: AppState,
-    http_client: &reqwest::Client,
-    provider_instance_id: &str,
-    status: reqwest::StatusCode,
-    current_access_token: &str,
-) -> Result<Option<String>, String> {
-    let _guard = crate::providers::openai_codex::OpenAICodexProvider::lock_refresh_guard().await?;
-
-    let (config_dir, provider) = {
-        let registry = app.model.providers.read().await;
-        let provider = registry
-            .get(provider_instance_id)
-            .and_then(|p| {
-                p.as_any()
-                    .downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
-            })
-            .cloned();
-        let config_dir = app.paths.config_dir.clone();
-        (config_dir, provider)
-    };
-
-    let Some(mut provider) = provider else {
-        if let Some(message) =
-            crate::providers::openai_codex::OpenAICodexProvider::codex_cli_unmanaged_refresh_message(
-                current_access_token,
-            )
-        {
-            return Err(message);
-        }
-        return Ok(None);
-    };
-
-    if let Some(access_token) = provider.access_token_changed_since_rejection(current_access_token)
-    {
-        return Ok(Some(access_token));
-    }
-
-    if provider.oauth_tokens.refresh_token.is_empty() {
-        if let Some(message) =
-            crate::providers::openai_codex::OpenAICodexProvider::codex_cli_unmanaged_refresh_message(
-                current_access_token,
-            )
-        {
-            return Err(message);
-        }
-    }
-
-    if !crate::providers::openai_codex::OpenAICodexProvider::should_force_refresh_for_status(
-        status,
-        &provider.oauth_tokens.refresh_token,
-        false,
-    ) {
-        return Ok(None);
-    }
-
-    let previous_tokens = provider.oauth_tokens.clone();
-    let previous_session_id = provider.session_id.clone();
-    let refresh_result = provider
-        .force_refresh_after_auth_rejection(http_client, &config_dir, provider_instance_id)
-        .await;
-
-    if !provider.auth_state_matches(&previous_tokens, &previous_session_id) {
-        let changed = {
-            let mut registry = app.model.providers.write().await;
-            registry
-                .get_mut(provider_instance_id)
-                .and_then(|p| {
-                    p.as_any_mut()
-                        .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
-                })
-                .map(|current| {
-                    current.update_auth_state_from_if_current(
-                        &provider,
-                        &previous_tokens,
-                        &previous_session_id,
-                    )
-                })
-                .unwrap_or(false)
-        };
-
-        if changed {
-            let mut caps = app.model.caps.write().await;
-            caps.caps = None;
-            caps.last_attempted_ts = 0;
-            app.gcx.tool_catalog_generations.advance_capabilities();
-        }
-    }
-
-    refresh_result
-}
-
-async fn force_refresh_claude_code_for_retry(
-    app: AppState,
-    http_client: &reqwest::Client,
-    provider_instance_id: &str,
-    status: reqwest::StatusCode,
-    current_access_token: &str,
-    current_expires_at: Option<i64>,
-) -> Result<Option<crate::providers::claude_code::ClaudeCodeProvider>, String> {
-    #[cfg(test)]
-    if let Ok(result) = claude_cloud_tests::REFRESH_HOOK.try_with(|hook| {
-        let mut hook = hook.borrow_mut();
-        hook.calls.push((
-            provider_instance_id.to_string(),
-            status,
-            current_access_token.to_string(),
-        ));
-        hook.provider.clone()
-    }) {
-        return Ok(result);
-    }
-    crate::providers::oauth_refresh::force_refresh_claude_code_for_retry(
-        &app.gcx,
-        http_client,
-        provider_instance_id,
-        current_access_token,
-        current_expires_at,
-        Some(status),
-    )
-    .await
 }
 
 #[derive(Default, Clone)]
@@ -810,36 +691,77 @@ pub trait StreamCollector: Send {
     fn on_finish(&mut self, choice_idx: usize, finish_reason: Option<String>);
 }
 
+fn has_visible_output(ops: &[DeltaOp]) -> bool {
+    ops.iter().any(|op| match op {
+        DeltaOp::AppendContent {
+            text,
+        }
+        | DeltaOp::AppendReasoning {
+            text,
+        }
+        | DeltaOp::SetReasoning {
+            text,
+        } => !text.is_empty(),
+        DeltaOp::SetToolCalls {
+            tool_calls,
+        } => !tool_calls.is_empty(),
+        _ => false,
+    })
+}
+
+fn qualifies_idle_progress(ops: &[DeltaOp]) -> bool {
+    ops.iter().any(|op| match op {
+        DeltaOp::AppendContent { text }
+        | DeltaOp::AppendReasoning { text }
+        | DeltaOp::SetReasoning { text } => !text.trim().is_empty(),
+        DeltaOp::SetToolCalls { tool_calls } => !tool_calls.is_empty(),
+        _ => false,
+    })
+}
+
 enum CollectorReplayEvent {
     DeltaOps(usize, Vec<DeltaOp>),
     Usage(ChatUsage),
     Finish(usize, Option<String>),
 }
 
+impl CollectorReplayEvent {
+    fn apply(self, collector: &mut impl StreamCollector) -> bool {
+        match self {
+            Self::DeltaOps(choice_idx, ops) => {
+                let has_output = has_visible_output(&ops);
+                collector.on_delta_ops(choice_idx, ops);
+                has_output
+            }
+            Self::Usage(usage) => {
+                collector.on_usage(&usage);
+                false
+            }
+            Self::Finish(choice_idx, finish_reason) => {
+                collector.on_finish(choice_idx, finish_reason);
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 #[derive(Default)]
 struct ReplayCollector {
     events: Vec<CollectorReplayEvent>,
     activity: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(test)]
 impl ReplayCollector {
     fn replay<C: StreamCollector>(self, collector: &mut C) {
         for event in self.events {
-            match event {
-                CollectorReplayEvent::DeltaOps(choice_idx, ops) => {
-                    collector.on_delta_ops(choice_idx, ops);
-                }
-                CollectorReplayEvent::Usage(usage) => {
-                    collector.on_usage(&usage);
-                }
-                CollectorReplayEvent::Finish(choice_idx, finish_reason) => {
-                    collector.on_finish(choice_idx, finish_reason);
-                }
-            }
+            event.apply(collector);
         }
     }
 }
 
+#[cfg(test)]
 impl StreamCollector for ReplayCollector {
     fn on_activity(&mut self) {
         if let Some(activity) = &self.activity {
@@ -865,7 +787,7 @@ impl StreamCollector for ReplayCollector {
 struct PartialOutputCollector<'a, C: StreamCollector> {
     collector: &'a mut C,
     partial_output_emitted: &'a mut bool,
-    progress_events: Arc<AtomicU64>,
+    made_progress: bool,
 }
 
 impl<C: StreamCollector> StreamCollector for PartialOutputCollector<'_, C> {
@@ -874,9 +796,9 @@ impl<C: StreamCollector> StreamCollector for PartialOutputCollector<'_, C> {
     }
 
     fn on_delta_ops(&mut self, choice_idx: usize, ops: Vec<DeltaOp>) {
-        if !ops.is_empty() {
+        if has_visible_output(&ops) {
             *self.partial_output_emitted = true;
-            self.progress_events.fetch_add(1, Ordering::SeqCst);
+            self.made_progress |= qualifies_idle_progress(&ops);
         }
         self.collector.on_delta_ops(choice_idx, ops);
     }
@@ -1275,10 +1197,24 @@ fn process_stream_event_data<C: StreamCollector>(
             return Ok(false);
         }
         Err(StreamParseError::FatalError(e)) => {
-            return Err(format!("LLM error: {}", e));
+            if let Ok(event) = serde_json::from_str::<Value>(data) {
+                if stream_error_has_rate_limit_status(&event) {
+                    return Err(format!("LLM error (429 Too Many Requests): {e}"));
+                }
+            }
+            return Err(format!("LLM error: {e}"));
         }
     };
 
+    apply_stream_event_deltas(deltas, auth_token, accumulators, collector)
+}
+
+fn apply_stream_event_deltas<C: StreamCollector>(
+    deltas: Vec<LlmStreamDelta>,
+    auth_token: &str,
+    accumulators: &mut [ChoiceAccumulator],
+    collector: &mut C,
+) -> Result<bool, String> {
     let acc = &mut accumulators[0];
     let mut ops = Vec::new();
     let mut stream_done = false;
@@ -1462,12 +1398,7 @@ fn process_stream_event_data<C: StreamCollector>(
     }
 
     if !ops.is_empty() {
-        if ops.iter().any(|op| {
-            matches!(op,
-            DeltaOp::AppendContent { text } | DeltaOp::AppendReasoning { text }
-                | DeltaOp::SetReasoning { text } if !text.is_empty())
-                || matches!(op, DeltaOp::SetToolCalls { tool_calls } if !tool_calls.is_empty())
-        }) {
+        if has_visible_output(&ops) {
             collector.on_activity();
         }
         collector.on_delta_ops(0, ops);
@@ -1753,38 +1684,32 @@ fn websocket_header_entries(
     Ok(entries)
 }
 
-fn openai_codex_websocket_connection_key(
-    websocket_endpoint: &str,
-    http_parts: &HttpParts,
-) -> String {
-    let mut key = websocket_endpoint.to_string();
-    for header in [
-        reqwest::header::AUTHORIZATION.as_str(),
-        "chatgpt-account-id",
-        "originator",
-        "session_id",
-    ] {
-        if let Some(value) = http_parts.headers.get(header).and_then(|v| v.to_str().ok()) {
-            key.push('\n');
-            key.push_str(header);
-            key.push('=');
-            key.push_str(value);
-        }
-    }
-    key
+#[derive(PartialEq, Eq)]
+struct CodexWorkerKey {
+    endpoint: String,
+    model: String,
+    headers: reqwest::header::HeaderMap,
+    auth_scope: Option<(String, u64)>,
+    incarnation: Option<refact_chat_api::versioned_settings::SettingsIncarnation>,
 }
 
 fn openai_codex_websocket_tls_connector() -> tokio_tungstenite::Connector {
-    let root_certificates =
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let client_config = rustls::ClientConfig::builder_with_provider(
-        rustls::crypto::aws_lc_rs::default_provider().into(),
-    )
-    .with_safe_default_protocol_versions()
-    .expect("aws-lc-rs supports the safe default protocol versions")
-    .with_root_certificates(root_certificates)
-    .with_no_client_auth();
-    tokio_tungstenite::Connector::Rustls(Arc::new(client_config))
+    static CLIENT_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+        std::sync::OnceLock::new();
+    let client_config = CLIENT_CONFIG.get_or_init(|| {
+        let root_certificates =
+            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::aws_lc_rs::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()
+            .expect("aws-lc-rs supports the safe default protocol versions")
+            .with_root_certificates(root_certificates)
+            .with_no_client_auth(),
+        )
+    });
+    tokio_tungstenite::Connector::Rustls(client_config.clone())
 }
 
 fn openai_codex_body_without_stateful_fields(body: &Value) -> Value {
@@ -1805,7 +1730,7 @@ fn openai_codex_input_items(body: &Value) -> Option<&Vec<Value>> {
 fn openai_codex_delta_input(
     current_body: &Value,
     last_request_body: &Value,
-    session: &OpenAICodexWebSocketSession,
+    session: &CodexWebSocketConnection,
 ) -> Option<(String, Vec<Value>)> {
     let last_response = session.last_response.as_ref()?;
     if last_response.response_id.is_empty() {
@@ -1838,84 +1763,96 @@ fn openai_codex_delta_input(
     ))
 }
 
-fn prepare_openai_codex_websocket_body(
-    body: &Value,
-    session: &OpenAICodexWebSocketSession,
-    prewarm: bool,
-) -> Value {
+fn prepare_openai_codex_websocket_body(body: &Value, session: &CodexWebSocketConnection) -> Value {
     let mut prepared = body.clone();
-    if let Some(obj) = prepared.as_object_mut() {
-        if prewarm {
-            obj.insert("generate".to_string(), json!(false));
-        } else if let Some(last_request_body) = session.last_request_body.as_ref() {
-            if let Some((previous_response_id, input_delta)) =
-                openai_codex_delta_input(body, last_request_body, session)
-            {
-                obj.insert(
-                    "previous_response_id".to_string(),
-                    json!(previous_response_id),
-                );
-                obj.insert("input".to_string(), json!(input_delta));
-            }
+    if let (Some(obj), Some(last_request_body)) =
+        (prepared.as_object_mut(), session.last_request_body.as_ref())
+    {
+        if let Some((previous_response_id, input_delta)) =
+            openai_codex_delta_input(body, last_request_body, session)
+        {
+            obj.insert(
+                "previous_response_id".to_string(),
+                json!(previous_response_id),
+            );
+            obj.insert("input".to_string(), json!(input_delta));
         }
     }
     build_openai_codex_websocket_message(&prepared)
 }
 
-fn clear_openai_codex_websocket_incremental_state(
-    session: &mut OpenAICodexWebSocketSession,
-    clear_turn_state: bool,
-) {
-    session.connection = None;
-    session.last_request_body = None;
-    session.last_response = None;
-    if clear_turn_state {
-        session.turn_state = None;
-    }
-}
-
-async fn take_openai_codex_websocket_session(
+async fn openai_codex_worker_for_send(
     app: &AppState,
     chat_id: Option<&String>,
-) -> OpenAICodexWebSocketSession {
-    let Some(chat_id) = chat_id else {
-        return OpenAICodexWebSocketSession::default();
-    };
-    let session_arc_opt = {
-        let sessions = app.chat.sessions.read().await;
-        sessions.get(chat_id).cloned()
-    };
-    let Some(session_arc) = session_arc_opt else {
-        return OPENAI_CODEX_UNBOUND_WEBSOCKET_SESSIONS
-            .lock()
-            .await
-            .remove(chat_id)
-            .unwrap_or_default();
-    };
-    let mut session = session_arc.lock().await;
-    std::mem::take(&mut session.openai_codex_websocket)
-}
-
-async fn store_openai_codex_websocket_session(
-    app: &AppState,
-    chat_id: Option<&String>,
-    websocket_session: OpenAICodexWebSocketSession,
-) {
-    let Some(chat_id) = chat_id else {
-        return;
-    };
-    let session_arc_opt = {
-        let sessions = app.chat.sessions.read().await;
-        sessions.get(chat_id).cloned()
-    };
-    if let Some(session_arc) = session_arc_opt {
-        let mut session = session_arc.lock().await;
-        session.openai_codex_websocket = websocket_session;
+    mut key: CodexWorkerKey,
+) -> Result<
+    (
+        tokio::sync::mpsc::Sender<CodexWebSocketJob>,
+        Option<CodexWebSocketWorker>,
+    ),
+    String,
+> {
+    let shutdown = app.gcx.http_listening.subscribe();
+    let auth_watch = if let Some((provider_id, epoch)) = key.auth_scope.clone() {
+        let registry = app.model.providers.read().await;
+        if registry.auth_epoch(&provider_id) != Some(epoch) {
+            return Err("Codex OAuth credentials changed before dispatch".to_owned());
+        }
+        Some(CodexAuthWatch {
+            registry: Arc::downgrade(&app.model.providers),
+            changes: registry.subscribe_changes(),
+            provider_id,
+            epoch,
+        })
     } else {
-        OPENAI_CODEX_UNBOUND_WEBSOCKET_SESSIONS
-            .lock()
-            .await
-            .insert(chat_id.clone(), websocket_session);
+        None
+    };
+    let Some(chat_id) = chat_id else {
+        let worker = CodexWebSocketWorker::start(key, shutdown, auth_watch)?;
+        return Ok((worker.jobs.clone(), Some(worker)));
+    };
+    let session = app.chat.sessions.read().await.get(chat_id).cloned();
+    if let Some(session) = session {
+        let mut session = session.lock().await;
+        key.incarnation = Some(session.settings_revision().incarnation());
+        return session
+            .openai_codex_websocket
+            .worker_for(key, shutdown, auth_watch)
+            .map(|tx| (tx, None));
+    }
+    let mut sessions = OPENAI_CODEX_UNBOUND_WEBSOCKET_SESSIONS.lock().await;
+    sessions.retain(|_, session| {
+        session
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.jobs.is_closed())
+    });
+    sessions
+        .entry(chat_id.clone())
+        .or_default()
+        .worker_for(key, shutdown, auth_watch)
+        .map(|tx| (tx, None))
+}
+
+impl OpenAICodexWebSocketSession {
+    fn worker_for(
+        &mut self,
+        key: CodexWorkerKey,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        auth_watch: Option<CodexAuthWatch>,
+    ) -> Result<tokio::sync::mpsc::Sender<CodexWebSocketJob>, String> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.key == key && !worker.jobs.is_closed())
+        {
+            return Ok(self.worker.as_ref().unwrap().jobs.clone());
+        }
+        self.worker = None;
+        let worker = CodexWebSocketWorker::start(key, shutdown, auth_watch)?;
+        let jobs = worker.jobs.clone();
+        self.worker = Some(worker);
+        Ok(jobs)
     }
 }
 
@@ -1927,6 +1864,8 @@ pub(crate) async fn clear_unbound_openai_codex_websocket_session(chat_id: &str) 
 }
 
 async fn commit_cache_guard_snapshot_if_needed(
+    app: &AppState,
+    model_id: &str,
     snapshot_for_commit: Option<(
         Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
         crate::chat::cache_guard::CacheGuardSnapshot,
@@ -1935,22 +1874,17 @@ async fn commit_cache_guard_snapshot_if_needed(
     let Some((session_arc, snapshot)) = snapshot_for_commit else {
         return;
     };
-    crate::chat::cache_guard::commit_cache_guard_snapshot(session_arc, snapshot).await;
+    crate::chat::cache_guard::commit_cache_guard_snapshot(session_arc, snapshot, Some((app.clone(), model_id.to_owned()))).await;
 }
 
 async fn ensure_openai_codex_websocket_connected(
     websocket_endpoint: &str,
     http_parts: &HttpParts,
     abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
+    abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
-    session: &mut OpenAICodexWebSocketSession,
+    session: &mut CodexWebSocketConnection,
 ) -> Result<(), String> {
-    let connection_key = openai_codex_websocket_connection_key(websocket_endpoint, http_parts);
-    if session.connection_key.as_deref() != Some(connection_key.as_str()) {
-        clear_openai_codex_websocket_incremental_state(session, true);
-        session.connection_key = Some(connection_key);
-    }
     if session.connection.is_some() {
         return Ok(());
     }
@@ -1979,6 +1913,11 @@ async fn ensure_openai_codex_websocket_connected(
         }
     }
 
+    verify_provider_request().await?;
+    verify_request_fence()?;
+    if abort_requested(abort_flag.as_ref()) {
+        return Err(ABORT_ERROR_MESSAGE.to_string());
+    }
     let connect = tokio::time::timeout(
         connect_timeout,
         connect_async_tls_with_config(
@@ -1991,8 +1930,12 @@ async fn ensure_openai_codex_websocket_connected(
     let (websocket, response) = tokio::select! {
         result = connect => result
             .map_err(|_| "OpenAI Codex WebSocket connect timed out".to_string())?
-            .map_err(|e| format!("OpenAI Codex WebSocket connect failed: {}", e))?,
-        _ = wait_for_abort_signal(abort_flag.clone(), abort_notify.clone()) => return Err(ABORT_ERROR_MESSAGE.to_string()),
+            .map_err(|e| match e {
+                tokio_tungstenite::tungstenite::Error::Io(_) => format!("OpenAI Codex WebSocket connection setup I/O failed: {e}"),
+                tokio_tungstenite::tungstenite::Error::Http(response) => format!("LLM error ({}): OpenAI Codex WebSocket handshake rejected", response.status()),
+                _ => format!("OpenAI Codex WebSocket connect failed: {e}"),
+            })?,
+        _ = wait_for_abort_signal(abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_string()),
     };
     if let Some(turn_state) = response
         .headers()
@@ -2011,103 +1954,119 @@ async fn ensure_openai_codex_websocket_connected(
     Ok(())
 }
 
-async fn run_openai_codex_websocket_exchange<C: StreamCollector>(
+struct StreamDeadlines {
+    settings: tokio::sync::watch::Receiver<(Duration, Duration)>,
+    started: tokio::time::Instant,
+    last_activity: tokio::time::Instant,
+    total: std::pin::Pin<Box<tokio::time::Sleep>>,
+    idle: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl StreamDeadlines {
+    fn new(settings: tokio::sync::watch::Receiver<(Duration, Duration)>) -> Self {
+        let started = tokio::time::Instant::now();
+        let (total, idle) = *settings.borrow();
+        Self {
+            settings, started, last_activity: started,
+            total: Box::pin(tokio::time::sleep_until(started + total)),
+            idle: Box::pin(tokio::time::sleep_until(started + idle)),
+        }
+    }
+
+    fn progress(&mut self) {
+        self.last_activity = tokio::time::Instant::now();
+        self.idle.as_mut().reset(self.last_activity + self.settings.borrow().1);
+    }
+
+    async fn expired(&mut self) -> bool {
+        loop {
+            tokio::select! {
+                biased;
+                result = self.settings.changed() => {
+                    if result.is_err() {
+                        return tokio::select! { _ = &mut self.total => true, _ = &mut self.idle => false };
+                    }
+                    let (total, idle) = *self.settings.borrow_and_update();
+                    self.total.as_mut().reset(self.started + total);
+                    self.idle.as_mut().reset(self.last_activity + idle);
+                }
+                _ = &mut self.total => return true,
+                _ = &mut self.idle => return false,
+            }
+        }
+    }
+}
+
+async fn run_openai_codex_websocket_exchange(
     websocket_endpoint: &str,
     http_parts: &HttpParts,
-    adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     auth_token: &str,
     abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
+    abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
-    session: &mut OpenAICodexWebSocketSession,
-    prewarm: bool,
-    recovery_budget: Option<&Arc<refact_core::recovery::RecoveryBudget>>,
-    collector: &mut C,
+    session: &mut CodexWebSocketConnection,
+    progress: Option<&StreamProgress>,
+    collector: &mut CodexWebSocketCollector,
+    auth_watch: Option<&CodexAuthWatch>,
 ) -> Result<Vec<ChoiceFinal>, String> {
     ensure_openai_codex_websocket_connected(
         websocket_endpoint,
         http_parts,
         abort_flag.clone(),
-        abort_notify.clone(),
+        abort_token.clone(),
         connect_timeout,
         session,
     )
     .await?;
 
-    let request_body = prepare_openai_codex_websocket_body(&http_parts.body, session, prewarm);
-    let request_kind = if prewarm {
-        "prewarm"
-    } else if request_body.get("previous_response_id").is_some() {
-        "incremental"
-    } else {
-        "full"
-    };
-    let request_input_items = request_body
-        .get("input")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
-    if !prewarm {
-        reserve_model_send(recovery_budget)?;
-    }
-    let mut websocket = session
+    let request_body = prepare_openai_codex_websocket_body(&http_parts.body, session);
+    let incremental = request_body.get("previous_response_id").is_some();
+    let message = tokio_tungstenite::tungstenite::Message::Text(request_body.to_string().into());
+    let websocket = session
         .connection
-        .take()
-        .ok_or_else(|| "OpenAI Codex WebSocket connection is unavailable".to_string())?;
-    let send = websocket.send(tokio_tungstenite::tungstenite::Message::Text(
-        request_body.to_string().into(),
-    ));
+        .as_mut()
+        .ok_or("OpenAI Codex WebSocket connection is unavailable")?;
+    if let Some(watch) = auth_watch {
+        watch.ensure_current().await?;
+    }
+    admit_model_send(progress, abort_flag.as_ref()).await?;
+    if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::ProviderSend); }
+    let send = websocket.send(message);
     tokio::select! {
-        result = send => result.map_err(|e| format!("OpenAI Codex WebSocket send failed: {}", e))?,
-        _ = wait_for_abort_signal(abort_flag.clone(), abort_notify.clone()) => return Err(ABORT_ERROR_MESSAGE.to_string()),
+        result = send => result.map_err(|e| after_prompt_handoff(format!("OpenAI Codex WebSocket send failed: {e}")))?,
+        _ = wait_for_abort_signal(abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_string()),
     };
 
     let mut accumulators: Vec<ChoiceAccumulator> = vec![ChoiceAccumulator::default()];
     let mut response_tracker = OpenAICodexWebSocketResponseTracker::default();
     let mut stream_done = false;
-    let stream_started_at = Instant::now();
-    let mut last_event_at = Instant::now();
-    let mut heartbeat = tokio::time::interval(stream_heartbeat());
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deadlines = StreamDeadlines::new(crate::runtime_settings::subscribe_stream_timeouts());
+    let aborted = wait_for_abort_signal(abort_token);
+    tokio::pin!(aborted);
 
     loop {
         if stream_done {
             break;
         }
         let message = tokio::select! {
-            _ = heartbeat.tick() => {
-                if let Some(ref flag) = abort_flag {
-                    if flag.load(Ordering::SeqCst) {
-                        return Err(ABORT_ERROR_MESSAGE.to_string());
-                    }
-                }
-                if stream_started_at.elapsed() > stream_total_timeout() {
-                    return Err("OpenAI Codex WebSocket stream timeout".to_string());
-                }
-                if last_event_at.elapsed() > stream_idle_timeout() {
-                    return Err("OpenAI Codex WebSocket stream stalled".to_string());
-                }
-                continue;
-            }
-            _ = wait_for_abort_signal(abort_flag.clone(), abort_notify.clone()) => {
-                return Err(ABORT_ERROR_MESSAGE.to_string());
-            }
+            biased;
+            _ = &mut aborted => return Err(ABORT_ERROR_MESSAGE.to_owned()),
+            total = deadlines.expired() => return Err(if total { "OpenAI Codex WebSocket stream timeout" } else { "OpenAI Codex WebSocket stream stalled" }.to_owned()),
             maybe_message = websocket.next() => {
                 match maybe_message {
                     Some(Ok(message)) => message,
                     Some(Err(e)) => {
-                        return Err(format!("OpenAI Codex WebSocket stream error: {}", e));
+                        return Err(format!("OpenAI Codex WebSocket stream error: {e}"));
                     }
                     None => {
                         if !stream_done {
-                            return Err("OpenAI Codex WebSocket ended before completion".to_string());
+                            return Err("OpenAI Codex WebSocket ended before completion".into());
                         }
                         break;
                     }
                 }
             }
         };
-        last_event_at = Instant::now();
 
         let data = match message {
             tokio_tungstenite::tungstenite::Message::Text(text) => text.to_string(),
@@ -2122,60 +2081,61 @@ async fn run_openai_codex_websocket_exchange<C: StreamCollector>(
                 if stream_done {
                     break;
                 }
-                return Err("OpenAI Codex WebSocket closed before completion".to_string());
+                return Err("OpenAI Codex WebSocket closed before completion".into());
             }
             tokio_tungstenite::tungstenite::Message::Frame(_) => continue,
         };
 
-        if let Ok(event) = serde_json::from_str::<Value>(&data) {
-            if let Some(error) = openai_codex_websocket_error_message(&event) {
-                return Err(error);
+        if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::FirstWireByte); }
+        let event: Value = serde_json::from_str(&data)
+            .map_err(|error| format!("Malformed stream chunk: {error}"))?;
+        if let Some(error) = openai_codex_websocket_error_message(&event) {
+            if incremental && !collector.delta_enqueued && codex_websocket_missing_response(&event)
+            {
+                session.last_request_body = None;
+                session.last_response = None;
+                return Err(format!(
+                    "OpenAI Codex WebSocket incremental request rejected: {error}"
+                ));
             }
-            response_tracker.observe_event(&event);
+            return Err(error);
         }
-
-        stream_done = process_stream_event_data(
-            adapter,
-            auth_token,
-            &data,
-            &mut accumulators,
-            collector,
-            true,
-        )?;
+        response_tracker.observe_event(&event);
+        match crate::llm::adapters::openai_responses::OpenAiResponsesAdapter::parse_stream_event(
+            &event,
+        ) {
+            Ok(deltas) => {
+                stream_done =
+                    apply_stream_event_deltas(deltas, auth_token, &mut accumulators, collector)?;
+                if std::mem::take(&mut collector.made_progress) {
+                    deadlines.progress();
+                }
+            }
+            Err(StreamParseError::Skip) => {}
+            Err(StreamParseError::FatalError(error)) => return Err(format!("LLM error: {error}")),
+            Err(StreamParseError::MalformedChunk(error)) => {
+                return Err(format!("Malformed stream chunk: {error}"))
+            }
+        }
+        collector.flush().await?;
     }
 
     session.last_request_body = Some(http_parts.body.clone());
     session.last_response = response_tracker.into_last_response();
-    let response_id = session
-        .last_response
-        .as_ref()
-        .map(|r| r.response_id.as_str())
-        .unwrap_or("");
-    let response_output_items = session
-        .last_response
-        .as_ref()
-        .map(|r| r.output_items.len())
-        .unwrap_or(0);
-    session.connection = Some(websocket);
-    tracing::info!(
-        request_kind,
-        elapsed_ms = stream_started_at.elapsed().as_millis() as u64,
-        input_items = request_input_items,
-        response_id_present = !response_id.is_empty(),
-        output_items = response_output_items,
-        "OpenAI Codex WebSocket exchange completed"
-    );
-    Ok(finalize_accumulators(accumulators, collector))
+    let results = finalize_accumulators(accumulators, collector);
+    collector.flush().await?;
+    Ok(results)
 }
 
 async fn close_openai_codex_websocket_connection(
-    session: &mut OpenAICodexWebSocketSession,
+    mut websocket: super::openai_codex_ws::CodexWebSocket,
     reason: &str,
 ) {
-    let Some(mut websocket) = session.connection.take() else {
-        return;
-    };
-
+    #[cfg(test)]
+    if let Ok((entered, release)) = CODEX_WS_CLOSE_BARRIER.try_with(Clone::clone) {
+        entered.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(10), release.notified()).await;
+    }
     match tokio::time::timeout(Duration::from_millis(500), websocket.close(None)).await {
         Ok(Ok(())) => {
             tracing::debug!(reason, "OpenAI Codex WebSocket connection closed");
@@ -2189,302 +2149,563 @@ async fn close_openai_codex_websocket_connection(
     }
 }
 
-async fn run_llm_websocket_request<C: StreamCollector>(
-    websocket_endpoint: &str,
-    http_parts: &HttpParts,
-    adapter: &dyn crate::llm::adapter::LlmWireAdapter,
-    auth_token: &str,
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-    connect_timeout: Duration,
-    session: &mut OpenAICodexWebSocketSession,
-    recovery_budget: Option<&Arc<refact_core::recovery::RecoveryBudget>>,
-    collector: &mut C,
-) -> Result<Vec<ChoiceFinal>, String> {
-    session.turn_state = None;
-    let should_prewarm = session.last_request_body.is_none();
-    let current_thread = std::thread::current();
-    let thread_name = current_thread.name().unwrap_or("unnamed");
-    tracing::info!(
-        prewarm = should_prewarm,
-        has_previous_request = session.last_request_body.is_some(),
-        body_bytes = json_value_size_estimate(&http_parts.body),
-        thread_name,
-        "OpenAI Codex WebSocket request starting"
-    );
-    if should_prewarm {
-        let mut prewarm_collector = ReplayCollector::default();
-        run_openai_codex_websocket_exchange(
-            websocket_endpoint,
-            http_parts,
-            adapter,
-            auth_token,
-            abort_flag.clone(),
-            abort_notify.clone(),
-            connect_timeout,
-            session,
-            true,
-            recovery_budget,
-            &mut prewarm_collector,
-        )
-        .await?;
-    }
+const CODEX_WS_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const CODEX_WS_EVENT_CAPACITY: usize = 32;
 
-    let result = run_openai_codex_websocket_exchange(
-        websocket_endpoint,
-        http_parts,
-        adapter,
-        auth_token,
-        abort_flag.clone(),
-        abort_notify.clone(),
-        connect_timeout,
-        session,
-        false,
-        recovery_budget,
-        collector,
-    )
-    .await;
+tokio::task_local! {
+    #[cfg(test)]
+    static CODEX_WS_IDLE_OVERRIDE: Duration;
+    #[cfg(test)]
+    static CODEX_WS_CLOSE_BARRIER: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
 
-    match result {
-        Err(error)
-            if recovery_budget.is_some()
-                && is_openai_codex_previous_response_missing_error(&error) =>
-        {
-            clear_openai_codex_websocket_incremental_state(session, true);
-            Err(format!(
-                "OpenAI Codex WebSocket stream ended unexpectedly; incremental state was reset: {error}"
-            ))
+#[derive(Default)]
+struct CodexWebSocketCollector {
+    pending: Vec<CollectorReplayEvent>,
+    activity: Option<Arc<tokio::sync::Notify>>,
+    events: Option<tokio::sync::mpsc::Sender<CollectorReplayEvent>>,
+    delta_enqueued: bool,
+    made_progress: bool,
+}
+
+impl CodexWebSocketCollector {
+    async fn flush(&mut self) -> Result<(), String> {
+        let sender = self.events.as_ref().expect("worker event channel");
+        for event in self.pending.drain(..) {
+            sender
+                .send(event)
+                .await
+                .map_err(|_| ABORT_ERROR_MESSAGE.to_owned())?;
         }
-        Err(error) if is_openai_codex_previous_response_missing_error(&error) => {
-            tracing::warn!(
-                "OpenAI Codex WebSocket previous_response_id was rejected; retrying this request without incremental state: {}",
-                error
-            );
-            clear_openai_codex_websocket_incremental_state(session, true);
-            run_openai_codex_websocket_exchange(
-                websocket_endpoint,
-                http_parts,
-                adapter,
-                auth_token,
-                abort_flag,
-                abort_notify,
-                connect_timeout,
-                session,
-                false,
-                None,
-                collector,
-            )
-            .await
-        }
-        other => other,
+        Ok(())
     }
 }
 
-async fn refresh_openai_codex_after_websocket_auth_rejection(
-    app: AppState,
-    http_client: &reqwest::Client,
-    model_rec: &BaseModelRecord,
-    status: reqwest::StatusCode,
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-) -> Result<Option<String>, String> {
-    let provider_instance_id = openai_codex_instance_id(model_rec).unwrap_or("openai_codex");
-    tokio::select! {
-        res = force_refresh_openai_codex_for_retry(
-            app,
-            http_client,
-            provider_instance_id,
-            status,
-            &model_rec.api_key,
-        ) => res,
-        _ = wait_for_abort_signal(abort_flag, abort_notify) => Err(ABORT_ERROR_MESSAGE.to_string()),
+impl StreamCollector for CodexWebSocketCollector {
+    fn on_activity(&mut self) {
+        if let Some(activity) = self.activity.as_ref() {
+            activity.notify_one();
+        }
+    }
+
+    fn on_delta_ops(&mut self, choice_idx: usize, ops: Vec<DeltaOp>) {
+        self.delta_enqueued |= has_visible_output(&ops);
+        self.made_progress |= qualifies_idle_progress(&ops);
+        self.pending
+            .push(CollectorReplayEvent::DeltaOps(choice_idx, ops));
+    }
+
+    fn on_usage(&mut self, usage: &ChatUsage) {
+        self.pending
+            .push(CollectorReplayEvent::Usage(usage.clone()));
+    }
+
+    fn on_finish(&mut self, choice_idx: usize, finish_reason: Option<String>) {
+        self.pending
+            .push(CollectorReplayEvent::Finish(choice_idx, finish_reason));
     }
 }
 
-async fn run_llm_websocket_request_with_retry<C: StreamCollector>(
-    wire_format: WireFormat,
+struct CodexWebSocketJob {
     websocket_endpoint: String,
     http_parts: HttpParts,
     auth_token: String,
     abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
+    abort_token: Option<tokio_util::sync::CancellationToken>,
     connect_timeout: Duration,
-    max_attempts: usize,
-    session: OpenAICodexWebSocketSession,
     recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
-    collector: &mut C,
-) -> OpenAICodexWebSocketThreadResult {
-    let max_attempts = std::cmp::max(1, max_attempts);
-    let mut session = session;
-    let mut last_error = String::new();
+    progress: Option<StreamProgress>,
+    provider_scope: Option<super::handlers::instant_settings::ProviderScope>,
+    collector: CodexWebSocketCollector,
+    fence: Option<RequestFence>,
+    count_handoff: Option<CountHandoff>,
+    auth_retry: bool,
+    result: tokio::sync::oneshot::Sender<Result<Vec<ChoiceFinal>, String>>,
+}
 
-    for attempt in 0..max_attempts {
-        let activity = Arc::new(AtomicBool::new(false));
-        let request = run_llm_websocket_request_on_large_stack(
-            wire_format,
-            websocket_endpoint.clone(),
-            HttpParts {
-                url: http_parts.url.clone(),
-                headers: http_parts.headers.clone(),
-                body: http_parts.body.clone(),
-            },
-            auth_token.clone(),
-            abort_flag.clone(),
-            abort_notify.clone(),
-            connect_timeout,
-            session,
-            recovery_budget.clone(),
-            activity.clone(),
-        );
-        tokio::pin!(request);
-        let mut activity_tick = tokio::time::interval(Duration::from_millis(100));
-        let result = loop {
-            tokio::select! {
-                result = &mut request => break result,
-                _ = activity_tick.tick() => {
-                    if activity.swap(false, Ordering::SeqCst) && !abort_requested(abort_flag.as_ref()) {
-                        collector.on_activity();
-                    }
-                }
-            }
-        };
+#[derive(Clone)]
+struct CodexAuthWatch {
+    registry: std::sync::Weak<tokio::sync::RwLock<ProviderRegistry>>,
+    changes: tokio::sync::watch::Receiver<u64>,
+    provider_id: String,
+    epoch: u64,
+}
 
-        match result {
-            Ok((results, replay_collector, returned_session)) => {
-                if attempt > 0 {
-                    tracing::info!(
-                        attempt = attempt + 1,
-                        max_attempts,
-                        "OpenAI Codex WebSocket request recovered after retry"
-                    );
-                }
-                return Ok((results, replay_collector, returned_session));
-            }
-            Err((error, returned_session)) => {
-                if abort_requested(abort_flag.as_ref()) || is_abort_error(&error) {
-                    return Err((error, returned_session));
-                }
-                last_error = error;
-                session = returned_session;
-                clear_openai_codex_websocket_incremental_state(&mut session, true);
-                if !classify_llm_error_for_retry(&last_error).is_retryable_transient() {
-                    return Err((last_error, session));
-                }
-            }
+impl CodexAuthWatch {
+    async fn ensure_current(&self) -> Result<(), String> {
+        let registry = self.registry.upgrade().ok_or("Provider registry closed")?;
+        if registry.read().await.auth_epoch(&self.provider_id) != Some(self.epoch) {
+            return Err("Codex OAuth credentials changed before dispatch".into());
         }
+        Ok(())
+    }
+}
 
-        if attempt + 1 == max_attempts {
+async fn wait_for_codex_auth_revocation(watch: Option<CodexAuthWatch>) {
+    let Some(mut watch) = watch else {
+        return std::future::pending().await;
+    };
+    while watch.changes.changed().await.is_ok() {
+        let Some(registry) = watch.registry.upgrade() else {
+            break;
+        };
+        if registry.read().await.auth_epoch(&watch.provider_id) != Some(watch.epoch) {
             break;
         }
-
-        tracing::warn!(
-            attempt = attempt + 1,
-            max_attempts,
-            error = %last_error,
-            "OpenAI Codex WebSocket request failed; retrying"
-        );
-        if let Err(error) =
-            wait_before_llm_transport_retry(attempt, abort_flag.clone(), abort_notify.clone()).await
-        {
-            return Err((error, session));
-        }
     }
-
-    Err((last_error, session))
 }
 
-type OpenAICodexWebSocketThreadResult = Result<
-    (
-        Vec<ChoiceFinal>,
-        ReplayCollector,
-        OpenAICodexWebSocketSession,
-    ),
-    (String, OpenAICodexWebSocketSession),
->;
+pub(crate) struct CodexWebSocketWorker {
+    key: CodexWorkerKey,
+    jobs: tokio::sync::mpsc::Sender<CodexWebSocketJob>,
+    stop: tokio_util::sync::CancellationToken,
+    owner_runtime: tokio::runtime::Handle,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
 
-async fn run_llm_websocket_request_on_large_stack(
-    wire_format: WireFormat,
-    websocket_endpoint: String,
-    http_parts: HttpParts,
-    auth_token: String,
-    abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
-    connect_timeout: Duration,
-    mut session: OpenAICodexWebSocketSession,
-    recovery_budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
-    activity: Arc<AtomicBool>,
-) -> OpenAICodexWebSocketThreadResult {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let spawn_result = std::thread::Builder::new()
-        .name("openai-codex-websocket".to_string())
-        .stack_size(openai_codex_websocket_thread_stack_bytes())
-        .spawn(move || {
-            let result = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => {
-                    let adapter = get_adapter(wire_format);
-                    let mut replay_collector = ReplayCollector {
-                        activity: Some(activity),
-                        ..Default::default()
+impl CodexWebSocketWorker {
+    fn start(
+        key: CodexWorkerKey,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        auth_watch: Option<CodexAuthWatch>,
+    ) -> Result<Self, String> {
+        let (jobs, receiver) = tokio::sync::mpsc::channel(1);
+        let stop = tokio_util::sync::CancellationToken::new();
+        let worker_stop = stop.clone();
+        let owner_runtime = tokio::runtime::Handle::current();
+        let idle_timeout = CODEX_WS_IDLE_TIMEOUT;
+        #[cfg(test)]
+        let idle_timeout = CODEX_WS_IDLE_OVERRIDE
+            .try_with(|value| *value)
+            .unwrap_or(idle_timeout);
+        #[cfg(test)]
+        let close_barrier = CODEX_WS_CLOSE_BARRIER.try_with(Clone::clone).ok();
+        let thread = std::thread::Builder::new()
+            .name("openai-codex-websocket".to_owned())
+            .stack_size(openai_codex_websocket_thread_stack_bytes())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                let worker = codex_websocket_worker_loop(
+                    receiver,
+                    worker_stop,
+                    shutdown,
+                    idle_timeout,
+                    auth_watch,
+                );
+                #[cfg(test)]
+                if let Some(barrier) = close_barrier {
+                    runtime.block_on(CODEX_WS_CLOSE_BARRIER.scope(barrier, worker));
+                    return;
+                }
+                runtime.block_on(worker);
+            })
+            .map_err(|error| format!("OpenAI Codex WebSocket worker start failed: {error}"))?;
+        Ok(Self {
+            key,
+            jobs,
+            stop,
+            owner_runtime,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for CodexWebSocketWorker {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(thread) = self.thread.take() {
+            self.owner_runtime.spawn_blocking(move || {
+                if thread.join().is_err() {
+                    tracing::warn!("OpenAI Codex WebSocket worker panicked");
+                }
+            });
+        }
+    }
+}
+
+async fn close_codex_worker_connection(session: &mut CodexWebSocketConnection, reason: &str) {
+    let websocket = session.connection.take();
+    *session = CodexWebSocketConnection::default();
+    if let Some(websocket) = websocket {
+        close_openai_codex_websocket_connection(websocket, reason).await;
+    }
+}
+
+async fn codex_websocket_worker_loop(
+    mut jobs: tokio::sync::mpsc::Receiver<CodexWebSocketJob>,
+    stop: tokio_util::sync::CancellationToken,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    idle_timeout: Duration,
+    auth_watch: Option<CodexAuthWatch>,
+) {
+    use tokio_tungstenite::tungstenite::Message;
+    let mut session = CodexWebSocketConnection::default();
+    let shutdown = async {
+        if !*shutdown.borrow_and_update() {
+            let _ = shutdown.wait_for(|active| *active).await;
+        }
+        let _ = shutdown.wait_for(|active| !*active).await;
+    };
+    tokio::pin!(shutdown);
+    let auth_revoked = wait_for_codex_auth_revocation(auth_watch.clone());
+    tokio::pin!(auth_revoked);
+    let idle = tokio::time::sleep(idle_timeout);
+    tokio::pin!(idle);
+    loop {
+        let job = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = &mut shutdown => break,
+            _ = &mut auth_revoked => break,
+            frame = async { session.connection.as_mut().expect("connected").next().await }, if session.connection.is_some() => {
+                match frame {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                        let socket = session.connection.as_mut().unwrap();
+                        if !matches!(tokio::time::timeout(Duration::from_millis(500), socket.flush()).await, Ok(Ok(()))) {
+                            close_codex_worker_connection(&mut session, "idle heartbeat failed").await;
+                        }
+                    }
+                    _ => close_codex_worker_connection(&mut session, "idle peer closed or sent unexpected data").await,
+                }
+                continue;
+            }
+            job = jobs.recv() => match job { Some(job) => job, None => break },
+            _ = &mut idle => break,
+        };
+        let CodexWebSocketJob {
+            websocket_endpoint,
+            http_parts,
+            auth_token,
+            abort_flag,
+            abort_token,
+            connect_timeout,
+            recovery_budget,
+            progress,
+            provider_scope,
+            mut collector,
+            mut result,
+            fence,
+            count_handoff,
+            auth_retry,
+        } = job;
+        let outcome = {
+            let exchange = async {
+                reserve_model_send(recovery_budget.as_ref())?;
+                for attempt in 0..2 {
+                    let request = run_openai_codex_websocket_exchange(
+                        &websocket_endpoint,
+                        &http_parts,
+                        &auth_token,
+                        abort_flag.clone(),
+                        abort_token.clone(),
+                        connect_timeout,
+                        &mut session,
+                        progress.as_ref(),
+                        &mut collector,
+                        auth_watch.as_ref(),
+                    );
+                    let outcome = if attempt == 0 {
+                        request.await
+                    } else {
+                        AUTH_RETRY.scope((), request).await
                     };
-                    let outcome = runtime.block_on(async {
-                        let outcome = {
-                            let request = run_llm_websocket_request(
-                                &websocket_endpoint,
-                                &http_parts,
-                                adapter,
-                                &auth_token,
-                                abort_flag,
-                                abort_notify,
-                                connect_timeout,
-                                &mut session,
-                                recovery_budget.as_ref(),
-                                &mut replay_collector,
-                            );
-                            tokio::select! {
-                                outcome = request => outcome,
-                                error = wait_for_recovery_stop(recovery_budget.clone()) => Err(error),
-                            }
-                        };
-                        let close_reason = if outcome.is_ok() {
-                            "websocket_thread_success"
-                        } else {
-                            "websocket_thread_error"
-                        };
-                        close_openai_codex_websocket_connection(&mut session, close_reason).await;
-                        outcome
-                    });
                     match outcome {
-                        Ok(results) => Ok((results, replay_collector, session)),
-                        Err(error) => Err((error, session)),
+                        Err(error)
+                            if attempt == 0
+                                && error.starts_with(
+                                    "OpenAI Codex WebSocket incremental request rejected:",
+                                ) =>
+                        {
+                            invalidate_count_handoff();
+                            if let Some(budget) = recovery_budget.as_ref() {
+                                budget.start_recovery();
+                            }
+                            reserve_model_send(recovery_budget.as_ref())?;
+                        }
+                        Err(error)
+                            if attempt == 0
+                                && error.starts_with(
+                                    "OpenAI Codex WebSocket connection setup I/O failed:",
+                                ) => {}
+                        other => return other,
                     }
                 }
-                Err(error) => Err((
-                    format!("OpenAI Codex WebSocket runtime build failed: {}", error),
-                    session,
-                )),
+                unreachable!()
             };
-            let _ = tx.send(result);
-        });
-
-    if let Err(error) = spawn_result {
-        return Err((
-            format!("OpenAI Codex WebSocket thread spawn failed: {}", error),
-            OpenAICodexWebSocketSession::default(),
-        ));
+            let exchange = with_provider_scope(
+                provider_scope,
+                COUNT_HANDOFF.scope(
+                    count_handoff,
+                    REQUEST_FENCE.scope(fence, async {
+                        if auth_retry {
+                            AUTH_RETRY.scope((), exchange).await
+                        } else {
+                            exchange.await
+                        }
+                    }),
+                ),
+            );
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => Err(ABORT_ERROR_MESSAGE.to_owned()),
+                _ = &mut shutdown => Err(ABORT_ERROR_MESSAGE.to_owned()),
+                _ = result.closed() => Err(ABORT_ERROR_MESSAGE.to_owned()),
+                _ = wait_for_abort_signal(abort_token.clone()) => Err(ABORT_ERROR_MESSAGE.to_owned()),
+                error = wait_for_recovery_stop(recovery_budget.clone()) => Err(error),
+                outcome = exchange => outcome,
+            }
+        };
+        drop(collector);
+        let failed = outcome.is_err();
+        let delivered = result.send(outcome).is_ok();
+        if failed || !delivered {
+            close_codex_worker_connection(&mut session, "interrupted").await;
+        }
+        idle.as_mut()
+            .reset(tokio::time::Instant::now() + idle_timeout);
     }
+    jobs.close();
+    close_codex_worker_connection(&mut session, "worker shutdown").await;
+}
 
-    rx.await.map_err(|error| {
-        (
-            format!(
-                "OpenAI Codex WebSocket thread stopped before reporting result: {}",
-                error
-            ),
-            OpenAICodexWebSocketSession::default(),
-        )
-    })?
+fn copy_http_parts(parts: &HttpParts) -> HttpParts {
+    HttpParts {
+        url: parts.url.clone(),
+        headers: parts.headers.clone(),
+        body: parts.body.clone(),
+    }
+}
+
+fn set_oauth_retry_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    model: &BaseModelRecord,
+) -> Result<(), String> {
+    let bearer = if model.auth_token.is_empty() {
+        &model.api_key
+    } else {
+        &model.auth_token
+    };
+    set_bearer_authorization_header(headers, bearer)
+}
+
+async fn refresh_oauth_after_rejection(
+    app: &AppState,
+    params: &StreamRunParams,
+    fence: Option<&RequestFence>,
+    status: reqwest::StatusCode,
+) -> Result<Option<crate::providers::oauth_refresh::RefreshReceipt>, String> {
+    #[cfg(test)]
+    if let Some(id) = claude_code_instance_id(&params.model_rec) {
+        if let Ok(provider) = claude_cloud_tests::REFRESH_HOOK.try_with(|hook| {
+            let mut hook = hook.borrow_mut();
+            let config = params
+                .model_rec
+                .extra_headers
+                .get(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
+                .and_then(|value| {
+                    serde_json::from_str::<refact_core::claude_backend::ClaudeTransportConfig>(
+                        value,
+                    )
+                    .ok()
+                });
+            let token = config
+                .and_then(|config| config.auth_token)
+                .unwrap_or_else(|| params.model_rec.auth_token.clone());
+            hook.calls.push((id.to_owned(), status, token));
+            hook.provider.clone()
+        }) {
+            let Some(provider) = provider else {
+                return Ok(None);
+            };
+            let mut model = params.model_rec.clone();
+            if model
+                .extra_headers
+                .contains_key(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
+            {
+                if !provider.is_console_oauth() {
+                    return Err("Claude OAuth mode changed during refresh".into());
+                }
+                model.extra_headers.insert(
+                    refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER.into(),
+                    serde_json::to_string(&provider.resolved_transport()).unwrap(),
+                );
+            } else {
+                if !provider.is_subscription() {
+                    return Err("Claude OAuth mode changed during refresh".into());
+                }
+                model.auth_token = provider.resolve_auth()?;
+            }
+            return Ok(Some(
+                crate::providers::oauth_refresh::RefreshReceipt::fixture(&app.gcx, model).await,
+            ));
+        }
+    }
+    if crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec).is_none() {
+        return Ok(None);
+    }
+    verify_provider_retry().await?;
+    if let Some(fence) = fence {
+        fence.verify_privacy()?;
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => Err(ABORT_ERROR_MESSAGE.to_owned()),
+        receipt = crate::providers::oauth_refresh::refresh_oauth_model_for_retry(&app.gcx, &params.model_rec, status) => receipt,
+    }
+}
+
+async fn run_codex_websocket_job<C: StreamCollector>(
+    app: &AppState,
+    params: &StreamRunParams,
+    websocket_endpoint: &str,
+    http_parts: HttpParts,
+    connect_timeout: Duration,
+    progress: Option<&StreamProgress>,
+    collector: &mut C,
+    partial_output_emitted: &mut bool,
+    clearance: Option<Arc<ClearanceStamp>>,
+) -> Result<Vec<ChoiceFinal>, String> {
+    let provider_instance = params.model_rec.id.split('/').next().unwrap_or_default();
+    let provider_revision = app
+        .model
+        .providers
+        .read()
+        .await
+        .instance_revisions()
+        .get(provider_instance)
+        .copied();
+    let key = CodexWorkerKey {
+        endpoint: websocket_endpoint.to_owned(),
+        model: params.model_rec.id.clone(),
+        headers: http_parts.headers.clone(),
+        auth_scope: openai_codex_instance_id(&params.model_rec).and_then(|id| {
+            crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec)
+                .map(|epoch| (id.to_owned(), epoch))
+        }),
+        incarnation: None,
+    };
+    let (jobs, _ephemeral_owner) =
+        openai_codex_worker_for_send(app, params.chat_id.as_ref(), key).await?;
+    let (result, outcome) = tokio::sync::oneshot::channel();
+    let (events, events_rx) = tokio::sync::mpsc::channel(CODEX_WS_EVENT_CAPACITY);
+    let activity = Arc::new(tokio::sync::Notify::new());
+    let job = CodexWebSocketJob {
+        websocket_endpoint: websocket_endpoint.to_owned(),
+        http_parts,
+        auth_token: params.model_rec.auth_token.clone(),
+        abort_flag: params.abort_flag.clone(),
+        abort_token: params.abort_token.clone(),
+        connect_timeout,
+        recovery_budget: params.recovery_budget.clone(),
+        progress: progress.cloned(),
+        provider_scope: capture_provider_scope(),
+        collector: CodexWebSocketCollector {
+            events: Some(events),
+            activity: Some(activity.clone()),
+            ..Default::default()
+        },
+        result,
+        fence: REQUEST_FENCE
+            .try_with(Clone::clone)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                clearance.map(|privacy| RequestFence {
+                    app: app.clone(),
+                    privacy,
+                    provider_instance: provider_instance.to_owned(),
+                    provider_revision,
+                    oauth_epoch: None,
+                })
+            }),
+        count_handoff: COUNT_HANDOFF.try_with(Clone::clone).ok().flatten(),
+        auth_retry: AUTH_RETRY.try_with(|_| ()).is_ok(),
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => return Err(ABORT_ERROR_MESSAGE.to_owned()),
+        error = wait_for_recovery_stop(params.recovery_budget.clone()) => return Err(error),
+        sent = jobs.send(job) => sent.map_err(|_| "OpenAI Codex WebSocket worker stopped".to_owned())?,
+    }
+    receive_codex_worker_events(params, outcome, events_rx, &activity, collector, partial_output_emitted).await
+}
+
+async fn receive_codex_worker_events<C: StreamCollector>(
+    params: &StreamRunParams,
+    mut outcome: tokio::sync::oneshot::Receiver<Result<Vec<ChoiceFinal>, String>>,
+    mut events_rx: tokio::sync::mpsc::Receiver<CollectorReplayEvent>,
+    activity: &tokio::sync::Notify,
+    collector: &mut C,
+    partial_output_emitted: &mut bool,
+) -> Result<Vec<ChoiceFinal>, String> {
+    let mut events_open = true;
+    let result = loop {
+        tokio::select! {
+            result = &mut outcome => break result.map_err(|_| "OpenAI Codex WebSocket worker stopped without a result".to_owned())?,
+            _ = wait_for_abort_signal(params.abort_token.clone()) => break Err(ABORT_ERROR_MESSAGE.to_owned()),
+            error = wait_for_recovery_stop(params.recovery_budget.clone()) => break Err(error),
+            event = events_rx.recv(), if events_open => {
+                if let Some(event) = event {
+                    *partial_output_emitted |= event.apply(collector);
+                } else {
+                    events_open = false;
+                }
+            }
+            _ = activity.notified() => {
+                if !abort_requested(params.abort_flag.as_ref()) {
+                    collector.on_activity();
+                }
+            }
+        }
+    };
+    if result.is_ok()
+        && !abort_requested(params.abort_flag.as_ref())
+        && activity.notified().now_or_never().is_some()
+    {
+        collector.on_activity();
+    }
+    let mut tail = 0;
+    while let Ok(event) = events_rx.try_recv() {
+        *partial_output_emitted |= event.apply(collector);
+        tail += 1;
+        if tail % 16 == 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+    result
+}
+
+fn stream_error_has_rate_limit_status(event: &Value) -> bool {
+    fn is_rate_limit_value(value: &Value) -> bool {
+        value.as_u64() == Some(429)
+            || value.as_str().is_some_and(|status| {
+                matches!(
+                    status,
+                    "429"
+                        | "rate_limit_error"
+                        | "rate_limit_exceeded"
+                        | "too_many_requests"
+                        | "RESOURCE_EXHAUSTED"
+                )
+            })
+    }
+    [
+        Some(event),
+        event.get("error"),
+        event.pointer("/response/error"),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|error| {
+        ["status", "status_code", "code", "type"]
+            .iter()
+            .any(|field| error.get(*field).is_some_and(is_rate_limit_value))
+    })
 }
 
 fn openai_codex_websocket_error_message(event: &Value) -> Option<String> {
@@ -2494,7 +2715,7 @@ fn openai_codex_websocket_error_message(event: &Value) -> Option<String> {
     let status = event
         .get("status")
         .or_else(|| event.get("status_code"))
-        .and_then(|v| v.as_u64());
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
     let nested = event.get("error");
     let code = nested
         .and_then(|e| e.get("code"))
@@ -2505,6 +2726,11 @@ fn openai_codex_websocket_error_message(event: &Value) -> Option<String> {
         .or_else(|| event.get("message"))
         .and_then(|v| v.as_str())
         .unwrap_or("websocket error");
+    if stream_error_has_rate_limit_status(event) {
+        return Some(format!(
+            "LLM error (429 Too Many Requests): OpenAI Codex WebSocket status=429: {message}"
+        ));
+    }
     Some(match (status, code) {
         (Some(status), Some(code)) => {
             format!("OpenAI Codex WebSocket error status={status} code={code}: {message}")
@@ -2517,10 +2743,23 @@ fn openai_codex_websocket_error_message(event: &Value) -> Option<String> {
     })
 }
 
-fn is_openai_codex_previous_response_missing_error(error: &str) -> bool {
-    error.contains("previous_response_not_found")
-        || error.contains("Previous response with id")
-        || error.contains("previous_response_id")
+fn codex_websocket_missing_response(event: &Value) -> bool {
+    !stream_error_has_rate_limit_status(event)
+        && event
+            .pointer("/error/code")
+            .or_else(|| event.get("code"))
+            .and_then(Value::as_str)
+            == Some("previous_response_not_found")
+}
+
+fn response_stream_with_timing(response: reqwest::Response) -> impl futures::Stream<Item = Result<hyper::body::Bytes, reqwest::Error>> + Send {
+    let mut timing = super::request_timing::capture();
+    response.bytes_stream().map(move |chunk| {
+        if chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+            if let Some(timing) = timing.take() { timing.mark(super::request_timing::Stage::FirstWireByte); }
+        }
+        chunk
+    })
 }
 
 async fn run_llm_ndjson_request<C: StreamCollector>(
@@ -2528,48 +2767,51 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
     adapter: &dyn crate::llm::adapter::LlmWireAdapter,
     auth_token: &str,
     abort_flag: Option<Arc<AtomicBool>>,
-    abort_notify: Option<Arc<tokio::sync::Notify>>,
+    abort_token: Option<tokio_util::sync::CancellationToken>,
     collector: &mut C,
     request_sent_at: Option<Instant>,
     chat_id: Option<&str>,
     bedrock: bool,
 ) -> Result<Vec<ChoiceFinal>, String> {
+    consume_llm_ndjson_frames(
+        response_stream_with_timing(response), adapter, auth_token, abort_flag, abort_token, collector,
+        request_sent_at, chat_id, bedrock, crate::runtime_settings::subscribe_stream_timeouts(),
+    ).await
+}
+
+async fn consume_llm_ndjson_frames<C: StreamCollector>(
+    stream: impl futures::Stream<Item = Result<hyper::body::Bytes, reqwest::Error>> + Send,
+    adapter: &dyn crate::llm::adapter::LlmWireAdapter,
+    auth_token: &str,
+    abort_flag: Option<Arc<AtomicBool>>,
+    abort_token: Option<tokio_util::sync::CancellationToken>,
+    collector: &mut C,
+    request_sent_at: Option<Instant>,
+    chat_id: Option<&str>,
+    bedrock: bool,
+    timeouts: tokio::sync::watch::Receiver<(Duration, Duration)>,
+) -> Result<Vec<ChoiceFinal>, String> {
     if abort_requested(abort_flag.as_ref()) {
         return Err(ABORT_ERROR_MESSAGE.to_string());
     }
-    let mut stream = response.bytes_stream();
+    tokio::pin!(stream);
     let mut pending = Vec::new();
     let mut decoder = refact_claude_cloud::BedrockEventStreamDecoder::new();
     let mut accumulators: Vec<ChoiceAccumulator> = vec![ChoiceAccumulator::default()];
     let mut stream_done = false;
     let mut provider_ttft_recorded = false;
-    let stream_started_at = Instant::now();
-    let mut last_event_at = Instant::now();
-    let mut heartbeat = tokio::time::interval(stream_heartbeat());
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deadlines = StreamDeadlines::new(timeouts);
+    let aborted = wait_for_abort_signal(abort_token);
+    tokio::pin!(aborted);
 
     loop {
         if stream_done {
             break;
         }
         let bytes = tokio::select! {
-            _ = heartbeat.tick() => {
-                if let Some(ref flag) = abort_flag {
-                    if flag.load(Ordering::SeqCst) {
-                        return Err(ABORT_ERROR_MESSAGE.to_string());
-                    }
-                }
-                if stream_started_at.elapsed() > stream_total_timeout() {
-                    return Err("LLM stream timeout".to_string());
-                }
-                if last_event_at.elapsed() > stream_idle_timeout() {
-                    return Err("LLM stream stalled".to_string());
-                }
-                continue;
-            }
-            _ = wait_for_abort_signal(abort_flag.clone(), abort_notify.clone()) => {
-                return Err(ABORT_ERROR_MESSAGE.to_string());
-            }
+            biased;
+            _ = &mut aborted => return Err(ABORT_ERROR_MESSAGE.to_owned()),
+            total = deadlines.expired() => return Err(if total { "LLM stream timeout" } else { "LLM stream stalled" }.to_owned()),
             maybe_bytes = stream.next() => {
                 match maybe_bytes {
                     Some(Ok(bytes)) => bytes,
@@ -2595,7 +2837,6 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
                 }
             }
         };
-        last_event_at = Instant::now();
         let mut has_complete_event = request_sent_at.is_some() && !provider_ttft_recorded && {
             let mut line_has_content = false;
             pending.iter().chain(bytes.iter()).any(|byte| {
@@ -2609,6 +2850,8 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
                 }
             })
         };
+        let mut partial = false;
+        let mut tracked = PartialOutputCollector { collector, partial_output_emitted: &mut partial, made_progress: false };
         stream_done = if bedrock {
             let mut done = false;
             let events = decoder.push(&bytes)?;
@@ -2619,7 +2862,7 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
                     auth_token,
                     &data,
                     &mut accumulators,
-                    collector,
+                    &mut tracked,
                     true,
                 )?;
             }
@@ -2631,9 +2874,12 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
                 &mut pending,
                 &bytes,
                 &mut accumulators,
-                collector,
+                &mut tracked,
             )?
         };
+        if tracked.made_progress {
+            deadlines.progress();
+        }
         if !provider_ttft_recorded && has_complete_event {
             if let Some(started_at) = request_sent_at {
                 perf_diagnostics::record(
@@ -2660,9 +2906,177 @@ async fn run_llm_ndjson_request<C: StreamCollector>(
     Ok(finalize_accumulators(accumulators, collector))
 }
 
+#[derive(Clone)]
+pub(super) struct StreamProgress {
+    session: Weak<tokio::sync::Mutex<ChatSession>>,
+    turn_id: u32,
+    message_id: String,
+    timing: Option<Arc<super::request_timing::RequestTiming>>,
+}
+
+impl StreamProgress {
+    pub(super) fn new(
+        session: &Arc<tokio::sync::Mutex<ChatSession>>,
+        turn_id: u32,
+        message_id: String,
+    ) -> Self {
+        Self {
+            session: Arc::downgrade(session),
+            turn_id,
+            message_id,
+            timing: super::request_timing::capture(),
+        }
+    }
+
+    pub(super) fn mark_timing(&self, stage: super::request_timing::Stage) {
+        if let Some(timing) = &self.timing { timing.mark(stage); }
+    }
+
+    pub(super) fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    pub(super) fn advance_locked(&self, session: &mut ChatSession, stage: TurnProgressStage) {
+        if !session.abort_flag.load(Ordering::Acquire)
+            && !session.user_interrupt_flag.load(Ordering::Acquire)
+            && session
+                .draft_message
+                .as_ref()
+                .is_some_and(|draft| draft.message_id == self.message_id)
+            && session
+                .recovery_budget
+                .as_ref()
+                .is_none_or(|budget| budget.check().is_ok())
+        {
+            session.advance_turn_progress(self.turn_id, stage);
+        }
+    }
+}
+
+async fn advance_stream_progress(progress: Option<&StreamProgress>, stage: TurnProgressStage) {
+    if let Some(progress) = progress {
+        if let Some(session) = progress.session.upgrade() {
+            progress.advance_locked(&mut *session.lock().await, stage);
+        }
+    }
+}
+
 pub enum LlmStreamOutcome {
     Choices(Vec<ChoiceFinal>),
     PausedForCacheGuard,
+}
+
+#[derive(Clone)]
+struct RequestFence {
+    app: AppState,
+    privacy: Arc<ClearanceStamp>,
+    provider_instance: String,
+    provider_revision: Option<u64>,
+    oauth_epoch: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct CountHandoff(Arc<std::sync::Mutex<Option<RequestFence>>>);
+
+impl CountHandoff {
+    pub(super) async fn scope<F: std::future::Future>(&self, future: F) -> F::Output {
+        COUNT_HANDOFF.scope(Some(self.clone()), future).await
+    }
+
+    pub(super) fn is_current(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
+    pub(super) fn verify(&self) -> Result<(), LlmStreamError> {
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(|| ABORT_ERROR_MESSAGE.to_owned())?
+            .verify()?;
+        Ok(())
+    }
+}
+
+tokio::task_local! {
+    static REQUEST_FENCE: Option<RequestFence>;
+    static AUTH_RETRY: ();
+    static OAUTH_PROVIDER_REVISION: Option<u64>;
+    static COUNT_HANDOFF: Option<CountHandoff>;
+}
+
+impl RequestFence {
+    fn verify(&self) -> Result<(), String> {
+        let providers =
+            self.app.model.providers.try_read().map_err(|_| {
+                super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.to_owned()
+            })?;
+        if providers
+            .instance_revisions()
+            .get(&self.provider_instance)
+            .copied()
+            != self.provider_revision
+        {
+            return Err(super::handlers::instant_settings::SETTINGS_DISPATCH_REFUSED.into());
+        }
+        if self
+            .oauth_epoch
+            .is_some_and(|epoch| providers.auth_epoch(&self.provider_instance) != Some(epoch))
+        {
+            return Err("Provider OAuth credentials changed before dispatch".into());
+        }
+        self.verify_privacy()
+    }
+
+    fn verify_privacy(&self) -> Result<(), String> {
+        self.privacy
+            .try_commit_scope(&self.app.gcx)
+            .map(|_| ())
+            .ok_or_else(|| refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.into())
+    }
+}
+
+fn verify_request_fence() -> Result<(), String> {
+    REQUEST_FENCE
+        .try_with(|fence| fence.as_ref().map_or(Ok(()), RequestFence::verify))
+        .unwrap_or(Ok(()))
+}
+
+async fn admit_model_send(
+    progress: Option<&StreamProgress>,
+    abort_flag: Option<&Arc<AtomicBool>>,
+) -> Result<(), String> {
+    advance_stream_progress(progress, TurnProgressStage::Provider).await;
+    let retry = AUTH_RETRY.try_with(|_| ()).is_ok();
+    let scope = capture_provider_scope();
+    let handoff = COUNT_HANDOFF.try_with(Clone::clone).ok().flatten();
+    admit_provider_request_checked(retry, || {
+        if abort_requested(abort_flag) {
+            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+        }
+        verify_request_fence()?;
+        if let Some(handoff) = &handoff {
+            if scope
+                .as_ref()
+                .is_some_and(|scope| scope.main_request && !scope.admitted.load(Ordering::Acquire))
+            {
+                if let Ok(Some(fence)) = REQUEST_FENCE.try_with(Clone::clone) {
+                    *handoff.0.lock().unwrap() = Some(fence);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(String::from)
+}
+
+fn invalidate_count_handoff() {
+    let _ = COUNT_HANDOFF.try_with(|handoff| {
+        if let Some(handoff) = handoff {
+            handoff.0.lock().unwrap().take();
+        }
+    });
 }
 
 fn build_http_for_attempt(
@@ -2684,24 +3098,126 @@ struct PreparedLlmStreamRequest {
     wire_format: WireFormat,
     adapter: &'static dyn crate::llm::adapter::LlmWireAdapter,
     adapter_settings: AdapterSettings,
-    http_parts: HttpParts,
+    http_parts: Arc<HttpParts>,
+    http_body: hyper::body::Bytes,
+    request_model_id: String,
+    request_message_count: usize,
+    fence: Option<RequestFence>,
     command_credential: Option<String>,
     snapshot_for_commit: Option<(
         Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>,
         crate::chat::cache_guard::CacheGuardSnapshot,
     )>,
-    header_retry_config: Option<(Duration, usize)>,
+    header_deadline: Option<Duration>,
 }
 
+static WIRE_PREPARATION_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+#[cfg(test)]
+tokio::task_local! {
+    static WIRE_PREPARATION_GATE: (
+        tokio::sync::mpsc::UnboundedSender<()>,
+        tokio_util::sync::CancellationToken,
+    );
+}
+
+async fn prepare_wire_on_worker<T: Send + 'static>(
+    work: impl FnOnce(&tokio_util::sync::CancellationToken) -> Result<T, LlmStreamError> + Send + 'static,
+) -> Result<T, LlmStreamError> {
+    let permit = WIRE_PREPARATION_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| LlmStreamError::new("Provider wire preparation unavailable", false))?;
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
+    #[cfg(test)]
+    let gate = WIRE_PREPARATION_GATE.try_with(Clone::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! { _ = release.cancelled() => {}, _ = cancellation.cancelled() => {} }
+            });
+        }
+        check_wire_cancellation(&cancellation)?;
+        work(&cancellation)
+    })
+    .await
+    .map_err(|_| LlmStreamError::new("Provider wire preparation failed", false))?
+}
+
+fn check_wire_cancellation(
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<(), LlmStreamError> {
+    if cancellation.is_cancelled() {
+        return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
+    }
+    Ok(())
+}
+
+type PreparedClearance = (refact_privacy::Cleared<LlmRequest>, ClearanceStamp);
+
+async fn prepare_destination_clearance(
+    gcx: crate::global_context::SharedGlobalContext,
+    request: LlmRequest,
+    model: BaseModelRecord,
+) -> Result<PreparedClearance, LlmStreamError> {
+    super::request_timing::mark(super::request_timing::Stage::PrivacyStart);
+    let result = prepare_wire_on_worker(move |cancellation| {
+        let cleared = clear_for_model_at_handoff(&gcx, request, &model)?;
+        check_wire_cancellation(cancellation)?;
+        Ok(cleared)
+    }).await;
+    super::request_timing::mark(super::request_timing::Stage::PrivacyEnd);
+    result
+}
+
+#[cfg(test)]
 async fn prepare_llm_stream_request(
     app: &AppState,
     params: &StreamRunParams,
     prepare_started_at: Option<Instant>,
-    provider_bucket: &str,
-    pressure_permit: &mut Option<Permit>,
+    progress: Option<&StreamProgress>,
+) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
+    verify_provider_request().await?;
+    advance_stream_progress(progress, TurnProgressStage::Privacy).await;
+    let cleared = prepare_destination_clearance(app.gcx.clone(), params.llm_request.clone(), params.model_rec.clone()).await?;
+    prepare_owned_llm_stream_request(app, params, cleared, prepare_started_at).await
+}
+
+async fn prepare_owned_llm_stream_request(
+    app: &AppState,
+    params: &StreamRunParams,
+    (cleared, privacy): PreparedClearance,
+    prepare_started_at: Option<Instant>,
 ) -> Result<Option<PreparedLlmStreamRequest>, LlmStreamError> {
     let partial_output_emitted = false;
     let client = app.runtime.http_client.clone();
+    verify_provider_request().await?;
+    let provider_instance = params
+        .model_rec
+        .id
+        .split('/')
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+    let provider_revision = match OAUTH_PROVIDER_REVISION
+        .try_with(|revision| *revision)
+        .ok()
+        .flatten()
+    {
+        Some(revision) => Some(revision),
+        None => app
+            .model
+            .providers
+            .read()
+            .await
+            .instance_revisions()
+            .get(&provider_instance)
+            .copied(),
+    };
 
     let wire_format = params.model_rec.wire_format;
     let adapter = get_adapter(wire_format);
@@ -2726,38 +3242,43 @@ async fn prepare_llm_stream_request(
         supports_temperature: params.supports_temperature,
         supports_max_completion_tokens: params.model_rec.supports_max_completion_tokens,
         eof_is_done: params.model_rec.eof_is_done,
-        native_web_search_enabled: params.llm_request.native_web_search_enabled,
+        native_web_search_enabled: cleared.native_web_search_enabled,
         supports_cache_control: params.model_rec.supports_cache_control,
     };
 
-    let mut http_parts = build_http_for_attempt(
-        &app,
-        &params.llm_request,
-        &params.model_rec,
-        adapter,
-        &adapter_settings,
-    )
-    .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-
-    let command_credential = tokio::select! {
-        result = crate::providers::runtime_credential::resolve(&params.model_rec) => result,
-        _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
-            return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
+    let model_id = cleared.model_id.clone();
+    let request_message_count = cleared.messages.len();
+    let chat_id = params.chat_id.clone();
+    let (mut http_parts, http_body, estimated_wire_size, adapter_settings) = tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => {
+            return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
         }
-    }
-    .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-    if let Some(value) = command_credential.as_deref() {
-        set_bearer_authorization_header(&mut http_parts.headers, value)
-            .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-    }
-
-    crate::chat::cache_diagnostics::log_provider_request_hashes(
-        params.chat_id.as_deref(),
-        &params.llm_request.model_id,
-        &http_parts.body,
-    );
-
+        prepared = prepare_wire_on_worker(move |cancellation| {
+            let model_id = cleared.model_id.clone();
+            let http_parts = adapter.build_http(&cleared, &adapter_settings).map_err(|error| {
+                LlmStreamError::new(format!("Failed to build LLM request: {error}"), false)
+            })?;
+            check_wire_cancellation(cancellation)?;
+            crate::chat::cache_diagnostics::log_provider_request_hashes(
+                chat_id.as_deref(), &model_id, &http_parts.body,
+            );
+            let estimated_size = prepare_started_at.map(|_| json_value_size_estimate(&http_parts.body) as u64);
+            check_wire_cancellation(cancellation)?;
+            let http_body = serde_json::to_vec(&http_parts.body)
+                .map_err(|error| LlmStreamError::new(format!("Failed to serialize LLM request: {error}"), false))?;
+            Ok((http_parts, hyper::body::Bytes::from(http_body), estimated_size, adapter_settings))
+        }) => prepared?,
+    };
+    let fence = RequestFence {
+        app: app.clone(),
+        privacy: Arc::new(privacy),
+        provider_instance,
+        provider_revision,
+        oauth_epoch: crate::providers::oauth_refresh::model_oauth_auth_epoch(&params.model_rec),
+    };
     let mut snapshot_for_commit = None;
+
     if let Some(chat_id) = &params.chat_id {
         let session_arc_opt = {
             let sessions = app.chat.sessions.read().await;
@@ -2768,10 +3289,10 @@ async fn prepare_llm_stream_request(
                     res = crate::chat::cache_guard::check_or_pause_cache_guard(
             app.clone(),
             session_arc.clone(),
-                        &params.llm_request.model_id,
+                        &model_id,
                         &http_parts.body,
                     ) => res.map_err(|e| LlmStreamError::new(e, partial_output_emitted))?,
-                    _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
+                    _ = wait_for_abort_signal(params.abort_token.clone()) => {
                         return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
                     }
                 };
@@ -2804,43 +3325,29 @@ async fn prepare_llm_stream_request(
             .check()
             .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
     }
-    let admission_span = perf_diagnostics::span(PerfComponent::StreamProviderAdmission, None, None);
-    if let Some(budget) = &params.recovery_budget {
-        *pressure_permit = crate::llm::pressure::acquire_for_recovery(
-            provider_bucket,
-            params.priority,
-            params.abort_flag.clone(),
-            params.abort_notify.clone(),
-            budget,
-        )
-        .await
-        .map_err(|error| match error {
-            crate::llm::pressure::AcquireError::Aborted(message) => {
-                LlmStreamError::new(message, false)
-            }
-            crate::llm::pressure::AcquireError::Refused(refusal) => {
-                let mut error =
-                    LlmStreamError::new("Provider cooldown: waiting for provider admission", false);
-                error.admission_refusal = Some(refusal);
-                error
-            }
-        })?;
-    } else {
-        *pressure_permit = crate::llm::pressure::acquire(
-            provider_bucket,
-            params.priority,
-            params.abort_flag.clone(),
-            params.abort_notify.clone(),
-        )
-        .await
-        .map_err(|error| LlmStreamError::new(error, false))?;
+    verify_provider_request().await?;
+    fence.verify()?;
+    let command_credential = tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => {
+            return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
+        }
+        result = crate::providers::runtime_credential::resolve_checked(&params.model_rec) => result,
     }
-
-    admission_span.finish(PerfOutcome::Success, None, None, None, None);
+    .map_err(|error| match error {
+        crate::providers::runtime_credential::CredentialError::Admission(error) => error,
+        crate::providers::runtime_credential::CredentialError::Credential(message) => {
+            LlmStreamError::new(message, partial_output_emitted)
+        }
+    })?;
+    if let Some(value) = command_credential.as_deref() {
+        set_bearer_authorization_header(&mut http_parts.headers, value)
+            .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
+    }
     tracing::debug!(
         url = %http_parts.url,
-        model = %params.llm_request.model_id,
-        messages_count = params.llm_request.messages.len(),
+        model = %model_id,
+        messages_count = request_message_count,
         "LLM streaming request"
     );
 
@@ -2854,29 +3361,26 @@ async fn prepare_llm_stream_request(
                 .as_micros()
                 .try_into()
                 .unwrap_or(u64::MAX),
-            Some(json_value_size_estimate(&http_parts.body) as u64),
-            Some(params.llm_request.messages.len() as u64),
+            estimated_wire_size,
+            Some(request_message_count as u64),
             None,
         );
     }
 
-    let header_retry_config =
-        llm_http_header_retry_config(&params.model_rec).map(|(timeout, max_attempts)| {
-            if params.recovery_budget.is_some() {
-                (timeout, 1)
-            } else {
-                (timeout, max_attempts)
-            }
-        });
+    let header_deadline = llm_http_header_deadline(&params.model_rec, &http_parts.url);
     Ok(Some(PreparedLlmStreamRequest {
         client,
         wire_format,
         adapter,
         adapter_settings,
-        http_parts,
+        http_parts: Arc::new(http_parts),
+        http_body,
+        request_model_id: model_id,
+        request_message_count,
+        fence: Some(fence),
         command_credential,
         snapshot_for_commit,
-        header_retry_config,
+        header_deadline,
     }))
 }
 
@@ -2885,134 +3389,78 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
     params: &StreamRunParams,
     prepared: &PreparedLlmStreamRequest,
     collector: &mut C,
+    progress: Option<&StreamProgress>,
 ) -> Result<Option<LlmStreamOutcome>, LlmStreamError> {
-    let client = &prepared.client;
-    let wire_format = prepared.wire_format;
     let http_parts = &prepared.http_parts;
     let snapshot_for_commit = &prepared.snapshot_for_commit;
-    let header_retry_config = prepared.header_retry_config;
-    let partial_output_emitted = false;
     let mut codex_http_fallback_reason: Option<String> = None;
     if params.allow_websocket {
         if let Some(websocket_endpoint) = openai_codex_websocket_endpoint(&params.model_rec) {
-            let websocket_session =
-                take_openai_codex_websocket_session(&app, params.chat_id.as_ref()).await;
-            let (connect_timeout, max_attempts) =
-                header_retry_config.unwrap_or_else(|| (stream_idle_timeout(), 1));
-            let mut websocket_session = websocket_session;
-            let mut auth_refreshed = false;
-            let mut websocket_http_parts = HttpParts {
-                url: http_parts.url.clone(),
-                headers: http_parts.headers.clone(),
-                body: http_parts.body.clone(),
-            };
-            loop {
-                match run_llm_websocket_request_with_retry(
-                    wire_format,
-                    websocket_endpoint.to_string(),
-                    HttpParts {
-                        url: websocket_http_parts.url.clone(),
-                        headers: websocket_http_parts.headers.clone(),
-                        body: websocket_http_parts.body.clone(),
-                    },
-                    params.model_rec.auth_token.clone(),
-                    params.abort_flag.clone(),
-                    params.abort_notify.clone(),
-                    connect_timeout,
-                    max_attempts,
-                    websocket_session,
-                    params.recovery_budget.clone(),
-                    collector,
-                )
-                .await
+            let connect_timeout = Duration::from_secs(15);
+            let mut partial = false;
+            let clearance = prepared.fence.as_ref().map(|fence| fence.privacy.clone());
+            let mut result = run_codex_websocket_job(
+                app,
+                params,
+                &websocket_endpoint,
+                copy_http_parts(http_parts),
+                connect_timeout,
+                progress,
+                collector,
+                &mut partial,
+                clearance.clone(),
+            )
+            .await;
+            if let Some(status) = result.as_ref().err().and_then(|error| {
+                (!partial)
+                    .then(|| openai_codex_websocket_auth_rejection_status(error))
+                    .flatten()
+            }) {
+                invalidate_count_handoff();
+                if let Some(receipt) =
+                    refresh_oauth_after_rejection(app, params, prepared.fence.as_ref(), status)
+                        .await?
                 {
-                    Ok((results, replay_collector, returned_session)) => {
-                        store_openai_codex_websocket_session(
-                            &app,
-                            params.chat_id.as_ref(),
-                            returned_session,
+                    if let Some(budget) = &params.recovery_budget {
+                        budget.start_recovery();
+                    }
+                    receipt.ensure_current(&app.gcx).await?;
+                    let mut retry_fence = prepared.fence.clone();
+                    if let Some(fence) = &mut retry_fence {
+                        fence.provider_revision = Some(receipt.instance_revision);
+                        fence.oauth_epoch = Some(receipt.auth_epoch);
+                    }
+                    let mut retry_parts = copy_http_parts(http_parts);
+                    set_oauth_retry_headers(&mut retry_parts.headers, &receipt.model)?;
+                    let mut retry_params = params.clone();
+                    retry_params.model_rec = receipt.model;
+                    result = AUTH_RETRY
+                        .scope(
+                            (),
+                            REQUEST_FENCE.scope(
+                                retry_fence,
+                                run_codex_websocket_job(
+                                    app,
+                                    &retry_params,
+                                    &websocket_endpoint,
+                                    retry_parts,
+                                    connect_timeout,
+                                    progress,
+                                    collector,
+                                    &mut partial,
+                                    clearance,
+                                ),
+                            ),
                         )
                         .await;
-                        if let Some(budget) = &params.recovery_budget {
-                            budget.check().map_err(|error| {
-                                LlmStreamError::new(error, partial_output_emitted)
-                            })?;
-                        }
-                        commit_cache_guard_snapshot_if_needed(snapshot_for_commit.clone()).await;
-                        replay_collector.replay(collector);
-                        return Ok(Some(LlmStreamOutcome::Choices(results)));
-                    }
-                    Err((error, returned_session)) => {
-                        if let Some(status) = openai_codex_websocket_auth_rejection_status(&error)
-                            .filter(|_| !auth_refreshed)
-                        {
-                            match refresh_openai_codex_after_websocket_auth_rejection(
-                                app.clone(),
-                                &client,
-                                &params.model_rec,
-                                status,
-                                params.abort_flag.clone(),
-                                params.abort_notify.clone(),
-                            )
-                            .await
-                            {
-                                Ok(Some(access_token)) if !auth_refreshed => {
-                                    auth_refreshed = true;
-                                    if let Some(budget) = &params.recovery_budget {
-                                        budget.start_recovery();
-                                    }
-                                    let mut retry_session = returned_session;
-                                    clear_openai_codex_websocket_incremental_state(
-                                        &mut retry_session,
-                                        true,
-                                    );
-                                    if let Err(error) = set_bearer_authorization_header(
-                                        &mut websocket_http_parts.headers,
-                                        &access_token,
-                                    ) {
-                                        store_openai_codex_websocket_session(
-                                            &app,
-                                            params.chat_id.as_ref(),
-                                            retry_session,
-                                        )
-                                        .await;
-                                        return Err(LlmStreamError::new(
-                                            error,
-                                            partial_output_emitted,
-                                        ));
-                                    }
-                                    websocket_session = retry_session;
-                                    tracing::info!(
-                                        status = status.as_u16(),
-                                        "OpenAI Codex WebSocket auth rejected; refreshed token and retrying WebSocket"
-                                    );
-                                    continue;
-                                }
-                                Ok(_) => {}
-                                Err(refresh_error) => {
-                                    store_openai_codex_websocket_session(
-                                        &app,
-                                        params.chat_id.as_ref(),
-                                        returned_session,
-                                    )
-                                    .await;
-                                    return Err(LlmStreamError::new(
-                                        refresh_error,
-                                        partial_output_emitted,
-                                    ));
-                                }
-                            }
-                        }
-                        store_openai_codex_websocket_session(
-                            &app,
-                            params.chat_id.as_ref(),
-                            returned_session,
-                        )
-                        .await;
-                        return Err(LlmStreamError::new(error, partial_output_emitted));
-                    }
                 }
             }
+            let results = result.map_err(|error| LlmStreamError::new(error, partial))?;
+            if let Some(budget) = &params.recovery_budget {
+                budget.check()?;
+            }
+            commit_cache_guard_snapshot_if_needed(app, &prepared.request_model_id, snapshot_for_commit.clone()).await;
+            return Ok(Some(LlmStreamOutcome::Choices(results)));
         } else if is_openai_codex_chatgpt_backend(&params.model_rec) {
             codex_http_fallback_reason = Some("websocket_endpoint_missing".to_string());
         }
@@ -3025,8 +3473,8 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
             reason = codex_http_fallback_reason
                 .as_deref()
                 .unwrap_or("websocket_not_attempted"),
-            model = %params.llm_request.model_id,
-            messages_count = params.llm_request.messages.len(),
+            model = %prepared.request_model_id,
+            messages_count = prepared.request_message_count,
             body_bytes = json_value_size_estimate(&http_parts.body),
             "OpenAI Codex HTTP SSE request starting"
         );
@@ -3038,107 +3486,158 @@ async fn try_openai_codex_websocket<C: StreamCollector>(
 #[derive(Clone)]
 struct ClaudeAwsFraming;
 
+#[cfg(test)]
 async fn send_claude_cloud_request(
     app: &AppState,
     params: &StreamRunParams,
     prepared: &PreparedLlmStreamRequest,
     config: &refact_core::claude_backend::ClaudeTransportConfig,
 ) -> Result<reqwest::Response, String> {
-    let (header_timeout, max_attempts) = prepared
-        .header_retry_config
-        .unwrap_or((stream_idle_timeout(), 1));
-    for attempt in 0..max_attempts.max(1) {
-        let send = async {
-            let parts = build_http_for_attempt(
-                app,
-                &params.llm_request,
-                &params.model_rec,
-                prepared.adapter,
-                &prepared.adapter_settings,
-            )?;
-            let request = refact_claude_cloud::prepare_attempt(
-                parts.url,
-                parts.headers,
-                parts.body,
-                &params.model_rec.name,
-                true,
-                config,
-            )
-            .await?;
-            reserve_model_send(params.recovery_budget.as_ref())?;
-            #[cfg(test)]
-            if let Ok(response) = claude_cloud_tests::REQUEST_HOOK.try_with(|hook| {
-                let mut hook = hook.borrow_mut();
-                hook.requests.push((
-                    request.url.clone(),
-                    request.headers.clone(),
-                    request.body_bytes.clone(),
-                ));
-                hook.responses
-                    .pop_front()
-                    .expect("unexpected cloud request")
-            }) {
-                return Ok(response);
-            }
-            let aws = matches!(
-                request.framing,
-                refact_claude_cloud::ResponseFraming::AwsEventStream
-            );
-            let mut response = prepared
-                .client
-                .post(request.url)
-                .headers(request.headers)
-                .body(request.body_bytes)
-                .send()
-                .await
-                .map_err(|error| format!("LLM request failed: {error}"))?;
-            if aws {
-                response.extensions_mut().insert(ClaudeAwsFraming);
-            }
-            Ok::<_, String>(response)
-        };
-        let result = tokio::select! {
-            result = tokio::time::timeout(header_timeout, send) =>
-                result.unwrap_or_else(|_| Err(llm_http_response_header_timeout_message(header_timeout))),
-            _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) =>
-                return Err(ABORT_ERROR_MESSAGE.to_string()),
-        };
-        match result {
-            Ok(response) => return Ok(response),
-            Err(error)
-                if attempt + 1 >= max_attempts.max(1)
-                    || !classify_llm_error_for_retry(&error).is_retryable_transient() =>
-            {
-                return Err(error)
-            }
-            Err(_) => {
-                wait_before_llm_transport_retry(
-                    attempt,
-                    params.abort_flag.clone(),
-                    params.abort_notify.clone(),
-                )
-                .await?
-            }
-        }
-    }
-    unreachable!()
+    send_claude_cloud_request_with_progress(app, params, prepared, config, None).await
 }
 
-async fn send_http_stream_request(
+async fn send_claude_cloud_request_with_progress(
     app: &AppState,
     params: &StreamRunParams,
     prepared: &PreparedLlmStreamRequest,
-    provider_bucket: &str,
+    config: &refact_core::claude_backend::ClaudeTransportConfig,
+    progress: Option<&StreamProgress>,
+) -> Result<reqwest::Response, String> {
+    let send = async {
+        #[cfg(test)]
+        if prepared.fence.is_none() {
+            clear_for_model_stamped(&app.gcx, params.llm_request.clone(), &params.model_rec)
+                .map_err(|refusal| refusal.model_facing().to_string())?;
+        }
+        #[cfg(not(test))]
+        let _ = app;
+        verify_request_fence()?;
+        let shared_parts = prepared.http_parts.clone();
+        let mut parts = prepare_wire_on_worker(move |cancellation| {
+            check_wire_cancellation(cancellation)?;
+            Ok(copy_http_parts(&shared_parts))
+        }).await.map_err(String::from)?;
+        if is_claude_console_oauth(config) {
+            if let Some(token) = config.auth_token.as_deref() {
+                set_bearer_authorization_header(&mut parts.headers, token)?;
+            }
+        }
+        verify_provider_request().await?;
+        if abort_requested(params.abort_flag.as_ref()) {
+            return Err(ABORT_ERROR_MESSAGE.to_string());
+        }
+        if let Some(scope) = capture_provider_scope() {
+            use super::handlers::instant_settings::{
+                guarded_claude_transport_allowed, MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED,
+                SETTINGS_DISPATCH_REFUSED,
+            };
+            if !guarded_claude_transport_allowed(config) {
+                let mut session = scope.session.lock().await;
+                if !scope.admitted.load(Ordering::Acquire) {
+                    scope.pin.reject(
+                        &mut session,
+                        MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED,
+                        "not_dispatched",
+                    );
+                }
+                return Err(SETTINGS_DISPATCH_REFUSED.to_owned());
+            }
+        }
+        let request = refact_claude_cloud::prepare_attempt(
+            parts.url,
+            parts.headers,
+            parts.body,
+            &params.model_rec.name,
+            true,
+            config,
+        )
+        .await?;
+        reserve_model_send(params.recovery_budget.as_ref())?;
+        #[cfg(test)]
+        let captured = (
+            request.url.clone(),
+            request.headers.clone(),
+            request.body_bytes.clone(),
+        );
+        let aws = matches!(
+            request.framing,
+            refact_claude_cloud::ResponseFraming::AwsEventStream
+        );
+        let request = prepared
+            .client
+            .post(request.url)
+            .headers(request.headers)
+            .body(request.body_bytes)
+            .build()
+            .map_err(|error| format!("LLM request failed: {error}"))?;
+        admit_model_send(progress, params.abort_flag.as_ref()).await?;
+        if let Some(progress) = progress { progress.mark_timing(super::request_timing::Stage::ProviderSend); }
+        #[cfg(test)]
+        if let Ok(response) = claude_cloud_tests::REQUEST_HOOK.try_with(|hook| {
+            let mut hook = hook.borrow_mut();
+            hook.requests.push(captured);
+            hook.responses
+                .pop_front()
+                .expect("unexpected cloud request")
+        }) {
+            return Ok(response);
+        }
+        let timeout = llm_http_header_deadline(&params.model_rec, request.url().as_str());
+        let mut response = with_response_header_deadline(timeout, async {
+            let retry = request.try_clone();
+            let mut result = prepared.client.execute(request).await;
+            if result.as_ref().is_err_and(reqwest::Error::is_connect) {
+                if let Some(retry) = retry {
+                    invalidate_count_handoff();
+                    AUTH_RETRY
+                        .scope((), admit_model_send(None, params.abort_flag.as_ref()))
+                        .await?;
+                    result = prepared.client.execute(retry).await;
+                }
+            }
+            result.map_err(transport_request_error)
+        })
+        .await?;
+        if aws {
+            response.extensions_mut().insert(ClaudeAwsFraming);
+        }
+        Ok::<_, String>(response)
+    };
+    tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => Err(ABORT_ERROR_MESSAGE.to_string()),
+        result = send => result,
+    }
+}
+
+#[cfg(test)]
+async fn send_http_stream_request(
+    app: &AppState,
+    params: &StreamRunParams,
+    prepared: &mut PreparedLlmStreamRequest,
 ) -> Result<(reqwest::Response, Option<Instant>), LlmStreamError> {
-    let client = &prepared.client;
-    let wire_format = prepared.wire_format;
-    let http_parts = &prepared.http_parts;
-    let header_retry_config = prepared.header_retry_config;
+    let response = send_http_stream_request_with_progress(app, params, prepared, None).await?;
+    Ok((response.response, response.request_sent_at))
+}
+
+struct HttpStreamResponse {
+    response: reqwest::Response,
+    request_sent_at: Option<Instant>,
+}
+
+async fn send_http_stream_request_with_progress(
+    app: &AppState,
+    params: &StreamRunParams,
+    prepared: &mut PreparedLlmStreamRequest,
+    progress: Option<&StreamProgress>,
+) -> Result<HttpStreamResponse, LlmStreamError> {
     let snapshot_for_commit = prepared.snapshot_for_commit.clone();
-    let mut command_credential = prepared.command_credential.clone();
+    let registry = app.model.providers.as_ref();
+    let quota_source = xai_oauth_instance_id(&params.model_rec).map(|id| (registry, id));
     let mut rejected_command_credential: Option<String> = None;
     let partial_output_emitted = false;
     let request_sent_at = perf_diagnostics::is_enabled().then(Instant::now);
+    let scoped_send = capture_provider_scope().is_some();
     let cloud_config = params
         .model_rec
         .extra_headers
@@ -3150,32 +3649,29 @@ async fn send_http_stream_request(
                 })
         })
         .transpose()?;
-    let mut response = if let Some(config) = cloud_config.as_ref() {
-        send_claude_cloud_request(app, params, prepared, config).await
-    } else if let Err(error) = reserve_model_send(params.recovery_budget.as_ref()) {
-        Err(error)
-    } else if let Some((response_header_timeout, max_attempts)) = header_retry_config {
-        send_llm_http_request_with_header_timeout(
-            &client,
-            &http_parts,
-            wire_format,
-            params.abort_flag.clone(),
-            params.abort_notify.clone(),
-            response_header_timeout,
-            max_attempts,
-        )
+    let (mut response, quota_origin) = REQUEST_FENCE
+        .scope(prepared.fence.clone(), async {
+            if let Some(config) = cloud_config.as_ref() {
+                send_claude_cloud_request_with_progress(app, params, prepared, config, progress)
+                    .await
+                    .map(|response| (response, None))
+            } else if let Err(error) = reserve_model_send(params.recovery_budget.as_ref()) {
+                Err(error)
+            } else {
+                send_llm_http_stream_attempts(
+                    prepared,
+                    params,
+                    &prepared.http_parts,
+                    progress,
+                    quota_source,
+                )
+                .await
+            }
+        })
         .await
-    } else {
-        send_llm_http_request(
-            &client,
-            &http_parts,
-            wire_format,
-            params.abort_flag.clone(),
-            params.abort_notify.clone(),
-        )
-        .await
-    }
-    .map_err(|e| LlmStreamError::new(e, partial_output_emitted))?;
+        .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
+    let mut command_credential = prepared.command_credential.clone();
+    let http_parts = &prepared.http_parts;
     let provider_ttft_started_at = request_sent_at;
     if let Some(started_at) = request_sent_at {
         perf_diagnostics::record(
@@ -3192,25 +3688,39 @@ async fn send_http_stream_request(
             None,
         );
     }
-    capture_xai_oauth_rate_limit_headers(&app, &params.model_rec, response.headers()).await;
+    capture_xai_oauth_rate_limit_headers(
+        registry,
+        quota_origin,
+        response.url(),
+        response.headers(),
+    )
+    .await;
     let mut status = response.status();
-    if !status.is_success()
-        && matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        )
+    if status == reqwest::StatusCode::UNAUTHORIZED
+        || (!scoped_send && status == reqwest::StatusCode::FORBIDDEN)
     {
+        invalidate_count_handoff();
         if let Some(budget) = &params.recovery_budget {
             budget.start_recovery();
         }
         if let Some(rejected_value) = command_credential.as_deref() {
+            verify_provider_retry().await?;
+            if let Some(fence) = &prepared.fence {
+                fence.verify()?;
+            }
             let refreshed = tokio::select! {
-                result = crate::providers::runtime_credential::refresh_after_rejection(&params.model_rec, rejected_value) => result,
-                _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
+                biased;
+                _ = wait_for_abort_signal(params.abort_token.clone()) => {
                     return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
                 }
+                result = crate::providers::runtime_credential::refresh_after_rejection_checked(&params.model_rec, rejected_value) => result,
             }
-            .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?
+            .map_err(|error| match error {
+                crate::providers::runtime_credential::CredentialError::Admission(error) => error,
+                crate::providers::runtime_credential::CredentialError::Credential(message) => {
+                    LlmStreamError::new(message, partial_output_emitted)
+                }
+            })?
             .ok_or_else(|| {
                 LlmStreamError::new(
                     "Command credential refresh was unavailable",
@@ -3232,253 +3742,165 @@ async fn send_http_stream_request(
                 .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
             reserve_model_send(params.recovery_budget.as_ref())
                 .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-            response = if let Some((response_header_timeout, max_attempts)) = header_retry_config {
-                send_llm_http_request_with_header_timeout(
-                    &client,
-                    &retry_parts,
-                    wire_format,
-                    params.abort_flag.clone(),
-                    params.abort_notify.clone(),
-                    response_header_timeout,
-                    max_attempts,
+            let (retry_response, quota_origin) = AUTH_RETRY
+                .scope(
+                    (),
+                    REQUEST_FENCE.scope(
+                        prepared.fence.clone(),
+                        send_llm_http_stream_attempts(
+                            prepared,
+                            params,
+                            &retry_parts,
+                            progress,
+                            quota_source,
+                        ),
+                    ),
                 )
                 .await
-            } else {
-                send_llm_http_request(
-                    &client,
-                    &retry_parts,
-                    wire_format,
-                    params.abort_flag.clone(),
-                    params.abort_notify.clone(),
-                )
-                .await
-            }
-            .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-            capture_xai_oauth_rate_limit_headers(&app, &params.model_rec, response.headers()).await;
+                .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
+            response = retry_response;
+            capture_xai_oauth_rate_limit_headers(
+                registry,
+                quota_origin,
+                response.url(),
+                response.headers(),
+            )
+            .await;
             status = response.status();
         }
-        if let Some(provider_instance_id) = claude_code_instance_id(&params.model_rec) {
-            let refresh_outcome = tokio::select! {
-                result = force_refresh_claude_code_for_retry(
-                    app.clone(),
-                    &client,
-                    provider_instance_id,
-                    status,
-                    cloud_config.as_ref().and_then(|config| config.auth_token.as_deref()).unwrap_or(&params.model_rec.auth_token),
-                    claude_code_request_expires_at(&params.model_rec),
-                ) => result,
-                _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
-                    return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
-                }
-            };
-            if let Some(provider) = refresh_outcome
-                .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?
+        if command_credential.is_none() {
+            if let Some(receipt) =
+                refresh_oauth_after_rejection(app, params, prepared.fence.as_ref(), status).await?
             {
-                if cloud_config.as_ref().is_some_and(is_claude_console_oauth) {
-                    if !provider.is_console_oauth() {
-                        return Err(LlmStreamError::new(
-                            "Claude OAuth mode changed during refresh",
-                            partial_output_emitted,
-                        ));
-                    }
-                    let config = provider.resolved_transport();
-                    response = send_claude_cloud_request(app, params, prepared, &config)
-                        .await
-                        .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                    status = response.status();
-                } else {
-                    if !provider.is_subscription() {
-                        return Err(LlmStreamError::new(
-                            "Claude OAuth mode changed during refresh",
-                            partial_output_emitted,
-                        ));
-                    }
-                    let new_access_token = provider
-                        .resolve_auth()
-                        .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                    let mut retry_parts = HttpParts {
-                        url: http_parts.url.clone(),
-                        headers: http_parts.headers.clone(),
-                        body: http_parts.body.clone(),
-                    };
-                    set_bearer_authorization_header(&mut retry_parts.headers, &new_access_token)
-                        .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                    reserve_model_send(params.recovery_budget.as_ref())
-                        .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                    response = if let Some((response_header_timeout, max_attempts)) =
-                        header_retry_config
-                    {
-                        send_llm_http_request_with_header_timeout(
-                            &client,
-                            &retry_parts,
-                            wire_format,
-                            params.abort_flag.clone(),
-                            params.abort_notify.clone(),
-                            response_header_timeout,
-                            max_attempts,
-                        )
-                        .await
-                    } else {
-                        send_llm_http_request(
-                            &client,
-                            &retry_parts,
-                            wire_format,
-                            params.abort_flag.clone(),
-                            params.abort_notify.clone(),
-                        )
-                        .await
-                    }
-                    .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                    capture_xai_oauth_rate_limit_headers(
-                        &app,
-                        &params.model_rec,
-                        response.headers(),
-                    )
-                    .await;
-                    status = response.status();
+                let mut retry_fence = prepared.fence.clone();
+                if let Some(fence) = &mut retry_fence {
+                    fence.provider_revision = Some(receipt.instance_revision);
+                    fence.oauth_epoch = Some(receipt.auth_epoch);
                 }
-            }
-        }
-    }
-    if !status.is_success()
-        && is_openai_codex_chatgpt_backend(&params.model_rec)
-        && matches!(
-            status,
-            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
-        )
-    {
-        let provider_instance_id =
-            openai_codex_instance_id(&params.model_rec).unwrap_or("openai_codex");
-        let refresh_outcome = tokio::select! {
-            res = force_refresh_openai_codex_for_retry(
-                app.clone(),
-                &client,
-                provider_instance_id,
-                status,
-                &params.model_rec.api_key,
-            ) => res,
-            _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
-                return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
-            }
-        };
-        match refresh_outcome.map_err(|e| LlmStreamError::new(e, partial_output_emitted))? {
-            Some(new_access_token) => {
-                let mut retry_parts = HttpParts {
-                    url: http_parts.url.clone(),
-                    headers: http_parts.headers.clone(),
-                    body: http_parts.body.clone(),
-                };
-                set_bearer_authorization_header(&mut retry_parts.headers, &new_access_token)
-                    .map_err(|e| LlmStreamError::new(e, partial_output_emitted))?;
-                reserve_model_send(params.recovery_budget.as_ref())
-                    .map_err(|error| LlmStreamError::new(error, partial_output_emitted))?;
-                response =
-                    if let Some((response_header_timeout, max_attempts)) = header_retry_config {
-                        send_llm_http_request_with_header_timeout(
-                            &client,
-                            &retry_parts,
-                            wire_format,
-                            params.abort_flag.clone(),
-                            params.abort_notify.clone(),
-                            response_header_timeout,
-                            max_attempts,
+                let retry = async {
+                    receipt.ensure_current(&app.gcx).await?;
+                    if let Some(config) = receipt
+                        .model
+                        .extra_headers
+                        .get(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
+                    {
+                        let config = serde_json::from_str(config)
+                            .map_err(|_| "Invalid internal Claude transport configuration")?;
+                        let response = send_claude_cloud_request_with_progress(
+                            app, params, prepared, &config, progress,
                         )
-                        .await
-                    } else {
-                        send_llm_http_request(
-                            &client,
-                            &retry_parts,
-                            wire_format,
-                            params.abort_flag.clone(),
-                            params.abort_notify.clone(),
-                        )
-                        .await
+                        .await?;
+                        return Ok((response, None));
                     }
-                    .map_err(|e| LlmStreamError::new(e, partial_output_emitted))?;
-                capture_xai_oauth_rate_limit_headers(&app, &params.model_rec, response.headers())
-                    .await;
+                    let mut retry_parts = copy_http_parts(http_parts);
+                    set_oauth_retry_headers(&mut retry_parts.headers, &receipt.model)?;
+                    reserve_model_send(params.recovery_budget.as_ref())?;
+                    send_llm_http_stream_attempts(
+                        prepared,
+                        params,
+                        &retry_parts,
+                        progress,
+                        quota_source,
+                    )
+                    .await
+                };
+                let (retried, quota_origin) = AUTH_RETRY
+                    .scope((), REQUEST_FENCE.scope(retry_fence, retry))
+                    .await?;
+                response = retried;
+                capture_xai_oauth_rate_limit_headers(
+                    registry,
+                    quota_origin,
+                    response.url(),
+                    response.headers(),
+                )
+                .await;
                 status = response.status();
             }
-            _ => {}
         }
     }
-
-    capture_litellm_response_headers(
-        app,
-        &params.model_rec,
-        &http_parts.url,
-        command_credential
-            .as_deref()
-            .unwrap_or(&params.model_rec.api_key),
-        response.headers(),
-    )
-    .await;
-
+    if prepared
+        .fence
+        .as_ref()
+        .is_none_or(|fence| fence.verify().is_ok())
+    {
+        capture_litellm_response_headers(
+            app,
+            &params.model_rec,
+            &http_parts.url,
+            command_credential
+                .as_deref()
+                .unwrap_or(&params.model_rec.api_key),
+            response.headers(),
+        )
+        .await;
+    }
+    if scoped_send && status.is_redirection() {
+        return Err(LlmStreamError::new(
+            "Provider redirect refused: destination changed",
+            false,
+        ));
+    }
     if !status.is_success() {
-        let retry_after = response
+        let retry_after_ms = response
             .headers()
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
-            .map(str::to_string);
+            .and_then(parse_retry_after_ms);
         let text = tokio::select! {
             body = read_error_body_bounded(response) => body,
-            _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
+            _ = wait_for_abort_signal(params.abort_token.clone()) => {
                 return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, partial_output_emitted));
             }
         };
         if should_commit_cache_guard_after_http_success(status, &text) {
-            commit_cache_guard_snapshot_if_needed(snapshot_for_commit).await;
+            commit_cache_guard_snapshot_if_needed(app, &prepared.request_model_id, snapshot_for_commit).await;
         }
         let text = crate::providers::runtime_credential::redact(
             text,
             rejected_command_credential.as_deref(),
         );
-        let error = LlmStreamError::new(
-            format_llm_error_body(&format!("{}", status), &text, command_credential.as_deref()),
-            partial_output_emitted,
-        );
-        if let Some(mut report) =
-            FailureReport::from_http(status.as_u16(), retry_after.as_deref(), &text)
-        {
-            if report.class.retryable() && is_known_permanent_failure(&error.message) {
-                report.class = refact_providers::pressure::PressureClass::ClientError;
-            }
-            return Err(error.with_pressure_failure(provider_bucket, report));
+        let mut message =
+            format_llm_error_body(&format!("{}", status), &text, command_credential.as_deref());
+        if let Some(delay) = retry_after_ms {
+            message.push_str(&format!(" [retry_after_ms={delay}]"));
         }
-        return Err(error);
+        return Err(LlmStreamError::new(message, partial_output_emitted));
     }
 
-    commit_cache_guard_snapshot_if_needed(snapshot_for_commit).await;
+    commit_cache_guard_snapshot_if_needed(app, &prepared.request_model_id, snapshot_for_commit).await;
 
-    Ok((response, provider_ttft_started_at))
+    Ok(HttpStreamResponse {
+        response,
+        request_sent_at: provider_ttft_started_at,
+    })
 }
 
 async fn consume_llm_stream_response<C: StreamCollector>(
-    response: reqwest::Response,
+    response: HttpStreamResponse,
     adapter: &'static dyn crate::llm::adapter::LlmWireAdapter,
     adapter_settings: &AdapterSettings,
     params: &StreamRunParams,
     collector: &mut C,
-    provider_ttft_started_at: Option<Instant>,
     partial_output_emitted: &mut bool,
-    provider_bucket: &str,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
+    let provider_ttft_started_at = response.request_sent_at;
+    let response = response.response;
     let wire_format = params.model_rec.wire_format;
-    let progress_events = Arc::new(AtomicU64::new(0));
     let mut tracking_collector = PartialOutputCollector {
         collector,
         partial_output_emitted,
-        progress_events: progress_events.clone(),
+        made_progress: false,
     };
 
     let bedrock = response.extensions().get::<ClaudeAwsFraming>().is_some();
     if wire_format == WireFormat::OllamaNative || bedrock {
-        let result = run_llm_ndjson_request(
+        return run_llm_ndjson_request(
             response,
             adapter,
             &params.model_rec.auth_token,
             params.abort_flag.clone(),
-            params.abort_notify.clone(),
+            params.abort_token.clone(),
             &mut tracking_collector,
             provider_ttft_started_at,
             params.chat_id.as_deref(),
@@ -3487,61 +3909,31 @@ async fn consume_llm_stream_response<C: StreamCollector>(
         .await
         .map_err(|e| LlmStreamError::new(e, *tracking_collector.partial_output_emitted))
         .map(LlmStreamOutcome::Choices);
-        return result.map_err(|mut error| {
-            if !is_abort_error(&error.message) {
-                let report = FailureReport::transport(&error.message);
-                error.pressure_failure = Some((provider_bucket.to_string(), report));
-            }
-            error
-        });
     }
 
-    let mut stream = response.bytes_stream().eventsource();
+    let mut stream = response_stream_with_timing(response).eventsource();
     let mut accumulators: Vec<ChoiceAccumulator> = vec![ChoiceAccumulator::default()];
     let mut stream_done = false;
     let mut provider_ttft_recorded = false;
-    let stream_started_at = Instant::now();
-    let mut last_progress_event_count = 0;
-    let mut last_progress_at = Instant::now();
-    let mut heartbeat = tokio::time::interval(stream_heartbeat());
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut deadlines = StreamDeadlines::new(crate::runtime_settings::subscribe_stream_timeouts());
+    let aborted = wait_for_abort_signal(params.abort_token.clone());
+    tokio::pin!(aborted);
 
     loop {
         if stream_done {
             break;
         }
         let event = tokio::select! {
-            _ = heartbeat.tick() => {
-                if let Some(ref flag) = params.abort_flag {
-                    if flag.load(Ordering::SeqCst) {
-                        return Err(LlmStreamError::new(
-                            ABORT_ERROR_MESSAGE,
-                            *tracking_collector.partial_output_emitted,
-                        ));
-                    }
-                }
-                if stream_started_at.elapsed() > stream_total_timeout() {
-                    return Err(LlmStreamError::new(
-                        "LLM stream timeout",
-                        *tracking_collector.partial_output_emitted,
-                    ));
-                }
-                let progress_event_count = progress_events.load(Ordering::SeqCst);
-                if progress_event_count != last_progress_event_count {
-                    last_progress_event_count = progress_event_count;
-                    last_progress_at = Instant::now();
-                }
-                if last_progress_at.elapsed() > stream_idle_timeout() {
-                    return Err(LlmStreamError::new(
-                        "LLM stream stalled",
-                        *tracking_collector.partial_output_emitted,
-                    ));
-                }
-                continue;
-            }
-            _ = wait_for_abort_signal(params.abort_flag.clone(), params.abort_notify.clone()) => {
+            biased;
+            _ = &mut aborted => {
                 return Err(LlmStreamError::new(
                     ABORT_ERROR_MESSAGE,
+                    *tracking_collector.partial_output_emitted,
+                ));
+            }
+            total = deadlines.expired() => {
+                return Err(LlmStreamError::new(
+                    if total { "LLM stream timeout" } else { "LLM stream stalled" },
                     *tracking_collector.partial_output_emitted,
                 ));
             }
@@ -3550,7 +3942,7 @@ async fn consume_llm_stream_response<C: StreamCollector>(
                     Some(Ok(ev)) => ev,
                     Some(Err(e)) => {
                         return Err(LlmStreamError::new(
-                            format!("Stream error: {}", e),
+                            format!("Stream error: {e}"),
                             *tracking_collector.partial_output_emitted,
                         ));
                     }
@@ -3577,6 +3969,9 @@ async fn consume_llm_stream_response<C: StreamCollector>(
             false,
         )
         .map_err(|e| LlmStreamError::new(e, *tracking_collector.partial_output_emitted))?;
+        if std::mem::take(&mut tracking_collector.made_progress) {
+            deadlines.progress();
+        }
         if !provider_ttft_recorded {
             if let Some(started_at) = provider_ttft_started_at {
                 perf_diagnostics::record(
@@ -3606,71 +4001,40 @@ pub async fn run_llm_stream<C: StreamCollector>(
     params: StreamRunParams,
     collector: &mut C,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    run_llm_stream_with_prepare_started(app, params, collector, None).await
+    run_llm_stream_with_prepare_started(app, params, collector, None, None).await
 }
 
-pub(crate) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
+pub(super) async fn run_llm_stream_with_prepare_started<C: StreamCollector>(
     app: AppState,
     params: StreamRunParams,
     collector: &mut C,
     prepare_started_at: Option<Instant>,
+    progress: Option<StreamProgress>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
-    let bucket = provider_pressure_bucket(&params.model_rec);
-    let mut permit = None;
     let budget = params.recovery_budget.clone();
+    let shutdown = app.gcx.shutdown.clone();
+    let cancellation = params.abort_token.clone();
     let mut partial = false;
     let result = {
         let mut tracking = PartialOutputCollector {
             collector,
             partial_output_emitted: &mut partial,
-            progress_events: Arc::new(AtomicU64::new(0)),
+            made_progress: false,
         };
         tokio::select! {
             biased;
+            _ = shutdown.cancelled() => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
+            _ = wait_for_abort_signal(cancellation) => Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false)),
             error = wait_for_recovery_stop(budget) => Err(LlmStreamError::new(error, false)),
             result = run_llm_stream_with_prepare_started_inner(
-                app, params, &mut tracking, prepare_started_at, &bucket, &mut permit,
+                app, params, &mut tracking, prepare_started_at, progress,
             ) => result,
         }
     };
-    let result = result.map_err(|mut error| {
+    result.map_err(|mut error| {
         error.partial_output_emitted |= partial;
         error
-    });
-    match (permit, result) {
-        (Some(permit), Ok(outcome @ LlmStreamOutcome::Choices(_))) => {
-            permit.complete(ProviderPressureOutcome::Success);
-            Ok(outcome)
-        }
-        (Some(permit), Ok(outcome @ LlmStreamOutcome::PausedForCacheGuard)) => {
-            drop(permit);
-            Ok(outcome)
-        }
-        (Some(permit), Err(mut error)) => {
-            if let Some((_, report)) = error.pressure_failure.clone() {
-                permit.complete(ProviderPressureOutcome::Failure(report));
-            } else if is_abort_error(&error.message) {
-                drop(permit);
-            } else if error.message.starts_with("LLM request failed:")
-                || error
-                    .message
-                    .starts_with("LLM HTTP SSE response header timeout")
-                || error.message.starts_with("Stream error:")
-                || error.message.contains("stream ended unexpectedly")
-                || error.message.contains("LLM stream timeout")
-                || error.message.contains("LLM stream stalled")
-                || error.message.contains("WebSocket")
-            {
-                let report = FailureReport::transport(&error.message);
-                permit.complete(ProviderPressureOutcome::Failure(report.clone()));
-                error.pressure_failure = Some((bucket, report));
-            } else {
-                drop(permit);
-            }
-            Err(error)
-        }
-        (None, result) => result,
-    }
+    })
 }
 
 async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
@@ -3678,8 +4042,7 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
     params: StreamRunParams,
     collector: &mut C,
     prepare_started_at: Option<Instant>,
-    provider_bucket: &str,
-    pressure_permit: &mut Option<Permit>,
+    progress: Option<StreamProgress>,
 ) -> Result<LlmStreamOutcome, LlmStreamError> {
     let mut partial_output_emitted = false;
     if params.llm_request.params.n.unwrap_or(1) != 1 {
@@ -3689,31 +4052,56 @@ async fn run_llm_stream_with_prepare_started_inner<C: StreamCollector>(
         ));
     }
 
-    let Some(prepared) = prepare_llm_stream_request(
-        &app,
-        &params,
-        prepare_started_at,
-        provider_bucket,
-        pressure_permit,
-    )
-    .await?
+    verify_provider_request().await?;
+    let mut params = params;
+    let request = std::mem::replace(&mut params.llm_request, LlmRequest::new(String::new(), Vec::new()));
+    advance_stream_progress(progress.as_ref(), TurnProgressStage::Privacy).await;
+    let (receipt, cleared) = tokio::select! {
+        biased;
+        _ = wait_for_abort_signal(params.abort_token.clone()) => {
+            return Err(LlmStreamError::new(ABORT_ERROR_MESSAGE, false));
+        }
+        result = async { tokio::try_join!(
+            async {
+                crate::providers::oauth_refresh::prepare_oauth_dispatch_receipt(&app.gcx, &params.model_rec)
+                    .await.map_err(LlmStreamError::from)
+            },
+            prepare_destination_clearance(app.gcx.clone(), request, params.model_rec.clone()),
+        ) } => result?,
+    };
+    let pinned_revision = receipt.as_ref().map(|receipt| receipt.instance_revision);
+    if let Some(receipt) = receipt {
+        receipt.ensure_current(&app.gcx).await?;
+        params.model_rec = receipt.model;
+    }
+    let Some(mut prepared) = OAUTH_PROVIDER_REVISION
+        .scope(
+            pinned_revision,
+            prepare_owned_llm_stream_request(&app, &params, cleared, prepare_started_at),
+        )
+        .await?
     else {
         return Ok(LlmStreamOutcome::PausedForCacheGuard);
     };
-    if let Some(outcome) = try_openai_codex_websocket(&app, &params, &prepared, collector).await? {
+    if let Some(outcome) = REQUEST_FENCE
+        .scope(
+            prepared.fence.clone(),
+            try_openai_codex_websocket(&app, &params, &prepared, collector, progress.as_ref()),
+        )
+        .await?
+    {
         return Ok(outcome);
     }
-    let (response, provider_ttft_started_at) =
-        send_http_stream_request(&app, &params, &prepared, provider_bucket).await?;
+    let response =
+        send_http_stream_request_with_progress(&app, &params, &mut prepared, progress.as_ref())
+            .await?;
     consume_llm_stream_response(
         response,
         prepared.adapter,
         &prepared.adapter_settings,
         &params,
         collector,
-        provider_ttft_started_at,
         &mut partial_output_emitted,
-        provider_bucket,
     )
     .await
 }
@@ -3969,6 +4357,18 @@ async fn read_error_body_bounded(response: reqwest::Response) -> String {
     text
 }
 
+fn parse_retry_after_ms(value: &str) -> Option<u64> {
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(seconds.saturating_mul(1000));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        date.signed_duration_since(chrono::Utc::now())
+            .num_milliseconds()
+            .max(0) as u64,
+    )
+}
+
 fn format_llm_error_body(status_label: &str, text: &str, secret: Option<&str>) -> String {
     let redacted = match secret.filter(|secret| !secret.is_empty()) {
         Some(secret) => text.replace(secret, "[REDACTED]"),
@@ -4001,6 +4401,107 @@ mod tests {
     use refact_privacy::{Attribution, FileRecord, PolicyLoad, PrivacyPolicy, PrivacyRecord};
     use refact_privacy::{ShellBehavior, SubagentPolicy, Zone};
 
+    #[tokio::test]
+    async fn destination_audit_starts_while_oauth_registry_is_held() {
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let mut model = model_record("openai_codex");
+        model.extra_headers.insert(crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.into(), "0".into());
+        let registry = app.model.providers.write().await;
+        let params = controlled_params(&model, None, None);
+        let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+        let release = tokio_util::sync::CancellationToken::new();
+        let _release_on_failure = release.clone().drop_guard();
+        let mut collector = ReplayCollector::default();
+        let send = WIRE_PREPARATION_GATE.scope((entered, release.clone()), run_llm_stream(app.clone(), params, &mut collector));
+        tokio::pin!(send);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                entered = entry.recv() => assert!(entered.is_some()),
+                _ = &mut send => panic!("request finished before audit entered"),
+            }
+        }).await.expect("destination audit blocked on OAuth registry");
+        release.cancel();
+        drop(registry);
+        assert!(send.await.err().unwrap().message.contains("OAuth credentials"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_public_sends_releases_all_saturated_wire_slots() {
+        let app = app_with_privacy_policy(privacy_policy("wire-fixture")).await;
+        let mut model = model_record("wire-fixture");
+        model.endpoint = "https://provider.invalid/".into();
+        let (entered, mut entry) = tokio::sync::mpsc::unbounded_channel();
+        let escape = tokio_util::sync::CancellationToken::new();
+        let _escape_on_failure = escape.clone().drop_guard();
+        let mut jobs = Vec::new();
+        for _ in 0..4 {
+            let flag = Arc::new(AtomicBool::new(false));
+            let token = tokio_util::sync::CancellationToken::new();
+            let params = controlled_params(&model, None, Some((flag.clone(), token.clone())));
+            let app = app.clone();
+            let job = tokio::spawn(WIRE_PREPARATION_GATE.scope((entered.clone(), escape.clone()), async move {
+                run_llm_stream(app, params, &mut ReplayCollector::default()).await
+            }));
+            jobs.push((job, flag, token));
+        }
+        for _ in 0..4 { entry.recv().await.unwrap(); }
+        assert_eq!(WIRE_PREPARATION_SLOTS.available_permits(), 0);
+        let (handoff, mut attempts) = tokio::sync::mpsc::unbounded_channel();
+        let mut fifth = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(handoff, async move {
+            run_llm_stream(app, controlled_params(&model, None, None), &mut ReplayCollector::default()).await
+        }));
+        assert!(futures::poll!(&mut fifth).is_pending());
+        for (_, flag, token) in &jobs {
+            flag.store(true, Ordering::Release);
+            token.cancel();
+        }
+        for (job, _, _) in jobs {
+            assert_eq!(job.await.unwrap().err().unwrap().message, ABORT_ERROR_MESSAGE);
+        }
+        let attempt = tokio::time::timeout(Duration::from_secs(1), attempts.recv()).await.unwrap().unwrap();
+        assert_eq!(attempt.0.url().host_str(), Some("provider.invalid"));
+        fifth.abort();
+        let _ = fifth.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_stream_deadlines_extend_and_shorten_without_resetting_elapsed_time() {
+        let (settings, rx) = tokio::sync::watch::channel((Duration::from_secs(20), Duration::from_secs(10)));
+        let mut deadlines = StreamDeadlines::new(rx);
+        tokio::time::advance(Duration::from_secs(8)).await;
+        settings.send_replace((Duration::from_secs(20), Duration::from_secs(15)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(futures::poll!(Box::pin(deadlines.expired())).is_pending());
+        settings.send_replace((Duration::from_secs(20), Duration::from_secs(11)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!deadlines.expired().await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn codex_receive_delivers_worker_activity_without_advancing_clock() {
+        let (result, outcome) = tokio::sync::oneshot::channel();
+        let (events, events_rx) = tokio::sync::mpsc::channel(CODEX_WS_EVENT_CAPACITY);
+        let activity = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(AtomicBool::new(false));
+        let mut collector = ReplayCollector { activity: Some(observed.clone()), ..Default::default() };
+        let mut worker = CodexWebSocketCollector { activity: Some(activity.clone()), events: Some(events), ..Default::default() };
+        let params = controlled_params(&model_record("test"), None, None);
+        let mut partial = false;
+        let receiving = receive_codex_worker_events(&params, outcome, events_rx, &activity, &mut collector, &mut partial);
+        tokio::pin!(receiving);
+        let started = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut receiving).is_pending());
+        worker.on_activity();
+        worker.on_activity();
+        assert!(futures::poll!(&mut receiving).is_pending());
+        assert!(observed.swap(false, Ordering::SeqCst));
+        assert!(futures::poll!(&mut receiving).is_pending());
+        assert!(!observed.load(Ordering::SeqCst));
+        assert!(result.send(Ok(Vec::new())).is_ok());
+        assert!(receiving.await.unwrap().is_empty());
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
     #[test]
     fn activity_crosses_partial_collector_but_is_never_replayed_as_fresh_progress() {
         let activity = Arc::new(AtomicBool::new(false));
@@ -4009,21 +4510,20 @@ mod tests {
             ..Default::default()
         };
         let mut partial = false;
-        let progress = Arc::new(AtomicU64::new(0));
         {
             let mut collector = PartialOutputCollector {
                 collector: &mut replay,
                 partial_output_emitted: &mut partial,
-                progress_events: progress.clone(),
+                made_progress: false,
             };
             process_activity_fixture(
                 r#"{"type":"response.reasoning.delta","delta":"PRIVATE"}"#,
                 &mut collector,
             );
+            assert!(!collector.made_progress);
         }
         assert!(activity.swap(false, Ordering::SeqCst));
         assert!(!partial);
-        assert_eq!(progress.load(Ordering::SeqCst), 0);
         assert!(replay.events.is_empty());
         let replay_activity = Arc::new(AtomicBool::new(false));
         let mut recipient = ReplayCollector {
@@ -4112,6 +4612,7 @@ mod tests {
             ),
         ));
         let mut model = model_record("litellm_work");
+        model.api_key = "inference-secret".into();
         model.extra_headers.insert(
             crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.to_string(),
             "litellm".to_string(),
@@ -4163,7 +4664,9 @@ mod tests {
             ),
         ));
         headers.insert("x-ratelimit-remaining-tokens", "99".parse().unwrap());
-        capture_litellm_response_headers(&app, &model, &url, "inference-secret", &headers).await;
+        let mut current = model.clone();
+        current.api_key = "new-secret".into();
+        capture_litellm_response_headers(&app, &current, &url, "inference-secret", &headers).await;
         assert_eq!(
             crate::providers::litellm_observed::get(&gcx.config_dir, "litellm_work", &fingerprint)
                 .unwrap()
@@ -4284,7 +4787,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn command_credential_retries_once_after_unauthorized() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4333,11 +4836,6 @@ mod tests {
         );
         let mut model = model_record(provider_id);
         model.endpoint = format!("http://{address}/v1/chat/completions");
-        let bucket = provider_pressure_bucket(&model);
-        crate::llm::pressure::install_provider_pressure(
-            &refact_work_core::CoordinationSettings::default(),
-        )
-        .unwrap();
         model.credential = Some(CredentialSpec::Command {
             command: "sh".to_string(),
             args: vec!["-c".to_string(), helper],
@@ -4355,12 +4853,11 @@ mod tests {
             chat_id: None,
             allow_websocket: false,
             abort_flag: None,
-            abort_notify: None,
+            abort_token: None,
             supports_tools: false,
             supports_reasoning: false,
             reasoning_type: None,
             supports_temperature: true,
-            priority: RequestPriority::Interactive,
             recovery_budget: None,
         };
         let app = app_with_privacy_policy(privacy_policy(provider_id)).await;
@@ -4372,61 +4869,48 @@ mod tests {
             LlmStreamOutcome::PausedForCacheGuard => panic!("unexpected cache guard pause"),
         }
         server.await.unwrap();
-        let snapshot = refact_providers::pressure::pressure_registry()
-            .unwrap()
-            .snapshot(&bucket)
-            .unwrap();
-        assert_eq!(snapshot.in_flight, 0);
-        assert_eq!(snapshot.consecutive_successes, 1);
-        assert_eq!(snapshot.consecutive_retryable_failures, 0);
-        refact_providers::pressure::uninstall_pressure_registry();
         crate::providers::credential::invalidate(provider_id);
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn http_rate_limit_updates_pressure_and_open_breaker_prevents_next_send() {
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn http_rate_limit_surfaces_promptly_and_the_next_send_still_reaches_the_provider() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let provider_id = "pressure-test-provider";
+        let provider_id = "rate-limit-test-provider";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let server_hits = hits.clone();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            server_hits.fetch_add(1, Ordering::SeqCst);
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let count = socket.read(&mut chunk).await.unwrap();
-                if count == 0 {
-                    break;
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    if count == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
                 }
-                request.extend_from_slice(&chunk[..count]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
+                let body = r#"{"error":{"message":"rate limit"}}"#;
+                let response = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
             }
-            let body = r#"{"error":{"message":"rate limit"}}"#;
-            let response = format!(
-                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 2\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
         });
 
-        let mut settings = refact_work_core::CoordinationSettings::default();
-        settings.provider_initial_concurrency = 4;
-        settings.provider_max_concurrency = 4;
-        settings.provider_breaker_failure_threshold = 1;
-        crate::llm::pressure::install_provider_pressure(&settings).unwrap();
-
         let mut model = model_record(provider_id);
-        model.api_key = "credential-for-pressure-test".to_string();
+        model.api_key = "credential-for-rate-limit-test".to_string();
         model.endpoint = format!("http://{address}/v1/chat/completions");
-        let bucket = provider_pressure_bucket(&model);
         let params = || StreamRunParams {
             llm_request: LlmRequest::new(
                 format!("{provider_id}/model"),
@@ -4436,159 +4920,40 @@ mod tests {
             chat_id: None,
             allow_websocket: false,
             abort_flag: None,
-            abort_notify: None,
+            abort_token: None,
             supports_tools: false,
             supports_reasoning: false,
             reasoning_type: None,
             supports_temperature: true,
-            priority: RequestPriority::Interactive,
             recovery_budget: None,
         };
         let app = app_with_privacy_policy(privacy_policy(provider_id)).await;
-        let mut collector = ReplayCollector::default();
-        let first_result = run_llm_stream(app.clone(), params(), &mut collector).await;
-        let first_error = match first_result {
-            Ok(_) => panic!("rate-limited request unexpectedly succeeded"),
-            Err(error) => error,
-        };
-        let (reported_bucket, report) = first_error.pressure_failure.as_ref().unwrap();
-        assert_eq!(reported_bucket, &bucket);
-        assert_eq!(
-            report.class,
-            refact_providers::pressure::PressureClass::RateLimit
+        struct RestoreSettings(crate::runtime_settings::TrajectoryRuntimeSettings);
+        impl Drop for RestoreSettings {
+            fn drop(&mut self) {
+                crate::runtime_settings::install_startup(self.0.clone());
+            }
+        }
+        let _settings = RestoreSettings(crate::runtime_settings::current());
+        crate::runtime_settings::install_startup(
+            crate::runtime_settings::TrajectoryRuntimeSettings::default(),
         );
-        assert_eq!(report.retry_after.as_deref(), Some("2"));
-        server.await.unwrap();
-
-        let snapshot = refact_providers::pressure::pressure_registry()
-            .unwrap()
-            .snapshot(&bucket)
-            .unwrap();
-        assert_eq!(snapshot.limit, 2);
-        let next_result = run_llm_stream(app, params(), &mut collector).await;
-        let next_error = match next_result {
-            Ok(_) => panic!("open breaker admitted a request"),
-            Err(error) => error,
-        };
-        assert!(next_error.message.contains("is blocked"));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        refact_providers::pressure::uninstall_pressure_registry();
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn acquisition_waiting_aborts_before_http_send() {
-        refact_providers::pressure::uninstall_pressure_registry();
-        let mut settings = refact_work_core::CoordinationSettings::default();
-        settings.provider_initial_concurrency = 1;
-        settings.provider_min_concurrency = 1;
-        settings.provider_max_concurrency = 1;
-        settings.provider_interactive_reserved_slots = 0;
-        crate::llm::pressure::install_provider_pressure(&settings).unwrap();
-
-        let first =
-            crate::llm::pressure::admit("abort-stream/credential", RequestPriority::Interactive)
-                .unwrap()
-                .unwrap();
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        let abort_notify = Arc::new(tokio::sync::Notify::new());
-        let waiting_flag = abort_flag.clone();
-        let waiting_notify = abort_notify.clone();
-        let waiter = tokio::spawn(async move {
-            crate::llm::pressure::acquire(
-                "abort-stream/credential",
-                RequestPriority::Interactive,
-                Some(waiting_flag),
-                Some(waiting_notify),
+        let mut collector = ReplayCollector::default();
+        for _ in 0..2 {
+            let result = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_llm_stream(app.clone(), params(), &mut collector),
             )
             .await
-        });
-        tokio::task::yield_now().await;
-        abort_flag.store(true, Ordering::SeqCst);
-        abort_notify.notify_one();
-        assert_eq!(waiter.await.unwrap().unwrap_err(), ABORT_ERROR_MESSAGE);
-        drop(first);
-        refact_providers::pressure::uninstall_pressure_registry();
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn pressure_disabled_keeps_the_http_stream_unmanaged() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        refact_providers::pressure::uninstall_pressure_registry();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0u8; 4096];
-            loop {
-                let count = socket.read(&mut chunk).await.unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    let header_end = request
-                        .windows(4)
-                        .position(|window| window == b"\r\n\r\n")
-                        .unwrap()
-                        + 4;
-                    let headers = String::from_utf8_lossy(&request[..header_end]);
-                    let length = headers
-                        .lines()
-                        .find_map(|line| {
-                            line.to_ascii_lowercase()
-                                .strip_prefix("content-length:")
-                                .and_then(|value| value.trim().parse::<usize>().ok())
-                        })
-                        .unwrap();
-                    if request.len() >= header_end + length {
-                        break;
-                    }
-                }
-            }
-            let request = String::from_utf8_lossy(&request);
-            assert!(request.contains("hello"));
-            let body = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.write_all(body).await.unwrap();
-        });
-
-        assert!(refact_providers::pressure::pressure_registry().is_none());
-        let mut model = model_record("pressure-disabled");
-        model.endpoint = format!("http://{address}/v1/chat/completions");
-        let params = StreamRunParams {
-            llm_request: LlmRequest::new(
-                model.id.clone(),
-                vec![ChatMessage::new("user".to_string(), "hello".to_string())],
-            ),
-            model_rec: model,
-            chat_id: None,
-            allow_websocket: false,
-            abort_flag: None,
-            abort_notify: None,
-            supports_tools: false,
-            supports_reasoning: false,
-            reasoning_type: None,
-            supports_temperature: true,
-            priority: RequestPriority::Interactive,
-            recovery_budget: None,
-        };
-        let app = app_with_privacy_policy(privacy_policy("pressure-disabled")).await;
-        let mut collector = ReplayCollector::default();
-        let outcome = run_llm_stream(app, params, &mut collector).await.unwrap();
-        match outcome {
-            LlmStreamOutcome::Choices(choices) => assert_eq!(choices[0].content, "ok"),
-            LlmStreamOutcome::PausedForCacheGuard => panic!("unexpected cache guard pause"),
+            .expect("a rate-limited request must surface without waiting for Retry-After");
+            let error = match result {
+                Ok(_) => panic!("rate-limited request unexpectedly succeeded"),
+                Err(error) => error,
+            };
+            assert!(error.message.contains("429"), "{}", error.message);
         }
         server.await.unwrap();
-        assert!(refact_providers::pressure::pressure_registry().is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -4678,6 +5043,202 @@ mod tests {
         assert_eq!(xai_oauth_instance_id(&plain_xai), None);
     }
 
+    const XAI_QUOTA_INSTANCE: &str = "grok-work";
+    const XAI_QUOTA_URL: &str = "https://cli-chat-proxy.grok.com/v1/responses";
+
+    type HeldHttpAttempt = (
+        reqwest::Request,
+        tokio::sync::oneshot::Sender<reqwest::Response>,
+    );
+    pub(super) type HttpAttemptHook = tokio::sync::mpsc::UnboundedSender<HeldHttpAttempt>;
+
+    fn xai_quota_provider(bearer: &str) -> Box<dyn crate::providers::traits::ProviderTrait> {
+        let mut provider = XAIOAuthProvider::default();
+        provider.enabled = true;
+        provider.oauth_tokens.access_token = bearer.into();
+        provider.oauth_tokens.refresh_token = "refresh-fixture".into();
+        provider.oauth_tokens.expires_at = 123;
+        provider.enabled_models.push("model".into());
+        Box::new(crate::providers::instance::ProviderInstance::new(
+            XAI_QUOTA_INSTANCE,
+            "xai_oauth",
+            "Work",
+            Box::new(provider),
+        ))
+    }
+
+    fn xai_quota_response(url: &str, remaining: &str) -> reqwest::Response {
+        use reqwest::ResponseBuilderExt;
+        tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .header("x-ratelimit-remaining-requests", remaining)
+            .url(reqwest::Url::parse(url).unwrap())
+            .body("rate limit fixture")
+            .unwrap()
+            .into()
+    }
+
+    fn start_xai_quota_request(
+        app: &AppState,
+        bearer: &str,
+        destination: &str,
+        header_deadline: Option<Duration>,
+    ) -> (
+        tokio::task::JoinHandle<Result<(reqwest::Response, Option<Instant>), LlmStreamError>>,
+        tokio::sync::mpsc::UnboundedReceiver<HeldHttpAttempt>,
+    ) {
+        let mut model = model_record(XAI_QUOTA_INSTANCE);
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.endpoint = XAI_QUOTA_URL.into();
+        model.api_key = "not-the-effective-bearer".into();
+        model.extra_headers.insert(
+            crate::caps::caps::MODEL_BASE_PROVIDER_HEADER.into(),
+            "xai_oauth".into(),
+        );
+        let mut headers = reqwest::header::HeaderMap::new();
+        set_bearer_authorization_header(&mut headers, bearer).unwrap();
+        let mut prepared = PreparedLlmStreamRequest {
+            client: reqwest::Client::new(),
+            wire_format: model.wire_format,
+            adapter: get_adapter(model.wire_format),
+            adapter_settings: adapter_settings(&model),
+            http_parts: Arc::new(HttpParts {
+                url: destination.into(),
+                headers,
+                body: json!({}),
+            }),
+            http_body: hyper::body::Bytes::from_static(b"{}"),
+            request_model_id: String::new(),
+            request_message_count: 0,
+            fence: None,
+            command_credential: None,
+            snapshot_for_commit: None,
+            header_deadline,
+        };
+        let params = controlled_params(&model, None, None);
+        let app = app.clone();
+        let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(HTTP_ATTEMPT_HOOK.scope(sender, async move {
+            send_http_stream_request(&app, &params, &mut prepared).await
+        }));
+        (task, requests)
+    }
+
+    async fn observed_xai_remaining(app: &AppState) -> Option<u64> {
+        let registry = app.model.providers.read().await;
+        let provider = registry
+            .get(XAI_QUOTA_INSTANCE)?
+            .as_any()
+            .downcast_ref::<XAIOAuthProvider>()?;
+        provider.captured_usage()?.windows.first()?.remaining
+    }
+
+    async fn next_xai_attempt(
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<HeldHttpAttempt>,
+    ) -> HeldHttpAttempt {
+        tokio::time::timeout(Duration::from_secs(10), requests.recv())
+            .await
+            .expect("HTTP attempt must start")
+            .expect("missing HTTP attempt")
+    }
+
+    #[tokio::test]
+    async fn xai_quota_held_response_cannot_cross_rotation_aba_or_recreation() {
+        for change in ["rotation", "auth ABA", "delete/recreate"] {
+            let gcx = crate::global_context::tests::make_test_gcx().await;
+            let app = AppState::from_gcx(gcx.clone()).await;
+            gcx.providers.write().await.add(xai_quota_provider("same"));
+            let (old, mut old_requests) =
+                start_xai_quota_request(&app, "same", XAI_QUOTA_URL, None);
+            let (_, release_old) = next_xai_attempt(&mut old_requests).await;
+            let current = {
+                let mut registry = gcx.providers.write().await;
+                if change == "delete/recreate" {
+                    registry.remove(XAI_QUOTA_INSTANCE).unwrap();
+                    registry.add(xai_quota_provider("same"));
+                    "same"
+                } else {
+                    registry
+                        .get_mut(XAI_QUOTA_INSTANCE)
+                        .unwrap()
+                        .apply_oauth_refresh_tokens("new", "refresh-fixture", 123);
+                    if change == "auth ABA" {
+                        registry
+                            .get_mut(XAI_QUOTA_INSTANCE)
+                            .unwrap()
+                            .apply_oauth_refresh_tokens("same", "refresh-fixture", 123);
+                        "same"
+                    } else {
+                        "new"
+                    }
+                }
+            };
+            assert_eq!(observed_xai_remaining(&app).await, None, "{change}");
+            let revision = gcx.providers.read().await.revision();
+
+            let (fresh, mut requests) = start_xai_quota_request(&app, current, XAI_QUOTA_URL, None);
+            let (request, release_fresh) = next_xai_attempt(&mut requests).await;
+            assert_eq!(
+                request.headers()[reqwest::header::AUTHORIZATION],
+                format!("Bearer {current}")
+            );
+            assert!(release_fresh
+                .send(xai_quota_response(XAI_QUOTA_URL, "42"))
+                .is_ok());
+            assert!(fresh.await.unwrap().unwrap_err().message.contains("429"));
+            assert_eq!(observed_xai_remaining(&app).await, Some(42), "{change}");
+
+            assert!(release_old
+                .send(xai_quota_response(XAI_QUOTA_URL, "2"))
+                .is_ok());
+            assert!(old.await.unwrap().unwrap_err().message.contains("429"));
+            assert_eq!(observed_xai_remaining(&app).await, Some(42), "{change}");
+            assert_eq!(gcx.providers.read().await.revision(), revision, "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_quota_rejects_wrong_effective_bearer_request_or_response_destination() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        gcx.providers
+            .write()
+            .await
+            .add(xai_quota_provider("expected"));
+        let wrong_url = "https://elsewhere.example/v1/responses";
+        for (bearer, request_url, response_url) in [
+            ("wrong", XAI_QUOTA_URL, XAI_QUOTA_URL),
+            ("expected", wrong_url, XAI_QUOTA_URL),
+            ("expected", XAI_QUOTA_URL, wrong_url),
+        ] {
+            let (task, mut requests) = start_xai_quota_request(&app, bearer, request_url, None);
+            let (_, release) = next_xai_attempt(&mut requests).await;
+            assert!(release.send(xai_quota_response(response_url, "2")).is_ok());
+            assert!(task.await.unwrap().unwrap_err().message.contains("429"));
+            assert_eq!(observed_xai_remaining(&app).await, None);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn xai_quota_header_deadline_does_not_resend_a_timed_out_request() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = AppState::from_gcx(gcx.clone()).await;
+        gcx.providers.write().await.add(xai_quota_provider("same"));
+        let (task, mut requests) =
+            start_xai_quota_request(&app, "same", XAI_QUOTA_URL, Some(Duration::from_secs(1)));
+        let (_, timed_out) = next_xai_attempt(&mut requests).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(task
+            .await
+            .unwrap()
+            .unwrap_err()
+            .message
+            .contains("response header timeout"));
+        assert!(timed_out.is_closed());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(observed_xai_remaining(&app).await, None);
+    }
+
     #[test]
     fn xai_429_rate_limit_header_extraction_is_strictly_allowlisted() {
         use reqwest::header::{HeaderMap, HeaderValue};
@@ -4733,72 +5294,25 @@ mod tests {
     }
 
     #[test]
-    fn llm_http_header_retry_config_defaults_and_overrides() {
-        let mut model = BaseModelRecord {
-            id: "openai_codex/gpt-5.6-codex".to_string(),
-            endpoint: "https://chatgpt.com/backend-api/codex/responses".to_string(),
-            ..Default::default()
-        };
-
-        model.extra_headers.insert(
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_ENABLED_HEADER.to_string(),
-            "true".to_string(),
-        );
-        assert_eq!(
-            llm_http_header_retry_config(&model),
-            Some((
-                Duration::from_secs(
-                    crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-                ),
-                crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-            ))
-        );
-
-        model.extra_headers.insert(
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_HEADER
-                .to_string(),
-            "3".to_string(),
-        );
-        model.extra_headers.insert(
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_HEADER.to_string(),
-            "4".to_string(),
-        );
-        assert_eq!(
-            llm_http_header_retry_config(&model),
-            Some((Duration::from_secs(3), 4))
-        );
-
-        model.extra_headers.insert(
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_ENABLED_HEADER.to_string(),
-            "false".to_string(),
-        );
-        assert_eq!(llm_http_header_retry_config(&model), None);
-    }
-
-    #[test]
-    fn llm_http_header_retry_config_applies_to_generic_openai_provider() {
-        let mut model = BaseModelRecord {
-            id: "openai/gpt-5".to_string(),
-            endpoint: "https://api.openai.com/v1/chat/completions".to_string(),
-            ..Default::default()
-        };
-
-        crate::providers::llm_http_retry::insert_llm_http_header_retry_config(
-            &mut model.extra_headers,
-            true,
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-            crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-        );
-
-        assert_eq!(
-            llm_http_header_retry_config(&model),
-            Some((
-                Duration::from_secs(
-                    crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-                ),
-                crate::providers::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-            ))
-        );
+    fn llm_http_header_deadline_defaults_to_120s_for_every_remote_provider() {
+        for id in [
+            "openai/model",
+            "anthropic/model",
+            "ollama/model",
+            "custom/model",
+        ] {
+            let model = BaseModelRecord {
+                id: id.to_owned(),
+                ..Default::default()
+            };
+            assert_eq!(
+                llm_http_header_deadline(&model, "https://provider.invalid/v1"),
+                Some(Duration::from_secs(120))
+            );
+            for endpoint in ["http://127.0.0.2:9", "http://[::1]:9", "http://localhost:9"] {
+                assert_eq!(llm_http_header_deadline(&model, endpoint), None);
+            }
+        }
     }
 
     #[test]
@@ -4844,7 +5358,7 @@ mod tests {
             "stream": true,
             "input": [previous_user, previous_assistant.clone(), next_user.clone()]
         });
-        let mut session = OpenAICodexWebSocketSession::default();
+        let mut session = CodexWebSocketConnection::default();
         session.last_request_body = Some(last_request_body);
         session.last_response = Some(
             crate::chat::openai_codex_ws::OpenAICodexWebSocketLastResponse {
@@ -4853,7 +5367,7 @@ mod tests {
             },
         );
 
-        let message = prepare_openai_codex_websocket_body(&current_body, &session, false);
+        let message = prepare_openai_codex_websocket_body(&current_body, &session);
 
         assert_eq!(message["type"], json!("response.create"));
         assert_eq!(message["previous_response_id"], json!("resp_1"));
@@ -4861,12 +5375,34 @@ mod tests {
     }
 
     #[test]
-    fn websocket_previous_response_missing_error_is_incremental_only() {
-        assert!(is_openai_codex_previous_response_missing_error(
-            "OpenAI Codex WebSocket error status=400 code=previous_response_not_found: Previous response with id 'resp_1' not found."
+    fn explicit_in_stream_status_is_classified_as_rate_limit() {
+        let mut collector = ReplayCollector::default();
+        let mut accumulators = [ChoiceAccumulator::default()];
+        let error = process_stream_event_data(
+            get_adapter(WireFormat::AnthropicMessages),
+            "",
+            r#"{"type":"error","error":{"status":429,"message":"request rejected"}}"#,
+            &mut accumulators,
+            &mut collector,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refact_core::retry_policy::classify_user_error(&error),
+            refact_core::retry_policy::UserErrorCategory::ProviderRateLimit
+        );
+    }
+
+    #[test]
+    fn websocket_missing_response_requires_a_structured_rejection_code() {
+        assert!(codex_websocket_missing_response(
+            &json!({"error":{"code":"previous_response_not_found"}})
         ));
-        assert!(!is_openai_codex_previous_response_missing_error(
-            "OpenAI Codex WebSocket stream stalled"
+        assert!(!codex_websocket_missing_response(
+            &json!({"status":429,"error":{"code":"previous_response_not_found"}})
+        ));
+        assert!(!codex_websocket_missing_response(
+            &json!({"error":{"message":"previous_response_id missing status=401"}})
         ));
     }
 
@@ -4903,20 +5439,18 @@ mod tests {
     }
 
     #[test]
-    fn stream_error_with_partial_output_retries_transient_error() {
+    fn stream_error_with_partial_output_does_not_retry_transient_error() {
         let abort = AtomicBool::new(false);
         let error = LlmStreamError {
             message: "LLM error (503 Service Unavailable): overloaded".to_string(),
             partial_output_emitted: true,
-            pressure_failure: None,
-            admission_refusal: None,
         };
 
         assert!(matches!(
             error.retry_decision(),
             RetryDecision::Retry { .. }
         ));
-        assert!(error.should_retry(0, &abort));
+        assert!(!error.should_retry(0, &abort));
     }
 
     #[test]
@@ -4925,8 +5459,6 @@ mod tests {
         let error = LlmStreamError {
             message: "LLM error (503 Service Unavailable): overloaded".to_string(),
             partial_output_emitted: false,
-            pressure_failure: None,
-            admission_refusal: None,
         };
 
         assert!(matches!(
@@ -4942,8 +5474,6 @@ mod tests {
         let error = LlmStreamError {
             message: ABORT_ERROR_MESSAGE.to_string(),
             partial_output_emitted: true,
-            pressure_failure: None,
-            admission_refusal: None,
         };
 
         assert!(error.retry_decision().is_user_cancelled());
@@ -4951,59 +5481,52 @@ mod tests {
     }
 
     #[test]
-    fn mid_stream_disconnect_with_partial_output_retries() {
+    fn mid_stream_disconnect_with_partial_output_does_not_retry() {
         let abort = AtomicBool::new(false);
         let error = LlmStreamError {
             message: "LLM stream ended unexpectedly without completion signal".to_string(),
             partial_output_emitted: true,
-            pressure_failure: None,
-            admission_refusal: None,
         };
 
         assert!(matches!(
             error.retry_decision(),
             RetryDecision::Retry { .. }
         ));
-        assert!(error.should_retry(0, &abort));
+        assert!(!error.should_retry(0, &abort));
     }
 
-    #[tokio::test]
-    async fn wait_for_abort_signal_returns_instantly_on_notify() {
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        let abort_notify = Arc::new(tokio::sync::Notify::new());
-        let start = std::time::Instant::now();
-        let flag_for_setter = abort_flag.clone();
-        let notify_for_setter = abort_notify.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            flag_for_setter.store(true, Ordering::SeqCst);
-            notify_for_setter.notify_waiters();
-        });
-        wait_for_abort_signal(Some(abort_flag), Some(abort_notify)).await;
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "abort_notify should propagate within 50ms, took {:?}",
-            elapsed
-        );
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_before_subscribe_is_sticky() {
+        let token = tokio_util::sync::CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        token.cancel();
+        wait_for_abort_signal(Some(token)).await;
+        assert_eq!(tokio::time::Instant::now(), start);
     }
 
-    #[tokio::test]
-    async fn wait_for_abort_signal_falls_back_to_polling_without_notify() {
-        let abort_flag = Arc::new(AtomicBool::new(false));
-        let flag_for_setter = abort_flag.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            flag_for_setter.store(true, Ordering::SeqCst);
-        });
-        let start = std::time::Instant::now();
-        wait_for_abort_signal(Some(abort_flag), None).await;
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_millis(150),
-            "polling fallback should detect abort within ~50ms tick, took {:?}",
-            elapsed
-        );
+    #[tokio::test(start_paused = true)]
+    async fn cancellation_waiter_has_no_timer_wakes() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Wake, Waker};
+
+        #[derive(Default)]
+        struct WakeCount(AtomicUsize);
+        impl Wake for WakeCount {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(WakeCount::default());
+        let waker = Waker::from(count.clone());
+        let token = tokio_util::sync::CancellationToken::new();
+        let mut future = Box::pin(wait_for_abort_signal(Some(token.clone())));
+        assert!(std::future::Future::poll(future.as_mut(), &mut std::task::Context::from_waker(&waker)).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(count.0.load(Ordering::SeqCst), 0);
+        token.cancel();
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        future.await;
     }
 
     #[test]
@@ -5205,6 +5728,755 @@ mod tests {
 
         assert!(err.contains("Malformed stream chunk"));
         assert!(collector.events.is_empty());
+    }
+
+    const CODEX_WS_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    type CodexTestSocket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    #[derive(Default)]
+    struct CodexObservedCollector {
+        replay: ReplayCollector,
+        first_content: Option<tokio::sync::oneshot::Sender<String>>,
+        activity: Arc<tokio::sync::Notify>,
+    }
+
+    impl StreamCollector for CodexObservedCollector {
+        fn on_activity(&mut self) {
+            self.activity.notify_one();
+        }
+
+        fn on_delta_ops(&mut self, choice_idx: usize, ops: Vec<DeltaOp>) {
+            let first = self.first_content.as_ref().and_then(|_| {
+                ops.iter().find_map(|op| match op {
+                    DeltaOp::AppendContent {
+                        text,
+                    } => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            self.replay.on_delta_ops(choice_idx, ops);
+            if let Some(text) = first {
+                if let Some(first_content) = self.first_content.take() {
+                    let _ = first_content.send(text);
+                }
+            }
+        }
+
+        fn on_usage(&mut self, usage: &ChatUsage) {
+            self.replay.on_usage(usage);
+        }
+
+        fn on_finish(&mut self, choice_idx: usize, finish_reason: Option<String>) {
+            self.replay.on_finish(choice_idx, finish_reason);
+        }
+    }
+
+    impl CodexObservedCollector {
+        fn content_deltas(&self) -> Vec<&str> {
+            self.replay
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    CollectorReplayEvent::DeltaOps(_, ops) => Some(ops),
+                    _ => None,
+                })
+                .flatten()
+                .filter_map(|op| match op {
+                    DeltaOp::AppendContent {
+                        text,
+                    } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    async fn codex_ws_test_request(
+        listener: &tokio::net::TcpListener,
+        http: &CountingServer,
+        abort: Option<(Arc<AtomicBool>, tokio_util::sync::CancellationToken)>,
+        progress: Option<StreamProgress>,
+    ) -> (
+        tokio::task::JoinHandle<(
+            Result<LlmStreamOutcome, LlmStreamError>,
+            CodexObservedCollector,
+        )>,
+        tokio::sync::oneshot::Receiver<String>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        codex_ws_test_spawn(app, listener, http, None, abort, progress)
+    }
+
+    fn codex_ws_test_spawn(
+        app: AppState,
+        listener: &tokio::net::TcpListener,
+        http: &CountingServer,
+        chat_id: Option<String>,
+        abort: Option<(Arc<AtomicBool>, tokio_util::sync::CancellationToken)>,
+        progress: Option<StreamProgress>,
+    ) -> (
+        tokio::task::JoinHandle<(
+            Result<LlmStreamOutcome, LlmStreamError>,
+            CodexObservedCollector,
+        )>,
+        tokio::sync::oneshot::Receiver<String>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        // Match the Codex backend selector without leaving the loopback interface.
+        let mut model = header_retry_model(
+            "openai_codex",
+            format!("{}/chatgpt.com/backend-api/codex/responses", http.endpoint),
+            2,
+        );
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.extra_headers.insert(
+            crate::providers::openai_codex::CODEX_WEBSOCKET_ENDPOINT_HEADER.to_string(),
+            format!("ws://{}/codex/responses", listener.local_addr().unwrap()),
+        );
+        let mut params = controlled_params(&model, None, abort);
+        params.allow_websocket = true;
+        params.chat_id = chat_id;
+        let (first_content, received) = tokio::sync::oneshot::channel();
+        let mut collector = CodexObservedCollector {
+            first_content: Some(first_content),
+            ..Default::default()
+        };
+        let activity = collector.activity.clone();
+        #[cfg(test)]
+        let idle = CODEX_WS_IDLE_OVERRIDE
+            .try_with(|value| *value)
+            .unwrap_or(CODEX_WS_IDLE_TIMEOUT);
+        let barrier = CODEX_WS_CLOSE_BARRIER.try_with(Clone::clone).ok();
+        let task = tokio::spawn(CODEX_WS_IDLE_OVERRIDE.scope(idle, async move {
+            let run = async {
+                let result = tokio::time::timeout(
+                    CODEX_WS_TEST_TIMEOUT,
+                    run_llm_stream_with_prepare_started(
+                        app,
+                        params,
+                        &mut collector,
+                        None,
+                        progress,
+                    ),
+                )
+                .await
+                .expect("Codex WebSocket request must finish");
+                (result, collector)
+            };
+            if let Some(barrier) = barrier {
+                CODEX_WS_CLOSE_BARRIER.scope(barrier, run).await
+            } else {
+                run.await
+            }
+        }));
+        (task, received, activity)
+    }
+
+    async fn codex_ws_test_accept(listener: &tokio::net::TcpListener) -> CodexTestSocket {
+        tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, async {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        })
+        .await
+        .expect("Codex WebSocket handshake must arrive")
+    }
+
+    async fn codex_ws_test_recv(websocket: &mut CodexTestSocket) -> Value {
+        let message = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next())
+            .await
+            .expect("response.create must arrive")
+            .unwrap()
+            .unwrap();
+        let value: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(value["type"], "response.create");
+        value
+    }
+
+    async fn codex_ws_test_send(websocket: &mut CodexTestSocket, event: Value) {
+        websocket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                event.to_string().into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn codex_ws_test_delta(websocket: &mut CodexTestSocket, text: &str) {
+        codex_ws_test_send(
+            websocket,
+            json!({"type": "response.output_text.delta", "delta": text}),
+        )
+        .await;
+    }
+
+    async fn codex_ws_test_created(websocket: &mut CodexTestSocket) {
+        codex_ws_test_send(
+            websocket,
+            json!({"type": "response.created", "response": {"id": "main"}}),
+        )
+        .await;
+    }
+
+    async fn codex_ws_test_complete(websocket: &mut CodexTestSocket, id: &str, tokens: u32) {
+        codex_ws_test_send(
+            websocket,
+            json!({
+                "type": "response.completed",
+                "response": {"id": id, "status": "completed", "output": [],
+                             "usage": {"input_tokens": tokens, "output_tokens": 1}},
+            }),
+        )
+        .await;
+    }
+
+    async fn codex_ws_test_begin(websocket: &mut CodexTestSocket) {
+        let main = codex_ws_test_recv(websocket).await;
+        assert!(main.get("generate").is_none());
+        assert!(main.get("previous_response_id").is_none());
+        codex_ws_test_created(websocket).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_delivers_live_ordered_deltas_without_prewarm_output() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let mut session = ChatSession::new("codex-progress-test".into());
+        let draft = ChatMessage::new("assistant".to_string(), String::new());
+        let message_id = draft.message_id.clone();
+        session.draft_message = Some(draft);
+        let mut progress_receiver = session.subscribe();
+        let turn_id = session.begin_turn_progress().unwrap();
+        let baseline_seq = session.event_seq;
+        let session = Arc::new(tokio::sync::Mutex::new(session));
+        let progress = StreamProgress::new(&session, turn_id, message_id);
+        let (task, first_content, _) =
+            codex_ws_test_request(&listener, &http, None, Some(progress)).await;
+
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        assert_eq!(
+            session.lock().await.turn_progress().unwrap().stage,
+            TurnProgressStage::Provider
+        );
+        assert!(session.lock().await.event_seq > baseline_seq);
+        for stage in [
+            TurnProgressStage::Queued,
+            TurnProgressStage::Privacy,
+            TurnProgressStage::Provider,
+        ] {
+            let raw = progress_receiver.try_recv().unwrap();
+            let event: refact_chat_api::EventEnvelope = serde_json::from_str(raw.as_str()).unwrap();
+            assert!(matches!(event.event,
+                refact_chat_api::ChatEvent::TurnProgressUpdated { turn_progress }
+                    if turn_progress.turn_id.get() == turn_id && turn_progress.stage == stage));
+        }
+
+        codex_ws_test_delta(&mut websocket, "first|").await;
+        // The server cannot send the remaining deltas or completion until the caller saw this one.
+        assert_eq!(
+            tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, first_content)
+                .await
+                .unwrap()
+                .unwrap(),
+            "first|"
+        );
+        assert!(!task.is_finished());
+        let tail: Vec<_> = (0..256).map(|i| format!("{i}|")).collect();
+        for text in &tail {
+            codex_ws_test_delta(&mut websocket, text).await;
+        }
+        codex_ws_test_complete(&mut websocket, "main", 7).await;
+
+        let (outcome, collector) = task.await.unwrap();
+        let LlmStreamOutcome::Choices(choices) = outcome.unwrap() else {
+            panic!("unexpected cache guard pause");
+        };
+        assert_eq!(choices[0].content, format!("first|{}", tail.concat()));
+        assert_eq!(
+            collector.content_deltas(),
+            std::iter::once("first|")
+                .chain(tail.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
+        let usage: Vec<_> = collector
+            .replay
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                CollectorReplayEvent::Usage(usage) => Some(usage.prompt_tokens),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usage, vec![7]);
+        assert_eq!(
+            collector
+                .replay
+                .events
+                .iter()
+                .filter(|event| matches!(event, CollectorReplayEvent::Finish(..)))
+                .count(),
+            1
+        );
+        assert!(
+            matches!(collector.replay.events.last(), Some(CollectorReplayEvent::Finish(0, Some(reason))) if reason == "stop")
+        );
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    pub(super) async fn assert_codex_websocket_partial_failure(
+        provider_error: Option<Value>,
+        send_content: bool,
+    ) -> LlmStreamError {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let (task, first_content, _) = codex_ws_test_request(&listener, &http, None, None).await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        if send_content {
+            codex_ws_test_delta(&mut websocket, "partial").await;
+            assert_eq!(
+                tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, first_content)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                "partial"
+            );
+        }
+        if let Some(error) = provider_error {
+            codex_ws_test_send(&mut websocket, error).await;
+        }
+        drop(websocket);
+        let (result, collector) = tokio::select! {
+            biased;
+            _ = listener.accept() => panic!("must not open another WebSocket after partial output"),
+            result = task => result.unwrap(),
+        };
+        let error = result.err().expect("the interrupted WebSocket must fail");
+        assert!(error.partial_output_emitted);
+        assert_eq!(
+            collector.content_deltas(),
+            send_content
+                .then_some("partial")
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+        error
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_disconnect_after_output_does_not_retry_or_fallback() {
+        let error = assert_codex_websocket_partial_failure(None, true).await;
+        assert!(error.message.contains("WebSocket stream error"), "{error}");
+        assert!(classify_llm_error_for_retry(&error.message).is_retryable_transient());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_response_created_allows_incremental_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let id = "codex-incremental-output".to_owned();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat.sessions.write().await.insert(id.clone(), session);
+        let (first, _, _) =
+            codex_ws_test_spawn(app.clone(), &listener, &http, Some(id.clone()), None, None);
+        let mut socket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut socket).await;
+        codex_ws_test_complete(&mut socket, "first", 1).await;
+        assert!(first.await.unwrap().0.is_ok());
+        let (second, _, _) = codex_ws_test_spawn(app, &listener, &http, Some(id), None, None);
+        assert_eq!(
+            codex_ws_test_recv(&mut socket).await["previous_response_id"],
+            "first"
+        );
+        codex_ws_test_created(&mut socket).await;
+        codex_ws_test_send(&mut socket, json!({"type":"error", "error":{"code":"previous_response_not_found", "message":"missing state"}})).await;
+        assert!(codex_ws_test_recv(&mut socket)
+            .await
+            .get("previous_response_id")
+            .is_none());
+        codex_ws_test_complete(&mut socket, "second", 2).await;
+        assert!(second.await.unwrap().0.is_ok());
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_auth_rejection_after_output_does_not_refresh_or_resend() {
+        let _refresh_guard =
+            crate::providers::openai_codex::OpenAICodexProvider::lock_refresh_guard()
+                .await
+                .unwrap();
+        for status in [401, 403] {
+            let error = assert_codex_websocket_partial_failure(
+                Some(json!({"type": "error", "status": status, "message": "fixture rejection"})),
+                true,
+            )
+            .await;
+            assert!(
+                error.message.contains(&format!("status={status}")),
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_refuses_frame_after_privacy_policy_rotation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let (task, _, _) = codex_ws_test_spawn(app.clone(), &listener, &http, None, None, None);
+        let (tcp, _) = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        app.gcx.privacy_policy_load.write().unwrap().policy =
+            Arc::new(privacy_policy("different-provider"));
+        let mut websocket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let (result, _) = task.await.unwrap();
+        assert_eq!(
+            result.err().unwrap().message,
+            refact_privacy::gate::PRIVACY_CONTEXT_CHANGED
+        );
+        assert!(
+            tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next())
+                .await
+                .unwrap()
+                .is_none_or(|frame| frame.map_or(true, |message| message.is_close()))
+        );
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_registers_result_before_close() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (task, _, _) = CODEX_WS_CLOSE_BARRIER
+            .scope(
+                (entered.clone(), release.clone()),
+                codex_ws_test_request(&listener, &http, None, None),
+            )
+            .await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        codex_ws_test_send(
+            &mut websocket,
+            json!({"type":"error", "status":429, "message":"bounded"}),
+        )
+        .await;
+        tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, entered.notified())
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, task).await;
+        release.notify_one();
+        let (result, _) = received.expect("result was blocked by close").unwrap();
+        assert_eq!(
+            refact_core::retry_policy::classify_user_error(&result.err().unwrap().message),
+            refact_core::retry_policy::UserErrorCategory::ProviderRateLimit
+        );
+        let frame = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next())
+            .await
+            .unwrap();
+        assert!(frame.is_some_and(|msg| msg.is_ok_and(|msg| msg.is_close())));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_delivers_success_with_unresponsive_peer_within_300ms() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (task, _, _) = CODEX_WS_CLOSE_BARRIER
+            .scope(
+                (entered.clone(), release.clone()),
+                codex_ws_test_request(&listener, &http, None, None),
+            )
+            .await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        codex_ws_test_send(&mut websocket, json!({"type":"response.completed", "response":{"id":"success", "status":"completed", "output":[]}})).await;
+        tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, entered.notified())
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_millis(300), task).await;
+        release.notify_one();
+        let (result, _) = received.expect("result was blocked by close").unwrap();
+        assert!(result.is_ok(), "{:?}", result.err());
+        let frame = tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, websocket.next())
+            .await
+            .unwrap();
+        assert!(frame.is_some_and(|msg| msg.is_ok_and(|msg| msg.is_close())));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_closes_idle_socket_when_oauth_epoch_changes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let epoch = {
+            let mut registry = app.model.providers.write().await;
+            registry.add(Box::new(
+                crate::providers::openai_codex::OpenAICodexProvider::default(),
+            ));
+            registry.auth_epoch("openai_codex").unwrap()
+        };
+        let id = "codex-revoked".to_owned();
+        let chat = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), chat.clone());
+        let mut model = model_record("openai_codex");
+        model.endpoint = "https://chatgpt.com/backend-api/codex/responses".into();
+        model.wire_format = WireFormat::OpenaiResponses;
+        model.extra_headers.insert(
+            crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER.to_owned(),
+            epoch.to_string(),
+        );
+        let mut params = controlled_params(&model, None, None);
+        params.chat_id = Some(id);
+        let endpoint = format!("ws://{}/", listener.local_addr().unwrap());
+        let (_, clearance) =
+            clear_for_model_at_handoff(&app.gcx, params.llm_request.clone(), &model).unwrap();
+        let mut collector = ReplayCollector::default();
+        let mut partial = false;
+        let job = run_codex_websocket_job(
+            &app,
+            &params,
+            &endpoint,
+            HttpParts {
+                url: endpoint.clone(),
+                headers: Default::default(),
+                body: json!({"input": "fixture"}),
+            },
+            Duration::from_secs(5),
+            None,
+            &mut collector,
+            &mut partial,
+            Some(Arc::new(clearance)),
+        );
+        let peer = async {
+            let mut socket = codex_ws_test_accept(&listener).await;
+            codex_ws_test_begin(&mut socket).await;
+            {
+                let mut registry = app.model.providers.write().await;
+                let same_provider = registry.get("openai_codex").unwrap().clone_box();
+                registry.add(same_provider);
+                assert_eq!(registry.auth_epoch("openai_codex"), Some(epoch));
+            }
+            codex_ws_test_complete(&mut socket, "main", 1).await;
+            socket
+        };
+        let (outcome, mut socket) = tokio::join!(job, peer);
+        assert!(outcome.is_ok());
+        let jobs = chat
+            .lock()
+            .await
+            .openai_codex_websocket
+            .worker
+            .as_ref()
+            .unwrap()
+            .jobs
+            .clone();
+        app.model
+            .providers
+            .write()
+            .await
+            .remove("openai_codex")
+            .unwrap();
+        tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, jobs.closed())
+            .await
+            .unwrap();
+        assert!(tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .is_close());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_reuses_one_connection_then_reconnects_after_idle() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let app = app_with_privacy_policy(privacy_policy("openai_codex")).await;
+        let id = "codex-reuse".to_owned();
+        let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(id.clone())));
+        app.chat
+            .sessions
+            .write()
+            .await
+            .insert(id.clone(), session.clone());
+        CODEX_WS_IDLE_OVERRIDE
+            .scope(Duration::from_millis(300), async {
+                let (first, _, _) = codex_ws_test_spawn(
+                    app.clone(),
+                    &listener,
+                    &http,
+                    Some(id.clone()),
+                    None,
+                    None,
+                );
+                let mut socket = codex_ws_test_accept(&listener).await;
+                codex_ws_test_begin(&mut socket).await;
+                codex_ws_test_complete(&mut socket, "first", 1).await;
+                assert!(first.await.unwrap().0.is_ok());
+                let (second, _, _) = codex_ws_test_spawn(
+                    app.clone(),
+                    &listener,
+                    &http,
+                    Some(id.clone()),
+                    None,
+                    None,
+                );
+                tokio::select! {
+                    biased;
+                    _ = listener.accept() => panic!("second turn must reuse the socket"),
+                    request = codex_ws_test_recv(&mut socket) => {
+                        assert!(request.get("generate").is_none());
+                        assert_eq!(request["previous_response_id"], "first");
+                    }
+                }
+                codex_ws_test_complete(&mut socket, "second", 1).await;
+                assert!(second.await.unwrap().0.is_ok());
+                assert!(tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .is_close());
+                tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, async {
+                    loop {
+                        let exited = session
+                            .lock()
+                            .await
+                            .openai_codex_websocket
+                            .worker
+                            .as_ref()
+                            .and_then(|worker| worker.thread.as_ref())
+                            .is_some_and(|thread| thread.is_finished());
+                        if exited {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("idle worker thread must exit, not poll");
+                let (third, _, _) =
+                    codex_ws_test_spawn(app.clone(), &listener, &http, Some(id), None, None);
+                let mut socket = codex_ws_test_accept(&listener).await;
+                codex_ws_test_begin(&mut socket).await;
+                codex_ws_test_complete(&mut socket, "third", 1).await;
+                assert!(third.await.unwrap().0.is_ok());
+                let jobs = session
+                    .lock()
+                    .await
+                    .openai_codex_websocket
+                    .worker
+                    .as_ref()
+                    .unwrap()
+                    .jobs
+                    .clone();
+                session.lock().await.openai_codex_websocket = Default::default();
+                tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, jobs.closed())
+                    .await
+                    .unwrap();
+                assert!(tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap()
+                    .is_close());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_dropped_result_receiver_releases_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let (task, first_content, _) = codex_ws_test_request(&listener, &http, None, None).await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        codex_ws_test_delta(&mut websocket, "partial").await;
+        assert_eq!(
+            tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, first_content)
+                .await
+                .unwrap()
+                .unwrap(),
+            "partial"
+        );
+
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        let frame = tokio::time::timeout(Duration::from_secs(1), websocket.next())
+            .await
+            .expect("an abandoned caller must release the socket without provider completion");
+        assert!(frame.is_none_or(|frame| frame.map_or(true, |frame| frame.is_close())));
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn codex_websocket_stop_during_streaming_releases_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = counting_server(Some("500 Internal Server Error")).await;
+        let flag = Arc::new(AtomicBool::new(false));
+        let token = tokio_util::sync::CancellationToken::new();
+        let (task, first_content, activity) =
+            codex_ws_test_request(&listener, &http, Some((flag.clone(), token.clone())), None)
+                .await;
+        let mut websocket = codex_ws_test_accept(&listener).await;
+        codex_ws_test_begin(&mut websocket).await;
+        codex_ws_test_send(&mut websocket, json!({"type": "keepalive"})).await;
+        tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, activity.notified())
+            .await
+            .expect("non-visible activity must reach the idle watchdog");
+        codex_ws_test_delta(&mut websocket, "partial").await;
+        assert_eq!(
+            tokio::time::timeout(CODEX_WS_TEST_TIMEOUT, first_content)
+                .await
+                .unwrap()
+                .unwrap(),
+            "partial"
+        );
+        flag.store(true, Ordering::SeqCst);
+        token.cancel();
+
+        let (result, collector) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("Stop must interrupt the stream, not wait for provider completion")
+            .unwrap();
+        let error = result.err().expect("the stopped request must fail");
+        assert_eq!(error.message, ABORT_ERROR_MESSAGE);
+        assert!(error.partial_output_emitted);
+        assert_eq!(collector.content_deltas(), vec!["partial"]);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(websocket
+                .next()
+                .await
+                .is_none_or(|frame| frame.map_or(true, |message| message.is_close())));
+            while Arc::strong_count(&flag) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the worker must release the socket and abort state");
+        assert_eq!(http.hits.load(Ordering::SeqCst), 0);
     }
 
     #[test]
@@ -6171,10 +7443,10 @@ mod tests {
         }
     }
 
-    fn controlled_params(
+    pub(super) fn controlled_params(
         model: &BaseModelRecord,
         budget: Option<Arc<refact_core::recovery::RecoveryBudget>>,
-        abort: Option<(Arc<AtomicBool>, Arc<tokio::sync::Notify>)>,
+        abort: Option<(Arc<AtomicBool>, tokio_util::sync::CancellationToken)>,
     ) -> StreamRunParams {
         StreamRunParams {
             llm_request: LlmRequest::new(
@@ -6185,14 +7457,142 @@ mod tests {
             chat_id: None,
             allow_websocket: false,
             abort_flag: abort.as_ref().map(|(flag, _)| flag.clone()),
-            abort_notify: abort.map(|(_, notify)| notify),
+            abort_token: abort.map(|(_, notify)| notify),
             supports_tools: false,
             supports_reasoning: false,
             reasoning_type: None,
             supports_temperature: true,
-            priority: RequestPriority::Interactive,
             recovery_budget: budget,
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn sse_transient_failure_recovers_only_before_visible_output() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for visible in [true, false] {
+            let provider = "recovery-visible-fixture";
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut model = model_record(provider);
+            model.wire_format = WireFormat::AnthropicMessages;
+            model.endpoint = format!("http://{}/", listener.local_addr().unwrap());
+            let app = app_with_privacy_policy(privacy_policy(provider)).await;
+            let budget = controlled_budget(2);
+            let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(format!(
+                "visible-{visible}"
+            ))));
+            session.lock().await.recovery_budget = Some(budget.clone());
+            let request = async {
+                let mut collector = ReplayCollector::default();
+                let error = run_llm_stream(
+                    app.clone(),
+                    controlled_params(&model, Some(budget.clone()), None),
+                    &mut collector,
+                )
+                .await
+                .err()
+                .expect("the SSE error must surface");
+                assert!(error.retry_decision().is_retryable_transient());
+                assert_eq!(error.partial_output_emitted, visible);
+                if crate::chat::recovery::handle_failure(&app, &session, &error).await {
+                    run_llm_stream(
+                        app,
+                        controlled_params(&model, Some(budget.clone()), None),
+                        &mut collector,
+                    )
+                    .await
+                    .ok()
+                    .expect("pre-output retry should succeed");
+                }
+            };
+            let server = async {
+                for attempt in 0..if visible { 1 } else { 2 } {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut head = Vec::new();
+                    while !head.ends_with(b"\r\n\r\n") {
+                        head.push(socket.read_u8().await.unwrap());
+                    }
+                    let mut events = String::from("data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"usage\":{\"input_tokens\":17,\"output_tokens\":1}}}\n\n");
+                    if visible || attempt == 1 {
+                        events.push_str("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n");
+                    }
+                    if attempt == 0 {
+                        events.push_str("data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"provider temporarily overloaded\"}}\n\n");
+                    } else {
+                        events.push_str("data: {\"type\":\"message_stop\"}\n\n");
+                    }
+                    socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}", events.len()).as_bytes()).await.unwrap();
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, server)
+            })
+            .await
+            .unwrap();
+            assert_eq!(budget.sends_used(), if visible { 1 } else { 2 });
+            if visible {
+                let session = session.lock().await;
+                assert_eq!(
+                    session.runtime.recovery.as_ref().unwrap().state,
+                    refact_core::recovery::RecoveryState::NeedsAction
+                );
+                assert!(session
+                    .messages
+                    .iter()
+                    .any(|message| message.role == "error"));
+            }
+        }
+    }
+
+    #[test]
+    fn http_request_sends_the_prepared_body_bytes() {
+        let parts = HttpParts {
+            url: "https://example.invalid/".into(),
+            headers: Default::default(),
+            body: json!({"wrong": true}),
+        };
+        let body = hyper::body::Bytes::from_static(br#"{"prepared":true}"#);
+        let request = build_llm_http_request(
+            &reqwest::Client::new(), &parts, body.clone(), WireFormat::OpenaiChatCompletions,
+        ).unwrap();
+        assert_eq!(request.body().unwrap().as_bytes(), Some(body.as_ref()));
+        assert_eq!(request.headers()[reqwest::header::CONTENT_TYPE], "application/json");
+    }
+
+    #[tokio::test]
+    async fn refused_port_retries_connection_setup_once_without_delay() {
+        // Keep an allocated but non-listening port reserved throughout both attempts.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let parts = HttpParts {
+            url: format!("http://{}/", socket.local_addr().unwrap()),
+            headers: Default::default(),
+            body: json!({}),
+        };
+        let executions = Arc::new(AtomicU64::new(0));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let start = Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(1),
+            CONNECT_EXECUTIONS.scope(
+                executions.clone(),
+                send_llm_http_request(
+                    &client,
+                    &parts,
+                    hyper::body::Bytes::from_static(b"{}"),
+                    WireFormat::OpenaiChatCompletions,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+            ),
+        )
+        .await
+        .expect("both refused connects must finish in under one second");
+        assert!(outcome.is_err());
+        assert_eq!(executions.load(Ordering::SeqCst), 2);
+        eprintln!("refused-connect elapsed: {:?}", start.elapsed());
     }
 
     fn header_retry_model(
@@ -6207,15 +7607,13 @@ mod tests {
             &mut model.extra_headers,
             true,
             timeout_secs,
-            3,
         );
         model
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn recovery_controlled_header_timeout_sends_once() {
-        refact_providers::pressure::uninstall_pressure_registry();
         let provider_id = "controlled-timeout";
         let server = counting_server(None).await;
         let model = header_retry_model(provider_id, server.endpoint.clone(), 1);
@@ -6240,9 +7638,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn uncontrolled_header_timeout_keeps_inner_retries() {
-        refact_providers::pressure::uninstall_pressure_registry();
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn uncontrolled_header_timeout_never_replays_an_ambiguous_send() {
         let provider_id = "uncontrolled-timeout";
         let server = counting_server(None).await;
         let model = header_retry_model(provider_id, server.endpoint.clone(), 1);
@@ -6253,35 +7650,30 @@ mod tests {
             run_llm_stream(app, controlled_params(&model, None, None), &mut collector),
         )
         .await
-        .expect("header retries must terminate for a silent provider")
+        .expect("the header deadline must terminate a silent provider")
         .err()
         .expect("silent provider must fail");
         assert!(error.message.contains("response header timeout"), "{error}");
-        assert_eq!(server.hits.load(Ordering::SeqCst), 3);
+        assert_eq!(server.hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn recovery_controlled_stop_during_send_releases_pressure_slot() {
-        crate::llm::pressure::install_provider_pressure(
-            &refact_work_core::CoordinationSettings::default(),
-        )
-        .unwrap();
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
+    async fn recovery_controlled_stop_during_send_interrupts_the_request() {
         let provider_id = "controlled-stop";
         let server = counting_server(None).await;
         let model = header_retry_model(provider_id, server.endpoint.clone(), 30);
-        let bucket = provider_pressure_bucket(&model);
         let app = app_with_privacy_policy(privacy_policy(provider_id)).await;
         let budget = controlled_budget(5);
         let flag = Arc::new(AtomicBool::new(false));
-        let notify = Arc::new(tokio::sync::Notify::new());
+        let token = tokio_util::sync::CancellationToken::new();
         let mut collector = ReplayCollector::default();
         let stream = run_llm_stream(
             app,
             controlled_params(
                 &model,
                 Some(budget.clone()),
-                Some((flag.clone(), notify.clone())),
+                Some((flag.clone(), token.clone())),
             ),
             &mut collector,
         );
@@ -6294,16 +7686,8 @@ mod tests {
         })
         .await
         .expect("request must reach the provider");
-        assert_eq!(
-            refact_providers::pressure::pressure_registry()
-                .unwrap()
-                .snapshot(&bucket)
-                .expect("the pending request must own its provider bucket")
-                .in_flight,
-            1,
-        );
         flag.store(true, Ordering::SeqCst);
-        notify.notify_waiters();
+        token.cancel();
         let error = tokio::time::timeout(Duration::from_secs(10), &mut stream)
             .await
             .expect("stop must interrupt the send")
@@ -6312,18 +7696,11 @@ mod tests {
         assert_eq!(error.message, ABORT_ERROR_MESSAGE);
         assert_eq!(server.hits.load(Ordering::SeqCst), 1);
         assert_eq!(budget.sends_used(), 1);
-        let snapshot = refact_providers::pressure::pressure_registry()
-            .unwrap()
-            .snapshot(&bucket)
-            .unwrap();
-        assert_eq!(snapshot.in_flight, 0);
-        refact_providers::pressure::uninstall_pressure_registry();
     }
 
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn recovery_budget_exhausted_or_cancelled_sends_nothing() {
-        refact_providers::pressure::uninstall_pressure_registry();
         let provider_id = "controlled-exhausted";
         let server = counting_server(Some("200 OK")).await;
         let model = header_retry_model(provider_id, server.endpoint.clone(), 1);
@@ -6359,9 +7736,8 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
+    #[serial_test::serial(coordination_metrics, runtime_settings)]
     async fn recovery_controlled_credential_rejection_is_not_resent() {
-        refact_providers::pressure::uninstall_pressure_registry();
         let provider_id = "controlled_helper";
         crate::providers::credential::invalidate(provider_id);
         let server = counting_server(Some("401 Unauthorized")).await;
@@ -6401,65 +7777,4 @@ mod tests {
         assert_eq!(budget.sends_used(), 1);
         crate::providers::credential::invalidate(provider_id);
     }
-
-    #[test]
-    fn known_permanent_failures_do_not_count_as_transient_pressure() {
-        assert!(is_known_permanent_failure(
-            "LLM error (500 Internal Server Error): maximum context length exceeded"
-        ));
-        assert!(is_known_permanent_failure(
-            "LLM error (503 Service Unavailable): invalid api key"
-        ));
-        assert!(!is_known_permanent_failure(
-            "LLM error (503 Service Unavailable): upstream overloaded"
-        ));
-        assert!(!is_known_permanent_failure(
-            "LLM error (500 Internal Server Error): something odd"
-        ));
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-    async fn retry_not_before_reports_shared_bucket_cooldown() {
-        let mut settings = refact_work_core::CoordinationSettings::default();
-        settings.provider_breaker_failure_threshold = 100;
-        crate::llm::pressure::install_provider_pressure(&settings).unwrap();
-        let registry = refact_providers::pressure::pressure_registry().unwrap();
-        let bucket = "cooldown-test/bucket";
-        let report = FailureReport::from_http(429, Some("30"), "rate limit").unwrap();
-        registry
-            .try_admit(bucket, RequestPriority::Interactive)
-            .unwrap()
-            .complete(ProviderPressureOutcome::Failure(report.clone()));
-        let shared_report = FailureReport::from_http(429, None, "rate limit").unwrap();
-        let error = LlmStreamError::new("LLM error (429): rate limit", false)
-            .with_pressure_failure(bucket, shared_report);
-        let first = error
-            .retry_not_before_ms()
-            .expect("cooldown must be reported");
-        assert_eq!(
-            Some(first),
-            registry.snapshot(bucket).unwrap().retry_after_until_ms
-        );
-        assert_eq!(error.retry_not_before_ms(), Some(first));
-        refact_providers::pressure::uninstall_pressure_registry();
-        let error = LlmStreamError::new("LLM error (429): rate limit", false)
-            .with_pressure_failure(bucket, report);
-        let before_fallback = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let fallback = error
-            .retry_not_before_ms()
-            .expect("own Retry-After is used");
-        let after_fallback = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        assert!((before_fallback + 30_000..=after_fallback + 30_000).contains(&fallback));
-    }
 }
-
-#[cfg(test)]
-#[path = "stream_core_pressure_tests.rs"]
-mod pressure_tests;

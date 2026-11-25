@@ -1,3 +1,4 @@
+import { skipToken } from "@reduxjs/toolkit/query";
 import {
   ArrowUp,
   ArrowDownUp,
@@ -20,13 +21,14 @@ import {
   Tooltip,
 } from "../../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../../hooks";
-import { useIsDocumentVisible } from "../../../hooks/useIsDocumentVisible";
 import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
 import {
   filesApi,
+  useSearchFilesQuery,
   type FilesSort,
   type FilesDirection,
   type FilesSearchEntry,
+  type FilesSearchResponse,
 } from "../../../services/refact/files";
 import {
   selectFocusedWorkspaceChatId,
@@ -145,32 +147,53 @@ export function FilesPanel() {
     Boolean(debounced) &&
     search.trim() === debounced &&
     queryIdentity === projectIdentity;
-  const visible = useIsDocumentVisible(() => {
-    if (searchActive) void searchQuery.refetch();
-  });
-  const searchQuery = filesApi.useSearchFilesQuery(
-    {
-      q: debounced,
-      root: projectRoots?.includes(searchRoot) ? searchRoot : undefined,
-      limit: 200,
-      sort,
-      direction,
-      show_ignored: showIgnored,
-      projectIdentity,
-    },
-    {
-      skip: !searchActive,
-      pollingInterval: visible && searchActive ? 5_000 : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-      refetchOnMountOrArgChange: true,
-    },
+  const root = projectRoots?.includes(searchRoot) ? searchRoot : undefined;
+  const searchQuery = useSearchFilesQuery(
+    searchActive
+      ? {
+          q: debounced,
+          root,
+          limit: 200,
+          sort,
+          direction,
+          show_ignored: showIgnored,
+        }
+      : skipToken,
   );
-  const results =
-    search.trim() === debounced && queryIdentity === projectIdentity
-      ? searchQuery.currentData
+  const busIdentity = useAppSelector((state) => state.eventBus.identity);
+  const searchKey =
+    searchActive && busIdentity
+      ? JSON.stringify([
+          busIdentity,
+          projectIdentity,
+          debounced,
+          root,
+          sort,
+          direction,
+          showIgnored,
+        ])
       : undefined;
+  const { data: currentResults, error: searchError } = searchQuery;
+  const unavailable = searchError?.code === "unavailable";
+  const [previousResults, setPreviousResults] = useState<{
+    key: string;
+    data: FilesSearchResponse;
+  }>();
+  useEffect(() => {
+    if (searchKey !== undefined && currentResults) {
+      setPreviousResults({ key: searchKey, data: currentResults });
+    } else {
+      setPreviousResults((previous) =>
+        unavailable && previous?.key === searchKey ? previous : undefined,
+      );
+    }
+  }, [currentResults, searchKey, unavailable]);
+  const results = searchActive
+    ? currentResults ??
+      (unavailable && previousResults?.key === searchKey
+        ? previousResults?.data
+        : undefined)
+    : undefined;
   const activateResult = (entry: FilesSearchEntry) => {
     dispatch(selectTreePath(entry.path));
     if (entry.kind === "dir") {
@@ -459,8 +482,8 @@ export function FilesPanel() {
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={!visible || searchQuery.isFetching}
-                onClick={() => void searchQuery.refetch()}
+                disabled={searchQuery.isFetching}
+                onClick={searchQuery.refetch}
               >
                 {searchQuery.isError ? "Retry search" : "Refresh search"}
               </Button>

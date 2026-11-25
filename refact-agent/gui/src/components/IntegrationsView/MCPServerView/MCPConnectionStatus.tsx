@@ -44,9 +44,10 @@ function getAttemptInfo(status: ConnectionStatusValue): string | null {
     "max_attempts" in status && typeof status.max_attempts === "number"
       ? status.max_attempts
       : null;
-  if (attempt !== null && maxAttempts !== null)
-    return `Attempt ${attempt}/${maxAttempts}`;
-  return null;
+  if (attempt === null) return null;
+  return maxAttempts !== null
+    ? `Attempt ${attempt}/${maxAttempts}`
+    : `Attempt ${attempt}`;
 }
 
 function getNextRetryInfo(status: ConnectionStatusValue): string | null {

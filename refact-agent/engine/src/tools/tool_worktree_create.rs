@@ -6,7 +6,7 @@ use tokio::sync::Mutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
-use crate::chat::types::{ChatEvent, ChatSession, SessionState, TrajectoryCommitIntent};
+use crate::chat::types::{ChatEvent, ChatSession, SessionState};
 use crate::chat::worktree_lifecycle::{
     check_ordinary_worktree_ancestry, is_ordinary_worktree_lineage, check_unchanged_attachment,
     transition_lock,
@@ -190,18 +190,6 @@ impl Tool for ToolWorktreeCreate {
                 session.touch();
             }
         }
-        crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session_arc,
-            TrajectoryCommitIntent::Required,
-        )
-        .await
-        .map_err(|error| {
-            format!(
-                "Worktree {} is attached in memory but persistence failed: {error}",
-                worktree.id
-            )
-        })?;
         let mut message = ChatMessage {
             role: "tool".into(), tool_call_id: tool_call_id.clone(),
             content: ChatContent::SimpleText(json!({"status":if reused {"already_attached"} else if reattached {"reattached"} else {"attached"},"worktree":worktree}).to_string()),
@@ -339,6 +327,7 @@ mod tests {
             .source_workspace_root()
             .join("following.txt")
             .exists());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let raw = std::fs::read_to_string(
             service
                 .source_workspace_root()

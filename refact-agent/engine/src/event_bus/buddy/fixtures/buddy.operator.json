@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "status": {
+    "schema_version": 1,
+    "mode": "enabled",
+    "features": {
+      "storage": true,
+      "actions": true,
+      "supervision": true,
+      "improvement": true,
+      "editorial": true
+    },
+    "project": {
+      "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+      "canonical_root": "/workspace/project"
+    },
+    "worker": {
+      "worker_id": "engine-buddy-actor",
+      "engine_instance_id": "engine:4242:1795348023899",
+      "epoch": 1795348023899
+    }
+  },
+  "home": {
+    "needs_you": {
+      "schema_version": 1,
+      "project": {
+        "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+        "canonical_root": "/workspace/project"
+      },
+      "data": []
+    },
+    "delivered": {
+      "schema_version": 1,
+      "project": {
+        "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+        "canonical_root": "/workspace/project"
+      },
+      "data": [
+        {
+          "value": {
+            "schema_version": 1,
+            "id": "work:41c451d6ba013d119eaf99152560169f217aaf91c115af7d30e482de04ef9fa2",
+            "project": {
+              "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+              "canonical_root": "/workspace/project"
+            },
+            "subject": {
+              "resource_kind": "workflow",
+              "resource_id": "code_review",
+              "version": "workflow:code_review"
+            },
+            "kind": "assessment",
+            "title": "Review finished",
+            "state": "delivered",
+            "native_sources": [],
+            "current_artifact_id": "artifact:41c451d6ba013d119eaf99152560169f217aaf91c115af7d30e482de04ef9fa2",
+            "current_artifact_revision": 1,
+            "last_material_change_at": "2026-11-22T11:47:04.048943074+00:00",
+            "severity": "unknown",
+            "problem_summary": "Review finished",
+            "scope": "Latest run of Code Review"
+          },
+          "revision": 1,
+          "change_seq": 1
+        }
+      ]
+    }
+  },
+  "home_failed": false,
+  "change_seq": 3,
+  "changes_floor": 3,
+  "recent_changes": []
+}

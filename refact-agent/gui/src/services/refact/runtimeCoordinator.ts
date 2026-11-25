@@ -1,7 +1,6 @@
-import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
-
 import type { EngineApiConfig } from "./apiUrl";
 import { daemonApi, resolveDaemonBaseUrl } from "./daemon";
+import { useBusProjection } from "./eventBus/store";
 
 export type Observation<T> =
   | { state: "unknown" }
@@ -71,20 +70,29 @@ export type RuntimeActionAvailability =
       reason: "platform_unsupported" | "auth_unconfigured" | "unauthenticated";
     };
 
-export type RuntimeStatusResponse = {
+export type RuntimeObservedStatus = {
   running_build: {
     version: string;
     executable: string | null;
     managed: boolean;
     dev_build: boolean;
   };
-  actions: Record<"select" | "resolve" | "stage", RuntimeActionAvailability>;
   status: RuntimeStatus;
   target: string;
   diagnostics: string[];
   activation_supported: boolean;
   restart_dispatched: boolean;
 };
+
+export type RuntimeStatusResponse = RuntimeObservedStatus & {
+  actions: Record<"select" | "resolve" | "stage", RuntimeActionAvailability>;
+};
+
+export function useGetRuntimeStatusQuery() {
+  return useBusProjection<RuntimeObservedStatus | null>({
+    topic: "daemon.runtime",
+  });
+}
 
 export type SourceEvidence = {
   repository: RuntimeRepository;
@@ -148,7 +156,6 @@ export const RUNTIME_REPOSITORY: RuntimeRepository = {
 };
 
 const GITHUB_PREFIX = "https://github.com/";
-const RUNTIME_TAG = "RuntimeCoordinator" as const;
 
 function hasControlOrSpace(value: string): boolean {
   for (const char of value) {
@@ -247,68 +254,51 @@ export function parseRuntimeSource(
   return null;
 }
 
-export function runtimeStatusUrl(
+export function runtimeStagedReceiptUrl(
   root: string,
-  stageKey?: RuntimeStageKey | null,
+  stageKey: RuntimeStageKey,
 ): string {
-  const base = `${root}/daemon/v1/runtime/status`;
-  if (!stageKey) return base;
   const params = new URLSearchParams({
     manifest_digest: stageKey.manifest_digest,
     selection_revision: String(stageKey.selection_revision),
   });
-  return `${base}?${params.toString()}`;
+  return `${root}/daemon/v1/runtime/staged-receipt?${params.toString()}`;
 }
 
-function invalidateOnConflict(
-  _result: unknown,
-  error: FetchBaseQueryError | undefined,
-): (typeof RUNTIME_TAG)[] {
-  return error?.status === 409 ? [RUNTIME_TAG] : [];
-}
-
-export const runtimeCoordinatorApi = daemonApi
-  .enhanceEndpoints({ addTagTypes: [RUNTIME_TAG] })
-  .injectEndpoints({
-    endpoints: (builder) => ({
-      getRuntimeStatus: builder.query<
-        RuntimeStatusResponse,
-        RuntimeStageKey | undefined
-      >({
-        providesTags: [RUNTIME_TAG],
-        queryFn: async (stageKey, api, _opts, baseQuery) => {
-          const { config } = api.getState() as { config: EngineApiConfig };
-          const result = await baseQuery(
-            runtimeStatusUrl(resolveDaemonBaseUrl(config), stageKey),
-          );
-          return result.error
-            ? { error: result.error }
-            : { data: result.data as RuntimeStatusResponse };
-        },
-      }),
-      selectRuntime: builder.mutation<
-        RuntimeSelectionSnapshot,
-        RuntimeSelectRequest
-      >({
-        invalidatesTags: (_result, error) =>
-          !error || error.status === 409 ? [RUNTIME_TAG] : [],
-        queryFn: async (body, api, _opts, baseQuery) => {
-          const { config } = api.getState() as { config: EngineApiConfig };
-          const result = await baseQuery({
-            url: `${resolveDaemonBaseUrl(config)}/daemon/v1/runtime/select`,
-            method: "POST",
-            body,
-          });
-          return result.error
-            ? { error: result.error }
-            : { data: result.data as RuntimeSelectionSnapshot };
-        },
-      }),
-      resolveRuntime: builder.mutation<
-        RuntimeUpdatePlan,
-        RuntimeRevisionRequest
-      >({
-        invalidatesTags: invalidateOnConflict,
+export const runtimeCoordinatorApi = daemonApi.injectEndpoints({
+  endpoints: (builder) => ({
+    getRuntimeStagedReceipt: builder.query<
+      RuntimeStatusResponse,
+      RuntimeStageKey
+    >({
+      queryFn: async (stageKey, api, _opts, baseQuery) => {
+        const { config } = api.getState() as { config: EngineApiConfig };
+        const result = await baseQuery(
+          runtimeStagedReceiptUrl(resolveDaemonBaseUrl(config), stageKey),
+        );
+        return result.error
+          ? { error: result.error }
+          : { data: result.data as RuntimeStatusResponse };
+      },
+    }),
+    selectRuntime: builder.mutation<
+      RuntimeSelectionSnapshot,
+      RuntimeSelectRequest
+    >({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const { config } = api.getState() as { config: EngineApiConfig };
+        const result = await baseQuery({
+          url: `${resolveDaemonBaseUrl(config)}/daemon/v1/runtime/select`,
+          method: "POST",
+          body,
+        });
+        return result.error
+          ? { error: result.error }
+          : { data: result.data as RuntimeSelectionSnapshot };
+      },
+    }),
+    resolveRuntime: builder.mutation<RuntimeUpdatePlan, RuntimeRevisionRequest>(
+      {
         queryFn: async (body, api, _opts, baseQuery) => {
           const { config } = api.getState() as { config: EngineApiConfig };
           const result = await baseQuery({
@@ -320,30 +310,29 @@ export const runtimeCoordinatorApi = daemonApi
             ? { error: result.error }
             : { data: result.data as RuntimeUpdatePlan };
         },
-      }),
-      stageRuntime: builder.mutation<
-        RuntimeStageResponse,
-        RuntimeRevisionRequest
-      >({
-        invalidatesTags: (_result, error) =>
-          !error || error.status === 409 ? [RUNTIME_TAG] : [],
-        queryFn: async (body, api, _opts, baseQuery) => {
-          const { config } = api.getState() as { config: EngineApiConfig };
-          const result = await baseQuery({
-            url: `${resolveDaemonBaseUrl(config)}/daemon/v1/runtime/stage`,
-            method: "POST",
-            body,
-          });
-          return result.error
-            ? { error: result.error }
-            : { data: result.data as RuntimeStageResponse };
-        },
-      }),
+      },
+    ),
+    stageRuntime: builder.mutation<
+      RuntimeStageResponse,
+      RuntimeRevisionRequest
+    >({
+      queryFn: async (body, api, _opts, baseQuery) => {
+        const { config } = api.getState() as { config: EngineApiConfig };
+        const result = await baseQuery({
+          url: `${resolveDaemonBaseUrl(config)}/daemon/v1/runtime/stage`,
+          method: "POST",
+          body,
+        });
+        return result.error
+          ? { error: result.error }
+          : { data: result.data as RuntimeStageResponse };
+      },
     }),
-  });
+  }),
+});
 
 export const {
-  useGetRuntimeStatusQuery,
+  useLazyGetRuntimeStagedReceiptQuery,
   useSelectRuntimeMutation,
   useResolveRuntimeMutation,
   useStageRuntimeMutation,

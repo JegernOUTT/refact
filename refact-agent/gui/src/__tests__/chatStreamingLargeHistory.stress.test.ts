@@ -3,10 +3,14 @@ import { chatReducer } from "../features/Chat/Thread/reducer";
 import { newChatAction, applyChatEvent } from "../features/Chat/Thread/actions";
 import type { Chat } from "../features/Chat/Thread/types";
 import {
-  subscribeToChatEvents,
+  decodeChatThreadEvent,
   type ChatEventEnvelope,
   type EventEnvelope,
 } from "../services/refact/chatSubscription";
+import { EventBusClient } from "../services/refact/eventBus/client";
+import { readBusSse } from "../services/refact/eventBus/transport";
+import type { BusFrame } from "../services/refact/eventBus/protocol";
+import { busKey, chunkSnapshot, PROJECT, sseWire } from "./chatBusFixture";
 import type { ChatMessage } from "../services/refact/types";
 
 function createSnapshotEvent(
@@ -27,7 +31,6 @@ function createSnapshotEvent(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -41,27 +44,6 @@ function createSnapshotEvent(
     background_agents: [],
     messages,
   };
-}
-
-function createMockReader(chunks: Uint8Array[]) {
-  let index = 0;
-  return {
-    read: vi.fn(() => {
-      if (index >= chunks.length) {
-        return Promise.resolve({ done: true, value: undefined });
-      }
-      return Promise.resolve({ done: false, value: chunks[index++] });
-    }),
-  };
-}
-
-function createMockFetch(chunks: Uint8Array[]) {
-  return vi.fn().mockResolvedValue({
-    ok: true,
-    body: {
-      getReader: () => createMockReader(chunks),
-    },
-  });
 }
 
 function percentile(samples: number[], ratio: number): number {
@@ -247,80 +229,119 @@ describe("Chat Streaming + Large History Stress", () => {
     expect(runtime.last_applied_seq).toBe("3");
   });
 
-  it("parses many SSE events in a single payload", async () => {
+  it("parses many Event Bus records in a single network payload", async () => {
     const eventCount = 2000;
-    const encoder = new TextEncoder();
-    const events: EventEnvelope[] = [];
-
-    const payload = Array.from({ length: eventCount }, (_, i) => {
-      const event: EventEnvelope = {
-        chat_id: "stress-chat",
+    const key = busKey("stress-chat");
+    const wire = Array.from({ length: eventCount }, (_, i) =>
+      sseWire({
+        v: 1,
+        ...key,
+        epoch: "cut",
         seq: String(i + 1),
-        type: "pause_cleared",
-      };
-      return `data: ${JSON.stringify(event)}\n\n`;
-    }).join("");
-
-    global.fetch = createMockFetch([encoder.encode(payload)]);
-
-    subscribeToChatEvents(
-      "stress-chat",
-      { host: "vscode", lspPort: 8001 },
-      {
-        onEvent: (e) => events.push(e),
-        onError: vi.fn(),
+        subscription_revision: 1,
+        type: "delta",
+        payload: {
+          chat_id: "stress-chat",
+          seq: String(i + 1),
+          type: "pause_cleared",
+        },
+      }),
+    ).join("");
+    const events: EventEnvelope[] = [];
+    await readBusSse(
+      new ReadableStream({
+        start(sink) {
+          sink.enqueue(new TextEncoder().encode(wire));
+          sink.close();
+        },
+      }),
+      (frame) => {
+        if (frame.type !== "delta") return;
+        const event = decodeChatThreadEvent(
+          frame.payload,
+          "stress-chat",
+          "delta",
+        );
+        if (event) events.push(event.envelope);
       },
     );
-
-    await new Promise((resolve) => setTimeout(resolve, 40));
-
     expect(events).toHaveLength(eventCount);
-    expect(events[0].seq).toBe("1");
-    expect(events[eventCount - 1].seq).toBe(String(eventCount));
+    expect(events[0]?.seq).toBe("1");
+    expect(events.at(-1)?.seq).toBe(String(eventCount));
   });
 
-  it("parses a 9 MiB initial snapshot split across chunks", async () => {
-    const encoder = new TextEncoder();
-    const largeContent = "x".repeat(9 * 1024 * 1024);
+  it("assembles a 9 MiB Unicode chat snapshot only at snapshot_end", async () => {
+    const largeContent = "x".repeat(9 * 1024 * 1024) + "北🦉";
+    const key = busKey("large-snapshot-chat");
     const snapshot = createSnapshotEvent("large-snapshot-chat", [
-      {
-        role: "user",
-        content: largeContent,
-        message_id: "large-message",
-      },
+      { role: "user", content: largeContent, message_id: "huge" },
     ]);
-    const payload = `data: ${JSON.stringify(snapshot)}\n\n`;
-    const chunkSize = 64 * 1024;
-    const chunks: Uint8Array[] = [];
-    for (let offset = 0; offset < payload.length; offset += chunkSize) {
-      chunks.push(encoder.encode(payload.slice(offset, offset + chunkSize)));
-    }
-    global.fetch = createMockFetch(chunks);
-
-    const onError = vi.fn<(error: Error) => void>();
-    let unsubscribe: () => void = () => undefined;
-    const received = new Promise<EventEnvelope>((resolve, reject) => {
-      unsubscribe = subscribeToChatEvents(
-        "large-snapshot-chat",
-        { host: "vscode", lspPort: 8001 },
-        {
-          onEvent: resolve,
-          onError: (error) => {
-            onError(error);
-            reject(error);
-          },
+    const feed: { send: (frame: BusFrame) => void } = { send: () => undefined };
+    const frame = vi.fn();
+    const status = vi.fn();
+    const client = new EventBusClient(
+      {
+        open: (signal, emit) => {
+          feed.send = emit;
+          return new Promise<void>((resolve) =>
+            signal.addEventListener("abort", () => resolve(), { once: true }),
+          );
         },
+        control: (request) => {
+          feed.send({
+            v: 1,
+            topic: "_bus",
+            type: "subscription_ack",
+            payload: {
+              request_id: request.request_id,
+              subscription_revision: 1,
+            },
+          });
+          return Promise.resolve(undefined);
+        },
+      },
+      {
+        frame,
+        status,
+        hello: vi.fn(),
+        topicError: vi.fn(),
+        invalidate: vi.fn(),
+      },
+    );
+    client.replace([key]);
+    client.start();
+    try {
+      feed.send({
+        v: 1,
+        topic: "_bus",
+        type: "hello",
+        payload: {
+          connection_id: "00000000-0000-4000-8000-000000000001",
+          identity: {
+            kind: "worker",
+            instance_id: "fixture",
+            project_id: PROJECT,
+          },
+          heartbeat_interval_ms: 15000,
+          heartbeat_deadline_ms: 45000,
+        },
+      });
+      await vi.waitFor(() => expect(status).toHaveBeenCalledWith("connected"));
+      const parts = chunkSnapshot(
+        snapshot,
+        { ...key, epoch: "cut", seq: "0", subscription_revision: 1 },
+        64 * 1024,
       );
-    });
-
-    const event = await received;
-    unsubscribe();
-
-    expect(payload.length).toBeGreaterThan(8_000_000);
-    expect(onError).not.toHaveBeenCalled();
-    expect(event.type).toBe("snapshot");
-    if (event.type !== "snapshot") throw new Error("Expected snapshot event");
-    expect(event.messages).toHaveLength(1);
-    expect(event.messages[0].content).toBe(largeContent);
+      for (const part of parts.slice(0, -1)) feed.send(part);
+      expect(frame).not.toHaveBeenCalled();
+      feed.send(parts[parts.length - 1]);
+      expect(frame).toHaveBeenCalledTimes(1);
+      expect(frame).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ type: "snapshot", payload: snapshot }),
+      );
+    } finally {
+      client.stop();
+    }
   });
 });

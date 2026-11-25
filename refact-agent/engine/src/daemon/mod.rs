@@ -19,6 +19,7 @@ pub mod config;
 pub mod console;
 pub mod cron_clock;
 pub mod doctor;
+pub(crate) mod event_bus;
 pub mod events;
 pub mod fs_browse;
 pub mod hooks;
@@ -198,9 +199,20 @@ pub(crate) async fn run_daemon_entry_with_paths(
         actual_addr.port(),
     );
     state.load_projects(paths.projects_json_path.clone()).await;
+    let mut shutdown_rx = state.shutdown_receiver();
+    let server = match server::prepare(listener, state.clone(), actual_addr.port()) {
+        Ok(server) => server,
+        Err(error) => {
+            eprintln!("{error}");
+            return 1;
+        }
+    };
+    let mut server_task = tokio::spawn(server);
     let info = state.daemon_info(actual_addr.port(), actual_addr.ip().to_string());
     if let Err(error) = state::write_daemon_info_atomic(&paths.daemon_json_path, &info).await {
         eprintln!("{error}");
+        state.request_shutdown("daemon discovery write failed".to_string());
+        let _ = server_task.await;
         return 1;
     }
     tracing::info!("daemon listening on {}", actual_addr);
@@ -226,8 +238,6 @@ pub(crate) async fn run_daemon_entry_with_paths(
 
     let cron_clock_task = cron_clock::spawn(state.clone());
     let idle_task = idle::spawn(state.clone());
-    let mut shutdown_rx = state.shutdown_receiver();
-    let mut server_task = tokio::spawn(server::serve(listener, state.clone(), actual_addr.port()));
     let mut workers_stopped = false;
     let mut exit_code = 0;
     let mut stopped_payload = serde_json::json!({});
@@ -505,11 +515,9 @@ fn rotate_log_file_sequence(path: &Path, backups: usize) -> io::Result<()> {
 }
 
 fn numbered_log_path(path: &Path, index: usize) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy())
-        .unwrap_or_default();
-    path.with_file_name(format!("{file_name}.{index}"))
+    let mut file_name = path.file_name().unwrap_or_default().to_os_string();
+    file_name.push(format!(".{index}"));
+    path.with_file_name(file_name)
 }
 
 fn rename_log_file_if_exists(from: &Path, to: &Path) -> io::Result<()> {
@@ -632,6 +640,7 @@ fn is_daemon_or_worker_log_name(name: &str) -> bool {
     name == "daemon.log"
         || is_daemon_rotation_log_name(name)
         || (name.starts_with("worker-") && (name.ends_with(".log") || name.contains(".log.")))
+        || paths::is_project_worker_log_name(name)
 }
 
 fn is_daemon_rotation_log_name(name: &str) -> bool {
@@ -793,6 +802,26 @@ mod tests {
         assert_eq!(fs::read(numbered_log_path(&path, 2)).unwrap(), b"previous");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn oversized_log_rotation_preserves_native_basename() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"worker-\xff.log"));
+        let first = dir.path().join(OsStr::from_bytes(b"worker-\xff.log.1"));
+        let second = dir.path().join(OsStr::from_bytes(b"worker-\xff.log.2"));
+        fs::write(&path, b"large").unwrap();
+        fs::write(&first, b"previous").unwrap();
+
+        rotate_log_file_if_oversized(&path, 3).unwrap();
+
+        assert!(!path.exists());
+        assert_eq!(fs::read(first).unwrap(), b"large");
+        assert_eq!(fs::read(second).unwrap(), b"previous");
+    }
+
     #[test]
     fn log_prune_deletes_old_unittest_and_budget_excess_without_active() {
         let dir = tempfile::tempdir().unwrap();
@@ -804,7 +833,11 @@ mod tests {
         write_log(&dir.path().join("worker-unittest-card.log"), 10, 1);
         write_log(&dir.path().join("worker-stale.log"), 10, 120);
         write_log(&dir.path().join("worker-budget-old.log"), 40, 20);
-        write_log(&dir.path().join("worker-budget-new.log"), 40, 10);
+        let owned = paths::project_worker_log_path(dir.path(), "id", dir.path());
+        let owned = dir.path().join(owned.file_name().unwrap());
+        let owned_rotation = numbered_log_path(&owned, 1);
+        write_log(&owned, 40, 10);
+        write_log(&owned_rotation, 10, 120);
         write_log(&dir.path().join("unrelated.txt"), 10, 120);
 
         prune_log_dir_with_limits(dir.path(), &active, Duration::from_secs(60), 155, 2).unwrap();
@@ -816,7 +849,8 @@ mod tests {
         assert!(!dir.path().join("worker-unittest-card.log").exists());
         assert!(!dir.path().join("worker-stale.log").exists());
         assert!(!dir.path().join("worker-budget-old.log").exists());
-        assert!(dir.path().join("worker-budget-new.log").exists());
+        assert!(owned.exists());
+        assert!(!owned_rotation.exists());
         assert!(dir.path().join("unrelated.txt").exists());
     }
 
@@ -835,15 +869,9 @@ mod tests {
         });
         let info = wait_for_info(&paths.daemon_json_path).await;
         let client = reqwest::Client::new();
-        let status: serde_json::Value = client
-            .get(format!("http://127.0.0.1:{}/daemon/v1/status", info.port))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert_eq!(status["workers"], 0);
+        let url = format!("http://127.0.0.1:{}/daemon/v1/event-bus", info.port);
+        let hello = chat_client::bus_hello(&client, &url, info.auth_token.as_deref()).await.unwrap();
+        assert!(matches!(hello.identity, refact_runtime_api::event_bus::Identity::Daemon { project_id: None, .. }));
         let response = client
             .post(format!("http://127.0.0.1:{}/daemon/v1/shutdown", info.port))
             .json(&serde_json::json!({"reason": "test"}))

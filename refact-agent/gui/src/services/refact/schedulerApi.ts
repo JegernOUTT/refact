@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
 import {
@@ -9,6 +10,8 @@ import {
 import type { RootState } from "../../app/store";
 import { isDetailMessage } from "./commands";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
 import { isRecord } from "../../utils/isRecord";
 
 export type CronTriggerKind =
@@ -155,6 +158,8 @@ export function schedulerErrorMessage(error: unknown): string {
   if (!error || typeof error !== "object") return "Scheduler request failed";
   const queryError = error as Partial<FetchBaseQueryError>;
   if (isDetailMessage(queryError.data)) return queryError.data.detail;
+  if ("message" in error && typeof error.message === "string")
+    return error.message;
   if ("error" in queryError && typeof queryError.error === "string") {
     return queryError.error;
   }
@@ -172,29 +177,7 @@ export const schedulerApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["CronTasks", "Automations"],
   endpoints: (builder) => ({
-    getAutomations: builder.query<AutomationCatalog, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            "/v1/scheduler/automation",
-          ),
-        });
-        if (result.error) return { error: result.error };
-        if (!isAutomationCatalog(result.data))
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error:
-                "Unsupported Automation response. Refresh or update the engine.",
-            },
-          };
-        return { data: result.data };
-      },
-      providesTags: ["Automations"],
-    }),
     saveAutomation: builder.mutation<
       { catalog_revision: number },
       {
@@ -224,7 +207,6 @@ export const schedulerApi = createApi({
           };
         return { data: { catalog_revision: result.data.catalog_revision } };
       },
-      invalidatesTags: ["Automations"],
     }),
     controlAutomation: builder.mutation<
       { catalog_revision: number },
@@ -263,20 +245,6 @@ export const schedulerApi = createApi({
           };
         return { data: { catalog_revision: result.data.catalog_revision } };
       },
-      invalidatesTags: ["Automations"],
-    }),
-    getCronTasks: builder.query<CronTask[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/scheduler/cron"),
-        });
-        if (result.error) return { error: result.error };
-        return {
-          data: (result.data as CronTaskWire[]).map(normalizeCronTask),
-        };
-      },
-      providesTags: ["CronTasks"],
     }),
     createCron: builder.mutation<CreateCronResponse, CreateCronRequest>({
       queryFn: async (body, api, _opts, baseQuery) => {
@@ -289,7 +257,6 @@ export const schedulerApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as CreateCronResponse };
       },
-      invalidatesTags: ["CronTasks"],
     }),
     updateCron: builder.mutation<UpdateCronResponse, UpdateCronRequest>({
       queryFn: async ({ id, ...body }, api, _opts, baseQuery) => {
@@ -305,7 +272,6 @@ export const schedulerApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as UpdateCronResponse };
       },
-      invalidatesTags: ["CronTasks"],
     }),
     runCron: builder.mutation<RunCronResponse, RunCronRequest>({
       queryFn: async ({ id }, api, _opts, baseQuery) => {
@@ -320,7 +286,6 @@ export const schedulerApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as RunCronResponse };
       },
-      invalidatesTags: ["CronTasks"],
     }),
     deleteCron: builder.mutation<DeleteCronResponse, DeleteCronRequest>({
       queryFn: async ({ id }, api, _opts, baseQuery) => {
@@ -335,18 +300,47 @@ export const schedulerApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as DeleteCronResponse };
       },
-      invalidatesTags: ["CronTasks"],
     }),
   }),
 });
 
 export const {
-  useGetAutomationsQuery,
   useSaveAutomationMutation,
   useControlAutomationMutation,
-  useGetCronTasksQuery,
   useCreateCronMutation,
   useUpdateCronMutation,
   useRunCronMutation,
   useDeleteCronMutation,
 } = schedulerApi;
+
+export function useGetAutomationsQuery(args?: { id: string }) {
+  const variant = args
+    ? encodeVariant("definition", { id: args.id })
+    : undefined;
+  const projection = useBusProjection<AutomationCatalog>(
+    args && !variant ? undefined : { topic: "scheduler.automation", variant },
+  );
+  if (projection.data === undefined || isAutomationCatalog(projection.data)) {
+    return projection;
+  }
+  return {
+    ...projection,
+    data: undefined,
+    isSuccess: false,
+    isError: true,
+    error: {
+      message: "Unsupported Automation response. Refresh or update the engine.",
+    },
+  };
+}
+
+export function useGetCronTasksQuery(_args?: undefined) {
+  const projection = useBusProjection<CronTaskWire[]>({
+    topic: "scheduler.cron",
+  });
+  const data = useMemo(
+    () => projection.data?.map(normalizeCronTask),
+    [projection.data],
+  );
+  return { ...projection, data };
+}

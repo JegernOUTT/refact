@@ -1,4 +1,4 @@
-schema_version: 45
+schema_version: 46
 id: task_planner
 title: Task Planner
 description: Task board management mode
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: true
   auto_approve_dangerous_commands: true
 

@@ -3,7 +3,6 @@ import {
   createContext,
   useCallback,
   useContext,
-  useEffect,
   useMemo,
   useState,
 } from "react";
@@ -18,11 +17,9 @@ import {
   type Review,
   type ReviewSyncReport,
 } from "../../services/refact/review";
-import { useReviewReadOnly } from "./readOnly";
+import { useReviewAuthority, useReviewReadOnly } from "./readOnly";
 import { remoteLink, setPublishComments, usePublishComments } from "./remote";
 import styles from "./ReviewRemote.module.css";
-
-const SYNC_INTERVAL_MS = 60_000;
 
 export type ReviewRemote = {
   /** `owner/name#12` once the review is known to belong to a pull request. */
@@ -40,31 +37,20 @@ export type ReviewRemote = {
 
 export const ReviewRemoteContext = createContext<ReviewRemote | null>(null);
 
-/** Keeps the pull request's discussion in step with the canvas while it is open. */
-export function useReviewRemote(reviewId: string, active: boolean) {
+export function useReviewRemote(reviewId: string) {
   const [sync, { isLoading }] = useSyncReviewCommentsMutation();
-  const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const publish = usePublishComments();
   const [report, setReport] = useState<ReviewSyncReport | null>(null);
   const [syncedAt, setSyncedAt] = useState<number | null>(null);
-  const run = useCallback(
-    async (quiet: boolean) => {
-      const result = await sync({ reviewId, quiet });
-      if ("data" in result && result.data) {
-        setReport(result.data);
-        setSyncedAt(Date.now());
-      }
-    },
-    [sync, reviewId],
-  );
-  useEffect(() => {
-    if (!active || readOnly) return;
-    void run(true);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void run(true);
-    }, SYNC_INTERVAL_MS);
-    return () => window.clearInterval(timer);
-  }, [active, readOnly, run]);
+  const run = useCallback(async () => {
+    if (!pin()) return;
+    const result = await sync({ reviewId, quiet: false });
+    if ("data" in result && result.data) {
+      setReport(result.data);
+      setSyncedAt(Date.now());
+    }
+  }, [sync, reviewId, pin]);
   return useMemo<ReviewRemote>(
     () => ({
       pullRequest: report?.pull_request ?? null,
@@ -73,7 +59,7 @@ export function useReviewRemote(reviewId: string, active: boolean) {
       syncing: isLoading,
       syncedAt,
       failed: report?.failed ?? [],
-      syncNow: () => void run(false),
+      syncNow: () => void run(),
       publish,
       setPublish: setPublishComments,
     }),
@@ -123,6 +109,7 @@ export function PrState({
 }) {
   const remote = useContext(ReviewRemoteContext);
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const [send, state] = useSendReviewItemToPrMutation();
   const link = remoteLink(review, kind, localId);
   if (!link && (!remote?.pullRequest || !sendable)) return null;
@@ -157,7 +144,9 @@ export function PrState({
         variant="ghost"
         loading={state.isLoading}
         disabled={readOnly}
-        onClick={() => void send({ reviewId: review.id, id: localId })}
+        onClick={() => {
+          if (pin()) void send({ reviewId: review.id, id: localId });
+        }}
       >
         <Icon icon={Send} size="sm" /> {link ? "Send again" : "Send to PR"}
       </Button>

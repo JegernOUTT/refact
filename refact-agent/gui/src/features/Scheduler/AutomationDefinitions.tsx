@@ -141,10 +141,7 @@ export function AutomationDefinitions({
   view: AutomationView;
   onLockChange?: (locked: boolean) => void;
 }) {
-  const query = useGetAutomationsQuery(undefined, {
-    pollingInterval: 15000,
-    skipPollingIfUnfocused: true,
-  });
+  const query = useGetAutomationsQuery();
   const [save, saveState] = useSaveAutomationMutation();
   const [control, controlState] = useControlAutomationMutation();
   const [editor, setEditor] = useState<{
@@ -308,11 +305,7 @@ export function AutomationDefinitions({
         >
           New definition
         </Button>
-        <Button
-          variant="soft"
-          disabled={busy}
-          onClick={() => void query.refetch()}
-        >
+        <Button variant="soft" disabled={busy} onClick={query.refetch}>
           Refresh definitions
         </Button>
       </div>

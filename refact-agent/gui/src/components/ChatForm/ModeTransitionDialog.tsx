@@ -8,10 +8,8 @@ import {
   KitStaticRow,
 } from "../ComposerKit";
 import { useApplyModeTransitionMutation } from "../../services/refact/trajectory";
-import { trajectoriesApi } from "../../services/refact/trajectories";
 import {
   createChatWithId,
-  requestSseRefresh,
   closeThread,
   updateChatRuntimeFromSessionState,
 } from "../../features/Chat/Thread/actions";
@@ -62,11 +60,10 @@ type ModeTransitionDialogProps = {
   targetModeDescription: string;
 };
 
-type TransitionPhase = "analyzing" | "refreshing" | "opening" | "starting";
+type TransitionPhase = "analyzing" | "opening" | "starting";
 
 const TRANSITION_PHASES: Record<TransitionPhase, { label: string }> = {
   analyzing: { label: "Analyzing conversation..." },
-  refreshing: { label: "Updating chat list..." },
   opening: { label: "Opening new chat..." },
   starting: { label: "Starting assistant..." },
 };
@@ -156,13 +153,6 @@ export const ModeTransitionDialog: React.FC<ModeTransitionDialogProps> = ({
       }).unwrap();
       const newChatId = result.new_chat_id;
 
-      setPhase("refreshing");
-      await dispatch(
-        trajectoriesApi.endpoints.listAllTrajectories.initiate(undefined, {
-          forceRefetch: true,
-        }),
-      ).unwrap();
-
       setPhase("opening");
       if (!keepSourceAtStart && !keepSourceThreadRef.current) {
         dispatch(closeThread({ id: chatId, force: true }));
@@ -177,7 +167,6 @@ export const ModeTransitionDialog: React.FC<ModeTransitionDialogProps> = ({
           worktree: sourceWorktree,
         }),
       );
-      dispatch(requestSseRefresh({ chatId: newChatId }));
       dispatch(push({ name: "chat" }));
 
       await waitForNextFrame();

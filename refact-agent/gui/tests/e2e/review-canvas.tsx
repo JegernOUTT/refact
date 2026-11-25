@@ -1,3 +1,5 @@
+import { startEventBus } from "../../src/services/refact/eventBus/store";
+import { reviewBusFixture } from "../../src/features/Review/reviewBusFixture";
 import { createRoot } from "react-dom/client";
 import { Provider } from "react-redux";
 
@@ -8,7 +10,6 @@ import { applyChatEvent } from "../../src/features/Chat/Thread";
 import { ReviewChatSurface } from "../../src/features/Review";
 import surfacePaneStyles from "../../src/features/Workspace/SurfacePane.module.css";
 import {
-  invalidateReviewForChat,
   type Anchor,
   type Candidate,
   type Review,
@@ -668,15 +669,25 @@ const filesReady =
       })
     : Promise.resolve();
 const fixtureComments: unknown[] = [];
+const bus = reviewBusFixture(({ topic, scope }) => {
+  if (scope.kind !== "project") return;
+  if (topic === "review.deliveries") return [];
+  if (topic !== "review.status") return;
+  if (scope.resource_id === CHAT_ID && scope.variant === "stack") return null;
+  if (scope.resource_id === CHAT_ID && scope.variant === "chat")
+    return state.review;
+  if (scope.resource_id === state.review?.id && scope.variant === undefined)
+    return state.review;
+});
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const request = input instanceof Request ? input : new Request(input, init);
   const url = new URL(request.url);
-  if (url.pathname.startsWith("/v1/review-stacks/by-chat/")) return json(null);
+  if (url.pathname === "/v1/event-bus") return bus.open(request);
+  if (url.pathname === "/v1/event-bus/control") return bus.control(request);
   if (!url.pathname.startsWith("/v1/reviews")) return realFetch(input, init);
   const path = url.pathname;
   if (state.failing) return json({ detail: "chat unavailable" }, 404);
-  if (path === `/v1/reviews/by-chat/${CHAT_ID}`) return json(state.review);
   if (!state.review) return json({ detail: "not found" }, 404);
   const current = state.review;
   if (path.endsWith("/files")) {
@@ -694,7 +705,6 @@ window.fetch = async (input, init) => {
     const digest = decodeURIComponent(path.split("/").at(-1) ?? "");
     return json(encode(texts[digest] ?? ""));
   }
-  if (path.endsWith("/delivery-status")) return json([]);
   if (path.endsWith("/history")) {
     return json([
       {
@@ -765,6 +775,7 @@ window.fetch = async (input, init) => {
             },
           ],
     };
+    bus.push();
     return json(state.review);
   }
   if (path.includes("/runs/") && path.endsWith("/cancel")) {
@@ -776,16 +787,19 @@ window.fetch = async (input, init) => {
         r.id === runId ? { ...r, status: "cancel_requested" } : r,
       ),
     };
+    bus.push();
     return json(state.review);
   }
   if (path.endsWith("/mutations")) {
     state.review = { ...current, revision: current.revision + 1 };
+    bus.push();
     return json(state.review);
   }
   return json({ detail: `fixture: unhandled ${path}` }, 404);
 };
 
 const store = setUpStore({ config });
+store.dispatch(startEventBus());
 store.dispatch(
   applyChatEvent({
     chat_id: CHAT_ID,
@@ -800,7 +814,6 @@ store.dispatch(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -857,7 +870,7 @@ window.__reviewFixture = {
           : thread,
       ),
     };
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.push();
   },
   syntheticNewVersion: () => {
     if (params.get("polish") === "1") window.__reviewFixture?.updateTopic();
@@ -866,15 +879,15 @@ window.__reviewFixture = {
   comments: () => fixtureComments,
   activate: () => {
     state.review = review;
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.push();
   },
   fail: () => {
     state.failing = true;
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.disconnect();
   },
   recover: () => {
     state.failing = false;
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.recover();
   },
   publishTopic: () => {
     if (!state.review) return;
@@ -895,7 +908,7 @@ window.__reviewFixture = {
         },
       ],
     };
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.push();
   },
   updateTopic: () => {
     if (!state.review) return;
@@ -916,7 +929,7 @@ window.__reviewFixture = {
         ...rest,
       ],
     };
-    store.dispatch(invalidateReviewForChat(CHAT_ID));
+    bus.push();
   },
 };
 

@@ -4,7 +4,7 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, Notify};
 use tokio::task::JoinSet;
 
 use crate::transcript::{
@@ -609,6 +609,7 @@ pub struct ExecRegistry {
     #[cfg(test)]
     lifecycle_tx: broadcast::Sender<ProcessLifecycleEvent>,
     output_tx: broadcast::Sender<ExecOutputChunk>,
+    revision_tx: Arc<watch::Sender<u64>>,
     monitor_tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
@@ -626,6 +627,7 @@ impl Default for ExecRegistry {
             #[cfg(test)]
             lifecycle_tx,
             output_tx,
+            revision_tx: Arc::new(watch::channel(0).0),
             monitor_tasks: Arc::new(Mutex::new(JoinSet::new())),
         }
     }
@@ -773,6 +775,14 @@ impl ExecRegistry {
         self.lifecycle_tx.subscribe()
     }
 
+    pub fn subscribe_revision(&self) -> watch::Receiver<u64> {
+        self.revision_tx.subscribe()
+    }
+
+    fn bump_revision(&self) {
+        self.revision_tx.send_modify(|rev| *rev = rev.wrapping_add(1));
+    }
+
     pub fn subscribe_output(&self) -> broadcast::Receiver<ExecOutputChunk> {
         self.output_tx.subscribe()
     }
@@ -840,6 +850,7 @@ impl ExecRegistry {
             Some(_) | None => {}
         }
         records.insert(process_id, record);
+        self.bump_revision();
         snapshot
     }
 
@@ -865,6 +876,7 @@ impl ExecRegistry {
             Some(_) | None => {}
         }
         records.insert(process_id, record);
+        self.bump_revision();
         Ok(snapshot)
     }
 
@@ -893,6 +905,7 @@ impl ExecRegistry {
             Some(_) | None => {}
         }
         records.insert(process_id, record);
+        self.bump_revision();
         Ok(snapshot)
     }
 
@@ -958,6 +971,7 @@ impl ExecRegistry {
         record.process_group_isolated = process_group_isolated;
         let snapshot = record.snapshot.clone();
         records.insert(process_id, record);
+        self.bump_revision();
         Ok(snapshot)
     }
 
@@ -1326,8 +1340,12 @@ impl ExecRegistry {
                 "process runtime changed; status not applied: {process_id}"
             ));
         }
-        let was_terminal = record.snapshot.status.is_terminal();
+        let previous_status = record.snapshot.status.clone();
+        let was_terminal = previous_status.is_terminal();
         record.set_status(status);
+        if record.snapshot.status != previous_status {
+            self.bump_revision();
+        }
         let snapshot = record.snapshot.clone();
         let completion_event =
             if !was_terminal && snapshot.status.is_terminal() && !record.completion_notified {
@@ -1857,6 +1875,7 @@ impl ExecRegistry {
                 return None;
             }
             let record = records.remove(process_id)?;
+            self.bump_revision();
             (
                 record.snapshot,
                 record.runtime.map(|runtime| runtime.terminal),
@@ -1874,6 +1893,7 @@ impl ExecRegistry {
         let (snapshot, terminal, spill_path) = {
             let mut records = self.records.lock().await;
             let record = records.remove(process_id)?;
+            self.bump_revision();
             (
                 record.snapshot,
                 record.runtime.map(|runtime| runtime.terminal),
@@ -2015,6 +2035,7 @@ impl ExecRegistry {
             record.snapshot.status = ExecStatus::Failed {
                 message,
             };
+            self.bump_revision();
             record
                 .runtime
                 .as_ref()
@@ -2045,6 +2066,7 @@ impl ExecRegistry {
             record.snapshot.status = ExecStatus::Failed {
                 message,
             };
+            self.bump_revision();
             record
                 .runtime
                 .as_ref()
@@ -2068,6 +2090,7 @@ impl ExecRegistry {
                 let runtime = record.runtime.clone();
                 if runtime.is_none() && !record.snapshot.status.is_terminal() {
                     record.set_status(ExecStatus::Killed);
+                    self.bump_revision();
                 }
                 ExecCleanupTarget {
                     snapshot: record.snapshot.clone(),

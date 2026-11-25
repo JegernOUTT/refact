@@ -221,7 +221,9 @@ async fn registry_status_tracks_reserved_and_detached_turns() {
         .unwrap();
     assert!(registry.session_status("chat").running);
     assert!(!registry.session_status("chat").live);
+    let mut updates = registry.workspace_changes().0.subscribe();
     lease.mark_background("job");
+    assert_eq!(updates.try_recv().unwrap(), "chat");
     assert!(registry.session_status("chat").background);
     drop(lease);
     assert!(!registry.session_status("chat").running);
@@ -359,13 +361,14 @@ fn reads_go_through_the_checked_storage_base_not_an_alias_changed_after_the_chec
     );
     let checked_while_the_alias_named_a = Storage {
         root: alias.join("trajectories"),
-        real: std::fs::canonicalize(temp.path().join("a/trajectories")).unwrap(),
+        dir: cap_std::fs::Dir::open_ambient_dir(
+            temp.path().join("a/trajectories"),
+            cap_std::ambient_authority(),
+        )
+        .unwrap(),
     };
-    let meta = read_json(
-        &checked_while_the_alias_named_a,
-        &ws.dir().join("state.json"),
-    )
-    .unwrap();
+    let directory = checked_while_the_alias_named_a.open_dir(ws.dir()).unwrap();
+    let meta = read_json_file(&directory, std::ffi::OsStr::new("state.json"), 1024).unwrap();
     assert_eq!(meta["bytes"], 1);
 }
 #[test]
@@ -452,7 +455,11 @@ fn the_artifact_walk_runs_and_displays_go_through_the_checked_storage_base() {
     );
     let checked_while_the_alias_named_a = Storage {
         root: alias.join("trajectories"),
-        real: std::fs::canonicalize(temp.path().join("a/trajectories")).unwrap(),
+        dir: cap_std::fs::Dir::open_ambient_dir(
+            temp.path().join("a/trajectories"),
+            cap_std::ambient_authority(),
+        )
+        .unwrap(),
     };
     let v = collect_in(
         Some(checked_while_the_alias_named_a),
@@ -461,6 +468,7 @@ fn the_artifact_walk_runs_and_displays_go_through_the_checked_storage_base() {
         1000,
         SessionStatus::default(),
         &[],
+        true,
     );
     let artifacts: Vec<_> = v.artifacts.iter().map(|a| a.rel_path.as_str()).collect();
     assert_eq!(artifacts, ["a.txt"]);
@@ -472,4 +480,219 @@ fn the_artifact_walk_runs_and_displays_go_through_the_checked_storage_base() {
         .map(|d| d.display.title.clone().unwrap())
         .collect();
     assert_eq!(displays, ["display-a"]);
+}
+
+async fn bus_fixture() -> (tempfile::TempDir, AppState, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(temp.path()).unwrap();
+    let project = base.join("own");
+    let sibling = base.join("sibling");
+    for root in [&project, &sibling] {
+        std::fs::create_dir(root).unwrap();
+    }
+    let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+        base.join("cache"),
+        base.join("config"),
+    )
+    .await;
+    *gcx.documents_state.workspace_folders.lock().unwrap() = vec![sibling.clone(), project.clone()];
+    (temp, AppState::from_gcx(gcx).await, project, sibling)
+}
+
+async fn publish_bus_chat(app: &AppState, chat: ChatSession) -> ChatBinding {
+    let id = chat.chat_id.clone();
+    app.chat.sessions.write().await.insert(
+        id.clone(),
+        std::sync::Arc::new(tokio::sync::Mutex::new(chat)),
+    );
+    app.chat.sessions.1.activity.binding(&id).unwrap()
+}
+
+fn write_bus_fixture(
+    parent: &Path,
+    id: &str,
+    marker: &str,
+    task: Option<refact_chat_api::TaskMeta>,
+) -> PythonWorkspace {
+    let trajectory = parent.join(format!("{id}.json"));
+    let ws = PythonWorkspace::from_trajectory(&trajectory, id, parent.join("test-key"));
+    std::fs::create_dir_all(ws.artifacts_dir()).unwrap();
+    std::fs::create_dir_all(ws.run_dir(marker)).unwrap();
+    let mut data = json!({"id":id,"messages":[]});
+    if let Some(task) = task {
+        data["task_meta"] = json!(task);
+    }
+    std::fs::write(trajectory, data.to_string()).unwrap();
+    std::fs::write(ws.artifacts_dir().join(marker), "fixture").unwrap();
+    std::fs::write(
+        ws.run_dir(marker).join("run.json"),
+        json!({"status":"completed","description":marker}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        ws.dir().join("state.json"),
+        json!({"variables":[{"name":marker,"type_name":"str","preview":"not for bus"}]})
+            .to_string(),
+    )
+    .unwrap();
+    ws
+}
+
+#[tokio::test]
+async fn bus_view_never_falls_back_to_same_id_in_shared_or_sibling_storage() {
+    let (_temp, app, project, sibling) = bus_fixture().await;
+    let id = "same-id";
+    let mut chat = ChatSession::new(id.into());
+    chat.work_project_root = Some(project.clone());
+    chat.thread.root_chat_id = Some("root-chat".into());
+    let binding = publish_bus_chat(&app, chat).await;
+    let foreign = [
+        (
+            "shared-marker",
+            write_bus_fixture(
+                &app.paths.config_dir.join("trajectories"),
+                id,
+                "shared-marker",
+                None,
+            ),
+        ),
+        (
+            "sibling-marker",
+            write_bus_fixture(
+                &sibling.join(".refact/trajectories"),
+                id,
+                "sibling-marker",
+                None,
+            ),
+        ),
+        (
+            "other-group-marker",
+            write_bus_fixture(
+                &project.join(".refact/trajectories").join(id),
+                id,
+                "other-group-marker",
+                None,
+            ),
+        ),
+    ];
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert!(!view.exists);
+    assert_eq!(
+        view.workspace_dir,
+        project
+            .join(".refact/trajectories/root-chat/python/same-id")
+            .to_string_lossy()
+    );
+    assert!(!Path::new(&view.workspace_dir).exists());
+    let own = write_bus_fixture(
+        &project.join(".refact/trajectories/root-chat"),
+        id,
+        "own-marker",
+        None,
+    );
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert_eq!(view.workspace_dir, own.dir().to_string_lossy());
+    assert_eq!(view.artifacts[0].rel_path, "own-marker");
+    assert_eq!(view.runs[0].run_id, "own-marker");
+    assert_eq!(view.session.variables[0].name, "own-marker");
+    assert!(view.session.variables[0].preview.is_empty());
+    let snapshot = serde_json::to_string(&view).unwrap();
+    for (marker, ws) in foreign {
+        assert!(!snapshot.contains(marker));
+        assert!(!snapshot.contains(serde_json::to_string(ws.dir()).unwrap().trim_matches('"')));
+    }
+    let rootless = publish_bus_chat(&app, ChatSession::new(id.into())).await;
+    assert!(bus_view(&app, id, &binding).await.is_err());
+    app.gcx
+        .documents_state
+        .workspace_folders
+        .lock()
+        .unwrap()
+        .clear();
+    assert!(bus_view(&app, id, &rootless).await.is_err());
+}
+
+#[tokio::test]
+async fn bus_view_projects_only_the_bound_task_and_agent_slot() {
+    let (_temp, app, project, sibling) = bus_fixture().await;
+    let id = "task-chat";
+    let meta = refact_chat_api::TaskMeta {
+        task_id: "same-task".into(),
+        role: "agents".into(),
+        agent_id: Some("own-agent".into()),
+        ..Default::default()
+    };
+    let mut chat = ChatSession::new(id.into());
+    chat.work_project_root = Some(project.clone());
+    chat.thread.task_meta = Some(meta.clone());
+    let binding = publish_bus_chat(&app, chat).await;
+    let sibling = write_bus_fixture(
+        &sibling.join(".refact/tasks/same-task/trajectories/agents/own-agent"),
+        id,
+        "sibling-task-marker",
+        Some(meta.clone()),
+    );
+    let mut other = meta.clone();
+    other.agent_id = Some("other-agent".into());
+    let wrong_agent = write_bus_fixture(
+        &project.join(".refact/tasks/same-task/trajectories/agents/other-agent"),
+        id,
+        "other-agent-marker",
+        Some(other),
+    );
+    let owned = project.join(".refact/tasks/same-task/trajectories/agents/own-agent");
+    assert!(!bus_view(&app, id, &binding).await.unwrap().exists);
+    let own = write_bus_fixture(&owned, id, "own-task-marker", Some(meta));
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert_eq!(view.workspace_dir, own.dir().to_string_lossy());
+    assert_eq!(view.artifacts[0].rel_path, "own-task-marker");
+    let snapshot = serde_json::to_string(&view).unwrap();
+    for (marker, ws) in [
+        ("sibling-task-marker", sibling),
+        ("other-agent-marker", wrong_agent),
+    ] {
+        assert!(!snapshot.contains(marker));
+        assert!(!snapshot.contains(serde_json::to_string(ws.dir()).unwrap().trim_matches('"')));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bus_view_refuses_linked_project_storage_and_filters_linked_objects() {
+    use std::os::unix::fs::symlink;
+    let (_temp, app, root, sibling) = bus_fixture().await;
+    let id = "same-id";
+    let mut chat = ChatSession::new(id.into());
+    chat.work_project_root = Some(root.clone());
+    let binding = publish_bus_chat(&app, chat).await;
+    let other = sibling.join(".refact");
+    let own = root.join(".refact");
+    std::fs::create_dir_all(other.join("trajectories/same-id/python/same-id")).unwrap();
+    symlink(&other, &own).unwrap();
+    assert!(bus_view(&app, id, &binding).await.is_err());
+    std::fs::remove_file(&own).unwrap();
+    let workspace = own.join("trajectories/same-id/python/same-id");
+    std::fs::create_dir_all(workspace.join("artifacts")).unwrap();
+    std::fs::create_dir_all(workspace.join("runs/real-run")).unwrap();
+    let external_metadata = other.join("state.json");
+    std::fs::write(
+        &external_metadata,
+        json!({"status":"completed","description":"outside-marker"}).to_string(),
+    )
+    .unwrap();
+    symlink(&external_metadata, workspace.join("state.json")).unwrap();
+    symlink(
+        &external_metadata,
+        workspace.join("artifacts/outside-marker"),
+    )
+    .unwrap();
+    symlink(&external_metadata, workspace.join("runs/real-run/run.json")).unwrap();
+    let view = bus_view(&app, id, &binding).await.unwrap();
+    assert!(view.exists);
+    assert!(!view.session.state_persisted);
+    assert!(view.artifacts.is_empty());
+    assert_eq!(view.runs[0].status, "failed");
+    assert!(!serde_json::to_string(&view)
+        .unwrap()
+        .contains("outside-marker"));
 }

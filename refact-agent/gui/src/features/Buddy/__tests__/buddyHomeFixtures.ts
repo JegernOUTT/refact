@@ -473,14 +473,7 @@ export function makeHomeSnapshot(
 }
 
 export function installBuddyHomeHandlers(settings = makeSettings()) {
-  const conversation = makeConversation();
   server.use(
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [makeHomeOpportunity()] }),
-    ),
-    http.get("*/v1/buddy/conversations", () =>
-      HttpResponse.json([conversation]),
-    ),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 12, successful_calls: 9, total_tokens: 3456 },

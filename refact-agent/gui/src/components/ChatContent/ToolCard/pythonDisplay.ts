@@ -30,7 +30,9 @@ import type { TranscriptStatus } from "../TranscriptItem/statusVocabulary";
 import { extractCodeLines } from "./editToolHighlight";
 import type { PythonWorkspace } from "../../../services/refact/pythonWorkspace";
 
-type PythonWorkspaceRun = PythonWorkspace["runs"][number];
+type PythonWorkspaceRun = PythonWorkspace["runs"][number] & {
+  code_preview?: string;
+};
 
 function isLiveRun(run: PythonWorkspaceRun) {
   return (

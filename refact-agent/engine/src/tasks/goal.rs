@@ -54,6 +54,27 @@ pub async fn resolve_task_goal(
     resolve_task_goal_locked(gcx, task_id, &guard).await
 }
 
+pub(crate) async fn projected_goal(
+    task: &super::storage::PinnedTaskRead,
+    task_id: &str,
+) -> Result<Option<GoalSnapshot>, String> {
+    let path = task.dir().join("goal.json");
+    if tokio::fs::symlink_metadata(&path).await.is_ok() {
+        super::storage::require_regular_task_file(&path).await?;
+    }
+    let record = read_record(&path).await?;
+    task.validate().await?;
+    Ok(record.and_then(|record| {
+        let mut snapshot = record.snapshot(task_id)?;
+        snapshot.plan = crate::chat::goal_role::current_goal_plan(
+            &record.messages,
+            crate::runtime_settings::plan_projection_limits(),
+            false,
+        );
+        Some(snapshot)
+    }))
+}
+
 async fn resolve_task_goal_locked(
     gcx: Arc<GlobalContext>,
     task_id: &str,
@@ -244,11 +265,12 @@ async fn resolve_task_goal_locked(
             }
         }
     }
-    let current = super::storage::load_board_locked(gcx, task_id, guard).await?;
+    let current = super::storage::load_board_locked(gcx.clone(), task_id, guard).await?;
     if current.owner_chat_id != board.owner_chat_id {
         return Err("Task goal migration owner changed; retry".into());
     }
     write_record(&path, &record).await?;
+    let _ = gcx.python_tool.task_goal_changes.0.send(task_id.into());
     Ok(Some(record))
 }
 
@@ -459,6 +481,7 @@ async fn commit_task_goal_locked(
         let _ = operation.outcome.set(result.clone());
     }
     result?;
+    let _ = gcx.python_tool.task_goal_changes.0.send(task_id.into());
     Ok(record)
 }
 
@@ -1627,6 +1650,16 @@ pub async fn move_planner_controller(
     source_chat_id: &str,
     chat_id: &str,
 ) -> Result<(), String> {
+    move_planner_controller_when(gcx, task_id, source_chat_id, chat_id, || true).await
+}
+
+pub(crate) async fn move_planner_controller_when(
+    gcx: Arc<GlobalContext>,
+    task_id: &str,
+    source_chat_id: &str,
+    chat_id: &str,
+    current: impl FnOnce() -> bool,
+) -> Result<(), String> {
     let expected_owner = super::storage::load_board(gcx.clone(), task_id)
         .await?
         .owner_chat_id;
@@ -1649,6 +1682,9 @@ pub async fn move_planner_controller(
         |board| {
             if board.owner_chat_id != expected_owner {
                 return Err("Task planner owner changed during transfer".into());
+            }
+            if !current() {
+                return Err("Planner transfer cancelled before custody commit".into());
             }
             board
                 .try_transfer_owner(chat_id, chrono::Utc::now().timestamp_millis().max(0) as u64)
@@ -1684,10 +1720,11 @@ pub async fn initialize_transition_goal(
         ledger,
     };
     if record.snapshot(task_id).is_some() {
-        super::storage::load_board_locked(gcx, task_id, &guard)
+        super::storage::load_board_locked(gcx.clone(), task_id, &guard)
             .await?
             .require_owner(chat_id)?;
         write_record(&path, &record).await?;
+        let _ = gcx.python_tool.task_goal_changes.0.send(task_id.into());
     }
     Ok(())
 }

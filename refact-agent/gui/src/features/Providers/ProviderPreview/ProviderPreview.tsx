@@ -11,7 +11,6 @@ import { DeletePopover } from "../../../components/DeletePopover";
 import { useDeleteProviderMutation } from "../../../hooks/useProvidersQuery";
 import { useAppDispatch } from "../../../hooks";
 import { setInformation } from "../../Errors/informationSlice";
-import { providersApi } from "../../../services/refact";
 import { SettingsSection } from "../../Settings/SettingsSection";
 import styles from "./ProviderPreview.module.css";
 
@@ -44,7 +43,6 @@ export const ProviderPreview: React.FC<ProviderPreviewProps> = ({
         `${providerName}'s Provider configuration was deleted successfully`,
       ),
     );
-    dispatch(providersApi.util.resetApiState());
     handleSetCurrentProvider(null);
   };
 

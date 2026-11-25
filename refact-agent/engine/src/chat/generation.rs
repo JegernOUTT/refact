@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AMutex};
 use tracing::{info, warn};
 use uuid::Uuid;
 use refact_buddy_core::types::BuddyRuntimeEvent;
+use refact_chat_api::TurnProgressStage;
 
 use crate::app_state::AppState;
 use crate::buddy::chat_reactions::{maybe_enqueue_chat_activity_reaction, ChatActivityCompletion};
@@ -26,26 +27,26 @@ use crate::llm::params::CacheControl;
 use crate::scratchpad_abstract::HasTokenizerAndEot;
 use crate::constants::CHAT_TOP_N;
 use crate::knowledge::enrichment::{
-    enrich_messages_with_knowledge, enrichment_identity_from_context, enrichment_query_fingerprint,
-    record_enrichment_identity_on_user_message,
+    enrichment_identity_from_context, knowledge_query_fingerprint, lookup_knowledge_context,
+    record_enrichment_identity_on_user_message, KnowledgeEnrichmentInput,
 };
+use super::instant_enrichment::{self, AtCutoff, InstantEnrichmentResult, InstantEnrichmentTicket};
 use crate::chat::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 
 use super::goal_monitor::handle_goal_turn_end;
 use super::types::*;
 use super::trajectories::{
-    check_external_reload_pending, ensure_frozen_prefix_for_exposure, first_system_prompt,
-    maybe_save_trajectory_background_with_intent,
+    ensure_frozen_prefix_for_exposure, first_system_prompt,
+    maybe_save_trajectory_background,
 };
 use super::tools::{process_tool_calls_once, ToolStepOutcome};
 use super::prepare::{
     build_canonical_openai_tools_from_aliases, prepare_chat_passthrough, ChatPrepareOptions,
     PrepareOutcome,
 };
-use super::prompts::prepend_the_right_system_prompt_and_maybe_more_initial_messages;
 use super::stream_core::{
     StreamRunParams, StreamCollector, normalize_tool_call, ChoiceFinal, LlmStreamError,
-    LlmStreamOutcome, ABORT_ERROR_MESSAGE,
+    LlmStreamOutcome, StreamProgress, ABORT_ERROR_MESSAGE,
 };
 use super::config::tokens;
 use crate::ext::hooks::HookEvent;
@@ -87,6 +88,63 @@ fn delta_ops_contain_visible_content(ops: &[DeltaOp]) -> bool {
         } => !blocks.is_empty(),
         _ => false,
     })
+}
+
+fn emitted_draft_has_displayable_output(draft: &ChatMessage) -> bool {
+    let nonblank = |text: &str| !text.trim().is_empty();
+    if matches!(&draft.content, ChatContent::SimpleText(text) if nonblank(text)) {
+        return true;
+    }
+    let calls = draft.tool_calls.as_deref().unwrap_or_default();
+    let is_skill_activation = |name: &str| name == "activate_skill";
+    if !calls.is_empty()
+        && calls
+            .iter()
+            .all(|call| is_skill_activation(&call.function.name))
+    {
+        return false;
+    }
+    draft.reasoning_content.as_deref().is_some_and(nonblank)
+        || calls
+            .iter()
+            .any(|call| nonblank(&call.id) && nonblank(&call.function.name))
+        || draft
+            .thinking_blocks
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|block| {
+                block["thinking"].as_str().is_some_and(nonblank)
+                    || block["summary"].as_array().is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry["type"] == "summary_text"
+                                && entry["text"].as_str().is_some_and(nonblank)
+                        })
+                    })
+            })
+        || draft
+            .server_content_blocks
+            .iter()
+            .any(|block| is_standalone_artifact(block) || is_server_tool_content(block))
+}
+
+fn emit_stream_delta_with_progress(
+    session: &mut ChatSession,
+    ops: Vec<DeltaOp>,
+    progress: &mut Option<StreamProgress>,
+) {
+    session.emit_stream_delta(ops);
+    if let Some(ticket) = progress {
+        if session
+            .draft_message
+            .as_ref()
+            .is_some_and(emitted_draft_has_displayable_output)
+        {
+            ticket.mark_timing(super::request_timing::Stage::FirstVisibleToken);
+            ticket.advance_locked(session, TurnProgressStage::FirstOutput);
+            *progress = None;
+        }
+    }
 }
 
 fn delta_ops_contain_assistant_content(ops: &[DeltaOp]) -> bool {
@@ -221,6 +279,17 @@ pub(crate) fn batch_stream_delta_ops(ops: Vec<DeltaOp>) -> Vec<Vec<DeltaOp>> {
         if !delta_is_coalescible_text(&op) {
             flush_text(&mut batches, &mut text_ops);
             text_bytes = 0;
+            if matches!(op, DeltaOp::SetToolCalls { .. }) {
+                if let Some(
+                    [last @ DeltaOp::SetToolCalls {
+                        ..
+                    }],
+                ) = batches.last_mut().map(Vec::as_mut_slice)
+                {
+                    *last = op;
+                    continue;
+                }
+            }
             batches.push(vec![op]);
             continue;
         }
@@ -315,13 +384,15 @@ fn synthesize_responses_context_cutoff_error_if_needed(
     effective_n_ctx: usize,
     usage_stale: bool,
 ) -> LlmStreamError {
-    if responses_incomplete_stream_at_critical_pressure(
-        &error,
-        model_rec,
-        messages,
-        effective_n_ctx,
-        usage_stale,
-    ) {
+    if !error.partial_output_emitted
+        && responses_incomplete_stream_at_critical_pressure(
+            &error,
+            model_rec,
+            messages,
+            effective_n_ctx,
+            usage_stale,
+        )
+    {
         error.message = format!(
             "{RESPONSES_CONTEXT_CUTOFF_ERROR}. Original error: {}",
             error.message
@@ -554,11 +625,10 @@ fn enrichment_insertion_index(
         .iter()
         .rposition(|message| message.role == "user")?;
     let user_message = session.messages.get(user_index)?;
-    (session.trajectory_version == turn.revision
+    (session.knowledge_enrichment_revision() == turn.revision
         && user_index == session.messages.len().saturating_sub(1)
         && user_message.message_id == turn.latest_user_id
-        && enrichment_query_fingerprint(&user_message.content.content_text_only())
-            == turn.query_fingerprint
+        && knowledge_query_fingerprint(&user_message.content) == turn.query_fingerprint
         && identity.is_some_and(|identity| !session.has_enrichment_identity(identity)))
     .then_some(user_index)
 }
@@ -566,21 +636,12 @@ fn enrichment_insertion_index(
 // Construct checkpoint futures inside their own poll frame. In debug builds,
 // each inline await otherwise reserves large construction temporaries in the
 // caller, even while a different branch (such as generation) is being polled.
-pub(super) fn maybe_save_trajectory_with_intent(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
-    intent: TrajectoryCommitIntent,
-) -> futures::future::BoxFuture<'static, ()> {
-    Box::pin(async move {
-        super::trajectories::maybe_save_trajectory_with_intent(app, session_arc, intent).await;
-    })
-}
-
 pub fn prepare_session_preamble_and_knowledge(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
 ) -> futures::future::BoxFuture<'static, ()> {
     Box::pin(async move {
+        let turn_id = active_progress_turn(&*session_arc.lock().await);
         let Ok(_operation) =
             super::session_runtime::begin_board_operation(&app, &session_arc).await
         else {
@@ -594,12 +655,9 @@ pub fn prepare_session_preamble_and_knowledge(
         let preamble_span =
             perf_diagnostics::span(PerfComponent::StreamPreamblePrepare, None, None);
         ensure_session_preamble_inner(app.clone(), session_arc.clone()).await;
-        let knowledge_span = perf_diagnostics::span(PerfComponent::PreambleKnowledge, None, None);
-        prepare_session_knowledge_inner(app.clone(), session_arc.clone()).await;
-        knowledge_span.finish(PerfOutcome::Success, None, None, None, None);
-        let work_span = perf_diagnostics::span(PerfComponent::PreambleWorkContext, None, None);
-        prepare_project_work_context(&app, &session_arc).await;
-        work_span.finish(PerfOutcome::Success, None, None, None, None);
+        super::request_timing::mark(super::request_timing::Stage::EnrichmentStart);
+        prepare_automatic_enrichment(&app, &session_arc, turn_id).await;
+        super::request_timing::mark(super::request_timing::Stage::EnrichmentEnd);
         preamble_span.finish(PerfOutcome::Success, None, None, None, None);
         session_arc
             .lock()
@@ -659,7 +717,8 @@ pub(crate) async fn tool_catalog_intent_for_thread(
 
 async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
     let gcx = app.gcx.clone();
-    let (thread, chat_id, has_system, has_project_context) = {
+    let revision = super::preamble_cache::Revision::read(&gcx);
+    let (thread, chat_id, settings_revision, authority, has_system, has_project_context) = {
         let session = session_arc.lock().await;
         let active = match refact_core::active_context::active_context(&session.messages) {
             Ok(active) => active.messages,
@@ -676,6 +735,8 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
         (
             session.thread.clone(),
             session.chat_id.clone(),
+            session.settings_revision(),
+            session.work_project_root.clone(),
             has_sys,
             has_proj,
         )
@@ -760,8 +821,13 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
             }
         };
         let mut has_rag_results = crate::scratchpads::scratchpad_utils::HasRagResults::new();
+        let discovery = if thread.include_project_info && !has_project_context {
+            gcx.preamble_cache.discovery(&gcx, &revision).await.ok()
+        } else {
+            None
+        };
         let (messages_with_preamble, skills_info) =
-            prepend_the_right_system_prompt_and_maybe_more_initial_messages(
+            super::prompts::prepend_with_workspace_discovery(
                 app.clone(),
                 messages,
                 &meta,
@@ -770,17 +836,36 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
                 tool_names,
                 &thread.mode,
                 &thread.model,
+                discovery.as_deref(),
             )
             .await;
         prompt_span.finish(PerfOutcome::Success, None, None, None, None);
 
-        let mut session = session_arc.lock().await;
-        session.skills_available_count = skills_info.available_count;
-        session.skills_included = skills_info.included_names.clone();
-        let inserted = persist_preamble_messages(&mut session, &messages_with_preamble);
-        if inserted > 0 {
-            info!("Saved {} preamble messages to session", inserted);
-        }
+        let (chat_id, active_skill) = {
+            let mut session = session_arc.lock().await;
+            if session.closed || settings_revision != session.settings_revision()
+                || authority != session.work_project_root || thread.task_meta != session.thread.task_meta
+                || thread.worktree != session.thread.worktree
+            {
+                return;
+            }
+            let Some(inserted) = revision.with_current(&gcx, || {
+                session.skills_available_count = skills_info.available_count;
+                session.skills_included = skills_info.included_names.clone();
+                persist_preamble_messages(&mut session, &messages_with_preamble)
+            }) else { return; };
+            if inserted > 0 {
+                info!("Saved {} preamble messages to session", inserted);
+            }
+            (session.chat_id.clone(), session.thread.active_skill.clone())
+        };
+        super::send_events::publish_skills_changed(
+            &app,
+            &chat_id,
+            skills_info.available_count,
+            skills_info.included_names.clone(),
+            active_skill,
+        );
     }
 
     // Inject MCP lazy-mode discovery hint (once per session, idempotent via marker).
@@ -796,6 +881,14 @@ async fn ensure_session_preamble_inner(app: AppState, session_arc: Arc<AMutex<Ch
     }
 }
 
+type KnowledgeLookup = (EnrichmentTurnIdentity, ChatMessage);
+
+#[cfg(test)]
+tokio::task_local! {
+    static KNOWLEDGE_PREPARATION_GATE: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+    static KNOWLEDGE_LOOKUP_STARTED: Arc<std::sync::atomic::AtomicUsize>;
+}
+
 pub(crate) async fn refresh_code_mode_status(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
@@ -808,10 +901,11 @@ pub(crate) async fn refresh_code_mode_status(
             session.active_command.model_override.clone(),
         )
     };
-    let status = compute_code_mode_status(app, &thread, allowed, model_override.as_deref()).await;
+    let status = compute_code_mode_status(app, &thread, allowed.clone(), model_override.as_deref()).await;
     let mut session = session_arc.lock().await;
     if crate::tools::tools_list::same_provider_thread(&session.thread, &thread)
         && session.active_command.model_override == model_override
+        && session.active_command.allowed_tools == allowed
     {
         session.set_code_mode_status(status);
     }
@@ -851,214 +945,300 @@ pub(crate) async fn compute_code_mode_status(
     .await
 }
 
-async fn prepare_session_knowledge_inner(app: AppState, session_arc: Arc<AMutex<ChatSession>>) {
-    let gcx = app.gcx.clone();
-    let (thread, chat_id) = {
-        let session = session_arc.lock().await;
-        (session.thread.clone(), session.chat_id.clone())
-    };
-
-    let (
-        last_is_user,
-        auto_enrichment_enabled,
-        user_count,
-        has_manual_enrichment_for_turn,
-        suppress_flag,
-        enrichment_turn,
-    ) = {
-        let snapshot_started = perf_diagnostics::is_enabled().then(std::time::Instant::now);
-        let mut session = session_arc.lock().await;
-        let last_user_idx = session
-            .messages
-            .iter()
-            .rposition(|m| is_prompt_turn_role(&m.role));
-        let last_user =
-            last_user_idx.is_some() && last_user_idx == session.messages.len().checked_sub(1);
-        let auto = session.thread.auto_enrichment_enabled.unwrap_or(false);
-        let count = session
-            .messages
-            .iter()
-            .filter(|m| is_prompt_turn_role(&m.role))
-            .count();
-        let manual = last_user_idx
-            .and_then(|idx| idx.checked_sub(1))
-            .and_then(|idx| session.messages.get(idx))
-            .map(|m| m.role == "context_file" && m.tool_call_id == "manual_memory_enrichment")
-            .unwrap_or(false);
-        let suppress = session.suppress_auto_enrichment_for_next_turn;
-        if suppress {
-            session.suppress_auto_enrichment_for_next_turn = false;
-        }
-        let enrichment_turn = last_user_idx
-            .filter(|idx| *idx == session.messages.len().saturating_sub(1))
-            .and_then(|idx| session.messages.get(idx))
-            .filter(|message| message.role == "user")
-            .map(|message| EnrichmentTurnIdentity {
-                revision: session.trajectory_version,
-                latest_user_id: message.message_id.clone(),
-                query_fingerprint: enrichment_query_fingerprint(
-                    &message.content.content_text_only(),
-                ),
-            });
-        let message_bytes = perf_diagnostics::is_enabled().then(|| {
-            session
-                .messages
-                .iter()
-                .map(|message| {
-                    serde_json::to_vec(message)
-                        .map(|encoded| encoded.len())
-                        .unwrap_or(0)
-                })
-                .sum::<usize>()
-        });
-        perf_diagnostics::record_enrichment(
-            PerfComponent::EnrichmentSessionSnapshot,
-            &chat_id,
-            PerfOutcome::Success,
-            snapshot_started
-                .map(|started| started.elapsed().as_micros().try_into().unwrap_or(u64::MAX))
-                .unwrap_or(0),
-            message_bytes.map(|bytes| bytes as u64),
-            Some(session.messages.len() as u64),
-            message_bytes.map(|bytes| (bytes as u64).saturating_add(3) / 4),
-        );
-        (last_user, auto, count, manual, suppress, enrichment_turn)
-    };
-    if is_agentic_mode_id(&thread.mode)
-        && last_is_user
-        && auto_enrichment_enabled
-        && !has_manual_enrichment_for_turn
-        && !suppress_flag
-        && enrichment_turn.is_some()
-    {
-        let force_enrichment = user_count > 1;
-        let mut messages = {
-            let session = session_arc.lock().await;
-            session.messages.clone()
-        };
-        let msg_count_before = messages.len();
-        enrich_messages_with_knowledge(
-            gcx.clone(),
-            &mut messages,
-            Some(&chat_id),
-            force_enrichment,
-        )
-        .await;
-        if messages.len() > msg_count_before {
-            let local_last_user_idx = messages
-                .iter()
-                .rposition(|m| is_prompt_turn_role(&m.role))
-                .unwrap_or(0);
-            if local_last_user_idx > 0 {
-                let enriched_msg = &messages[local_last_user_idx - 1];
-                if enriched_msg.role == "context_file" {
-                    let mut session = session_arc.lock().await;
-                    let turn = enrichment_turn
-                        .as_ref()
-                        .expect("turn checked before enrichment");
-                    let identity = enrichment_identity_from_context(enriched_msg);
-                    let session_last_user_idx =
-                        enrichment_insertion_index(&session, turn, identity.as_deref());
-                    let insertion_stale = session_last_user_idx.is_none();
-                    if let Some(session_last_user_idx) = session_last_user_idx {
-                        let identity = identity.expect("identity checked before insertion");
-                        if let Some(user_message) = session.messages.get_mut(session_last_user_idx)
-                        {
-                            record_enrichment_identity_on_user_message(
-                                user_message,
-                                &identity,
-                                &turn.query_fingerprint,
-                            );
-                        }
-                        session.record_enrichment_identity(identity);
-                        session.insert_message(session_last_user_idx, enriched_msg.clone());
-                    }
-                    if insertion_stale {
-                        perf_diagnostics::record_enrichment(
-                            PerfComponent::EnrichmentInsertionStale,
-                            &chat_id,
-                            PerfOutcome::Skipped,
-                            0,
-                            None,
-                            Some(1),
-                            None,
-                        );
-                    } else {
-                        perf_diagnostics::record_enrichment(
-                            PerfComponent::EnrichmentPersistenceScheduling,
-                            &chat_id,
-                            PerfOutcome::Success,
-                            0,
-                            None,
-                            Some(1),
-                            None,
-                        );
-                    }
-                    if !insertion_stale {
-                        info!(
-                            "Saved auto knowledge enrichment context_file to session at index {}",
-                            session_last_user_idx.unwrap_or_default()
-                        );
-                    }
-                }
-            }
-        }
-    }
+struct WorkContextInput {
+    version: u64,
+    model: String,
+    worktree: Option<refact_chat_api::WorktreeMeta>,
+    source_root: Option<std::path::PathBuf>,
+    original_state: crate::coordination::capsule::CapsuleState,
 }
 
-pub async fn prepare_project_work_context(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) {
-    let snapshot_span = perf_diagnostics::span(PerfComponent::WorkContextSnapshot, None, None);
-    let (thread, chat_id, version, source_root, mut state) = {
-        let mut session = session_arc.lock().await;
+struct WorkContextLookup {
+    input: WorkContextInput,
+    next_state: crate::coordination::capsule::CapsuleState,
+    message: Option<ChatMessage>,
+}
+
+impl WorkContextInput {
+    fn capture(session: &mut ChatSession) -> Option<Self> {
         if session.closed || !is_agentic_mode_id(&session.thread.mode) {
-            return;
+            return None;
         }
         let mut recovered = session.work_capsule_state.clone();
         recovered.reconcile(&session.messages);
         session.work_capsule_state = recovered;
-        (
-            session.thread.clone(),
-            session.chat_id.clone(),
-            session.trajectory_version,
-            crate::coordination::scope::session_source_root(&session),
-            session.work_capsule_state.clone(),
+        Some(Self {
+            version: session.trajectory_version,
+            model: session.thread.model.clone(),
+            worktree: session.thread.worktree.clone(),
+            source_root: crate::coordination::scope::session_source_root(session),
+            original_state: session.work_capsule_state.clone(),
+        })
+    }
+
+    async fn lookup(self, app: &AppState, chat_id: &str) -> Option<WorkContextLookup> {
+        let mut next_state = self.original_state.clone();
+        let message = crate::coordination::capsule::prepare_work_context(
+            app,
+            &mut next_state,
+            chat_id,
+            &self.model,
         )
-    };
-    snapshot_span.finish(PerfOutcome::Success, None, None, None, None);
-    let original_state = state.clone();
-    let message = crate::coordination::capsule::prepare_work_context(
-        app,
-        &mut state,
-        &chat_id,
-        &thread.model,
-    )
-    .await;
-    let publish_span = perf_diagnostics::span(PerfComponent::WorkContextPublish, None, None);
-    let mut session = session_arc.lock().await;
-    if session.closed
-        || session.trajectory_version != version
-        || session.thread.model != thread.model
-        || session.thread.worktree != thread.worktree
-        || crate::coordination::scope::session_source_root(&session) != source_root
-        || session.work_capsule_state != original_state
-        || message
+        .await;
+        if message
             .as_ref()
-            .is_some_and(|message| !crate::coordination::capsule::still_cleared(app, message))
+            .is_some_and(|msg| !crate::coordination::capsule::still_cleared(app, msg))
+        {
+            return None;
+        }
+        Some(WorkContextLookup {
+            input: self,
+            next_state,
+            message,
+        })
+    }
+}
+
+impl WorkContextLookup {
+    fn insert(self, session: &mut ChatSession, version: u64) {
+        if session.closed
+            || self.input.version != version
+            || session.thread.model != self.input.model
+            || session.thread.worktree != self.input.worktree
+            || crate::coordination::scope::session_source_root(session) != self.input.source_root
+            || session.work_capsule_state != self.input.original_state
+        {
+            return;
+        }
+        session.work_capsule_state = self.next_state;
+        if let Some(message) = self.message {
+            session.add_message(message);
+        }
+    }
+}
+
+fn capture_knowledge_input(
+    session: &ChatSession,
+) -> Option<(EnrichmentTurnIdentity, KnowledgeEnrichmentInput)> {
+    if !session.turn_auto_enrichment_enabled().unwrap_or(false) {
+        return None;
+    }
+    let idx = session.messages.len().checked_sub(1)?;
+    let user = &session.messages[idx];
+    if user.role != "user"
+        || idx.checked_sub(1).is_some_and(|prev| {
+            let message = &session.messages[prev];
+            message.role == "context_file" && message.tool_call_id == "manual_memory_enrichment"
+        })
     {
-        return;
+        return None;
     }
-    session.work_capsule_state = state;
-    if let Some(message) = message {
-        session.add_message(message);
+    let later_turn = session.messages[..idx]
+        .iter()
+        .rev()
+        .any(is_prompt_turn_message);
+    let input = KnowledgeEnrichmentInput::capture(
+        &session.messages,
+        idx,
+        later_turn,
+        Some(&session.chat_id),
+    )?;
+    let turn = EnrichmentTurnIdentity {
+        revision: session.knowledge_enrichment_revision(),
+        latest_user_id: user.message_id.clone(),
+        query_fingerprint: input.query_fingerprint(),
+    };
+    Some((turn, input))
+}
+
+fn insert_knowledge_context(session: &mut ChatSession, (turn, message): KnowledgeLookup) {
+    let identity = enrichment_identity_from_context(&message);
+    let index = enrichment_insertion_index(session, &turn, identity.as_deref());
+    if let (Some(index), Some(identity)) = (index, identity) {
+        record_enrichment_identity_on_user_message(
+            &mut session.messages[index],
+            &identity,
+            &turn.query_fingerprint,
+        );
+        session.record_enrichment_identity(identity);
+        session.insert_message(index, message);
+        perf_diagnostics::record_enrichment(
+            PerfComponent::EnrichmentPersistenceScheduling,
+            &session.chat_id,
+            PerfOutcome::Success,
+            0,
+            None,
+            Some(1),
+            None,
+        );
+    } else {
+        perf_diagnostics::record_enrichment(
+            PerfComponent::EnrichmentInsertionStale,
+            &session.chat_id,
+            PerfOutcome::Skipped,
+            0,
+            None,
+            Some(1),
+            None,
+        );
     }
-    publish_span.finish(PerfOutcome::Success, None, None, None, None);
+}
+
+async fn prepare_automatic_enrichment(
+    app: &AppState,
+    session_arc: &Arc<AMutex<ChatSession>>,
+    turn_id: Option<u32>,
+) {
+    #[cfg(test)]
+    if let Ok((entered, release)) = KNOWLEDGE_PREPARATION_GATE.try_with(Clone::clone) {
+        entered.notify_one();
+        release.notified().await;
+    }
+    let started = tokio::time::Instant::now();
+    let deadline = started + instant_enrichment::FOREGROUND_BUDGET;
+    let expires = started + instant_enrichment::LOOKUP_LIFETIME;
+    let settings = crate::file_activity::settings();
+    let snapshot = perf_diagnostics::span(PerfComponent::EnrichmentSessionSnapshot, None, None);
+    let (ticket, chat_id, knowledge, work) = {
+        let Ok(mut session) = tokio::time::timeout_at(deadline, session_arc.lock()).await else {
+            return;
+        };
+        if !is_agentic_mode_id(&session.thread.mode) {
+            session.suppress_auto_enrichment_for_next_turn = false;
+            return;
+        }
+        let suppressed = std::mem::take(&mut session.suppress_auto_enrichment_for_next_turn);
+        let Some(ticket) = InstantEnrichmentTicket::capture(app, &session) else {
+            return;
+        };
+        let knowledge = (!suppressed)
+            .then(|| capture_knowledge_input(&session))
+            .flatten();
+        let work = (settings.enabled && settings.auto_inject_enabled)
+            .then(|| WorkContextInput::capture(&mut session))
+            .flatten();
+        if knowledge.is_some() || work.is_some() {
+            session
+                .live_diagnostics
+                .phase("automatic_enrichment", Instant::now());
+        }
+        (ticket, session.chat_id.clone(), knowledge, work)
+    };
+    snapshot.finish(PerfOutcome::Success, None, None, None, None);
+
+    let knowledge = knowledge.and_then(|(turn, input)| {
+        #[cfg(test)]
+        let _ = KNOWLEDGE_LOOKUP_STARTED.try_with(|started| started.fetch_add(1, Ordering::Relaxed));
+        let app = app.clone();
+        let chat_id = chat_id.clone();
+        instant_enrichment::spawn_lookup(expires, async move {
+            let span = perf_diagnostics::span(PerfComponent::PreambleKnowledge, None, None);
+            let message = instant_enrichment::with_fresh_privacy(
+                &app,
+                lookup_knowledge_context(app.gcx.clone(), input, Some(&chat_id)),
+            )
+            .await;
+            span.finish(PerfOutcome::Success, None, None, None, None);
+            message.map(|message| (turn, message))
+        })
+    });
+    let work = work.and_then(|input| {
+        let app = app.clone();
+        instant_enrichment::spawn_lookup(expires, async move {
+            let span = perf_diagnostics::span(PerfComponent::PreambleWorkContext, None, None);
+            let result =
+                instant_enrichment::with_fresh_privacy(&app, input.lookup(&app, &chat_id)).await;
+            span.finish(PerfOutcome::Success, None, None, None, None);
+            result
+        })
+    });
+    if let Some(id) = turn_id.filter(|_| knowledge.is_some() || work.is_some()) {
+        if let Ok(mut session) = tokio::time::timeout_at(deadline, session_arc.lock()).await {
+            if tokio::time::Instant::now() < deadline && ticket.is_current(app, &session) {
+                session.advance_turn_progress(id, TurnProgressStage::AutomaticEnrichment);
+            }
+        }
+    }
+    let (knowledge, work) = tokio::join!(
+        instant_enrichment::cutoff(knowledge, deadline),
+        instant_enrichment::cutoff(work, deadline),
+    );
+    let (knowledge, late_knowledge) = match knowledge {
+        AtCutoff::Finished(result) => (result, None),
+        AtCutoff::Pending(job) => (None, Some(job)),
+    };
+    let (work, late_work) = match work {
+        AtCutoff::Finished(result) => (result, None),
+        AtCutoff::Pending(job) => (None, Some(job)),
+    };
+    if knowledge.is_some() || work.is_some() {
+        let session = match session_arc.try_lock() {
+            Ok(session) => Some(session),
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::timeout_at(deadline, session_arc.lock())
+                    .await
+                    .ok()
+            }
+            Err(_) => None,
+        };
+        if let Some(mut session) = session {
+            if ticket.is_current(app, &session) {
+                let version = session.trajectory_version;
+                if let Some(knowledge) = knowledge {
+                    insert_knowledge_context(&mut session, knowledge);
+                }
+                if let Some(work) = work {
+                    let span =
+                        perf_diagnostics::span(PerfComponent::WorkContextPublish, None, None);
+                    work.insert(&mut session, version);
+                    span.finish(PerfOutcome::Success, None, None, None, None);
+                }
+            }
+        }
+    }
+    if let Some(job) = late_knowledge {
+        drop(instant_enrichment::deliver_late(
+            app.clone(),
+            session_arc,
+            ticket.clone(),
+            job,
+            expires,
+            |_| Some(InstantEnrichmentResult::Knowledge),
+        ));
+    }
+    if let Some(job) = late_work {
+        drop(instant_enrichment::deliver_late(
+            app.clone(),
+            session_arc,
+            ticket,
+            job,
+            expires,
+            |result| result.message.map(|_| InstantEnrichmentResult::ProjectWork),
+        ));
+    }
+}
+
+#[cfg(test)]
+pub async fn prepare_project_work_context(app: &AppState, session_arc: &Arc<AMutex<ChatSession>>) {
+    let (input, chat_id) = {
+        let mut session = session_arc.lock().await;
+        let Some(input) = WorkContextInput::capture(&mut session) else {
+            return;
+        };
+        (input, session.chat_id.clone())
+    };
+    if let Some(result) = input.lookup(app, &chat_id).await {
+        let mut session = session_arc.lock().await;
+        let version = session.trajectory_version;
+        result.insert(&mut session, version);
+    }
 }
 
 pub fn save_rag_results_to_session(session: &mut ChatSession, rag_results: &[serde_json::Value]) {
     let tail_start = super::prepare::review_context_tail_start(&session.messages);
     let last_user_idx = session.messages[..tail_start]
         .iter()
-        .rposition(|m| is_prompt_turn_role(&m.role));
+        .rposition(is_prompt_turn_message);
     if let Some(insert_idx) = last_user_idx {
         let existing_content: std::collections::HashSet<String> = session
             .messages
@@ -1080,10 +1260,11 @@ pub fn save_rag_results_to_session(session: &mut ChatSession, rag_results: &[ser
     }
 }
 
-fn is_prompt_turn_role(role: &str) -> bool {
-    role == "user"
-        || role == crate::chat::internal_roles::EVENT_ROLE
-        || role == crate::chat::internal_roles::PLAN_ROLE
+pub(super) fn is_prompt_turn_message(message: &ChatMessage) -> bool {
+    (message.role == "user"
+        || message.role == crate::chat::internal_roles::EVENT_ROLE
+        || message.role == crate::chat::internal_roles::PLAN_ROLE)
+        && !refact_chat_api::diagnostics::is_ui_only_message(message)
 }
 
 fn tail_needs_assistant(messages: &[ChatMessage]) -> bool {
@@ -1103,60 +1284,13 @@ fn tail_needs_assistant(messages: &[ChatMessage]) -> bool {
                 }
                 return tcs.iter().any(|tc| !tc.id.starts_with("srvtoolu_"));
             }
-            role if is_prompt_turn_role(role) => return true,
+            _ if is_prompt_turn_message(m) => return true,
             "tool" | "context_file" => saw_toolish = true,
             _ => {}
         }
     }
 
     false
-}
-
-fn latest_assistant_tool_call_window_closed(messages: &[ChatMessage]) -> bool {
-    let Some((assistant_index, assistant)) = messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find(|(_, message)| message.role == "assistant")
-    else {
-        return true;
-    };
-
-    let Some(tool_calls) = assistant.tool_calls.as_ref() else {
-        return true;
-    };
-    if tool_calls.is_empty() {
-        return true;
-    }
-
-    let mut answered_ids = std::collections::HashSet::new();
-    for message in messages.iter().skip(assistant_index + 1) {
-        match message.role.as_str() {
-            "tool" | "diff" if !message.tool_call_id.is_empty() => {
-                answered_ids.insert(message.tool_call_id.as_str());
-            }
-            role if is_prompt_turn_role(role) || role == "assistant" => {
-                break;
-            }
-            _ => {}
-        }
-    }
-
-    tool_calls
-        .iter()
-        .all(|tc| answered_ids.contains(tc.id.as_str()))
-}
-
-async fn inject_priority_messages_before_llm_if_safe(
-    app: AppState,
-    session_arc: Arc<AMutex<ChatSession>>,
-) -> bool {
-    let can_inject = {
-        let session = session_arc.lock().await;
-        latest_assistant_tool_call_window_closed(&session.messages)
-    };
-
-    can_inject && crate::chat::queue::inject_priority_messages_if_any(app, session_arc).await
 }
 
 fn is_claude_code_model(model: &BaseModelRecord) -> bool {
@@ -1425,7 +1559,7 @@ fn length_stop_kind(message: &ChatMessage) -> Option<LengthStopKind> {
     {
         return None;
     }
-    if has_empty_or_near_empty_visible_output(message) {
+    if message.content.content_text_only().trim().is_empty() {
         Some(LengthStopKind::EmptyOutput)
     } else {
         Some(LengthStopKind::PartialOutput)
@@ -1549,7 +1683,19 @@ pub(crate) async fn maybe_recover_after_length_stop(
         }
     }
     if thread.max_tokens.is_none() {
-        session.pending_max_new_tokens_boost = Some(LENGTH_STOP_BOOSTED_MAX_NEW_TOKENS);
+        let input_and_output_cap = [
+            effective_n_ctx,
+            thread
+                .auto_compression_cap
+                .filter(|_| thread.auto_compact_enabled_effective()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|cap| *cap > 0)
+        .min();
+        session.pending_max_new_tokens_boost = input_and_output_cap
+            .map(|cap| LENGTH_STOP_BOOSTED_MAX_NEW_TOKENS.min(cap / 2))
+            .filter(|boost| *boost > 0);
     }
     session.add_message(length_stop_continue_instruction(kind));
     warn!(
@@ -1616,12 +1762,10 @@ async fn handle_task_agent_reasoning_token_stop(
         (meta, finish_reason, usage, message_id, agent_chat_id)
     };
 
-    maybe_save_trajectory_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
-    )
-    .await;
+    );
 
     if let Err(error) = crate::chat::task_agent_monitor::handle_agent_reasoning_token_limit_stop(
         app,
@@ -1690,6 +1834,13 @@ struct GenerationAttemptContext {
     abort_flag: Arc<AtomicBool>,
 }
 
+fn active_progress_turn(session: &ChatSession) -> Option<u32> {
+    session
+        .turn_progress()
+        .filter(|progress| !progress.stage.is_terminal())
+        .map(|progress| progress.turn_id.get())
+}
+
 enum GenerationAttemptStart {
     Continue,
     Stop,
@@ -1713,6 +1864,7 @@ fn generation_chat_label(thread: &ThreadParams) -> String {
     }
 }
 
+use super::handlers::instant_settings::{self, ProviderScope, SETTINGS_DISPATCH_REFUSED};
 pub(crate) fn effective_generation_model<'a>(
     stored: &'a str,
     model_override: Option<&'a str>,
@@ -1726,6 +1878,7 @@ async fn start_generation_iteration(
     app: &AppState,
     session_arc: &Arc<AMutex<ChatSession>>,
     gcx: &Arc<crate::global_context::GlobalContext>,
+    turn_id: Option<u32>,
 ) -> GenerationAttemptStart {
     {
         let mut session = session_arc.lock().await;
@@ -1784,8 +1937,11 @@ async fn start_generation_iteration(
             return GenerationAttemptStart::Stop;
         }
     }
-    if inject_priority_messages_before_llm_if_safe(app.clone(), session_arc.clone()).await {
-        return GenerationAttemptStart::Continue;
+    if let Some(turn_id) = turn_id {
+        let mut session = session_arc.lock().await;
+        if !session.abort_flag.load(Ordering::Acquire) {
+            session.advance_turn_progress(turn_id, TurnProgressStage::Preparing);
+        }
     }
     // `append` deliveries land here: before the next LLM request, with
     // the previous assistant/tool window closed.
@@ -1793,7 +1949,7 @@ async fn start_generation_iteration(
 
     let (mut thread, chat_id) = {
         let session = session_arc.lock().await;
-        (session.thread.clone(), session.chat_id.clone())
+        (session.effective_thread(), session.chat_id.clone())
     };
     {
         let session = session_arc.lock().await;
@@ -1812,6 +1968,13 @@ async fn start_generation_iteration(
     };
 
     if let Some(agent_name) = fork_agent_name {
+        if let Some(scope) = instant_settings::capture_provider_scope() {
+            let mut session = session_arc.lock().await;
+            scope
+                .pin
+                .reject(&mut session, "slash_fork_not_supported", "not_dispatched");
+            return GenerationAttemptStart::Stop;
+        }
         let user_content_opt = {
             let session = session_arc.lock().await;
             refact_core::active_context::active_context(&session.messages)
@@ -1853,12 +2016,10 @@ async fn start_generation_iteration(
                 session.set_runtime_state(SessionState::Idle, None);
                 drop(session);
                 spawn_completion_activity_reaction(app.clone(), session_arc.clone()).await;
-                maybe_save_trajectory_with_intent(
+                maybe_save_trajectory_background(
                     app.clone(),
                     session_arc.clone(),
-                    TrajectoryCommitIntent::Checkpoint,
-                )
-                .await;
+                );
                 return GenerationAttemptStart::Stop;
             }
             Err(e) => {
@@ -1874,16 +2035,36 @@ async fn start_generation_iteration(
     // Resolve before the very first proactive check, with the command's
     // actual model override applied. Failed resolution remains pending.
     if thread.auto_compression_cap_pending {
-        if let Ok(caps) =
-            crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0).await
-        {
+        let scope = instant_settings::capture_provider_scope();
+        let caps = match scope.as_ref() {
+            Some(scope) => Some(scope.pin.caps.clone()),
+            None => crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
+                .await
+                .ok(),
+        };
+        if let Some(caps) = caps {
             if let Ok(model) = crate::caps::resolve_chat_model(caps, &thread.model) {
                 let window = if model.base.n_ctx > 0 {
                     model.base.n_ctx
                 } else {
                     tokens().default_n_ctx
                 };
-                resolve_session_compression_cap(&app, &session_arc, &mut thread, window).await;
+                let owner = if let Some(scope) = scope.as_ref() {
+                    CompressionCapOwner::Versioned(scope, &model.base.id)
+                } else {
+                    CompressionCapOwner::Legacy
+                };
+                if let Err(error) =
+                    resolve_session_compression_cap(app, session_arc, &mut thread, window, owner)
+                        .await
+                {
+                    if scope.is_some() && error.message == SETTINGS_DISPATCH_REFUSED {
+                        instant_settings::stop_after_settings_refusal(
+                            &mut *session_arc.lock().await,
+                        );
+                    }
+                    return GenerationAttemptStart::Stop;
+                }
             }
         }
     }
@@ -1904,9 +2085,9 @@ async fn start_generation_iteration(
 
     let (refreshed_thread, stored_model) = {
         let session = session_arc.lock().await;
-        let mut refreshed = session.thread.clone();
+        let mut refreshed = session.effective_thread();
         refreshed.model = effective_generation_model(
-            &session.thread.model,
+            &refreshed.model,
             session.active_command.model_override.as_deref(),
         )
         .to_owned();
@@ -1934,13 +2115,13 @@ async fn start_generation_iteration(
         return GenerationAttemptStart::Stop;
     }
 
-    let (abort_flag, abort_notify) = {
+    let (message_id, abort_flag, abort_token) = {
         let mut session = session_arc.lock().await;
         match session.start_stream() {
-            Some((_message_id, abort_flag)) => {
+            Some((message_id, abort_flag)) => {
                 session.delivery_wake_sources.clear();
-                let notify = session.abort_notify.clone();
-                (abort_flag, notify)
+                let notify = session.execution_cancellation.clone();
+                (message_id, abort_flag, notify)
             }
             None => {
                 warn!(
@@ -1951,9 +2132,11 @@ async fn start_generation_iteration(
             }
         }
     };
+    let progress = turn_id.map(|turn_id| StreamProgress::new(&session_arc, turn_id, message_id));
     let stream_prepare_started_at = perf_diagnostics::is_enabled().then(Instant::now);
 
     {
+        let mut live = session_arc.lock().await;
         let mut ev = make_runtime_event(
             "chat_started",
             &format!("Started: {}", chat_label),
@@ -1963,7 +2146,8 @@ async fn start_generation_iteration(
             None,
         );
         ev.chat_id = Some(chat_id.to_string());
-        app.buddy_event_sink.enqueue_event(ev).await;
+        let sink = app.buddy_event_sink.clone();
+        super::observations::publish(&app, &session_arc, &mut live, super::observations::Kind::ChatStarted, async move { sink.enqueue_event(ev).await; });
         let mut ev = make_runtime_event(
             "streaming",
             &format!("Generating reply in '{}'", chat_label),
@@ -1976,19 +2160,22 @@ async fn start_generation_iteration(
         ev.scene = Some("working".to_string());
         ev.persistent = true;
         ev.chat_id = Some(chat_id.to_string());
-        app.buddy_event_sink.enqueue_event(ev).await;
+        let sink = app.buddy_event_sink.clone();
+        super::observations::publish(&app, &session_arc, &mut live, super::observations::Kind::Streaming, async move { sink.enqueue_event(ev).await; });
     }
 
     drop(_operation);
-    let generation_result = run_llm_generation(
+    let generation_result = run_llm_generation_with_progress(
         app.clone(),
         session_arc.clone(),
         thread.clone(),
         stored_model,
         chat_id.clone(),
         abort_flag.clone(),
-        abort_notify.clone(),
+        abort_token.clone(),
         stream_prepare_started_at,
+        progress,
+        false,
     )
     .await;
     return GenerationAttemptStart::Generated {
@@ -2136,10 +2323,9 @@ async fn process_successful_generation(
     let (effective_n_ctx, image_token_mode) =
         generation_context_budget(gcx, &model_id, context_tokens_cap).await;
 
-    maybe_save_trajectory_background_with_intent(
+    maybe_save_trajectory_background(
         app.clone(),
         session_arc.clone(),
-        TrajectoryCommitIntent::Checkpoint,
     );
 
     drop(operation);
@@ -2206,15 +2392,10 @@ async fn handle_tool_step_outcome(
             )
             .await
             {
-                maybe_save_trajectory_with_intent(
+                maybe_save_trajectory_background(
                     app.clone(),
                     session_arc.clone(),
-                    TrajectoryCommitIntent::Checkpoint,
-                )
-                .await;
-                return GenerationLoopControl::Continue;
-            }
-            if inject_priority_messages_before_llm_if_safe(app.clone(), session_arc.clone()).await {
+                );
                 return GenerationLoopControl::Continue;
             }
             let should_continue = {
@@ -2330,11 +2511,7 @@ async fn handle_tool_step_outcome(
             }
             return GenerationLoopControl::Stop;
         }
-        ToolStepOutcome::Continue => {
-            if inject_priority_messages_before_llm_if_safe(app.clone(), session_arc.clone()).await {
-                return GenerationLoopControl::Continue;
-            }
-        }
+        ToolStepOutcome::Continue => {}
     }
 
     GenerationLoopControl::Continue
@@ -2484,7 +2661,7 @@ pub fn start_generation(
             session_arc.lock().await.invalidate_review_readiness();
             return;
         }
-        {
+        let turn_id = {
             let session = session_arc.lock().await;
             if session.runner_lease.is_some()
                 || session.review_readiness_pending.is_some()
@@ -2492,7 +2669,8 @@ pub fn start_generation(
             {
                 return;
             }
-        }
+            active_progress_turn(&session)
+        };
         let preparation = async {
             let board_execution = super::session_runtime::board_execution(&app, &session_arc).await;
             let board_execution = match board_execution {
@@ -2550,10 +2728,9 @@ pub fn start_generation(
         let Some(Some(mut turn_guard)) =
             super::recovery::within_budget(&session_arc, preparation).await
         else {
-            maybe_save_trajectory_background_with_intent(
+            maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Checkpoint,
             );
             return;
         };
@@ -2581,10 +2758,11 @@ pub fn start_generation(
                 }
                 let context = {
                     let session = session_arc.lock().await;
+                    let thread = session.effective_thread();
                     GenerationAttemptContext {
-                        thread: session.thread.clone(),
+                        chat_label: generation_chat_label(&thread),
+                        thread,
                         chat_id,
-                        chat_label: generation_chat_label(&session.thread),
                         abort_flag: session.abort_flag.clone(),
                     }
                 };
@@ -2626,9 +2804,29 @@ pub fn start_generation(
                 }
                 break;
             }
+            let scope = {
+                let mut session = session_arc.lock().await;
+                let execution_abort = session.execution_abort.clone();
+                let execution_cancellation = session.execution_cancellation.clone();
+                session.has_live_settings_send();
+                let state = session.settings.get_mut().unwrap();
+                state.awaiting_dispatch.clone().map(|pin| ProviderScope {
+                    app: app.clone(),
+                    session: session_arc.clone(),
+                    pin,
+                    execution_abort,
+                    execution_cancellation,
+                    main_request: false,
+                    admitted: Arc::new(AtomicBool::new(false)),
+                    count_start: None,
+                })
+            };
             let Some(attempt) = super::recovery::within_budget(
                 &session_arc,
-                start_generation_iteration(&app, &session_arc, &gcx),
+                instant_settings::with_provider_scope(
+                    scope,
+                    start_generation_iteration(&app, &session_arc, &gcx, turn_id),
+                ),
             )
             .await
             else {
@@ -2647,16 +2845,18 @@ pub fn start_generation(
                 &generation_result,
                 Ok(GenerationResult::PausedForUserDecision | GenerationResult::PendingReadiness)
             ) {
-                maybe_save_trajectory_with_intent(
+                maybe_save_trajectory_background(
                     app.clone(),
                     session_arc.clone(),
-                    TrajectoryCommitIntent::Checkpoint,
-                )
-                .await;
+                );
                 break;
             }
 
             if let Err(error) = generation_result {
+                if error.message == SETTINGS_DISPATCH_REFUSED {
+                    instant_settings::stop_after_settings_refusal(&mut *session_arc.lock().await);
+                    break;
+                }
                 match handle_generation_error(&app, &session_arc, &gcx, &context, error).await {
                     GenerationLoopControl::Continue => continue,
                     GenerationLoopControl::Stop => break,
@@ -2680,13 +2880,10 @@ pub fn start_generation(
             let mut session = session_arc.lock().await;
             session.recovery_budget = None;
         }
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
-        )
-        .await;
-        check_external_reload_pending(gcx.clone(), session_arc.clone()).await;
+        );
 
         {
             let session = session_arc.lock().await;
@@ -2710,7 +2907,10 @@ struct TurnDepthGuard {
 }
 
 impl TurnDepthGuard {
-    async fn enter(app: AppState, session_arc: Arc<AMutex<ChatSession>>) -> Option<Self> {
+    async fn enter(
+        app: AppState,
+        session_arc: Arc<AMutex<ChatSession>>,
+    ) -> Option<Self> {
         {
             let mut session = session_arc.lock().await;
             if session.runner_lease.is_some() {
@@ -2735,13 +2935,22 @@ impl TurnDepthGuard {
         }
         let mut session = self.session_arc.lock().await;
         session.turn_depth = session.turn_depth.saturating_sub(1);
-        if session.turn_depth == 0 && session.queued_user_restart_target.is_none() {
+        session.state_changed.notify_waiters();
+        if session.turn_depth == 0 {
             session.live_diagnostics.clear_accepted();
+            session.end_turn_settings();
         }
+        let enrichment_appended = session.drain_instant_enrichment(&self.app);
         session.queue_notify.notify_one();
         self.released = true;
         let chat_id = session.chat_id.clone();
         drop(session);
+        if enrichment_appended {
+            maybe_save_trajectory_background(
+                self.app.clone(),
+                self.session_arc.clone(),
+            );
+        }
         crate::tasks::admission::synchronize(&self.app, &chat_id).await;
     }
 }
@@ -2757,8 +2966,10 @@ impl Drop for TurnDepthGuard {
         tokio::spawn(async move {
             let mut session = session_arc.lock().await;
             session.turn_depth = session.turn_depth.saturating_sub(1);
-            if session.turn_depth == 0 && session.queued_user_restart_target.is_none() {
+            session.state_changed.notify_waiters();
+            if session.turn_depth == 0 {
                 session.live_diagnostics.clear_accepted();
+                session.end_turn_settings();
             }
             if matches!(
                 session.runtime.state,
@@ -2775,6 +2986,11 @@ impl Drop for TurnDepthGuard {
     }
 }
 
+enum CompressionCapOwner<'a> {
+    Legacy,
+    Versioned(&'a ProviderScope, &'a str),
+}
+
 /// Persist the new-chat default at the model-resolution boundary, not on load or
 /// based on an empty history. Shared by the proactive gate and direct generation.
 async fn resolve_session_compression_cap(
@@ -2782,12 +2998,37 @@ async fn resolve_session_compression_cap(
     session_arc: &Arc<AMutex<ChatSession>>,
     thread: &mut ThreadParams,
     model_window: usize,
-) {
+    owner: CompressionCapOwner<'_>,
+) -> Result<(), LlmStreamError> {
     let changed = {
-        let mut session = session_arc.lock().await;
-        let changed = session
-            .thread
-            .resolve_pending_compression_cap(Some(model_window));
+        let mut session = match &owner {
+            CompressionCapOwner::Versioned(scope, _) => scope.lock_for_boundary(false, false).await?,
+            _ => session_arc.lock().await,
+        };
+        let changed = match owner {
+            CompressionCapOwner::Versioned(scope, model_id) => scope
+                .resolve_compression_cap_locked(
+                    session_arc,
+                    &mut session,
+                    model_id,
+                    model_window,
+                )?,
+            CompressionCapOwner::Legacy => {
+                let before = instant_settings::CompressionCapFence::capture(&session);
+                let changed = session
+                    .thread
+                    .resolve_pending_compression_cap(Some(model_window));
+                if changed {
+                    let after = instant_settings::CompressionCapFence::capture(&session);
+                    session
+                        .settings
+                        .get_mut()
+                        .unwrap()
+                        .refresh_resolved_compression(&before, &after);
+                }
+                changed
+            }
+        };
         thread.auto_compression_cap = session.thread.auto_compression_cap;
         thread.auto_compression_cap_pending = session.thread.auto_compression_cap_pending;
         if changed {
@@ -2804,13 +3045,12 @@ async fn resolve_session_compression_cap(
         changed
     };
     if changed {
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
-        )
-        .await;
+        );
     }
+    Ok(())
 }
 
 async fn gather_review_context(
@@ -2871,10 +3111,9 @@ async fn prepare_review_context_at_boundary(
         deliver_review_context_at_boundary(&mut session, context)?
     };
     if appended {
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
     }
     Ok(())
@@ -2897,19 +3136,48 @@ fn should_deliver_review_context(messages: &[ChatMessage], context: &ChatMessage
     last.is_none() || previous_payload != current_payload
 }
 
+#[cfg(test)]
 pub async fn run_llm_generation(
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    thread: ThreadParams,
+    stored_model: String,
+    chat_id: String,
+    abort_flag: Arc<AtomicBool>,
+    abort_token: tokio_util::sync::CancellationToken,
+    stream_prepare_started_at: Option<Instant>,
+) -> Result<GenerationResult, LlmStreamError> {
+    run_llm_generation_with_progress(
+        app,
+        session_arc,
+        thread,
+        stored_model,
+        chat_id,
+        abort_flag,
+        abort_token,
+        stream_prepare_started_at,
+        None,
+        false,
+    )
+    .await
+}
+
+async fn run_llm_generation_with_progress(
     app: AppState,
     session_arc: Arc<AMutex<ChatSession>>,
     mut thread: ThreadParams,
     stored_model: String,
     chat_id: String,
     abort_flag: Arc<AtomicBool>,
-    abort_notify: Arc<tokio::sync::Notify>,
+    abort_token: tokio_util::sync::CancellationToken,
     stream_prepare_started_at: Option<Instant>,
+    progress: Option<StreamProgress>,
+    guarded_first_iteration: bool,
 ) -> Result<GenerationResult, LlmStreamError> {
     use crate::tools::tools_list::{
         project_provider_tools, provider_tool_allowed, provider_tool_ceiling,
     };
+    let effective_thread = thread.clone();
     let mut stored_thread = thread.clone();
     stored_thread.model = stored_model;
     let Ok(_board_operation) =
@@ -2927,22 +3195,17 @@ pub async fn run_llm_generation(
     let _operation = if _board_operation.is_some() {
         None
     } else if let Some(execution) = &execution {
-        let acquisition = execution.begin_operation();
-        tokio::pin!(acquisition);
-        loop {
-            if abort_flag.load(Ordering::SeqCst)
-                || app.runtime.shutdown_flag.load(Ordering::Relaxed)
-            {
-                execution.cancel();
-                return Err("Aborted while waiting for execution capacity"
-                    .to_string()
-                    .into());
-            }
-            tokio::select! {
-                result = &mut acquisition => break Some(result.map_err(|e| e.to_string())?),
-                _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {}
-            }
+        let shutdown = gcx.shutdown.clone();
+        if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            execution.cancel();
+            return Err("Aborted while waiting for execution capacity".to_owned().into());
         }
+        let operation = tokio::select! {
+            result = execution.begin_operation() => result.map_err(|e| e.to_string())?,
+            _ = abort_token.cancelled() => { execution.cancel(); return Err("Aborted while waiting for execution capacity".to_owned().into()); }
+            _ = shutdown.cancelled() => { execution.cancel(); return Err("Aborted while waiting for execution capacity".to_owned().into()); }
+        };
+        Some(operation)
     } else {
         None
     };
@@ -2950,12 +3213,43 @@ pub async fn run_llm_generation(
         .await
         .map_err(|e| e.message)?;
     let model_rec = crate::caps::resolve_chat_model(caps.clone(), &thread.model)?;
+    let scope = instant_settings::capture_provider_scope();
+    let settings_current = |session: &ChatSession| {
+        if guarded_first_iteration || scope.is_some() {
+            let mut effective = session.effective_thread();
+            effective.model = effective_generation_model(
+                &effective.model,
+                session.active_command.model_override.as_deref(),
+            )
+            .to_owned();
+            crate::tools::tools_list::same_provider_thread(&effective, &effective_thread)
+        } else {
+            crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread)
+        }
+    };
+    if let Some(scope) = scope.as_ref() {
+        if model_rec.base.id != scope.pin.model_id {
+            scope.pin.reject(
+                &mut *session_arc.lock().await,
+                "model_override_changed",
+                "not_dispatched",
+            );
+            return Err(SETTINGS_DISPATCH_REFUSED.to_owned().into());
+        }
+    }
     let model_n_ctx = if model_rec.base.n_ctx > 0 {
         model_rec.base.n_ctx
     } else {
         tokens().default_n_ctx
     };
-    resolve_session_compression_cap(&app, &session_arc, &mut thread, model_n_ctx).await;
+    if !guarded_first_iteration {
+        let owner = match scope.as_ref() {
+            Some(scope) => CompressionCapOwner::Versioned(scope, &model_rec.base.id),
+            None => CompressionCapOwner::Legacy,
+        };
+        resolve_session_compression_cap(&app, &session_arc, &mut thread, model_n_ctx, owner)
+            .await?;
+    }
     check_aborted_before_stream(&abort_flag)?;
 
     let execution_scope = thread
@@ -3076,7 +3370,7 @@ pub async fn run_llm_generation(
     });
     let (frozen_request_prefix, installed_frozen_prefix) = {
         let mut session = session_arc.lock().await;
-        if !crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+        if !settings_current(&session) {
             return Err(
                 "Chat parameters changed while preparing the request. Please retry."
                     .to_string()
@@ -3097,10 +3391,9 @@ pub async fn run_llm_generation(
         (session.thread.frozen_request_prefix.clone(), installed)
     };
     if installed_frozen_prefix {
-        maybe_save_trajectory_background_with_intent(
+        maybe_save_trajectory_background(
             app.clone(),
             session_arc.clone(),
-            TrajectoryCommitIntent::Checkpoint,
         );
     }
 
@@ -3209,7 +3502,7 @@ pub async fn run_llm_generation(
 
     {
         let mut session = session_arc.lock().await;
-        if !crate::tools::tools_list::same_provider_thread(&session.thread, &stored_thread) {
+        if !settings_current(&session) {
             return Err(
                 "Chat parameters changed while preparing the request. Please retry."
                     .to_string()
@@ -3228,9 +3521,10 @@ pub async fn run_llm_generation(
         prepared.llm_request,
         &model_rec,
         abort_flag,
-        abort_notify,
+        abort_token,
         stream_prepare_started_at,
         expected_board_execution,
+        progress,
     )
     .await
 }
@@ -3254,95 +3548,138 @@ enum StreamCollectorEventPayload {
     Activity,
     DeltaOps(Vec<DeltaOp>),
     Usage(ChatUsage),
+    Finish,
+}
+
+impl StreamCollectorEventPayload {
+    fn tool_snapshot(&self) -> Option<&[serde_json::Value]> {
+        if let Self::DeltaOps(ops) = self {
+            if let [DeltaOp::SetToolCalls {
+                tool_calls,
+            }] = ops.as_slice()
+            {
+                return Some(tool_calls);
+            }
+        }
+        None
+    }
+}
+
+fn same_tool_call_set(previous: &[serde_json::Value], next: &[serde_json::Value]) -> bool {
+    previous.len() == next.len()
+        && previous.iter().zip(next).all(|(a, b)| {
+            a["id"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && b["id"].as_str() == Some(id))
+                && a.get("index") == b.get("index")
+        })
 }
 
 struct SessionCollector {
-    tx: tokio::sync::mpsc::Sender<StreamCollectorEventPayload>,
-    overflow_usage: Arc<std::sync::Mutex<Option<ChatUsage>>>,
-    overflow_ops: Arc<std::sync::Mutex<Vec<DeltaOp>>>,
+    tx: tokio::sync::mpsc::UnboundedSender<StreamCollectorEventPayload>,
     activity_pending: Arc<AtomicBool>,
+    partial_output_emitted: bool,
+}
+
+impl SessionCollector {
+    fn channel() -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<StreamCollectorEventPayload>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (
+            Self {
+                tx,
+                activity_pending: Arc::new(AtomicBool::new(false)),
+                partial_output_emitted: false,
+            },
+            rx,
+        )
+    }
 }
 
 impl StreamCollector for SessionCollector {
     fn on_activity(&mut self) {
         if !self.activity_pending.swap(true, Ordering::SeqCst) {
-            let _ = self.tx.try_send(StreamCollectorEventPayload::Activity);
+            let _ = self.tx.send(StreamCollectorEventPayload::Activity);
         }
     }
 
     fn on_delta_ops(&mut self, _choice_idx: usize, ops: Vec<DeltaOp>) {
-        match self.tx.try_send(StreamCollectorEventPayload::DeltaOps(ops)) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => {
-                if let StreamCollectorEventPayload::DeltaOps(ops) = event {
-                    if let Ok(mut guard) = self.overflow_ops.lock() {
-                        guard.extend(ops);
-                    }
+        self.partial_output_emitted |= ops
+            .iter()
+            .any(|op| !matches!(op, DeltaOp::SetUsage { .. } | DeltaOp::MergeExtra { .. }));
+        if ops.len() <= 1
+            || !ops
+                .iter()
+                .any(|op| matches!(op, DeltaOp::SetToolCalls { .. }))
+        {
+            let _ = self.tx.send(StreamCollectorEventPayload::DeltaOps(ops));
+            return;
+        }
+        let mut run = Vec::new();
+        for op in ops {
+            if matches!(op, DeltaOp::SetToolCalls { .. }) {
+                if !run.is_empty() {
+                    let _ = self
+                        .tx
+                        .send(StreamCollectorEventPayload::DeltaOps(std::mem::take(
+                            &mut run,
+                        )));
                 }
+                let _ = self
+                    .tx
+                    .send(StreamCollectorEventPayload::DeltaOps(vec![op]));
+            } else {
+                run.push(op);
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_event)) => {}
+        }
+        if !run.is_empty() {
+            let _ = self.tx.send(StreamCollectorEventPayload::DeltaOps(run));
         }
     }
 
     fn on_usage(&mut self, usage: &ChatUsage) {
-        let usage_clone = usage.clone();
-        match self
+        let _ = self
             .tx
-            .try_send(StreamCollectorEventPayload::Usage(usage_clone.clone()))
-        {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_event)) => {
-                if let Ok(mut guard) = self.overflow_usage.lock() {
-                    *guard = Some(usage_clone);
-                }
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_event)) => {}
-        }
+            .send(StreamCollectorEventPayload::Usage(usage.clone()));
     }
 
-    fn on_finish(&mut self, _choice_idx: usize, _finish_reason: Option<String>) {}
+    fn on_finish(&mut self, _choice_idx: usize, _finish_reason: Option<String>) {
+        let _ = self.tx.send(StreamCollectorEventPayload::Finish);
+    }
 }
 
 fn spawn_stream_delta_emitter(
-    mut rx: tokio::sync::mpsc::Receiver<StreamCollectorEventPayload>,
-    overflow_ops: Arc<std::sync::Mutex<Vec<DeltaOp>>>,
-    overflow_usage: Arc<std::sync::Mutex<Option<ChatUsage>>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamCollectorEventPayload>,
     activity_pending: Arc<AtomicBool>,
     session_arc_emitter: Arc<AMutex<ChatSession>>,
     first_content_started_at: Option<Instant>,
     emitter_chat_id: String,
     expected_message_id: Option<String>,
+    mut progress: Option<StreamProgress>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        fn merge_events(
-            events: &mut Vec<StreamCollectorEventPayload>,
-            batched_ops: &mut Vec<DeltaOp>,
-            latest_usage: &mut Option<ChatUsage>,
-        ) {
-            for event in events.drain(..) {
-                match event {
-                    StreamCollectorEventPayload::Activity => {}
-                    StreamCollectorEventPayload::DeltaOps(ops) => {
-                        batched_ops.extend(ops);
-                    }
-                    StreamCollectorEventPayload::Usage(usage) => {
-                        *latest_usage = Some(usage);
-                    }
-                }
-            }
-        }
         let mut pending = Vec::<StreamCollectorEventPayload>::new();
+        let mut lookahead = None;
         let mut first_visible_delta_emitted = false;
         let mut first_content_delta_recorded = false;
 
-        while let Some(first_event) = rx.recv().await {
+        loop {
+            let first_event = match lookahead.take() {
+                Some(event) => event,
+                None => match rx.recv().await {
+                    Some(event) => event,
+                    None => break,
+                },
+            };
+            let collecting_tools = first_event.tool_snapshot().is_some();
             let flush_immediately = match &first_event {
-                StreamCollectorEventPayload::Activity => true,
-                StreamCollectorEventPayload::Usage(_) => true,
-                StreamCollectorEventPayload::DeltaOps(ops) => {
+                StreamCollectorEventPayload::DeltaOps(ops) if !collecting_tools => {
                     !first_visible_delta_emitted && delta_ops_contain_visible_content(ops)
                         || ops.iter().any(|op| !delta_is_coalescible_text(op))
                 }
+                _ => !collecting_tools,
             };
             pending.push(first_event);
 
@@ -3351,14 +3688,29 @@ fn spawn_stream_delta_emitter(
                 while pending.len() < MAX_DELTA_BATCH_EVENTS {
                     match tokio::time::timeout_at(deadline, rx.recv()).await {
                         Ok(Some(event)) => {
+                            if let Some(snapshot) = pending[0].tool_snapshot() {
+                                if !matches!(event, StreamCollectorEventPayload::Activity)
+                                    && !event
+                                        .tool_snapshot()
+                                        .is_some_and(|next| same_tool_call_set(snapshot, next))
+                                {
+                                    lookahead = Some(event);
+                                    break;
+                                }
+                                pending.push(event);
+                                continue;
+                            }
+                            if event.tool_snapshot().is_some() {
+                                lookahead = Some(event);
+                                break;
+                            }
                             let must_flush = match &event {
-                                StreamCollectorEventPayload::Activity => true,
-                                StreamCollectorEventPayload::Usage(_) => true,
                                 StreamCollectorEventPayload::DeltaOps(ops) => {
                                     (!first_visible_delta_emitted
                                         && delta_ops_contain_visible_content(ops))
                                         || ops.iter().any(|op| !delta_is_coalescible_text(op))
                                 }
+                                _ => true,
                             };
                             pending.push(event);
                             if must_flush {
@@ -3372,41 +3724,32 @@ fn spawn_stream_delta_emitter(
 
             let mut batched_ops = Vec::new();
             let mut latest_usage: Option<ChatUsage> = None;
-            merge_events(&mut pending, &mut batched_ops, &mut latest_usage);
-
-            if let Ok(mut guard) = overflow_ops.lock() {
-                if !guard.is_empty() {
-                    let mut drained = std::mem::take(&mut *guard);
-                    batched_ops.append(&mut drained);
-                }
-            }
-            if let Ok(mut guard) = overflow_usage.lock() {
-                if let Some(usage) = guard.take() {
-                    latest_usage = Some(usage);
+            let mut saw_activity = false;
+            for event in pending.drain(..) {
+                match event {
+                    StreamCollectorEventPayload::Activity => saw_activity = true,
+                    StreamCollectorEventPayload::DeltaOps(ops) => batched_ops.extend(ops),
+                    StreamCollectorEventPayload::Usage(usage) => latest_usage = Some(usage),
+                    StreamCollectorEventPayload::Finish => {}
                 }
             }
 
             let batched_ops = batch_stream_delta_ops(batched_ops);
 
             let mut session = session_arc_emitter.lock().await;
-            if session.abort_flag.load(Ordering::SeqCst)
-                || session
-                    .recovery_budget
-                    .as_ref()
-                    .is_some_and(|budget| budget.check().is_err())
-                || session.draft_message.as_ref().map(|m| &m.message_id)
-                    != expected_message_id.as_ref()
+            if session.draft_message.as_ref().map(|m| &m.message_id) != expected_message_id.as_ref()
             {
                 return;
             }
-            if activity_pending.swap(false, Ordering::SeqCst) {
+            if saw_activity {
+                activity_pending.store(false, Ordering::SeqCst);
                 session.mark_stream_activity();
             }
             if !batched_ops.is_empty() {
                 for ops in batched_ops {
                     let carries_content = delta_ops_contain_assistant_content(&ops);
                     first_visible_delta_emitted |= delta_ops_contain_visible_content(&ops);
-                    session.emit_stream_delta(ops);
+                    emit_stream_delta_with_progress(&mut session, ops, &mut progress);
                     if carries_content && !first_content_delta_recorded {
                         if let Some(started_at) = first_content_started_at {
                             perf_diagnostics::record(
@@ -3431,70 +3774,12 @@ fn spawn_stream_delta_emitter(
                 session.draft_usage = Some(usage);
             }
         }
-
-        let mut final_ops = Vec::new();
-        let mut final_usage: Option<ChatUsage> = None;
-        if let Ok(mut guard) = overflow_ops.lock() {
-            if !guard.is_empty() {
-                final_ops = std::mem::take(&mut *guard);
-            }
-        }
-        if let Ok(mut guard) = overflow_usage.lock() {
-            if let Some(usage) = guard.take() {
-                final_usage = Some(usage);
-            }
-        }
-
-        if !final_ops.is_empty() || final_usage.is_some() || activity_pending.load(Ordering::SeqCst)
-        {
-            let final_ops = batch_stream_delta_ops(final_ops);
-
-            let mut session = session_arc_emitter.lock().await;
-            if session.abort_flag.load(Ordering::SeqCst)
-                || session
-                    .recovery_budget
-                    .as_ref()
-                    .is_some_and(|budget| budget.check().is_err())
-                || session.draft_message.as_ref().map(|m| &m.message_id)
-                    != expected_message_id.as_ref()
-            {
-                return;
-            }
-            if activity_pending.swap(false, Ordering::SeqCst) {
-                session.mark_stream_activity();
-            }
-            if !final_ops.is_empty() {
-                for ops in final_ops {
-                    let carries_content = delta_ops_contain_assistant_content(&ops);
-                    session.emit_stream_delta(ops);
-                    if carries_content && !first_content_delta_recorded {
-                        if let Some(started_at) = first_content_started_at {
-                            perf_diagnostics::record(
-                                PerfComponent::StreamFirstContentDelta,
-                                Some(&emitter_chat_id),
-                                PerfOutcome::Success,
-                                started_at
-                                    .elapsed()
-                                    .as_micros()
-                                    .try_into()
-                                    .unwrap_or(u64::MAX),
-                                None,
-                                None,
-                                None,
-                            );
-                        }
-                        first_content_delta_recorded = true;
-                    }
-                }
-            }
-            if let Some(usage) = final_usage {
-                session.draft_usage = Some(usage);
-            }
-        }
     })
 }
 
 struct StreamAttemptResult {
+    draft_id: Option<String>,
+    partial_output_emitted: bool,
     results: Result<Vec<ChoiceFinal>, LlmStreamError>,
     cloud_input_usage: Option<crate::chat::cloud_token_count::CloudInputTokenCount>,
     duration_ms: u64,
@@ -3507,9 +3792,6 @@ enum StreamAttemptOutcome {
     Completed(StreamAttemptResult),
 }
 
-fn fence_contention_retry_delay(retries: usize) -> Option<std::time::Duration> {
-    (retries < 3).then(|| std::time::Duration::from_secs(1 << retries))
-}
 
 #[cfg(test)]
 tokio::task_local! { static FORCE_FENCE_HELD: bool; }
@@ -3520,78 +3802,48 @@ async fn run_stream_attempt(
     llm_request: &LlmRequest,
     model_rec: &crate::caps::ChatModelRecord,
     abort_flag: &Arc<AtomicBool>,
-    abort_notify: &Arc<tokio::sync::Notify>,
+    abort_token: &tokio_util::sync::CancellationToken,
     stream_prepare_started_at: Option<Instant>,
     chat_id: &str,
-    task_role: Option<&str>,
     expected_board_execution: Option<&Arc<crate::agents::execution::RunExecution>>,
+    progress: Option<StreamProgress>,
 ) -> StreamAttemptOutcome {
-    let mut contention_retries = 0;
-    let current = loop {
-        let admission = async {
-            #[cfg(test)]
-            if FORCE_FENCE_HELD.try_with(|_| ()).is_ok() {
-                return Err(crate::tasks::admission::ExecutionUnavailable::Held);
+    #[cfg(test)]
+    let forced = FORCE_FENCE_HELD.try_with(|_| ()).is_ok();
+    #[cfg(not(test))]
+    let forced = false;
+    let result = if forced {
+        Err(crate::tasks::admission::ExecutionUnavailable::Held)
+    } else {
+        super::session_runtime::board_execution(app, session_arc).await
+    };
+    let current = match result {
+        Ok(current) => current,
+        Err(crate::tasks::admission::ExecutionUnavailable::Held) => {
+            let reason = if abort_flag.load(Ordering::Acquire) || app.runtime.shutdown_flag.load(Ordering::Acquire) {
+                "Execution paused by abort or shutdown; resume generation when ready."
+            } else {
+                "Session busy at the execution fence; retry generation when other session work finishes."
+            };
+            let mut session = session_arc.lock().await;
+            session.add_message(make_ui_only_error_message(reason));
+            session.set_runtime_state(SessionState::Paused, Some(reason.to_string()));
+            let meta = session.thread.task_meta.clone().filter(|meta| meta.role == "agents");
+            drop(session);
+            if let Some(meta) = meta.filter(|_| !abort_flag.load(Ordering::Acquire)) {
+                let app = app.clone();
+                let chat_id = chat_id.to_owned();
+                tokio::spawn(async move {
+                    if let Err(error) = super::task_agent_monitor::record_paused_agent_attention(app, &meta, &chat_id).await {
+                        warn!(%error, "Could not record paused agent attention");
+                    }
+                });
             }
-            super::session_runtime::board_execution(app, session_arc).await
+            return StreamAttemptOutcome::Paused;
         }
-        .await;
-        match admission {
-            Ok(current) => break current,
-            Err(crate::tasks::admission::ExecutionUnavailable::Held) => {
-                let Some(delay) = fence_contention_retry_delay(contention_retries) else {
-                    let mut session = session_arc.lock().await;
-                    let reason = "Session busy after execution-fence retries; retry generation when other session work finishes.";
-                    session.add_message(make_ui_only_error_message(reason));
-                    session.set_runtime_state(SessionState::Paused, Some(reason.to_string()));
-                    let meta = session
-                        .thread
-                        .task_meta
-                        .clone()
-                        .filter(|meta| meta.role == "agents");
-                    drop(session);
-                    if let Some(meta) = meta {
-                        if let Err(error) =
-                            super::task_agent_monitor::record_paused_agent_attention(
-                                app.clone(),
-                                &meta,
-                                chat_id,
-                            )
-                            .await
-                        {
-                            warn!("Could not record paused agent attention: {}", error);
-                        }
-                    }
-                    return StreamAttemptOutcome::Paused;
-                };
-                contention_retries += 1;
-                let deadline = tokio::time::Instant::now() + delay;
-                loop {
-                    if abort_flag.load(Ordering::Relaxed)
-                        || app.runtime.shutdown_flag.load(Ordering::Relaxed)
-                    {
-                        let reason = "Execution-fence retry stopped by abort or shutdown; resume generation when ready.";
-                        let mut session = session_arc.lock().await;
-                        session.add_message(make_ui_only_error_message(reason));
-                        session.set_runtime_state(SessionState::Paused, Some(reason.to_string()));
-                        return StreamAttemptOutcome::Paused;
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    tokio::select! {
-                        _ = abort_notify.notified() => {},
-                        _ = tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + std::time::Duration::from_millis(100))) => {},
-                    }
-                }
-            }
-            Err(reason) => {
-                super::session_runtime::interrupt_board_execution(
-                    &mut *session_arc.lock().await,
-                    reason,
-                );
-                return StreamAttemptOutcome::Paused;
-            }
+        Err(reason) => {
+            super::session_runtime::interrupt_board_execution(&mut *session_arc.lock().await, reason);
+            return StreamAttemptOutcome::Paused;
         }
     };
     if !match (expected_board_execution, current.as_ref()) {
@@ -3616,58 +3868,66 @@ async fn run_stream_attempt(
         chat_id: Some(chat_id.to_string()),
         allow_websocket: true,
         abort_flag: Some(abort_flag.clone()),
-        abort_notify: Some(abort_notify.clone()),
+        abort_token: Some(abort_token.clone()),
         supports_tools: model_rec.supports_tools,
         supports_reasoning: model_rec.has_reasoning_support(),
         reasoning_type: model_rec.reasoning_type_string(),
         supports_temperature: model_rec.supports_temperature,
-        priority: if task_role == Some("agents") {
-            refact_providers::pressure::RequestPriority::Background
-        } else {
-            refact_providers::pressure::RequestPriority::Interactive
-        },
     };
 
-    let mut cloud_input_usage_task = crate::chat::cloud_token_count::spawn_input_token_count_task(
+    let mut provider_scope = instant_settings::capture_provider_scope();
+    let count_handoff = super::stream_core::CountHandoff::default();
+    let scoped_count = provider_scope.is_some();
+    let (count_permission, count_signal) = if let Some(scope) = provider_scope.as_mut() {
+        let (send, wake) = tokio::sync::oneshot::channel();
+        let signal = Arc::new(std::sync::Mutex::new(Some(send)));
+        scope.main_request = true;
+        scope.count_start = Some(signal.clone());
+        (
+            Some(crate::chat::cloud_token_count::ScopedCount {
+                scope: scope.clone(),
+                wake,
+                handoff: count_handoff.clone(),
+            }),
+            Some(signal),
+        )
+    } else {
+        (None, None)
+    };
+    let cloud_input_usage_task = crate::chat::cloud_token_count::spawn_input_token_count_task(
         app.gcx.clone(),
         app.runtime.http_client.clone(),
         &llm_request,
         &model_rec.base,
         Some(chat_id.to_string()),
+        count_permission,
+        abort_flag.clone(),
     )
     .map(tokio_util::task::AbortOnDropHandle::new);
 
-    const EMITTER_QUEUE_CAPACITY: usize = 256;
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<StreamCollectorEventPayload>(EMITTER_QUEUE_CAPACITY);
-    let overflow_usage = Arc::new(std::sync::Mutex::new(None::<ChatUsage>));
-    let overflow_ops = Arc::new(std::sync::Mutex::new(Vec::<DeltaOp>::new()));
-    let activity_pending = Arc::new(AtomicBool::new(false));
-
-    let mut collector = SessionCollector {
-        tx,
-        overflow_usage: overflow_usage.clone(),
-        overflow_ops: overflow_ops.clone(),
-        activity_pending: activity_pending.clone(),
-    };
+    let (mut collector, rx) = SessionCollector::channel();
 
     let session_arc_emitter = session_arc.clone();
     let first_content_started_at = stream_prepare_started_at;
     let emitter_chat_id = chat_id.to_string();
-    let emitter_task = spawn_stream_delta_emitter(
-        rx,
-        overflow_ops.clone(),
-        overflow_usage.clone(),
-        activity_pending,
-        session_arc_emitter,
-        first_content_started_at,
-        emitter_chat_id,
+    let expected_message_id = if let Some(progress) = &progress {
+        Some(progress.message_id().to_owned())
+    } else {
         session_arc
             .lock()
             .await
             .draft_message
             .as_ref()
-            .map(|m| m.message_id.clone()),
+            .map(|m| m.message_id.clone())
+    };
+    let emitter_task = spawn_stream_delta_emitter(
+        rx,
+        collector.activity_pending.clone(),
+        session_arc_emitter,
+        first_content_started_at,
+        emitter_chat_id,
+        expected_message_id.clone(),
+        progress.clone(),
     );
 
     let call_ts_start = chrono::Utc::now().to_rfc3339();
@@ -3678,36 +3938,34 @@ async fn run_stream_attempt(
         .await
         .live_diagnostics
         .phase("stream_invocation", Instant::now());
-    let stream_outcome = super::stream_core::run_llm_stream_with_prepare_started(
-        app.clone(),
-        params,
-        &mut collector,
-        stream_prepare_started_at,
+    let stream_outcome = instant_settings::with_provider_scope(
+        provider_scope,
+        count_handoff.scope(super::stream_core::run_llm_stream_with_prepare_started(
+            app.clone(),
+            params,
+            &mut collector,
+            stream_prepare_started_at,
+            progress,
+        )),
     )
     .await;
-    let mut cloud_input_usage = None;
-    if stream_outcome.is_err() {
-        if let Some(mut handle) = cloud_input_usage_task.take() {
-            match tokio::time::timeout(std::time::Duration::from_secs(2), &mut handle).await {
-                Ok(Ok(usage)) => cloud_input_usage = usage,
-                Ok(Err(_)) => {}
-                Err(_) => handle.abort(),
-            }
-        }
-    } else if let Some(handle) = cloud_input_usage_task.take() {
-        match handle.await {
-            Ok(usage) => {
-                cloud_input_usage = usage;
-            }
-            Err(err) => {
-                if !err.is_cancelled() {
-                    tracing::warn!(error = %err, "cloud token count task failed");
-                }
-            }
-        }
+    if let Some(signal) = count_signal {
+        signal.lock().unwrap().take();
     }
+    let partial_output_emitted = collector.partial_output_emitted;
     drop(collector);
     let _ = emitter_task.await;
+    let stream_has_usage = matches!(&stream_outcome, Ok(LlmStreamOutcome::Choices(choices)) if choices.iter().any(|choice| choice.usage.is_some()))
+        || session_arc.lock().await.draft_usage.is_some();
+    let cloud_input_usage = crate::chat::cloud_token_count::finish_input_token_count(
+        cloud_input_usage_task,
+        stream_has_usage,
+        abort_token.clone(),
+    )
+    .await;
+
+    let cloud_input_usage =
+        cloud_input_usage.filter(|_| !scoped_count || count_handoff.is_current());
 
     if let Ok(LlmStreamOutcome::PausedForCacheGuard) = stream_outcome {
         tracing::info!("Generation paused by cache guard");
@@ -3731,6 +3989,8 @@ async fn run_stream_attempt(
     let duration_ms = call_start.elapsed().as_millis() as u64;
     let call_ts_end = chrono::Utc::now().to_rfc3339();
     StreamAttemptOutcome::Completed(StreamAttemptResult {
+        draft_id: expected_message_id,
+        partial_output_emitted,
         results,
         cloud_input_usage,
         duration_ms,
@@ -3859,6 +4119,8 @@ async fn complete_stream_generation(
     model_rec: &crate::caps::ChatModelRecord,
     result: ChoiceFinal,
     pending_success_event: LlmCallEvent,
+    needs_manual_length_stop: bool,
+    draft_id: Option<&str>,
 ) -> bool {
     let (model_id, usage_for_pricing) = {
         let session = session_arc.lock().await;
@@ -3881,15 +4143,33 @@ async fn complete_stream_generation(
     }
 
     let mut session = session_arc.lock().await;
+    reconcile_stream_draft(
+        &mut session,
+        model_rec,
+        result,
+        metering_usd,
+        needs_manual_length_stop,
+        draft_id,
+    )
+}
+
+fn reconcile_stream_draft(
+    session: &mut ChatSession,
+    model_rec: &crate::caps::ChatModelRecord,
+    result: ChoiceFinal,
+    metering_usd: Option<MeteringUsd>,
+    needs_manual_length_stop: bool,
+    draft_id: Option<&str>,
+) -> bool {
     if session.abort_flag.load(Ordering::SeqCst)
         || session
             .recovery_budget
             .as_ref()
             .is_some_and(|budget| budget.check().is_err())
+        || session.draft_message.as_ref().is_none_or(|draft| {
+            draft_id.is_some_and(|id| draft.message_id != id)
+        })
     {
-        return false;
-    }
-    if session.draft_message.is_none() {
         return false;
     }
     if let Some(ref mut draft) = session.draft_message {
@@ -3953,7 +4233,9 @@ async fn complete_stream_generation(
         usage.metering_usd = metering_usd;
     }
 
-    let next_state = if session
+    let next_state = if needs_manual_length_stop {
+        SessionState::Error
+    } else if session
         .draft_message
         .as_ref()
         .and_then(|m| m.tool_calls.as_ref())
@@ -3986,6 +4268,7 @@ async fn finish_stream_attempt(
     call_ts_start: String,
     call_ts_end: String,
     results: Result<Vec<ChoiceFinal>, LlmStreamError>,
+    partial_output_emitted: bool,
 ) -> Result<AttemptResult, LlmStreamError> {
     const TEMPERATURE_BUMP: f32 = 0.1;
     const MAX_RETRY_TEMPERATURE: f32 = 0.5;
@@ -4067,9 +4350,18 @@ async fn finish_stream_attempt(
         session.draft_usage = Some(usage);
     }
 
-    recover_stream_tool_calls(&mut result, &llm_request.tools)?;
+    recover_stream_tool_calls(&mut result, &llm_request.tools).map_err(|mut error| {
+        error.partial_output_emitted |= partial_output_emitted;
+        error
+    })?;
 
     if is_result_empty(&result) {
+        if partial_output_emitted {
+            return Err(LlmStreamError {
+                message: "Generation ended without a usable response. Retry manually or send a message to continue.".into(),
+                partial_output_emitted,
+            });
+        }
         let draft_usage = {
             let session = session_arc.lock().await;
             session.draft_usage.clone()
@@ -4156,11 +4448,11 @@ async fn finish_stream_attempt(
     if !result.tool_calls_raw.is_empty()
         && crate::buddy::companion::is_companion(&session_arc.lock().await.thread)
     {
-        return Err(
-            "Buddy companion returned tool calls; no action was authorized or dispatched"
-                .to_string()
+        return Err(LlmStreamError {
+            message: "Buddy companion returned tool calls; no action was authorized or dispatched"
                 .into(),
-        );
+            partial_output_emitted,
+        });
     }
 
     let draft_usage_for_success = {
@@ -4210,9 +4502,10 @@ async fn run_streaming_generation(
     mut llm_request: LlmRequest,
     model_rec: &crate::caps::ChatModelRecord,
     abort_flag: Arc<AtomicBool>,
-    abort_notify: Arc<tokio::sync::Notify>,
+    abort_token: tokio_util::sync::CancellationToken,
     stream_prepare_started_at: Option<Instant>,
     expected_board_execution: Option<Arc<crate::agents::execution::RunExecution>>,
+    progress: Option<StreamProgress>,
 ) -> Result<GenerationResult, LlmStreamError> {
     info!(
         "session generation: model={}, messages={}",
@@ -4248,7 +4541,7 @@ async fn run_streaming_generation(
     };
     let mut attempt = 0;
 
-    let (result, pending_success_event) = loop {
+    let (result, pending_success_event, partial_output_emitted, draft_id) = loop {
         attempt += 1;
         if can_retry_with_temp_bump && attempt > 1 {
             let retry_temp = TEMPERATURE_BUMP * (attempt - 2) as f32;
@@ -4261,17 +4554,19 @@ async fn run_streaming_generation(
             &llm_request,
             model_rec,
             &abort_flag,
-            &abort_notify,
+            &abort_token,
             stream_prepare_started_at,
             &chat_id,
-            task_role.as_deref(),
             expected_board_execution.as_ref(),
+            progress.clone(),
         )
         .await;
         let StreamAttemptOutcome::Completed(attempt_result) = attempt_result else {
             return Ok(GenerationResult::PausedForUserDecision);
         };
         let StreamAttemptResult {
+            draft_id,
+            partial_output_emitted,
             results,
             cloud_input_usage,
             duration_ms,
@@ -4298,17 +4593,52 @@ async fn run_streaming_generation(
             call_ts_start,
             call_ts_end,
             results,
+            partial_output_emitted,
         )
-        .await?
+        .await
         {
-            AttemptResult::Retry => continue,
-            AttemptResult::Success(result, event) => break (result, event),
+            Ok(AttemptResult::Success(result, event)) => {
+                break (result, event, partial_output_emitted, draft_id)
+            }
+            outcome => {
+                outcome?;
+            }
         }
     };
 
-    if complete_stream_generation(&app, &session_arc, model_rec, result, pending_success_event)
-        .await
+    let needs_manual_length_stop = if partial_output_emitted && result.tool_calls_raw.is_empty() {
+        match length_like_finish_reason(result.finish_reason.as_deref()) {
+            Some(NormalizedStopReason::ProviderLengthStop) if result.content.trim().is_empty() => {
+                session_arc
+                    .lock()
+                    .await
+                    .draft_message
+                    .as_ref()
+                    .is_some_and(emitted_draft_has_displayable_output)
+            }
+            Some(NormalizedStopReason::ContextLengthStop) => true,
+            _ => false,
+        }
+    } else {
+        false
+    };
+    if complete_stream_generation(
+        &app,
+        &session_arc,
+        model_rec,
+        result,
+        pending_success_event,
+        needs_manual_length_stop,
+        draft_id.as_deref(),
+    )
+    .await
     {
+        if needs_manual_length_stop {
+            return Err(LlmStreamError {
+                message: "Generation stopped at the model's length limit after partial output. Send a message to continue.".into(),
+                partial_output_emitted,
+            });
+        }
         Ok(GenerationResult::Completed)
     } else {
         Ok(GenerationResult::PausedForUserDecision)
@@ -4474,9 +4804,32 @@ fn maybe_downgrade_bogus_tool_calls_finish_reason(result: &mut ChoiceFinal, stag
 }
 
 #[cfg(test)]
+#[path = "generation_emitter_order_tests.rs"]
+mod emitter_order_tests;
+
+#[cfg(test)]
+#[path = "instant_stream_progress_tests.rs"]
+mod instant_stream_progress_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::call_validation::{ChatToolCall, ChatToolFunction};
+
+    #[cfg(unix)]
+    #[test]
+    fn passive_background_result_alone_does_not_make_the_tail_need_an_assistant() {
+        let user = ChatMessage::new("user".into(), "question".into());
+        let assistant = ChatMessage::new("assistant".into(), "answer".into());
+        let mut summary = ChatMessage::new("event".into(), "late optional result".into());
+        summary.extra.insert("_ui_only".into(), json!(true));
+        assert!(!tail_needs_assistant(&[
+            user.clone(),
+            assistant,
+            summary.clone()
+        ]));
+        assert!(tail_needs_assistant(&[user, summary]));
+    }
 
     async fn assert_code_mode_introspection_matches_wire(
         app: &AppState,
@@ -4773,15 +5126,15 @@ mod tests {
                 ..Default::default()
             }),
         );
-        {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(Some(root.path().to_path_buf()));
-            state.last_attempted_ts = std::time::SystemTime::now()
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_secs();
-        }
+                .as_secs(),
+        )
+        .await;
         let chat_id = "code-mode-wire";
         let session = crate::chat::get_or_create_session_with_trajectory(
             app.clone(),
@@ -4821,7 +5174,13 @@ mod tests {
             }
             if turn == 1 {
                 assert!(session.lock().await.thread.frozen_request_prefix.is_some());
-                let command = serde_json::json!({"type":"set_params","client_request_id":"wire-toggle","patch":{"code_mode_enabled":true}});
+                let (revision, mut events) = {
+                    let live = session.lock().await;
+                    (live.settings_revision(), live.subscribe())
+                };
+                let command = serde_json::json!({"type":"set_params_versioned","client_request_id":"wire-toggle","mutation":{
+                    "expected_revision":revision, "mutation_id":Uuid::new_v4(), "patch":{"code_mode_enabled":true}
+                }});
                 let response = crate::chat::handlers::handle_v1_chat_command(
                     State(app.clone()),
                     axum::extract::Path(chat_id.into()),
@@ -4830,20 +5189,21 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(response.status(), axum::http::StatusCode::OK);
-                assert!(session
-                    .lock()
-                    .await
-                    .runtime
-                    .code_mode
-                    .as_ref()
-                    .is_some_and(|status| status.active));
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    loop {
+                        if session.lock().await.runtime.code_mode.as_ref().is_some_and(|status| status.active) {
+                            break;
+                        }
+                        events.recv().await.unwrap();
+                    }
+                }).await.expect("versioned settings must publish active Code mode");
             }
             if turn > 0 {
                 let mut session = session.lock().await;
                 session.add_message(ChatMessage::new("user".into(), "hello again".into()));
                 session.thread.previous_response_id = Some("kept-provider-response".into());
             }
-            match start_generation_iteration(app, &session, &gcx).await {
+            match start_generation_iteration(app, &session, &gcx, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -4953,7 +5313,7 @@ mod tests {
             stored_model,
             chat_id.into(),
             Arc::new(AtomicBool::new(false)),
-            Arc::new(tokio::sync::Notify::new()),
+            tokio_util::sync::CancellationToken::new(),
             None,
         )
         .await;
@@ -5027,15 +5387,14 @@ mod tests {
                 ..Default::default()
             }),
         );
-        {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(Some(root.path().to_path_buf()));
-            state.last_attempted_ts = std::time::SystemTime::now()
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_secs();
-        }
+                .as_secs(),
+        ).await;
 
         let chat_id = "code-mode-approval-continuation";
         let session = crate::chat::get_or_create_session_with_trajectory(
@@ -5083,7 +5442,7 @@ mod tests {
                 live.add_message(ChatMessage::new("user".into(), "second user input".into()));
             }
 
-            match start_generation_iteration(&app, &session, &gcx).await {
+            match start_generation_iteration(&app, &session, &gcx, None).await {
                 GenerationAttemptStart::Generated {
                     result: Ok(GenerationResult::Completed),
                     ..
@@ -5334,7 +5693,7 @@ mod tests {
             .await
             .expect("listener");
         let address = listener.local_addr().expect("address");
-        let (_calls, server) = super::super::generation_pressure_retry_tests::serve_statuses(
+        let (_calls, server) = super::super::generation_retry_tests::serve_statuses(
             listener, vec![(200, None,
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")],
         ).await;
@@ -5356,13 +5715,15 @@ mod tests {
             }),
         );
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(session.lock().await.work_project_root.clone());
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_secs(),
+            )
+            .await;
         }
         {
             let mut live = session.lock().await;
@@ -5376,7 +5737,7 @@ mod tests {
         }
         tokio::time::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                match start_generation_iteration(&app, &session, &app.gcx).await {
+                match start_generation_iteration(&app, &session, &app.gcx, None).await {
                     GenerationAttemptStart::Generated {
                         result: Ok(GenerationResult::PendingReadiness),
                         ..
@@ -5501,12 +5862,15 @@ mod tests {
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(model_id.into(), model.clone());
         {
-            let mut state = app.model.caps.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_secs(),
+            )
+            .await;
         }
         let tokenizer = crate::tokens::cached_tokenizer(app.gcx.clone(), &model.base)
             .await
@@ -5912,20 +6276,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn execution_fence_contention_has_bounded_retry_schedule() {
-        assert_eq!(
-            fence_contention_retry_delay(0),
-            Some(std::time::Duration::from_secs(1))
-        );
-        assert_eq!(
-            fence_contention_retry_delay(1),
-            Some(std::time::Duration::from_secs(2))
-        );
-        assert_eq!(
-            fence_contention_retry_delay(2),
-            Some(std::time::Duration::from_secs(4))
-        );
-        assert_eq!(fence_contention_retry_delay(3), None);
+    async fn execution_fence_contention_pauses_without_a_retry_timer() {
         for (cancelled, replaced, claimed_elsewhere) in [
             (false, false, false),
             (true, false, false),
@@ -5968,9 +6319,12 @@ mod tests {
             }
             let (abort, notify) = {
                 let live = session.lock().await;
-                (live.abort_flag.clone(), live.abort_notify.clone())
+                (live.abort_flag.clone(), live.execution_cancellation.clone())
             };
             abort.store(cancelled, Ordering::Relaxed);
+            if cancelled {
+                notify.cancel();
+            }
             let model = crate::caps::ChatModelRecord::default();
             let outcome = FORCE_FENCE_HELD
                 .scope(
@@ -5984,7 +6338,7 @@ mod tests {
                         &notify,
                         None,
                         &chat_id,
-                        Some("agents"),
+                        None,
                         None,
                     ),
                 )
@@ -6004,32 +6358,8 @@ mod tests {
                     "Session busy"
                 })));
             drop(live);
-            super::super::task_agent_monitor::check_for_stuck_agents(app.clone())
-                .await
-                .unwrap();
-            let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id)
-                .await
-                .unwrap();
-            let card = board.get_card("T-1").unwrap();
-            assert_eq!(card.column, "doing");
-            if !cancelled && !replaced && !claimed_elsewhere {
-                let attention = card
-                    .attention
-                    .as_ref()
-                    .expect("busy agent must escalate to the board");
-                assert_eq!(attention.kind, "no_session");
-                assert_eq!(attention.count, 1);
-                assert!(attention.reason.contains("resume the agent"));
-                assert_eq!(
-                    card.status_updates
-                        .iter()
-                        .filter(|update| update.message.contains("agent paused:"))
-                        .count(),
-                    1
-                );
-            } else {
-                assert!(card.attention.is_none());
-            }
+            let board = crate::tasks::storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+            assert_eq!(board.get_card("T-1").unwrap().column, "doing");
             let live = session.lock().await;
             if !cancelled {
                 assert!(live
@@ -6076,6 +6406,7 @@ mod tests {
                     String::new(),
                     String::new(),
                     Ok(vec![fixture.clone()]),
+                    false,
                 )
                 .await;
                 if attempt == 1 {
@@ -6153,6 +6484,7 @@ mod tests {
                 String::new(),
                 String::new(),
                 Ok(vec![fixture]),
+                false,
             )
             .await;
             assert!(matches!(result, Ok(AttemptResult::Success(_, _))));
@@ -6293,18 +6625,12 @@ mod tests {
                 session.draft_message.as_mut().unwrap().message_id = "replacement".into();
             }
             let session = Arc::new(AMutex::new(session));
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let usage = Arc::new(std::sync::Mutex::new(None));
-            let activity = Arc::new(AtomicBool::new(false));
-            let mut collector = SessionCollector {
-                tx,
-                overflow_ops: ops.clone(),
-                overflow_usage: usage.clone(),
-                activity_pending: activity.clone(),
-            };
+            let (mut collector, rx) = SessionCollector::channel();
+            let activity = collector.activity_pending.clone();
             if saturated {
-                collector.on_usage(&ChatUsage::default());
+                for _ in 0..256 {
+                    collector.on_usage(&ChatUsage::default());
+                }
             }
             super::super::stream_core::process_activity_fixture(
                 r#"{"type":"response.reasoning.delta","delta":"PRIVATE_SENTINEL"}"#,
@@ -6313,13 +6639,12 @@ mod tests {
             drop(collector);
             spawn_stream_delta_emitter(
                 rx,
-                ops,
-                usage,
                 activity,
                 session.clone(),
                 None,
                 "activity".into(),
                 expected,
+                None,
             )
             .await
             .unwrap();
@@ -6453,8 +6778,6 @@ mod tests {
         LlmStreamError {
             message: message.to_string(),
             partial_output_emitted,
-            pressure_failure: None,
-            admission_refusal: None,
         }
     }
 
@@ -6743,12 +7066,18 @@ mod tests {
         let session = Arc::new(AMutex::new(session));
         let mut thread = session.lock().await.thread.clone();
         assert!(thread.auto_compression_cap_pending);
-        resolve_session_compression_cap(&app, &session, &mut thread, 128_000).await;
+        assert!(resolve_session_compression_cap(
+            &app,
+            &session,
+            &mut thread,
+            128_000,
+            CompressionCapOwner::Legacy
+        )
+        .await
+        .is_ok());
         assert_eq!(thread.auto_compression_cap, Some(90_000));
         assert!(!thread.auto_compression_cap_pending);
-        crate::chat::trajectories::flush_trajectory_for_session(app, session.clone())
-            .await
-            .unwrap();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let restored = crate::chat::trajectories::load_trajectory_for_chat(gcx, &thread.id)
             .await
             .unwrap();
@@ -6875,6 +7204,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_send_auto_enrichment_survives_versioned_disable_before_preparation() {
+        use crate::chat::handlers::{handle_v1_chat_command, instant_settings};
+        use axum::{extract::{Path, State}, http::StatusCode};
+
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let model = instant_settings::install_test_send_caps(&app).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let mut session = ChatSession::new(chat_id.clone());
+        session.thread.model = model;
+        session.thread.mode = "agent".into();
+        assert!(is_agentic_mode_id(&session.thread.mode));
+        session.thread.auto_enrichment_enabled = Some(true);
+        session.queue_processor_running.store(true, Ordering::SeqCst);
+        let session = Arc::new(AMutex::new(session));
+        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        let command = |body| handle_v1_chat_command(State(app.clone()), Path(chat_id.clone()),
+            serde_json::to_vec(&body).unwrap().into());
+        let prepare_send = |request_id: &'static str| {
+            let (session, command) = (&session, &command);
+            async move {
+            let (revision, request_id) = {
+                let live = session.lock().await;
+                (live.settings_revision(), format!("{}.{request_id}", live.send_admission_window()))
+            };
+            assert_eq!(command(serde_json::json!({
+                "type":"user_message_versioned", "client_request_id":request_id,
+                "content":"Implement the workspace enrichment regression", "settings":{"revision":revision}
+            })).await.unwrap().status(), StatusCode::ACCEPTED);
+            let mut live = session.lock().await;
+            let request = live.command_queue.pop_front().unwrap();
+            assert_eq!(request.client_request_id, request_id);
+            let settings = live.settings.get_mut().unwrap();
+            settings.claim_queued(&request_id);
+            let pin = settings.take_preparing(&request_id).unwrap();
+            live.add_message(ChatMessage::new("user".into(), format!("Prepare enrichment for {request_id}")));
+            live.attach_send_dispatch(pin);
+            }
+        };
+        prepare_send("first-send").await;
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        KNOWLEDGE_LOOKUP_STARTED.scope(started.clone(), async {
+            let mut prepare = Box::pin(KNOWLEDGE_PREPARATION_GATE.scope(
+                (entered.clone(), release.clone()), prepare_automatic_enrichment(&app, &session, None),
+            ));
+            assert!(futures::poll!(prepare.as_mut()).is_pending());
+            entered.notified().await;
+            let (revision, ticket, captured_turn) = {
+                let live = session.lock().await;
+                (
+                    live.settings_revision(),
+                    InstantEnrichmentTicket::capture(&app, &live).unwrap(),
+                    capture_knowledge_input(&live).unwrap().0,
+                )
+            };
+            assert_eq!(command(serde_json::json!({
+                "type":"set_params_versioned", "client_request_id":"gui-first-send-flip",
+                "mutation":{"expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(),
+                    "patch":{"auto_enrichment_enabled":false}}
+            })).await.unwrap().status(), StatusCode::OK);
+            {
+                let live = session.lock().await;
+                assert_eq!(live.thread.auto_enrichment_enabled, Some(false));
+                assert!(ticket.is_current(&app, &live));
+                assert!(enrichment_insertion_index(&live, &captured_turn, Some("fixture")).is_some());
+            }
+            release.notify_one();
+            prepare.await;
+            assert_eq!(started.load(Ordering::Relaxed), 1, "the first Send's lookup was suppressed");
+
+            prepare_send("next-send").await;
+            prepare_automatic_enrichment(&app, &session, None).await;
+            assert_eq!(started.load(Ordering::Relaxed), 1, "the later Send must not start another lookup");
+        }).await;
+    }
+
+
+
+
+
+    #[tokio::test]
     async fn priority_question_response_yields_before_next_generation() {
         let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
         let session = Arc::new(AMutex::new(ChatSession::new("question-boundary".into())));
@@ -6901,7 +7312,7 @@ mod tests {
             locked.messages.push(make_tool_msg("work", "finished"));
         }
         assert!(matches!(
-            start_generation_iteration(&app, &session, &app.gcx).await,
+            start_generation_iteration(&app, &session, &app.gcx, None).await,
             GenerationAttemptStart::Stop
         ));
         let mut locked = session.lock().await;
@@ -6930,43 +7341,6 @@ mod tests {
         assert_eq!(locked.runtime.state, SessionState::Idle);
         assert_eq!(locked.command_queue[0].client_request_id, "late-answer");
         assert!(locked.draft_message.is_none());
-    }
-
-    #[test]
-    fn test_priority_injection_guard_waits_for_tool_results() {
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("call_123", "cat"),
-        ];
-        assert!(!latest_assistant_tool_call_window_closed(&messages));
-
-        messages.push(make_tool_msg("call_123", "file content"));
-        assert!(latest_assistant_tool_call_window_closed(&messages));
-    }
-
-    #[test]
-    fn test_priority_injection_guard_ignores_stale_tool_results() {
-        let messages = vec![
-            make_user_msg("first"),
-            make_assistant_with_tool_call("call_reused", "cat"),
-            make_tool_msg("call_reused", "old result"),
-            make_user_msg("second"),
-            make_assistant_with_tool_call("call_reused", "cat"),
-        ];
-
-        assert!(!latest_assistant_tool_call_window_closed(&messages));
-    }
-
-    #[test]
-    fn test_priority_injection_guard_waits_for_server_tool_placeholders() {
-        let mut messages = vec![
-            make_user_msg("hello"),
-            make_assistant_with_tool_call("srvtoolu_123", "web_search"),
-        ];
-        assert!(!latest_assistant_tool_call_window_closed(&messages));
-
-        messages.push(make_tool_msg("srvtoolu_123", "server result placeholder"));
-        assert!(latest_assistant_tool_call_window_closed(&messages));
     }
 
     #[test]
@@ -7026,6 +7400,27 @@ mod tests {
             batches[2].as_slice(),
             [DeltaOp::AppendContent { text }] if text == "after"
         ));
+    }
+
+    #[test]
+    fn delta_batch_coalesces_adjacent_tool_snapshots_without_crossing_other_ops() {
+        let tool_op = |n| DeltaOp::SetToolCalls {
+            tool_calls: vec![json!({"arguments": "x".repeat(n)})],
+        };
+        let mut ops: Vec<_> = (1..=500).map(tool_op).collect();
+        ops.push(DeltaOp::AppendContent {
+            text: "boundary".into(),
+        });
+        ops.extend((501..=1000).map(tool_op));
+        let batches = batch_stream_delta_ops(ops);
+        assert_eq!(batches.len(), 3);
+        assert!(
+            matches!(&batches[0][..], [DeltaOp::SetToolCalls { tool_calls }] if tool_calls[0]["arguments"] == "x".repeat(500))
+        );
+        assert!(matches!(&batches[1][..], [DeltaOp::AppendContent { text }] if text == "boundary"));
+        assert!(
+            matches!(&batches[2][..], [DeltaOp::SetToolCalls { tool_calls }] if tool_calls[0]["arguments"] == "x".repeat(1000))
+        );
     }
 
     #[test]

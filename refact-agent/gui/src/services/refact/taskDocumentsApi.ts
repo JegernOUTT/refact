@@ -1,6 +1,8 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { DOCUMENT_KINDS } from "./taskKinds";
 
 export type TaskDocumentKind =
   | "plan"
@@ -22,7 +24,7 @@ export interface TaskDocumentSummary {
   relevant_cards: string[];
 }
 
-export interface TaskDocumentListResponse {
+export interface TaskDocumentsSnapshot {
   task_id: string;
   documents: TaskDocumentSummary[];
 }
@@ -116,11 +118,16 @@ export function isTaskDocumentSummary(
   return (
     typeof v.slug === "string" &&
     typeof v.name === "string" &&
-    typeof v.kind === "string" &&
+    DOCUMENT_KINDS.some((kind) => kind === v.kind) &&
     typeof v.pinned === "boolean" &&
     typeof v.version === "number" &&
+    Number.isSafeInteger(v.version) &&
+    v.version > 0 &&
     typeof v.updated_at === "string" &&
-    typeof v.created_at === "string"
+    typeof v.created_at === "string" &&
+    typeof v.author_role === "string" &&
+    Array.isArray(v.relevant_cards) &&
+    v.relevant_cards.every((card: unknown) => typeof card === "string")
   );
 }
 
@@ -136,54 +143,28 @@ export function isTaskDocumentHistoryResponse(
   );
 }
 
-export type TaskDocumentsTag = { type: "TaskDocuments"; id: string };
-
-export const taskDocumentListTag = (taskId: string): TaskDocumentsTag => ({
-  type: "TaskDocuments",
-  id: taskId,
-});
-
-export const taskDocumentDetailTag = (
-  taskId: string,
-  slug: string,
-): TaskDocumentsTag => ({
-  type: "TaskDocuments",
-  id: `${taskId}:${slug}:detail`,
-});
-
-export const taskDocumentHistoryTag = (
-  taskId: string,
-  slug: string,
-): TaskDocumentsTag => ({
-  type: "TaskDocuments",
-  id: `${taskId}:${slug}:history`,
-});
-
-export const taskDocumentMutationInvalidation = {
-  createTaskDocument: (taskId: string): TaskDocumentsTag[] => [
-    taskDocumentListTag(taskId),
-  ],
-  updateTaskDocument: (taskId: string, slug: string): TaskDocumentsTag[] => [
-    taskDocumentListTag(taskId),
-    taskDocumentDetailTag(taskId, slug),
-    taskDocumentHistoryTag(taskId, slug),
-  ],
-  pinTaskDocument: (taskId: string, slug: string): TaskDocumentsTag[] => [
-    taskDocumentListTag(taskId),
-    taskDocumentDetailTag(taskId, slug),
-    taskDocumentHistoryTag(taskId, slug),
-  ],
-  deleteTaskDocument: (taskId: string, slug: string): TaskDocumentsTag[] => [
-    taskDocumentListTag(taskId),
-    taskDocumentDetailTag(taskId, slug),
-    taskDocumentHistoryTag(taskId, slug),
-  ],
-  appendTaskDocument: (taskId: string, slug: string): TaskDocumentsTag[] => [
-    taskDocumentListTag(taskId),
-    taskDocumentDetailTag(taskId, slug),
-    taskDocumentHistoryTag(taskId, slug),
-  ],
-};
+export function useTaskDocuments(taskId: string) {
+  const projection = useBusProjection<unknown>({
+    topic: "task.documents",
+    resource_id: taskId,
+  });
+  const raw = projection.data;
+  const data: TaskDocumentsSnapshot | undefined =
+    typeof raw === "object" &&
+    raw !== null &&
+    "task_id" in raw &&
+    raw.task_id === taskId &&
+    "documents" in raw &&
+    Array.isArray(raw.documents) &&
+    raw.documents.every(isTaskDocumentSummary)
+      ? { task_id: taskId, documents: raw.documents }
+      : undefined;
+  return {
+    ...projection,
+    data,
+    isError: projection.isError || (raw !== undefined && !data),
+  };
+}
 
 export const taskDocumentsApi = createApi({
   reducerPath: "taskDocumentsApi",
@@ -196,43 +177,7 @@ export const taskDocumentsApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["TaskDocuments"],
   endpoints: (builder) => ({
-    listTaskDocuments: builder.query<
-      TaskDocumentListResponse,
-      { taskId: string }
-    >({
-      queryFn: async ({ taskId }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/task/${encodeURIComponent(taskId)}/documents`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        const raw = result.data;
-        if (
-          typeof raw !== "object" ||
-          raw === null ||
-          !Array.isArray((raw as { documents?: unknown }).documents)
-        ) {
-          return {
-            error: {
-              status: "CUSTOM_ERROR" as const,
-              error: `Invalid TaskDocumentListResponse shape: ${JSON.stringify(
-                raw,
-              ).slice(0, 200)}`,
-            },
-          };
-        }
-        return { data: result.data as TaskDocumentListResponse };
-      },
-      providesTags: (_result, _error, { taskId }) => [
-        taskDocumentListTag(taskId),
-      ],
-    }),
-
     getTaskDocument: builder.query<
       TaskDocumentDetail,
       { taskId: string; slug: string; version?: number }
@@ -249,7 +194,7 @@ export const taskDocumentsApi = createApi({
           ),
         });
         if (result.error) return { error: result.error };
-        if (!isTaskDocumentDetail(result.data)) {
+        if (!isTaskDocumentDetail(result.data) || result.data.slug !== slug) {
           return {
             error: {
               status: "CUSTOM_ERROR" as const,
@@ -261,9 +206,6 @@ export const taskDocumentsApi = createApi({
         }
         return { data: result.data };
       },
-      providesTags: (_result, _error, { taskId, slug }) => [
-        taskDocumentDetailTag(taskId, slug),
-      ],
     }),
 
     createTaskDocument: builder.mutation<
@@ -288,8 +230,6 @@ export const taskDocumentsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskDocumentDetail };
       },
-      invalidatesTags: (_result, _error, { taskId }) =>
-        taskDocumentMutationInvalidation.createTaskDocument(taskId),
     }),
 
     updateTaskDocument: builder.mutation<
@@ -316,8 +256,6 @@ export const taskDocumentsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskDocumentDetail };
       },
-      invalidatesTags: (_result, _error, { taskId, slug }) =>
-        taskDocumentMutationInvalidation.updateTaskDocument(taskId, slug),
     }),
 
     appendTaskDocument: builder.mutation<
@@ -339,8 +277,6 @@ export const taskDocumentsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskDocumentDetail };
       },
-      invalidatesTags: (_result, _error, { taskId, slug }) =>
-        taskDocumentMutationInvalidation.appendTaskDocument(taskId, slug),
     }),
 
     deleteTaskDocument: builder.mutation<
@@ -361,8 +297,6 @@ export const taskDocumentsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: { ok: true } };
       },
-      invalidatesTags: (_result, _error, { taskId, slug }) =>
-        taskDocumentMutationInvalidation.deleteTaskDocument(taskId, slug),
     }),
 
     pinTaskDocument: builder.mutation<
@@ -384,40 +318,6 @@ export const taskDocumentsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskDocumentDetail };
       },
-      invalidatesTags: (_result, _error, { taskId, slug }) =>
-        taskDocumentMutationInvalidation.pinTaskDocument(taskId, slug),
-      async onQueryStarted(
-        { taskId, slug, pinned },
-        { dispatch, queryFulfilled },
-      ) {
-        const listPatch = dispatch(
-          taskDocumentsApi.util.updateQueryData(
-            "listTaskDocuments",
-            { taskId },
-            (draft) => {
-              const document = draft.documents.find((doc) => doc.slug === slug);
-              if (document) {
-                document.pinned = pinned;
-              }
-            },
-          ),
-        );
-        const detailPatch = dispatch(
-          taskDocumentsApi.util.updateQueryData(
-            "getTaskDocument",
-            { taskId, slug },
-            (draft) => {
-              draft.pinned = pinned;
-            },
-          ),
-        );
-        try {
-          await queryFulfilled;
-        } catch {
-          listPatch.undo();
-          detailPatch.undo();
-        }
-      },
     }),
 
     getTaskDocumentHistory: builder.query<
@@ -435,7 +335,11 @@ export const taskDocumentsApi = createApi({
           ),
         });
         if (result.error) return { error: result.error };
-        if (!isTaskDocumentHistoryResponse(result.data)) {
+        if (
+          !isTaskDocumentHistoryResponse(result.data) ||
+          result.data.task_id !== taskId ||
+          result.data.slug !== slug
+        ) {
           return {
             error: {
               status: "CUSTOM_ERROR" as const,
@@ -447,20 +351,14 @@ export const taskDocumentsApi = createApi({
         }
         return { data: result.data };
       },
-      providesTags: (_result, _error, { taskId, slug }) => [
-        taskDocumentHistoryTag(taskId, slug),
-      ],
     }),
   }),
 });
 
 export const {
-  useListTaskDocumentsQuery,
-  useGetTaskDocumentQuery,
   useCreateTaskDocumentMutation,
   useUpdateTaskDocumentMutation,
   useAppendTaskDocumentMutation,
   useDeleteTaskDocumentMutation,
   usePinTaskDocumentMutation,
-  useGetTaskDocumentHistoryQuery,
 } = taskDocumentsApi;

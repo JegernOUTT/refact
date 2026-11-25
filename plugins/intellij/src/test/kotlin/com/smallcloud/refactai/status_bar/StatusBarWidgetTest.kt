@@ -1,119 +1,187 @@
+@file:OptIn(okhttp3.ExperimentalOkHttpApi::class)
+
 package com.smallcloud.refactai.status_bar
 
-import com.google.gson.Gson
-import com.smallcloud.refactai.lsp.AstStatus
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.testFramework.fixtures.BasePlatformTestCase
+import com.smallcloud.refactai.eventbus.AckMode
+import com.smallcloud.refactai.eventbus.key
+import com.smallcloud.refactai.eventbus.topicError
 import com.smallcloud.refactai.lsp.CodeGraphCounts
-import com.smallcloud.refactai.lsp.CodeGraphStatus
-import com.smallcloud.refactai.lsp.RagStatus
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertSame
-import org.junit.Assert.assertTrue
+import com.smallcloud.refactai.lsp.IndexingClientState
+import com.smallcloud.refactai.lsp.IndexingRefreshResult
+import com.smallcloud.refactai.lsp.LSPProcessHolderTest.FakeDaemonClient
+import com.smallcloud.refactai.lsp.LSPProcessHolderTest.TestLspProcessHolder
+import mockwebserver3.MockWebServer
+import org.junit.Assert.*
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class StatusBarWidgetTest {
     @Test
     fun warningsAreDerivedFromLatestPayload() {
-        val errorState = statusBarStateFromRagStatus(
-            ragStatus(codegraphError = "codegraph failed"),
-            codegraphFileLimit = 100
-        )
+        val error = statusBarStateFromIndexing(indexing.copy(state = "error"), codegraphFileLimit = 100)
+        assertEquals("CodeGraph indexing error", error.codegraphWarning)
 
-        assertEquals("codegraph failed", errorState.codegraphWarning)
-
-        val healthy = ragStatus()
-        val healthyState = statusBarStateFromRagStatus(healthy, codegraphFileLimit = 100)
-
-        assertEquals("", healthyState.codegraphWarning)
-        assertSame(healthy, healthyState.lastRagStatus)
+        val healthy = statusBarStateFromIndexing(indexing, codegraphFileLimit = 100)
+        assertEquals("", healthy.codegraphWarning)
+        assertSame(indexing, healthy.indexing)
     }
 
     @Test
-    fun limitFlagsAreDerivedFromLatestPayload() {
-        val limitState = statusBarStateFromRagStatus(
-            ragStatus(
-                astMaxFilesHit = true,
-                codegraphFiles = 100,
-            ),
-            codegraphFileLimit = 100
-        )
-
-        assertTrue(limitState.astLimitHit)
-        assertTrue(limitState.codegraphLimitHit)
-
-        val healthyState = statusBarStateFromRagStatus(ragStatus(), codegraphFileLimit = 100)
-
-        assertFalse(healthyState.astLimitHit)
-        assertFalse(healthyState.codegraphLimitHit)
+    fun limitRequiresMeasuredFilesAndClearsOnUnavailableOrTurnedOff() {
+        val measured = indexing.copy(counts = CodeGraphCounts(1, 2, 100, 4))
+        assertTrue(statusBarStateFromIndexing(measured, codegraphFileLimit = 100).codegraphLimitHit)
+        assertFalse(statusBarStateFromIndexing(measured.copy(state = "turned_off"), codegraphFileLimit = 100).codegraphLimitHit)
+        assertFalse(statusBarStateFromIndexing(indexing, codegraphFileLimit = 100).codegraphLimitHit)
+        assertEquals(StatusBarState(), statusBarStateFromIndexing(null, codegraphFileLimit = 100))
     }
 
     @Test
-    fun legacyVecdbErrorNeverProducesAWarning() {
-        val json = """{"ast":null,"ast_alive":"done","vecdb":{"files_unprocessed":3,"files_total":10,""" +
-            """"requests_made_since_start":0,"vectors_made_since_start":0,"db_size":0,"db_cache_size":0,""" +
-            """"state":"parsing","vecdb_max_files_hit":true},"vecdb_alive":false,""" +
-            """"vec_db_error":"embedding model name or endpoint are empty",""" +
-            """"codegraph":null,"codegraph_alive":"done","codegraph_error":""}"""
-        val ragStatus = Gson().fromJson(json, RagStatus::class.java)
-
-        val state = statusBarStateFromRagStatus(ragStatus, codegraphFileLimit = 100)
-
-        assertEquals(StatusBarState(lastRagStatus = ragStatus), state)
+    fun unknownCountsAndUnavailableAreDistinct() {
+        val tooltip = indexingTooltip(indexing)
+        assertTrue(tooltip.contains("CodeGraph counts not measured yet"))
+        assertTrue(tooltip.contains("Cross-file edges: not measured yet"))
+        assertFalse(tooltip.contains("Codegraph files: 0"))
+        assertEquals("Indexing status unavailable", indexingTooltip(null))
     }
 
-    @Test
-    fun ragStatusParsesWithInertLegacyVecdbFields() {
-        val json = """{"ast":{"files_unparsed":0,"files_total":2,"ast_index_files_total":2,""" +
-            """"ast_index_symbols_total":5,"state":"done","ast_max_files_hit":false},"ast_alive":"done",""" +
-            """"vecdb":null,"vecdb_alive":false,"vec_db_error":"",""" +
-            """"codegraph":{"counts":{"nodes":1,"edges":2,"files":3,"fts_docs":4},"queued":0,"state":"idle","error":""},""" +
-            """"codegraph_alive":"done","codegraph_error":""}"""
+    private val indexing = IndexingClientState(null, 3, null, false, 0.0, null, "indexing", 0)
+}
 
-        val ragStatus = Gson().fromJson(json, RagStatus::class.java)
+class StatusBarRefreshTest : BasePlatformTestCase() {
+    fun testRefreshBeforeAttachDoesNotDeliverUnavailableAfterAttach() = withHolder { holder, server ->
+        val results = mutableListOf<IndexingRefreshResult>()
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        assertTrue(holder.bus.controls.isEmpty())
+        assertEquals(0, server.requestCount)
 
-        assertEquals(5, ragStatus.ast!!.astIndexSymbolsTotal)
-        assertEquals(3L, ragStatus.codegraph!!.counts.files)
-        assertEquals("", ragStatus.codegraphError)
+        start(holder)
+        holder.helloFromWorker()
+        holder.deliverUiCallbacks()
+        assertTrue("the pre-attachment result must not reach the new attachment", results.isEmpty())
+        assertEquals(1, holder.bus.controls.size)
     }
 
-    @Test
-    fun ragStatusParsesWithoutLegacyVecdbFields() {
-        val json = """{"ast":null,"ast_alive":"done","codegraph":null,"codegraph_alive":"done","codegraph_error":""}"""
+    fun testInFlightRefreshIsKeptAcrossTransportResync() = withHolder { holder, server ->
+        start(holder)
+        val old = holder.bus.streams.single()
+        holder.helloFromWorker(old)
+        val results = mutableListOf<IndexingRefreshResult>()
+        holder.bus.ackMode = AckMode.OFF
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        val initialReset = holder.bus.controls.last()
+        old.end()
+        holder.deliverUiCallbacks()
+        assertTrue(results.isEmpty())
 
-        val ragStatus = Gson().fromJson(json, RagStatus::class.java)
-
-        assertNotNull(ragStatus)
-        val state = statusBarStateFromRagStatus(ragStatus, codegraphFileLimit = 100)
-        assertEquals(StatusBarState(lastRagStatus = ragStatus), state)
+        holder.busClockFake.advance(1_000)
+        val connection = holder.helloFromWorker()
+        val replay = holder.bus.controls.last()
+        assertNotSame(initialReset, replay)
+        assertEquals(connection, replay.connectionId)
+        val indexing = requireNotNull(replay.replace).single { it.get("topic").asString == "workspace.indexing" }
+        assertEquals(key("workspace.indexing").toJson(), indexing)
+        holder.refreshIndexingStatus { fail("The refresh is still pending across resync") }
+        assertSame(replay, holder.bus.controls.last())
+        holder.deliverUiCallbacks()
+        assertTrue("a reconnect is not a successful refresh until its replacement is acknowledged", results.isEmpty())
+        holder.bus.ack(replay)
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.CHECKED), results)
+        assertEquals(0, server.requestCount)
     }
 
-    private fun ragStatus(
-        codegraphError: String? = null,
-        astMaxFilesHit: Boolean = false,
-        codegraphFiles: Long = 10,
-    ): RagStatus {
-        return RagStatus(
-            ast = AstStatus(
-                filesUnparsed = 0,
-                filesTotal = 10,
-                astIndexFilesTotal = 10,
-                astIndexSymbolsTotal = 20,
-                state = "idle",
-                astMaxFilesHit = astMaxFilesHit
-            ),
-            codegraph = CodeGraphStatus(
-                counts = CodeGraphCounts(
-                    nodes = 1,
-                    edges = 2,
-                    files = codegraphFiles,
-                    ftsDocs = 3
-                ),
-                queued = 0,
-                state = "working",
-                error = ""
-            ),
-            codegraphError = codegraphError
-        )
+    fun testExplicitRefreshCoalescesIntoOneTargetedResetAndReportsBusOutcome() = withHolder { holder, server ->
+        val results = mutableListOf<IndexingRefreshResult>()
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.UNAVAILABLE), results)
+        assertTrue(holder.bus.controls.isEmpty())
+
+        start(holder)
+        val stream = holder.bus.streams.single()
+        val connection = holder.helloFromWorker(stream)
+        holder.bus.ackMode = AckMode.OFF
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        holder.refreshIndexingStatus { fail("A coalesced refresh must not report a second result") }
+        assertEquals(2, holder.bus.controls.size)
+        val reset = holder.bus.controls.last()
+        assertEquals(connection, reset.connectionId)
+        assertEquals(listOf(key("workspace.indexing").toJson()), reset.reset)
+        assertNull(reset.replace)
+        assertEquals(0, server.requestCount)
+        holder.bus.ack(reset)
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.UNAVAILABLE, IndexingRefreshResult.CHECKED), results)
+
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        val refused = holder.bus.controls.last()
+        stream.push(topicError(key("workspace.indexing"), "unavailable", refused.requestId))
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.UNAVAILABLE, IndexingRefreshResult.CHECKED, IndexingRefreshResult.FAILED), results)
+        assertEquals(0, server.requestCount)
+    }
+
+    fun testRefreshDropsAnAlreadyQueuedCompletionWhenTheSameRouteIsReattached() = withHolder { holder, _ ->
+        start(holder)
+        val old = holder.bus.streams.single()
+        holder.helloFromWorker(old)
+        val results = mutableListOf<IndexingRefreshResult>()
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        assertNotNull(holder.bus.controls.last().reset)
+        assertTrue("the acknowledged result is still queued on the EDT", results.isEmpty())
+
+        assertTrue(offEdt { holder.wakeWorkerForRetry("reattach-same-route") })
+        assertTrue(old.closed)
+        assertEquals(1, holder.bus.streamEndpoints.distinct().size)
+        holder.helloFromWorker()
+        holder.bus.ackMode = AckMode.OFF
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        val current = holder.bus.controls.last()
+        holder.deliverUiCallbacks()
+        assertTrue("the first attachment's queued ACK must not be delivered", results.isEmpty())
+        holder.bus.ack(current)
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.CHECKED), results)
+    }
+
+    fun testRefreshCancellationSuppressesItsCallbackWithoutStoppingTheSharedFeed() = withHolder { holder, _ ->
+        start(holder)
+        val stream = holder.bus.streams.single()
+        holder.helloFromWorker(stream)
+        val results = mutableListOf<IndexingRefreshResult>()
+        holder.bus.ackMode = AckMode.OFF
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) }).invoke()
+        val cancelled = holder.bus.controls.last()
+        holder.bus.ack(cancelled)
+        holder.deliverUiCallbacks()
+        assertTrue(results.isEmpty())
+        assertFalse(stream.closed)
+
+        requireNotNull(holder.refreshIndexingStatus { results.add(it) })
+        val next = holder.bus.controls.last()
+        assertNotSame(cancelled, next)
+        holder.bus.ack(next)
+        holder.deliverUiCallbacks()
+        assertEquals(listOf(IndexingRefreshResult.CHECKED), results)
+    }
+
+    private fun start(holder: TestLspProcessHolder) = offEdt { holder.ensureStartedBlockingForTest("status-bar") }
+
+    private fun <T> offEdt(block: () -> T): T =
+        ApplicationManager.getApplication().executeOnPooledThread<T> { block() }.get(5, TimeUnit.SECONDS)
+
+    private fun withHolder(block: (TestLspProcessHolder, MockWebServer) -> Unit) {
+        MockWebServer().use { server ->
+            server.start()
+            val fake = FakeDaemonClient().apply { baseUrlOverride = server.url("/p/project-fixture/").toUri() }
+            val holder = TestLspProcessHolder(project, fake)
+            try {
+                block(holder, server)
+            } finally {
+                holder.dispose()
+            }
+        }
     }
 }

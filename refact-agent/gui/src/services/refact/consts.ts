@@ -19,9 +19,6 @@ export const INTEGRATION_GET_URL = "/v1/integration-get";
 export const INTEGRATION_MCP_LOGS_PATH = "/v1/integrations-mcp-logs";
 export const INTEGRATION_SAVE_URL = "/v1/integration-save";
 export const INTEGRATION_DELETE_URL = "/v1/integration-delete";
-// Agent rollback endpoints
-export const PREVIEW_CHECKPOINTS = "/v1/checkpoints-preview";
-export const RESTORE_CHECKPOINTS = "/v1/checkpoints-restore";
 
 export const COMPRESS_MESSAGES_URL = "/v1/trajectory-compress";
 
@@ -45,7 +42,6 @@ export const CONFIGURED_PROVIDERS_URL = "/v1/providers";
 export const PROVIDER_TEMPLATES_URL = "/v1/provider-templates";
 export const PROVIDER_URL = "/v1/provider";
 
-export const MODELS_URL = "/v1/models";
 export const MODEL_URL = "/v1/model";
 export const MODEL_DEFAULTS_URL = "/v1/model-defaults";
 
@@ -56,15 +52,10 @@ export const BROWSER_SCREENSHOT = "/v1/browser/screenshot";
 export const BROWSER_CONTEXT = "/v1/browser/context";
 export const BROWSER_CURL = "/v1/browser/curl";
 export const BROWSER_ELEMENT_PICK = "/v1/browser/element-pick";
-export const BROWSER_ELEMENT_PICK_RESULT = "/v1/browser/element-pick/result";
 export const BROWSER_ELEMENT_PICK_CANCEL = "/v1/browser/element-pick/cancel";
 export const BROWSER_RECORD_ANIMATION = "/v1/browser/record-animation";
 export const BROWSER_HANDOFF = "/v1/browser/handoff";
-export const BROWSER_STATUS = "/v1/browser/status";
 export const BROWSER_CONTEXT_ESTIMATE = "/v1/browser/context-estimate";
 export const BROWSER_ANNOTATE_START = "/v1/browser/annotate/start";
-export const BROWSER_ANNOTATE_RESULT = "/v1/browser/annotate/result";
 export const BROWSER_ANNOTATE_CLEAR = "/v1/browser/annotate/clear";
 export const BROWSER_ACTION = "/v1/browser/action";
-
-export const SKILLS_STATUS_URL = "/v1/chats/{chat_id}/skills-status";

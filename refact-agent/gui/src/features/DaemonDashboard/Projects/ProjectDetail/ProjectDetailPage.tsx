@@ -26,7 +26,6 @@ import { SettingsTab } from "./tabs/SettingsTab";
 import { TasksTab } from "./tabs/TasksTab";
 import styles from "./ProjectDetail.module.css";
 
-const WORKERS_POLLING_INTERVAL_MS = 4_000;
 const LOG_TAIL_LINES = 500;
 
 const TAB_VALUES = [
@@ -48,10 +47,7 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
   const config = useAppSelector(selectConfig);
   const daemonBase = resolveDaemonBaseUrl(config);
   const [tab, setTab] = useState<(typeof TAB_VALUES)[number]>("overview");
-  const [healthMounted, setHealthMounted] = useState(false);
-  const { data, isLoading, refetch } = useListProjectsQuery(undefined, {
-    pollingInterval: WORKERS_POLLING_INTERVAL_MS,
-  });
+  const { data, isLoading, error } = useListProjectsQuery();
   const worker = data?.find((row) => row.project_id === projectId);
   const backButton = (
     <Button
@@ -73,9 +69,13 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
     return (
       <EmptyState
         action={backButton}
-        description="This project is no longer registered with the daemon."
+        description={
+          error
+            ? "The daemon could not provide this project’s status."
+            : "This project is no longer registered with the daemon."
+        }
         icon={FolderKanban}
-        title="Project not found"
+        title={error ? "Project unavailable" : "Project not found"}
         variant="full"
       />
     );
@@ -88,10 +88,8 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
   const logsUrl = resolveDaemonLogsUrl(
     config,
     worker.project_id,
-    false,
     LOG_TAIL_LINES,
   );
-  const onMutated = () => void refetch();
 
   return (
     <section aria-labelledby="project-detail-heading" className={styles.page}>
@@ -119,7 +117,6 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
       <Tabs
         onValueChange={(value) => {
           const nextTab = value as (typeof TAB_VALUES)[number];
-          if (nextTab === "health") setHealthMounted(true);
           setTab(nextTab);
         }}
         value={tab}
@@ -137,26 +134,15 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
           <Tabs.Trigger value="settings">Settings</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="overview">
-          <OverviewTab
-            daemonBase={daemonBase}
-            onMutated={onMutated}
-            worker={worker}
-          />
+          <OverviewTab worker={worker} />
         </Tabs.Content>
-        {healthMounted ? (
-          <Tabs.Content forceMount value="health">
-            <HealthTab
-              daemonBase={daemonBase}
-              onMutated={onMutated}
-              openUrl={openUrl}
-              worker={worker}
-            />
-          </Tabs.Content>
-        ) : null}
+        <Tabs.Content value="health">
+          <HealthTab openUrl={openUrl} worker={worker} />
+        </Tabs.Content>
         <Tabs.Content value="git">
           <GitTab
+            key={worker.project_id}
             daemonBase={daemonBase}
-            onMutated={onMutated}
             worker={worker}
           />
         </Tabs.Content>
@@ -164,27 +150,13 @@ export function ProjectDetailPage({ projectId }: ProjectDetailPageProps) {
           <ActivityTab worker={worker} />
         </Tabs.Content>
         <Tabs.Content value="chats">
-          <ChatsTab
-            daemonBase={daemonBase}
-            onMutated={onMutated}
-            openUrl={openUrl}
-            worker={worker}
-          />
+          <ChatsTab key={worker.project_id} openUrl={openUrl} worker={worker} />
         </Tabs.Content>
         <Tabs.Content value="tasks">
-          <TasksTab
-            daemonBase={daemonBase}
-            onMutated={onMutated}
-            openUrl={openUrl}
-            worker={worker}
-          />
+          <TasksTab key={worker.project_id} openUrl={openUrl} worker={worker} />
         </Tabs.Content>
         <Tabs.Content value="settings">
-          <SettingsTab
-            logsUrl={logsUrl}
-            onMutated={onMutated}
-            worker={worker}
-          />
+          <SettingsTab logsUrl={logsUrl} worker={worker} />
         </Tabs.Content>
       </Tabs>
     </section>

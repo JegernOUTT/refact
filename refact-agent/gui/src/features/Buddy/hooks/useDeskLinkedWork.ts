@@ -34,7 +34,7 @@ export function useDeskLinkedWork({
       project_id: projectId,
       endpoint_identity: endpointIdentity,
     },
-    { skip: !workId || !projectId, refetchOnMountOrArgChange: true },
+    { skip: !workId || !projectId },
   );
   const linkedPage = linkedWork.currentData;
   const linkedValue =

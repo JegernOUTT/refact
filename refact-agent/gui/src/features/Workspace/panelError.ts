@@ -29,12 +29,3 @@ export function panelErrorDescription(error: unknown): string {
     return "The engine is not ready to provide this view. Wait for the connection to be ready, then refresh.";
   return "The connection could not load this view. Check the engine connection, then refresh to try again.";
 }
-
-export function isExpiredCursor(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    error.status === 409
-  );
-}

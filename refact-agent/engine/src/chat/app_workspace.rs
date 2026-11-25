@@ -8,8 +8,8 @@ use refact_chat_api::{
 };
 
 use crate::app_state::AppState;
-use crate::chat::trajectories::maybe_save_trajectory_with_intent;
-use crate::chat::types::{ChatEvent, ChatSession, TrajectoryCommitIntent};
+use crate::chat::trajectories::maybe_save_trajectory_background;
+use crate::chat::types::{ChatEvent, ChatSession};
 
 pub(crate) const APP_WORKSPACE_KEY: &str = "app_workspace";
 
@@ -33,6 +33,7 @@ pub(crate) fn apply_set_app_workspace_locked(
     session.emit(ChatEvent::ThreadUpdated {
         params: serde_json::json!({ APP_WORKSPACE_KEY: &stored }),
     });
+    crate::event_bus::apps_topics::binding_workspace_changed(&session.chat_id);
     session.increment_version();
     session.touch();
     Ok(stored)
@@ -74,12 +75,10 @@ impl AppWorkspaceMutationLease {
             let mut session = self.session.lock().await;
             apply_set_app_workspace_locked(&mut session, expected_revision, workspace)?
         };
-        maybe_save_trajectory_with_intent(
+        maybe_save_trajectory_background(
             app,
             self.session.clone(),
-            TrajectoryCommitIntent::Required,
-        )
-        .await;
+        );
         Ok(stored)
     }
 }
@@ -168,6 +167,7 @@ pub(crate) fn install_forked_app_workspace(session: &mut ChatSession, forked: St
         params: serde_json::json!({ APP_WORKSPACE_KEY: &workspace }),
     });
     session.thread.app_workspace = Some(StoredAppWorkspace::Supported(workspace));
+    crate::event_bus::apps_topics::binding_workspace_changed(&session.chat_id);
 }
 
 #[cfg(test)]

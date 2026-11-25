@@ -1,3 +1,5 @@
+pub mod event_bus;
+
 use std::any::Any;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -435,6 +437,12 @@ pub trait ChatSessionFacade: Send + Sync {
         .await
     }
     async fn session_state(&self, chat_id: &str) -> Result<Option<SessionState>, String>;
+    async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
+        if matches!(self.session_state(chat_id).await?, Some(SessionState::Generating | SessionState::ExecutingTools)) {
+            return Err("Live session state subscription is unavailable".into());
+        }
+        Ok(())
+    }
     /// Probe interruption separately so paused sessions retain their restart requirement.
     async fn session_interruption(
         &self,

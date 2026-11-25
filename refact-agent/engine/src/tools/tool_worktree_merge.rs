@@ -7,7 +7,7 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::at_commands::at_commands::AtCommandsContext;
 use crate::call_validation::{ChatContent, ChatMessage, ContextEnum};
-use crate::chat::types::{ChatEvent, ChatSession, SessionState, TrajectoryCommitIntent};
+use crate::chat::types::{ChatEvent, ChatSession, SessionState};
 use crate::chat::worktree_lifecycle::{
     check_ordinary_worktree_ancestry, is_ordinary_worktree_lineage, check_unchanged_attachment,
     transition_lock,
@@ -341,7 +341,7 @@ mod tests {
         };
         let fresh = Arc::new(AMutex::new(
             AtCommandsContext::new_with_abort(
-                app,
+                app.clone(),
                 4096,
                 10,
                 false,
@@ -358,6 +358,7 @@ mod tests {
         execute(&fresh, "get_goal", serde_json::json!({}))
             .await
             .expect("future turn must not inherit deleted scope");
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved: Value = serde_json::from_str(
             &std::fs::read_to_string(
                 service
@@ -610,6 +611,7 @@ mod tests {
         assert!(!worktree.root.exists());
         assert!(session.lock().await.thread.worktree.is_none());
         assert!(context.lock().await.execution_scope.is_none());
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let saved: Value = serde_json::from_str(
             &std::fs::read_to_string(
                 service
@@ -924,9 +926,6 @@ async fn finish_self_merge(
             session.increment_version();
             session.touch();
         }
-        crate::chat::trajectories::try_save_trajectory_with_intent(
-                    app.clone(), session_arc.clone(), TrajectoryCommitIntent::Required,
-                ).await.map_err(|error| format!("Worktree removed and scope returned to project in memory, but persistence failed: {error}"))?;
     }
     Ok(())
 }

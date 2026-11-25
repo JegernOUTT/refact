@@ -35,14 +35,14 @@ impl BuddyJob for SpeakerMemoryPulseCommentaryJob {
             SpeechIntent::MemoryPulseCommentary,
             None,
             summary.clone(),
-            summary.clone(),
+            format!("Here's what Buddy noticed about your memories: {summary}."),
             "Memory pulse note".to_string(),
-            Some(summary.clone()),
+            None,
         );
         BuddyJobResult {
             runtime_event: Some(planned_speech_runtime_event(self.id(), &candidate)),
             speech_candidate: Some(candidate),
-            last_result: Some(summary),
+            last_result: Some("completed".into()),
             ..Default::default()
         }
     }

@@ -44,11 +44,22 @@ pub struct ModeThreadDefaults {
     #[serde(default)]
     pub include_project_info: Option<bool>,
     #[serde(default)]
-    pub checkpoints_enabled: Option<bool>,
-    #[serde(default)]
     pub auto_approve_editing_tools: Option<bool>,
     #[serde(default)]
     pub auto_approve_dangerous_commands: Option<bool>,
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_workspace_checkpoint_mode_default_is_ignored() {
+    let defaults: ModeThreadDefaults = serde_yaml::from_str(
+        "checkpoints_enabled: true\ninclude_project_info: false\nauto_approve_editing_tools: true\n",
+    )
+    .unwrap();
+    assert_eq!(defaults.include_project_info, Some(false));
+    assert_eq!(defaults.auto_approve_editing_tools, Some(true));
+    let saved = serde_yaml::to_string(&defaults).unwrap();
+    assert!(!saved.contains("checkpoints_enabled"));
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -223,9 +234,6 @@ impl ModeConfig {
         if let Some(td) = &override_config.thread_defaults {
             if let Some(v) = td.include_project_info {
                 result.thread_defaults.include_project_info = Some(v);
-            }
-            if let Some(v) = td.checkpoints_enabled {
-                result.thread_defaults.checkpoints_enabled = Some(v);
             }
             if let Some(v) = td.auto_approve_editing_tools {
                 result.thread_defaults.auto_approve_editing_tools = Some(v);

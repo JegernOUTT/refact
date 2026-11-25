@@ -367,7 +367,7 @@ impl ReviewStore {
         let scope = format!("refresh-stack:{}:{}", manifest.owner_chat_id, manifest.id);
         if let Some(response) = replay(&tx, &scope, request_key, &fp)? {
             retain_member_privacy(&tx, &response, &privacy)?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(response);
         }
         let manifest = update_in_transaction(&tx, manifest, expected_revision)?;
@@ -435,7 +435,7 @@ impl ReviewStore {
         }
         retain_member_privacy(&tx, &manifest, &privacy)?;
         remember(&tx, &scope, request_key, &fp, &manifest)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(manifest)
     }
 
@@ -597,7 +597,7 @@ impl ReviewStore {
         if let Some(fp) = acquisition_fingerprint {
             if let Some(response) = replay(&tx, &acquisition_scope, request_key, fp)? {
                 retain_member_privacy(&tx, &response, &privacy)?;
-                tx.commit()?;
+                Self::commit_change(tx)?;
                 return Ok(response);
             }
         }
@@ -682,7 +682,7 @@ impl ReviewStore {
         let scope = format!("publish-stack:{}:{}", manifest.owner_chat_id, manifest.id);
         if let Some(response) = replay(&tx, &scope, request_key, &fp)? {
             retain_member_privacy(&tx, &response, &privacy)?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(response);
         }
         let exists: bool = tx.query_row(
@@ -777,7 +777,7 @@ impl ReviewStore {
         if let Some(fp) = acquisition_fingerprint {
             remember(&tx, &acquisition_scope, request_key, fp, &manifest)?;
         }
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(manifest)
     }
 
@@ -893,7 +893,7 @@ impl ReviewStore {
         }
         save(&tx, &manifest)?;
         remember(&tx, &scope, request_key, &fp, &manifest)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(manifest)
     }
     pub fn update_stack(
@@ -914,7 +914,7 @@ impl ReviewStore {
         }
         manifest = update_in_transaction(&tx, manifest, expected_revision)?;
         remember(&tx, &scope, request_key, &fp, &manifest)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(manifest)
     }
     pub fn stack_review_for_member(
@@ -962,7 +962,7 @@ impl ReviewStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fp)? {
             let r = crate::privacy::retain(&tx, r, &[])?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(r);
         }
         let mut m = load_stack(&tx, stack_id)?;
@@ -983,7 +983,7 @@ impl ReviewStore {
         if let Some(id) = &member.review_id {
             let r = crate::store::load(&tx, id)?;
             remember(&tx, &scope, request_key, &fp, &r)?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(r);
         }
         // Import creates independent member histories. Never repurpose the active legacy
@@ -1022,7 +1022,7 @@ impl ReviewStore {
             .ok_or_else(|| invalid("revision overflow"))?;
         save(&tx, &m)?;
         remember(&tx, &scope, request_key, &fp, &r)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(r)
     }
     /// Trusted engine activation only, after runtime context validation. Reads never call this.
@@ -1046,13 +1046,13 @@ impl ReviewStore {
         let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if let Some(r) = replay(&tx, &scope, request_key, &fp)? {
             let r = crate::privacy::retain(&tx, r, &[])?;
-            tx.commit()?;
+            Self::commit_change(tx)?;
             return Ok(r);
         }
         let r = crate::store::load(&tx, review_id)?;
         activate_checked(&tx, chat, &r, expected_active_review_id)?;
         remember(&tx, &scope, request_key, &fp, &r)?;
-        tx.commit()?;
+        Self::commit_change(tx)?;
         Ok(r)
     }
 }

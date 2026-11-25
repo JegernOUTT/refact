@@ -1,20 +1,18 @@
-import { pythonWorkspaceApi } from "../services/refact/pythonWorkspace";
 // Buddy queue imports — keep at top to avoid circular deps
 import {
   enqueueRuntimeEvent,
   clearNowPlaying,
   setBuddySnapshot,
+  setBuddyStateProjection,
   dequeueRuntimeEvent,
 } from "../features/Buddy/buddySlice";
 import { registerBuddySpeechTtlListener } from "../features/Buddy/buddySpeechTtl";
 import type { RootState, AppDispatch } from "./store";
 import {
-  createAction,
   createListenerMiddleware,
   isAnyOf,
   isRejected,
 } from "@reduxjs/toolkit";
-import { QueryStatus } from "@reduxjs/toolkit/query";
 import {
   newChatAction,
   restoreChat,
@@ -29,7 +27,6 @@ import {
   saveTitle,
   setBoostReasoning,
   setIncludeProjectInfo,
-  setEnabledCheckpoints,
   setToolUse,
   setChatMode,
   setThreadMode,
@@ -44,6 +41,12 @@ import {
   setThinkingBudget,
   setTemperature,
   setMaxTokens,
+  setFrequencyPenalty,
+  setParallelToolCalls,
+  setAutoCompactEnabled,
+  setAutoEnrichmentEnabled,
+  clearChatSettingsConnection,
+  observeChatSettingsHeader,
   setAutoCompressionCap,
   setContextTokensCap,
   updateChatRuntimeFromSessionState,
@@ -51,7 +54,6 @@ import {
   newBuddyChatAction,
   createChatWithId,
   buildThreadParamsPatch,
-  buildThreadScopePatch,
   hydratePersistedChatTabs,
   removeChatFromCache,
   closeThread,
@@ -68,17 +70,17 @@ import {
   savePersistedWorkspace,
   setProjectStorageNamespaceFromProjectInfo,
 } from "../utils/chatUiPersistence";
-import { integrationsApi } from "../services/refact/integrations";
-import { invalidateReviewForChat } from "../services/refact/review";
-import { capsApi, isCapsErrorResponse } from "../services/refact/caps";
-import { promptsApi } from "../services/refact/prompts";
+import {
+  getIntegrationScope,
+  integrationsApi,
+  STALE_INTEGRATION_SCOPE,
+} from "../services/refact/integrations";
+import { capsApi, capsModelSnapshotReceived } from "../services/refact/caps";
+import { busProjectionReceived } from "../services/refact/eventBus/store";
 import { toolsApi } from "../services/refact/tools";
 import { commandsApi, isDetailMessage } from "../services/refact/commands";
 import { pathApi } from "../services/refact/path";
 import { pingApi } from "../services/refact/ping";
-import { skillsStatusApi } from "../services/refact/skillsStatus";
-import { skillsSettingsApi } from "../services/refact/skillsSettings";
-import { extensionsMarketplaceApi } from "../services/refact/extensionsMarketplace";
 import {
   clearCapsProvidersError,
   clearError,
@@ -98,10 +100,7 @@ import {
   resolveProjectRoot,
   setCurrentProjectInfo,
 } from "../features/Chat/currentProject";
-import {
-  resetSidebarState,
-  sidebarSubscriptionStarted,
-} from "../features/Sidebar/sidebarSlice";
+import { resetSidebarState } from "../features/Sidebar/sidebarSlice";
 import { nextTip } from "../features/TipOfTheDay";
 import { tasksApi } from "../services/refact/tasks";
 import {
@@ -143,13 +142,20 @@ import {
   isToolMessage,
   modelsApi,
   providersApi,
+  selectProviderCatalog,
   type ChatMessage,
   type DiffChunk,
 } from "../services/refact";
 import { sendChatCommand } from "../services/refact/chatCommands";
+import {
+  flushChatSettings,
+  sameSettingsConnection,
+  stageInitialChatSettings,
+  stageOrdinarySettings,
+  stageValidatedSettings,
+} from "../features/Chat/Thread/versionedSettings";
 import { filesApi } from "../services/refact/files";
 import { artifactsApi } from "../services/refact/artifacts";
-import { schedulerApi } from "../services/refact/schedulerApi";
 import { taskDocumentsApi } from "../services/refact/taskDocumentsApi";
 import { taskMemoriesApi } from "../services/refact/taskMemoriesApi";
 import {
@@ -190,7 +196,6 @@ import {
   toggleDock,
   toggleDrawer,
   clearWorkspaceChatState,
-  selectFocusedChatWorkspaceRoot,
   selectFocusedWorkspaceChatId,
   selectWorkspaceContextChatIds,
   selectWorkspaceFocusedChatId,
@@ -227,9 +232,6 @@ import {
   agentSourceChanged,
 } from "../features/AgentsPanel/agentsPanelSlice";
 import { firstChangedLine } from "../features/Workspace/FilesPanel/liveFileModel";
-import { parentDirectoryPath } from "../features/Workspace/FilesPanel/fileTreeModel";
-import { selectActiveGitRoot } from "../features/Workspace/GitPanel/gitPanelSlice";
-import { gitReadApi } from "../services/refact/gitRead";
 import {
   clearTerminalChatState,
   completedSessionsReconciled,
@@ -245,8 +247,6 @@ const AUTH_ERROR_MESSAGE =
 const WORKSPACE_DIFF_REFRESH_DEBOUNCE_MS = 250;
 
 type WorkspaceDiffRefreshQueue = {
-  parentPaths: Set<string>;
-  gitRoots: Set<string>;
   artifactChatIds: Set<string>;
   timer: ReturnType<typeof setTimeout> | null;
 };
@@ -265,52 +265,28 @@ function artifactChatIdFromPath(path: string): string | null {
 
 function scheduleWorkspaceDiffRefresh(
   dispatch: AppDispatch,
-  parentPaths: Iterable<string>,
-  gitRoot: string,
   artifactChatIds: Iterable<string>,
 ): void {
   let queue = workspaceDiffRefreshQueues.get(dispatch);
   if (!queue) {
     queue = {
-      parentPaths: new Set(),
-      gitRoots: new Set(),
       artifactChatIds: new Set(),
       timer: null,
     };
     workspaceDiffRefreshQueues.set(dispatch, queue);
   }
 
-  for (const path of parentPaths) queue.parentPaths.add(path);
-  if (gitRoot) queue.gitRoots.add(gitRoot);
   for (const chatId of artifactChatIds) queue.artifactChatIds.add(chatId);
-  if (
-    queue.parentPaths.size === 0 &&
-    queue.gitRoots.size === 0 &&
-    queue.artifactChatIds.size === 0
-  ) {
-    return;
-  }
+  if (queue.artifactChatIds.size === 0) return;
   if (queue.timer !== null) clearTimeout(queue.timer);
 
   queue.timer = setTimeout(() => {
     queue.timer = null;
-    const treeTags = [...queue.parentPaths].map((id) => ({
-      type: "Tree" as const,
-      id,
-    }));
-    const gitTags = [...queue.gitRoots].flatMap((id) => [
-      { type: "GitStatus" as const, id },
-      { type: "GitDiff" as const, id },
-    ]);
     const artifactTags = [...queue.artifactChatIds].map((id) => ({
       type: "Artifact" as const,
       id,
     }));
-    queue.parentPaths.clear();
-    queue.gitRoots.clear();
     queue.artifactChatIds.clear();
-    if (treeTags.length > 0) dispatch(filesApi.util.invalidateTags(treeTags));
-    if (gitTags.length > 0) dispatch(gitReadApi.util.invalidateTags(gitTags));
     if (artifactTags.length > 0) {
       dispatch(artifactsApi.util.invalidateTags(artifactTags));
     }
@@ -322,6 +298,15 @@ const startListening = listenerMiddleware.startListening.withTypes<
   RootState,
   AppDispatch
 >();
+
+startListening({
+  predicate: (_action, current, previous) =>
+    current.config !== previous.config ||
+    current.current_project !== previous.current_project,
+  effect: (_action, { getState }) => {
+    getIntegrationScope(getState);
+  },
+});
 
 function diffChunksFromMessage(message: ChatMessage): DiffChunk[] | null {
   if (isDiffMessage(message)) return message.content;
@@ -621,58 +606,22 @@ startListening({
   actionCreator: applyChatEvent,
   effect: (action, listenerApi) => {
     const event = action.payload;
-    if (
-      (event.type === "thread_updated" && event.review !== undefined) ||
-      event.type === "snapshot"
-    ) {
-      listenerApi.dispatch(invalidateReviewForChat(event.chat_id));
-    }
-  },
-});
-
-startListening({
-  actionCreator: applyChatEvent,
-  effect: (action, listenerApi) => {
-    const event = action.payload;
     if (event.type !== "message_added") return;
     const state = listenerApi.getState();
     if (state.chat.threads[event.chat_id]?.last_applied_seq !== event.seq)
       return;
     if (!isDiffMessage(event.message)) return;
-    const eventIsFocused =
-      selectFocusedWorkspaceChatId(state) === event.chat_id;
-
-    const loadedTreePaths = new Set([
-      selectFocusedChatWorkspaceRoot(state),
-      ...state.filesPanel.expandedDirectories,
-    ]);
-    const changedParentPaths = new Set<string>();
     const artifactChatIds = new Set<string>();
     for (const chunk of event.message.content) {
-      const parent = parentDirectoryPath(chunk.file_name) ?? "";
-      if (loadedTreePaths.has(parent)) changedParentPaths.add(parent);
       const artifactChatId = artifactChatIdFromPath(chunk.file_name);
       if (artifactChatId) artifactChatIds.add(artifactChatId);
       if (chunk.file_action === "rename" && chunk.file_name_rename) {
-        const renamedParent = parentDirectoryPath(chunk.file_name_rename) ?? "";
-        if (loadedTreePaths.has(renamedParent)) {
-          changedParentPaths.add(renamedParent);
-        }
         const renamedChatId = artifactChatIdFromPath(chunk.file_name_rename);
         if (renamedChatId) artifactChatIds.add(renamedChatId);
       }
     }
 
-    const activeGitRoot = eventIsFocused
-      ? selectActiveGitRoot(state, event.chat_id) ||
-        selectFocusedChatWorkspaceRoot(state)
-      : "";
-    scheduleWorkspaceDiffRefresh(
-      listenerApi.dispatch,
-      changedParentPaths,
-      activeGitRoot,
-      artifactChatIds,
-    );
+    scheduleWorkspaceDiffRefresh(listenerApi.dispatch, artifactChatIds);
   },
 });
 
@@ -1020,7 +969,7 @@ startListening({
 
 startListening({
   actionCreator: newChatAction,
-  effect: async (_action, listenerApi) => {
+  effect: (_action, listenerApi) => {
     const state = listenerApi.getState();
     const chatId = state.chat.current_thread_id;
 
@@ -1039,39 +988,16 @@ startListening({
     );
     listenerApi.dispatch(clearError());
 
-    // New chats are created client-side first; sync the initial params to backend
-    // immediately so the first snapshot doesn't overwrite local defaults.
     const runtime = state.chat.threads[chatId];
     if (!runtime || !hasConfiguredEngineEndpoint(state) || !chatId) return;
 
-    try {
-      const patch = buildThreadParamsPatch(runtime.thread, true);
-
-      // If reasoning is enabled by defaults (new chat), ensure temperature is sent as null.
-      // Otherwise backend may fall back to a numeric default (often 0), which is invalid
-      // for reasoning-enabled providers.
-      const isReasoningEnabled =
-        Boolean(runtime.thread.boost_reasoning) ||
-        runtime.thread.reasoning_effort != null ||
-        runtime.thread.thinking_budget != null;
-      if (isReasoningEnabled) {
-        patch.temperature = null;
-      }
-
-      if (Object.keys(patch).length > 0) {
-        await sendChatCommand(
-          chatId,
-          state.config,
-          state.config.apiKey ?? undefined,
-          {
-            type: "set_params",
-            patch,
-          },
-        );
-      }
-    } catch {
-      // Silently ignore - backend may not support this command
-    }
+    const patch = buildThreadParamsPatch(runtime.thread, true);
+    const isReasoningEnabled =
+      Boolean(runtime.thread.boost_reasoning) ||
+      runtime.thread.reasoning_effort != null ||
+      runtime.thread.thinking_budget != null;
+    if (isReasoningEnabled) patch.temperature = null;
+    stageInitialChatSettings(listenerApi, chatId, patch);
   },
 });
 
@@ -1110,37 +1036,6 @@ startListening({
     const backendConfirmed =
       listenerApi.getState().connection.backendStatus !== "unknown";
     if (
-      capsApi.endpoints.getCaps.matchRejected(action) &&
-      !action.meta.condition &&
-      backendConfirmed
-    ) {
-      const errorStatus = action.payload?.status;
-      const isAuthError = errorStatus === 401;
-      const message = isAuthError
-        ? AUTH_ERROR_MESSAGE
-        : isCapsErrorResponse(action.payload?.data)
-          ? action.payload.data.detail
-          : `fetching caps from lsp`;
-
-      listenerApi.dispatch(setError({ message, source: "caps_providers" }));
-      listenerApi.dispatch(setIsAuthError(isAuthError));
-    }
-    if (
-      toolsApi.endpoints.getToolGroups.matchRejected(action) &&
-      !action.meta.condition
-    ) {
-      const errorStatus = action.payload?.status;
-      const isAuthError = errorStatus === 401;
-      const message = isAuthError
-        ? AUTH_ERROR_MESSAGE
-        : isDetailMessage(action.payload?.data)
-          ? action.payload.data.detail
-          : `fetching tool groups from lsp`;
-
-      listenerApi.dispatch(setError(message));
-      listenerApi.dispatch(setIsAuthError(isAuthError));
-    }
-    if (
       toolsApi.endpoints.checkForConfirmation.matchRejected(action) &&
       !action.meta.condition
     ) {
@@ -1155,38 +1050,6 @@ startListening({
       listenerApi.dispatch(setError(message));
       listenerApi.dispatch(setIsAuthError(isAuthError));
     }
-    if (
-      promptsApi.endpoints.getPrompts.matchRejected(action) &&
-      !action.meta.condition
-    ) {
-      const errorStatus = action.payload?.status;
-      const isAuthError = errorStatus === 401;
-      const message = isAuthError
-        ? AUTH_ERROR_MESSAGE
-        : isDetailMessage(action.payload?.data)
-          ? action.payload.data.detail.split("\n").slice(0, 2).join("\n")
-          : `fetching system prompts.`;
-
-      listenerApi.dispatch(setError(message));
-      listenerApi.dispatch(setIsAuthError(isAuthError));
-    }
-
-    if (
-      integrationsApi.endpoints.getAllIntegrations.matchRejected(action) &&
-      !action.meta.condition
-    ) {
-      const errorStatus = action.payload?.status;
-      const isAuthError = errorStatus === 401;
-      const message = isAuthError
-        ? AUTH_ERROR_MESSAGE
-        : isDetailMessage(action.payload?.data)
-          ? action.payload.data.detail
-          : `fetching integrations.`;
-
-      listenerApi.dispatch(setError(message));
-      listenerApi.dispatch(setIsAuthError(isAuthError));
-    }
-
     if (
       integrationsApi.endpoints.deleteIntegration.matchRejected(action) &&
       !action.meta.condition
@@ -1205,7 +1068,12 @@ startListening({
 
     if (
       integrationsApi.endpoints.getIntegrationByPath.matchRejected(action) &&
-      !action.meta.condition
+      !action.meta.condition &&
+      !(
+        typeof action.meta.arg.originalArgs !== "string" &&
+        action.payload?.status === "CUSTOM_ERROR" &&
+        action.payload.error === STALE_INTEGRATION_SCOPE
+      )
     ) {
       const errorStatus = action.payload?.status;
       const isAuthError = errorStatus === 401;
@@ -1238,12 +1106,7 @@ startListening({
     if (
       (providersApi.endpoints.updateProvider.matchRejected(action) ||
         (backendConfirmed &&
-          (providersApi.endpoints.getProvider.matchRejected(action) ||
-            providersApi.endpoints.getConfiguredProviders.matchRejected(
-              action,
-            )))) &&
-      typeof action.meta === "object" &&
-      "condition" in action.meta &&
+          providersApi.endpoints.getProvider.matchRejected(action))) &&
       !action.meta.condition
     ) {
       const payload = action.payload as
@@ -1251,33 +1114,10 @@ startListening({
         | undefined;
       const errorStatus = payload?.status;
       const isAuthError = errorStatus === 401;
-      const isProvidersFetch =
-        providersApi.endpoints.getConfiguredProviders.matchRejected(action);
       const message = isAuthError
         ? AUTH_ERROR_MESSAGE
         : isDetailMessage(payload?.data)
-          ? (payload.data as { detail: string }).detail
-          : isProvidersFetch
-            ? `fetching providers from lsp`
-            : `provider update error.`;
-
-      listenerApi.dispatch(
-        isProvidersFetch
-          ? setError({ message, source: "caps_providers" })
-          : setError(message),
-      );
-      listenerApi.dispatch(setIsAuthError(isAuthError));
-    }
-    if (
-      modelsApi.endpoints.getModels.matchRejected(action) &&
-      !action.meta.condition
-    ) {
-      const errorStatus = action.payload?.status;
-      const isAuthError = errorStatus === 401;
-      const message = isAuthError
-        ? AUTH_ERROR_MESSAGE
-        : isDetailMessage(action.payload?.data)
-          ? action.payload.data.detail
+          ? payload.data.detail
           : `provider update error.`;
 
       listenerApi.dispatch(setError(message));
@@ -1299,25 +1139,20 @@ startListening({
       return;
     }
     listenerApi.dispatch(clearError());
-    listenerApi.dispatch(modelsApi.util.resetApiState());
   },
 });
 
 startListening({
-  matcher: isAnyOf(
-    capsApi.endpoints.getCaps.matchFulfilled,
-    providersApi.endpoints.getConfiguredProviders.matchFulfilled,
-  ),
-  effect: (_action, listenerApi) => {
-    const state = listenerApi.getState();
-    if (!getCapsProvidersErrorMessage(state)) return;
-    if (capsApi.endpoints.getCaps.select(undefined)(state).isError) return;
+  matcher: isAnyOf(capsModelSnapshotReceived, busProjectionReceived),
+  effect: (action, listenerApi) => {
     if (
-      providersApi.endpoints.getConfiguredProviders.select(undefined)(state)
-        .isError
-    ) {
+      busProjectionReceived.match(action) &&
+      action.payload.projection.frame?.topic !== "provider.catalog"
+    )
       return;
-    }
+    const state = listenerApi.getState();
+    if (!getCapsProvidersErrorMessage(state) || !selectProviderCatalog(state))
+      return;
     listenerApi.dispatch(clearCapsProvidersError());
   },
 });
@@ -1325,56 +1160,13 @@ startListening({
 startListening({
   actionCreator: setBackendStatus,
   effect: (action, listenerApi) => {
-    const previousStatus =
-      listenerApi.getOriginalState().connection.backendStatus;
-    if (action.payload.status === "online") {
-      if (previousStatus === "online") return;
-      listenerApi.dispatch(clearError());
-      listenerApi.dispatch(clearCapsProvidersError());
-      if (previousStatus === "unknown") {
-        const state = listenerApi.getState();
-        if (capsApi.endpoints.getCaps.select(undefined)(state).isError) {
-          listenerApi.dispatch(capsApi.util.resetApiState());
-        }
-        if (
-          providersApi.endpoints.getConfiguredProviders.select(undefined)(state)
-            .isError
-        ) {
-          listenerApi.dispatch(providersApi.util.resetApiState());
-        }
-        return;
-      }
-      listenerApi.dispatch(capsApi.util.resetApiState());
-      listenerApi.dispatch(modelsApi.util.resetApiState());
-      listenerApi.dispatch(providersApi.util.resetApiState());
+    if (
+      action.payload.status !== "online" ||
+      listenerApi.getOriginalState().connection.backendStatus === "online"
+    )
       return;
-    }
-    if (previousStatus !== "online") return;
-    listenerApi.dispatch(capsApi.util.resetApiState());
-    listenerApi.dispatch(modelsApi.util.resetApiState());
-    listenerApi.dispatch(providersApi.util.resetApiState());
-  },
-});
-
-startListening({
-  matcher: isAnyOf(
-    skillsSettingsApi.endpoints.saveSkillsSettings.matchFulfilled,
-    extensionsMarketplaceApi.endpoints.installMarketplaceSkill.matchFulfilled,
-  ),
-  effect: (_action, listenerApi) => {
-    listenerApi.dispatch(skillsStatusApi.util.invalidateTags(["SkillsStatus"]));
-  },
-});
-
-startListening({
-  matcher: isAnyOf(
-    capsApi.endpoints.getCaps.matchFulfilled,
-    providersApi.endpoints.getConfiguredProviders.matchFulfilled,
-    sidebarSubscriptionStarted,
-  ),
-  effect: (_action, listenerApi) => {
-    if (listenerApi.getState().connection.backendStatus !== "unknown") return;
-    listenerApi.dispatch(setBackendStatus({ status: "online" }));
+    listenerApi.dispatch(clearError());
+    listenerApi.dispatch(clearCapsProvidersError());
   },
 });
 
@@ -1389,11 +1181,6 @@ startListening({
     )
       return;
     listenerApi.dispatch(agentSourceChanged());
-    for (const query of listenerApi.dispatch(
-      backgroundAgentsApi.util.getRunningQueriesThunk(),
-    )) {
-      query.abort();
-    }
     listenerApi.dispatch(backgroundAgentsApi.util.resetApiState());
   },
 });
@@ -1640,7 +1427,6 @@ startListening({
     if (!isEventMessage(message)) return;
     if (getEventMetadata(message)?.subkind !== "cron_fire") return;
     listenerApi.dispatch(cronFireReceived(Date.now()));
-    listenerApi.dispatch(schedulerApi.util.invalidateTags(["CronTasks"]));
   },
 });
 
@@ -1976,10 +1762,8 @@ startListening({
       ) {
         const taskId = taskMeta.task_id;
         const now = new Date().toISOString();
-        const taskListResult =
-          tasksApi.endpoints.listTasks.select(undefined)(state);
         const taskName =
-          taskListResult.data?.find((t) => t.id === taskId)?.name ?? "";
+          state.tasksUI.list?.find((t) => t.id === taskId)?.name ?? "";
         listenerApi.dispatch(openTask({ id: taskId, name: taskName }));
         listenerApi.dispatch(
           addPlannerChat({
@@ -2044,408 +1828,163 @@ startListening({
   },
 });
 
-// Sync thread params to backend when changed via Redux actions
+const isSamplingSettingsAction = isAnyOf(
+  setBoostReasoning,
+  setReasoningEffort,
+  setThinkingBudget,
+  setTemperature,
+  setFrequencyPenalty,
+  setMaxTokens,
+);
 startListening({
-  actionCreator: setBoostReasoning,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { boost_reasoning: action.payload.value },
+  matcher: isSamplingSettingsAction,
+  effect: (action, listenerApi) => {
+    if (!isSamplingSettingsAction(action)) return;
+    const { chatId } = action.payload;
+    const value = action.payload.value;
+    if (!hasConfiguredEngineEndpoint(listenerApi.getState()) || !chatId) return;
+    if (setBoostReasoning.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        boost_reasoning: action.payload.value,
+        ...(action.payload.value ? { temperature: null } : {}),
       });
-
-      // When reasoning is enabled, temperature must be unset.
-      // This avoids provider-side validation errors.
-      if (action.payload.value) {
-        await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-          type: "set_params",
-          patch: { temperature: null },
-        });
-      }
-    } catch {
-      // Silently ignore - backend may not support this command
+    } else if (setReasoningEffort.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        reasoning_effort: action.payload.value,
+        ...(action.payload.value != null ? { temperature: null } : {}),
+      });
+    } else if (setThinkingBudget.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        thinking_budget: action.payload.value,
+        ...(action.payload.value != null ? { temperature: null } : {}),
+      });
+    } else if (setTemperature.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        temperature: typeof value === "number" ? value : null,
+      });
+    } else if (setFrequencyPenalty.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        frequency_penalty: typeof value === "number" ? value : null,
+      });
+    } else {
+      stageOrdinarySettings(listenerApi, chatId, {
+        max_tokens: typeof value === "number" ? value : null,
+      });
     }
   },
 });
 
+const isValidatedSettingsAction = isAnyOf(
+  setAutoCompressionCap,
+  setAutoApproveEditingTools,
+  setAutoApproveDangerousCommands,
+  setIncludeProjectInfo,
+  setContextTokensCap,
+  setParallelToolCalls,
+  setAutoCompactEnabled,
+  setAutoEnrichmentEnabled,
+);
 startListening({
-  actionCreator: setReasoningEffort,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { reasoning_effort: action.payload.value },
-      });
-
-      // Any explicit reasoning effort implies reasoning mode: unset temperature.
-      if (action.payload.value != null) {
-        await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-          type: "set_params",
-          patch: { temperature: null },
-        });
-      }
-    } catch {
-      // Silently ignore
+  matcher: isValidatedSettingsAction,
+  effect: (action, listenerApi) => {
+    if (!isValidatedSettingsAction(action)) return;
+    const { chatId, value } = action.payload;
+    if (!hasConfiguredEngineEndpoint(listenerApi.getState()) || !chatId) return;
+    const field = setAutoCompressionCap.match(action)
+      ? "auto_compression_cap"
+      : setAutoApproveEditingTools.match(action)
+        ? "auto_approve_editing_tools"
+        : setAutoApproveDangerousCommands.match(action)
+          ? "auto_approve_dangerous_commands"
+          : setIncludeProjectInfo.match(action)
+            ? "include_project_info"
+            : setContextTokensCap.match(action)
+              ? "context_tokens_cap"
+              : setParallelToolCalls.match(action)
+                ? "parallel_tool_calls"
+                : setAutoCompactEnabled.match(action)
+                  ? "auto_compact_enabled"
+                  : "auto_enrichment_enabled";
+    if (
+      setAutoApproveEditingTools.match(action) ||
+      setAutoApproveDangerousCommands.match(action)
+    ) {
+      stageValidatedSettings(listenerApi, chatId, { [field]: value });
+    } else {
+      stageOrdinarySettings(listenerApi, chatId, { [field]: value });
     }
   },
 });
 
+const isModelModeAction = isAnyOf(
+  setToolUse,
+  setChatMode,
+  setThreadMode,
+  setChatModel,
+);
 startListening({
-  actionCreator: setThinkingBudget,
-  effect: async (action, listenerApi) => {
+  matcher: isModelModeAction,
+  effect: (action, listenerApi) => {
+    if (!isModelModeAction(action)) return;
     const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { thinking_budget: action.payload.value },
-      });
-
-      // Any explicit thinking budget implies reasoning mode: unset temperature.
-      if (action.payload.value != null) {
-        await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-          type: "set_params",
-          patch: { temperature: null },
-        });
-      }
-    } catch {
-      // Silently ignore errors - user will see them via SSE events
-    }
-  },
-});
-
-startListening({
-  actionCreator: setTemperature,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { temperature: action.payload.value },
-      });
-    } catch {
-      // Silently ignore errors - user will see them via SSE events
-    }
-  },
-});
-
-startListening({
-  actionCreator: setMaxTokens,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { max_tokens: action.payload.value },
-      });
-    } catch {
-      // Silently ignore
-    }
-  },
-});
-
-startListening({
-  actionCreator: setAutoCompressionCap,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { auto_compression_cap: action.payload.value },
-      });
-    } catch {
-      return;
-    }
-  },
-});
-
-startListening({
-  actionCreator: setAutoApproveEditingTools,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { auto_approve_editing_tools: action.payload.value },
-      });
-    } catch {
-      /* ignore */
-    }
-  },
-});
-
-startListening({
-  actionCreator: setAutoApproveDangerousCommands,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { auto_approve_dangerous_commands: action.payload.value },
-      });
-    } catch {
-      /* ignore */
-    }
-  },
-});
-
-startListening({
-  actionCreator: setIncludeProjectInfo,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { include_project_info: action.payload.value },
-      });
-    } catch {
-      // Silently ignore - backend may not support this command
-    }
-  },
-});
-
-startListening({
-  actionCreator: setEnabledCheckpoints,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId =
-      typeof action.payload === "boolean"
-        ? state.chat.current_thread_id
-        : action.payload.chatId;
-    const value =
-      typeof action.payload === "boolean"
-        ? action.payload
-        : action.payload.value;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: { checkpoints_enabled: value },
-      });
-    } catch {
-      // Silently ignore - backend may not support this command
-    }
-  },
-});
-
-startListening({
-  actionCreator: setToolUse,
-  effect: async (_action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = state.chat.current_thread_id;
-    const runtime = state.chat.threads[chatId];
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId || !runtime) return;
-    if (runtime.thread.messages.length > 0) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: {
-          tool_use: runtime.thread.tool_use,
-          mode: runtime.thread.mode,
-        },
-      });
-    } catch {
-      // Silently ignore - backend may not support this command
-    }
-  },
-});
-
-startListening({
-  actionCreator: setChatMode,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
+    if (!hasConfiguredEngineEndpoint(state)) return;
+    const current = state.chat.current_thread_id;
     const chatId =
       typeof action.payload === "string"
-        ? state.chat.current_thread_id
-        : action.payload.chatId ?? state.chat.current_thread_id;
+        ? current
+        : action.payload.chatId ?? current;
+    const rt = state.chat.threads[chatId];
+    if (!chatId || !rt) return;
+    if (setChatModel.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        model: action.payload.model,
+      });
+      return;
+    }
+    if (setToolUse.match(action)) {
+      stageOrdinarySettings(listenerApi, chatId, {
+        tool_use: action.payload,
+        mode: rt.thread.mode,
+      });
+      return;
+    }
+    if (setThreadMode.match(action) && rt.thread.messages.length > 0) return;
     const mode =
       typeof action.payload === "string" ? action.payload : action.payload.mode;
-    const runtime = chatId ? state.chat.threads[chatId] : undefined;
+    stageOrdinarySettings(listenerApi, chatId, { mode });
+  },
+});
 
-    if (!hasConfiguredEngineEndpoint(state) || !chatId || !runtime) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: {
-          mode,
-          ...buildThreadScopePatch(runtime.thread),
-        },
-      });
-    } catch {
-      // Silently ignore - backend may not support this command
+const isSettingsObservationAction = isAnyOf(
+  applyChatEvent,
+  observeChatSettingsHeader,
+);
+startListening({
+  matcher: isSettingsObservationAction,
+  effect: (action, listenerApi) => {
+    if (!isSettingsObservationAction(action)) return;
+    if (observeChatSettingsHeader.match(action)) {
+      flushChatSettings(listenerApi, action.payload.chatId);
+    } else if (
+      action.payload.type === "snapshot" ||
+      action.payload.type === "thread_updated"
+    ) {
+      flushChatSettings(listenerApi, action.payload.chat_id);
     }
   },
 });
 
 startListening({
-  actionCreator: setThreadMode,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-    const runtime = state.chat.threads[chatId];
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId || !runtime) return;
-    if (runtime.thread.messages.length > 0) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: {
-          mode: action.payload.mode,
-          ...buildThreadScopePatch(runtime.thread),
-        },
-      });
-    } catch {
-      // Silently ignore - backend may not support this command
-    }
-  },
-});
-
-startListening({
-  actionCreator: setChatModel,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId ?? state.chat.current_thread_id;
-    const runtime = chatId ? state.chat.threads[chatId] : undefined;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId || !runtime) return;
-
-    const patch: Record<string, unknown> = {
-      model: action.payload.model,
-    };
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch,
-      });
-    } catch {
-      /* ignore */
-    }
-  },
-});
-
-startListening({
-  actionCreator: setContextTokensCap,
-  effect: async (action, listenerApi) => {
-    const state = listenerApi.getState();
-    const apiKey = state.config.apiKey;
-    const chatId = action.payload.chatId;
-    const runtime = chatId ? state.chat.threads[chatId] : undefined;
-
-    if (!hasConfiguredEngineEndpoint(state) || !chatId || !runtime) return;
-
-    try {
-      const { sendChatCommand } = await import(
-        "../services/refact/chatCommands"
-      );
-      await sendChatCommand(chatId, state.config, apiKey ?? undefined, {
-        type: "set_params",
-        patch: {
-          context_tokens_cap: action.payload.value,
-        },
-      });
-    } catch {
-      /* ignore */
-    }
+  predicate: (_action, current, previous) =>
+    !sameSettingsConnection(previous, current) ||
+    previous.config.backendReady !== current.config.backendReady ||
+    previous.config.connectionStatus !== current.config.connectionStatus,
+  effect: (_action, listenerApi) => {
+    const keepProfile = sameSettingsConnection(
+      listenerApi.getOriginalState(),
+      listenerApi.getState(),
+    );
+    listenerApi.dispatch(clearChatSettingsConnection({ keepProfile }));
   },
 });
 
@@ -2459,7 +1998,6 @@ startListening({
     setMaxTokens,
     setIncreaseMaxTokens,
     setIncludeProjectInfo,
-    setEnabledCheckpoints,
     setAreFollowUpsEnabled,
     setChatMode,
     setThreadMode,
@@ -2475,16 +2013,13 @@ startListening({
           ? typeof _action.payload === "string"
             ? state.chat.current_thread_id
             : _action.payload.chatId ?? state.chat.current_thread_id
-          : setEnabledCheckpoints.match(_action) &&
+          : setIncreaseMaxTokens.match(_action) &&
               typeof _action.payload !== "boolean"
             ? _action.payload.chatId
-            : setIncreaseMaxTokens.match(_action) &&
-                typeof _action.payload !== "boolean"
-              ? _action.payload.chatId
-              : setMaxNewTokens.match(_action) &&
-                  typeof _action.payload !== "number"
-                ? _action.payload.chatId ?? state.chat.current_thread_id
-                : state.chat.current_thread_id;
+            : setMaxNewTokens.match(_action) &&
+                typeof _action.payload !== "number"
+              ? _action.payload.chatId ?? state.chat.current_thread_id
+              : state.chat.current_thread_id;
     const runtime = state.chat.threads[chatId];
     if (!runtime) return;
 
@@ -2509,8 +2044,6 @@ startListening({
       patch.increase_max_tokens = runtime.thread.increase_max_tokens;
       patch.include_project_info = runtime.thread.include_project_info;
       patch.system_prompt = state.chat.system_prompt;
-      patch.checkpoints_enabled =
-        runtime.thread.checkpoints_enabled ?? state.chat.checkpoints_enabled;
       patch.follow_ups_enabled = state.chat.follow_ups_enabled;
     }
 
@@ -2571,85 +2104,8 @@ function clearDeletedTaskState(
   }
 }
 
-function invalidateDeletedTaskCaches(
-  taskId: string,
-  listenerApi: {
-    dispatch: AppDispatch;
-  },
-): void {
-  listenerApi.dispatch(
-    tasksApi.util.invalidateTags([
-      "Tasks",
-      { type: "Tasks", id: taskId },
-      { type: "Board", id: taskId },
-      { type: "TaskGoal", id: taskId },
-      { type: "TaskTrajectories", id: `${taskId}/planner` },
-      { type: "TaskTrajectories", id: `${taskId}/agents` },
-    ]),
-  );
-  listenerApi.dispatch(
-    taskDocumentsApi.util.invalidateTags([
-      { type: "TaskDocuments", id: taskId },
-    ]),
-  );
-  listenerApi.dispatch(
-    taskMemoriesApi.util.invalidateTags([
-      { type: "TaskMemories", id: taskId },
-      { type: "TaskMemories", id: `${taskId}:facets` },
-    ]),
-  );
-}
-
-type TaskRecoveryScope = {
-  endpointIdentity: string;
-  projectRoot: string;
-};
-
-type TaskRecoveryQuery = {
-  api: typeof tasksApi | typeof taskDocumentsApi | typeof taskMemoriesApi;
-  queryCacheKey: string;
-  requestId: string;
-  refetch: (dispatch: AppDispatch) => void;
-};
-
-type TaskRecoveryState = {
-  scope: string;
-  queries: Map<string, TaskRecoveryQuery>;
-};
-
-const taskRecoveryStates = new WeakMap<AppDispatch, TaskRecoveryState>();
-
-export const taskSnapshotRevalidationRequested = createAction<
-  TaskRecoveryScope & { subscriptionId: string }
->("tasks/snapshotRevalidationRequested");
-
-export const taskSnapshotRevalidationCancelled = createAction(
-  "tasks/snapshotRevalidationCancelled",
-);
-
-function taskRecoveryScope(state: RootState): string | null {
-  const projectRoot = resolveProjectRoot(
-    state.current_project.projectRoot,
-    state.current_project.workspaceRoots,
-  );
-  if (!projectRoot || !hasUsableEngineEndpoint(state.config)) return null;
-  return JSON.stringify({
-    endpointIdentity: getEngineEndpointIdentity(state.config),
-    projectRoot,
-  });
-}
-
-function taskQuerySubscriptions(
-  dispatch: AppDispatch,
-  api: TaskRecoveryQuery["api"],
-) {
-  return dispatch(
-    api.internalActions.internal_getRTKQSubscriptions(),
-  ) as unknown as { getSubscriptionCount: (queryCacheKey: string) => number };
-}
-
 startListening({
-  matcher: isAnyOf(updateConfig, setCurrentProjectInfo),
+  matcher: isAnyOf(updateConfig, setApiKey, setCurrentProjectInfo),
   effect: (_action, listenerApi) => {
     const previous = listenerApi.getOriginalState();
     const current = listenerApi.getState();
@@ -2665,12 +2121,6 @@ startListening({
           current.current_project.workspaceRoots,
         ) ||
       previous.config.apiKey !== current.config.apiKey;
-    if (
-      taskRecoveryScope(previous) !== taskRecoveryScope(current) ||
-      cacheScopeChanged
-    ) {
-      taskRecoveryStates.delete(listenerApi.dispatch);
-    }
     if (cacheScopeChanged) {
       listenerApi.dispatch(tasksApi.util.resetApiState());
       listenerApi.dispatch(taskDocumentsApi.util.resetApiState());
@@ -2680,261 +2130,9 @@ startListening({
 });
 
 startListening({
-  matcher: isAnyOf(
-    tasksApi.endpoints.getTask.matchPending,
-    tasksApi.endpoints.getBoard.matchPending,
-    tasksApi.endpoints.getTaskGoal.matchPending,
-    tasksApi.endpoints.listTaskTrajectories.matchPending,
-    taskDocumentsApi.endpoints.listTaskDocuments.matchPending,
-    taskDocumentsApi.endpoints.getTaskDocument.matchPending,
-    taskDocumentsApi.endpoints.getTaskDocumentHistory.matchPending,
-    taskMemoriesApi.endpoints.listTaskMemories.matchPending,
-    taskMemoriesApi.endpoints.getTaskMemoryFacets.matchPending,
-  ),
-  effect: (action, listenerApi) => {
-    const scope = taskRecoveryScope(listenerApi.getState());
-    if (!scope) return;
-    let recovery = taskRecoveryStates.get(listenerApi.dispatch);
-    if (recovery?.scope !== scope) {
-      recovery = { scope, queries: new Map() };
-      taskRecoveryStates.set(listenerApi.dispatch, recovery);
-    }
-    const options = { forceRefetch: true, subscribe: false };
-    let api: TaskRecoveryQuery["api"];
-    let refetch: TaskRecoveryQuery["refetch"];
-    if (tasksApi.endpoints.getTask.matchPending(action)) {
-      api = tasksApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          tasksApi.endpoints.getTask.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (tasksApi.endpoints.getBoard.matchPending(action)) {
-      api = tasksApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          tasksApi.endpoints.getBoard.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (tasksApi.endpoints.getTaskGoal.matchPending(action)) {
-      api = tasksApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          tasksApi.endpoints.getTaskGoal.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (tasksApi.endpoints.listTaskTrajectories.matchPending(action)) {
-      api = tasksApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          tasksApi.endpoints.listTaskTrajectories.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (
-      taskDocumentsApi.endpoints.listTaskDocuments.matchPending(action)
-    ) {
-      api = taskDocumentsApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          taskDocumentsApi.endpoints.listTaskDocuments.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (
-      taskDocumentsApi.endpoints.getTaskDocument.matchPending(action)
-    ) {
-      api = taskDocumentsApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          taskDocumentsApi.endpoints.getTaskDocument.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (
-      taskDocumentsApi.endpoints.getTaskDocumentHistory.matchPending(action)
-    ) {
-      api = taskDocumentsApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          taskDocumentsApi.endpoints.getTaskDocumentHistory.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (
-      taskMemoriesApi.endpoints.listTaskMemories.matchPending(action)
-    ) {
-      api = taskMemoriesApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          taskMemoriesApi.endpoints.listTaskMemories.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else if (
-      taskMemoriesApi.endpoints.getTaskMemoryFacets.matchPending(action)
-    ) {
-      api = taskMemoriesApi;
-      refetch = (dispatch) => {
-        void dispatch(
-          taskMemoriesApi.endpoints.getTaskMemoryFacets.initiate(
-            action.meta.arg.originalArgs,
-            options,
-          ),
-        );
-      };
-    } else {
-      return;
-    }
-    if (
-      !action.meta.arg.subscribe &&
-      taskQuerySubscriptions(listenerApi.dispatch, api).getSubscriptionCount(
-        action.meta.arg.queryCacheKey,
-      ) === 0
-    )
-      return;
-    recovery.queries.set(
-      `${api.reducerPath}:${action.meta.arg.queryCacheKey}`,
-      {
-        api,
-        queryCacheKey: action.meta.arg.queryCacheKey,
-        requestId: action.meta.requestId,
-        refetch,
-      },
-    );
-  },
-});
-
-startListening({
-  matcher: isAnyOf(
-    tasksApi.internalActions.removeQueryResult,
-    taskDocumentsApi.internalActions.removeQueryResult,
-    taskMemoriesApi.internalActions.removeQueryResult,
-    tasksApi.util.resetApiState,
-    taskDocumentsApi.util.resetApiState,
-    taskMemoriesApi.util.resetApiState,
-  ),
-  effect: (action, listenerApi) => {
-    const recovery = taskRecoveryStates.get(listenerApi.dispatch);
-    if (!recovery) return;
-    for (const [key, query] of recovery.queries) {
-      if (
-        query.api.util.resetApiState.match(action) ||
-        (query.api.internalActions.removeQueryResult.match(action) &&
-          action.payload.queryCacheKey === query.queryCacheKey)
-      )
-        recovery.queries.delete(key);
-    }
-  },
-});
-
-startListening({
-  matcher: isAnyOf(
-    taskSnapshotRevalidationRequested,
-    taskSnapshotRevalidationCancelled,
-    resetSidebarState,
-    tasksApi.util.resetApiState,
-    taskDocumentsApi.util.resetApiState,
-    taskMemoriesApi.util.resetApiState,
-    updateConfig,
-    setCurrentProjectInfo,
-  ),
-  effect: async (action, listenerApi) => {
-    if (!taskSnapshotRevalidationRequested.match(action)) {
-      if (
-        !isAnyOf(updateConfig, setCurrentProjectInfo)(action) ||
-        taskRecoveryScope(listenerApi.getOriginalState()) !==
-          taskRecoveryScope(listenerApi.getState()) ||
-        listenerApi.getOriginalState().config.apiKey !==
-          listenerApi.getState().config.apiKey
-      )
-        listenerApi.cancelActiveListeners();
-      return;
-    }
-    listenerApi.cancelActiveListeners();
-    const scope = taskRecoveryScope(listenerApi.getState());
-    if (
-      scope !==
-      JSON.stringify({
-        endpointIdentity: action.payload.endpointIdentity,
-        projectRoot: action.payload.projectRoot,
-      })
-    )
-      return;
-    const recovery = taskRecoveryStates.get(listenerApi.dispatch);
-    if (!recovery || recovery.scope !== scope) return;
-    await listenerApi.delay(50);
-    const isCurrent = () => {
-      const state = listenerApi.getState();
-      return (
-        taskRecoveryStates.get(listenerApi.dispatch) === recovery &&
-        taskRecoveryScope(state) === scope &&
-        state.sidebar.subscriptionId === action.payload.subscriptionId &&
-        state.sidebar.sections.workspace.status === "ready" &&
-        state.sidebar.sections.tasks.status === "ready"
-      );
-    };
-    if (!isCurrent()) return;
-    await Promise.all(
-      [...recovery.queries].map(async ([key, query]) => {
-        const cachedQuery = () =>
-          listenerApi.getState()[query.api.reducerPath].queries[
-            query.queryCacheKey
-          ];
-        const subscriptions = taskQuerySubscriptions(
-          listenerApi.dispatch,
-          query.api,
-        );
-        const isSubscribed = () =>
-          subscriptions.getSubscriptionCount(query.queryCacheKey) > 0;
-        if (!isSubscribed()) {
-          recovery.queries.delete(key);
-          return;
-        }
-        if (cachedQuery()?.status === QueryStatus.pending) {
-          await listenerApi.condition(
-            () =>
-              !isCurrent() ||
-              !isSubscribed() ||
-              recovery.queries.get(key) !== query ||
-              cachedQuery()?.status !== QueryStatus.pending,
-          );
-        }
-        if (!isCurrent() || recovery.queries.get(key) !== query) return;
-        if (cachedQuery()?.requestId !== query.requestId || !isSubscribed()) {
-          recovery.queries.delete(key);
-          return;
-        }
-        query.refetch(listenerApi.dispatch);
-      }),
-    );
-  },
-});
-
-startListening({
   matcher: tasksApi.endpoints.deleteTask.matchFulfilled,
   effect: (action, listenerApi) => {
     const taskId = action.meta.arg.originalArgs;
-    invalidateDeletedTaskCaches(taskId, listenerApi);
     clearDeletedTaskState(taskId, listenerApi);
   },
 });
@@ -2943,121 +2141,8 @@ startListening({
   actionCreator: taskSseEventReceived,
   effect: (action, listenerApi) => {
     const event = action.payload;
-    switch (event.type) {
-      case "snapshot": {
-        const state = listenerApi.getState();
-        void listenerApi.dispatch(
-          tasksApi.util.upsertQueryData("listTasks", undefined, event.tasks),
-        );
-        if (
-          !taskRecoveryScope(state) &&
-          hasUsableEngineEndpoint(state.config)
-        ) {
-          void listenerApi.dispatch(tasksApi.util.invalidateTags(["Board"]));
-        }
-        break;
-      }
-      case "task_created": {
-        const result = listenerApi.dispatch(
-          tasksApi.util.updateQueryData("listTasks", undefined, (draft) => {
-            if (!draft.some((t) => t.id === event.task_id)) {
-              draft.unshift(event.meta);
-            }
-          }),
-        );
-        if (result.patches.length === 0) {
-          void listenerApi.dispatch(
-            tasksApi.util.upsertQueryData("listTasks", undefined, [event.meta]),
-          );
-        }
-        break;
-      }
-      case "task_updated": {
-        const result = listenerApi.dispatch(
-          tasksApi.util.updateQueryData("listTasks", undefined, (draft) => {
-            const index = draft.findIndex((t) => t.id === event.task_id);
-            if (index >= 0) {
-              draft[index] = event.meta;
-            } else {
-              draft.unshift(event.meta);
-            }
-            draft.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
-          }),
-        );
-        if (result.patches.length === 0) {
-          void listenerApi.dispatch(
-            tasksApi.util.upsertQueryData("listTasks", undefined, [event.meta]),
-          );
-        }
-        void listenerApi.dispatch(
-          tasksApi.util.updateQueryData(
-            "getTask",
-            event.task_id,
-            () => event.meta,
-          ),
-        );
-        break;
-      }
-      case "task_deleted":
-        void listenerApi.dispatch(
-          tasksApi.util.updateQueryData("listTasks", undefined, (draft) => {
-            const index = draft.findIndex((t) => t.id === event.task_id);
-            if (index >= 0) {
-              draft.splice(index, 1);
-            }
-          }),
-        );
-        invalidateDeletedTaskCaches(event.task_id, listenerApi);
-        clearDeletedTaskState(event.task_id, listenerApi);
-        break;
-      case "board_changed":
-        void listenerApi.dispatch(
-          tasksApi.util.updateQueryData(
-            "getBoard",
-            event.task_id,
-            () => event.board,
-          ),
-        );
-        // Planner trajectory metadata (waiting_for_card_ids, session state) is
-        // not included in the board payload, so invalidate to keep it fresh.
-        void listenerApi.dispatch(
-          tasksApi.util.invalidateTags([
-            { type: "TaskTrajectories", id: `${event.task_id}/planner` },
-          ]),
-        );
-        break;
-      case "task_comments_changed":
-        void listenerApi.dispatch(
-          tasksApi.util.invalidateTags([{ type: "Board", id: event.task_id }]),
-        );
-        break;
-      case "task_document_changed":
-        void listenerApi.dispatch(
-          taskDocumentsApi.util.invalidateTags(
-            event.slug
-              ? [
-                  { type: "TaskDocuments", id: event.task_id },
-                  {
-                    type: "TaskDocuments",
-                    id: `${event.task_id}:${event.slug}:detail`,
-                  },
-                  {
-                    type: "TaskDocuments",
-                    id: `${event.task_id}:${event.slug}:history`,
-                  },
-                ]
-              : [{ type: "TaskDocuments", id: event.task_id }],
-          ),
-        );
-        break;
-      case "task_memories_changed":
-        void listenerApi.dispatch(
-          taskMemoriesApi.util.invalidateTags([
-            { type: "TaskMemories", id: event.task_id },
-            { type: "TaskMemories", id: `${event.task_id}:facets` },
-          ]),
-        );
-        break;
+    if (event.type === "task_deleted") {
+      clearDeletedTaskState(event.task_id, listenerApi);
     }
   },
 });
@@ -3066,7 +2151,12 @@ startListening({
 // Dequeue exactly once (in Redux middleware) so multiple mounted useBuddyState
 // instances never race to dispatch dequeueRuntimeEvent simultaneously.
 listenerMiddleware.startListening({
-  matcher: isAnyOf(enqueueRuntimeEvent, clearNowPlaying, setBuddySnapshot),
+  matcher: isAnyOf(
+    enqueueRuntimeEvent,
+    clearNowPlaying,
+    setBuddySnapshot,
+    setBuddyStateProjection,
+  ),
   effect: (_action, { getState, dispatch }) => {
     const buddy = (getState() as RootState).buddy;
     if (buddy.nowPlaying === null && buddy.runtimeQueue.length > 0) {
@@ -3171,11 +2261,6 @@ startListening({
     ) {
       return;
     }
-    listenerApi.dispatch(
-      pythonWorkspaceApi.util.invalidateTags([
-        { type: "PythonWorkspace", id: event.chat_id },
-      ]),
-    );
     listenerApi.dispatch(
       artifactsApi.util.invalidateTags([
         { type: "Artifact", id: event.chat_id },

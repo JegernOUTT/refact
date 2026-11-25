@@ -133,7 +133,10 @@ def daemon_e2e_output_valid(output):
                                  r'0 measured; \d+ filtered out; finished in .+', summaries[0])))
 
 
-VSCODE_SUITE_FILES = ('sidebar.test.js', 'refactDaemon.test.js', 'launchRustHealth.test.js', 'hostRelease.test.js')
+VSCODE_SUITE_FILES = (
+    'sidebar.test.js', 'refactDaemon.test.js', 'launchRustHealth.test.js', 'hostRelease.test.js',
+    'clientState.test.js',
+)
 
 
 def vscode_test(executor=subprocess.run, package=None, directory=None):

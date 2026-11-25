@@ -2,16 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { CircleHelp, RefreshCw } from "lucide-react";
 import { Button, IconButton, Text } from "../../components/ui";
 import { useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { v4 as uuidv4 } from "uuid";
 import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
 import {
-  useGetBuddyNativeDecisionsQuery,
-  useGetBuddyNativeQuestionQuery,
   useAnswerBuddyNativeQuestionMutation,
   type NativeQuestionView,
 } from "../../services/refact/buddyDecisions";
-import { useGetBuddyNativeWorkQuery } from "../../services/refact/buddyNativeWork";
+import { useBuddyNativeDecisions, useBuddyNativeWork } from "./bus/native";
 import type {
   PendingQuestionAnswer,
   QuestionResponse,
@@ -32,7 +29,6 @@ import {
 } from "./ui";
 import styles from "./BuddyNativeDecisions.module.css";
 
-const DECISION_POLLING_INTERVAL_MS = 5000;
 const RETAINED_QUESTION_LIMIT = 20;
 const RENDERED_QUESTION_LIMIT = 100;
 
@@ -70,7 +66,17 @@ function QuestionForm({
   initial,
   identity,
   chatTitle,
+  current,
+  resolution,
+  refreshing,
+  refresh,
+  snapshotToken,
 }: {
+  current: NativeQuestionView | undefined;
+  resolution: "answered" | "cancelled" | null;
+  refreshing: boolean;
+  refresh: () => void;
+  snapshotToken: object | undefined;
   initial: NativeQuestionView;
   identity: string;
   chatTitle?: string;
@@ -88,35 +94,28 @@ function QuestionForm({
   const [sent, setSent] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState(false);
-  const [rechecking, setRechecking] = useState(false);
+  const [recheck, setRecheck] = useState<object>();
   const lock = useRef(false);
-  const refetchStatusRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchStatusRef.current());
-  const status = useGetBuddyNativeQuestionQuery(
-    {
-      project_root: initial.project_root,
-      chat_id: initial.chat_id,
-      tool_call_id: initial.question.tool_call_id,
-      endpoint_identity: identity,
-    },
-    {
-      pollingInterval: visible ? 3000 : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  const question = status.currentData?.question;
-  refetchStatusRef.current = () => {
-    if (!status.error) void status.refetch();
-  };
+  const question = current?.question;
   const pending =
-    question?.status === "pending" &&
-    question.asked_at_ms === initial.question.asked_at_ms;
+    question?.asked_at_ms === initial.question.asked_at_ms && !resolution;
   const sameQuestions =
     JSON.stringify(question?.questions) ===
     JSON.stringify(initial.question.questions);
+  useEffect(() => {
+    if (
+      recheck !== undefined &&
+      !refreshing &&
+      snapshotToken !== undefined &&
+      snapshotToken !== recheck
+    ) {
+      setRecheck(undefined);
+      if (pending && sameQuestions) {
+        setSent(false);
+        setError(false);
+      }
+    }
+  }, [recheck, refreshing, snapshotToken, pending, sameQuestions]);
   const complete = initial.question.questions.every((q) => {
     const answer = answers[q.id];
     return (
@@ -124,19 +123,17 @@ function QuestionForm({
       (typeof answer === "string" && answer.trim().length > 0)
     );
   });
-  const fieldsDisabled =
-    !pending || !sameQuestions || sent || sending || Boolean(status.error);
+  const fieldsDisabled = !pending || !sameQuestions || sent || sending;
   useEffect(() => {
     if (initial.question.response_protocol_version !== 2) return;
-    if (question && question.status !== "pending")
-      clearAskQuestionsDraft(draftKey);
+    if (resolution) clearAskQuestionsDraft(draftKey);
     else saveAskQuestionsDraft(draftKey, {}, comments, drafts);
   }, [
     comments,
     draftKey,
     drafts,
     initial.question.response_protocol_version,
-    question,
+    resolution,
   ]);
   const submit = async () => {
     if (
@@ -145,8 +142,7 @@ function QuestionForm({
       !sameQuestions ||
       !complete ||
       sent ||
-      Boolean(status.error) ||
-      status.isFetching
+      refreshing
     )
       return;
     lock.current = true;
@@ -176,7 +172,6 @@ function QuestionForm({
         answers: payload,
       }).unwrap();
       setSent(true);
-      void status.refetch();
     } catch {
       setError(true);
     } finally {
@@ -185,7 +180,7 @@ function QuestionForm({
     }
   };
   const submitResponse = async (response: QuestionResponse) => {
-    if (lock.current || fieldsDisabled || status.isFetching) return;
+    if (lock.current || fieldsDisabled || refreshing) return;
     lock.current = true;
     setSending(true);
     setError(false);
@@ -203,7 +198,6 @@ function QuestionForm({
         response,
       }).unwrap();
       setSent(true);
-      void status.refetch();
     } catch {
       setError(true);
     } finally {
@@ -235,7 +229,7 @@ function QuestionForm({
           comments={comments}
           onDrafts={setDrafts}
           onComments={setComments}
-          disabled={fieldsDisabled || status.isFetching}
+          disabled={fieldsDisabled || refreshing}
           approval={initial.question.tool_call_id.startsWith("agent-approval:")}
           onSubmit={(response) => void submitResponse(response)}
         />
@@ -319,73 +313,46 @@ function QuestionForm({
               !complete ||
               sent ||
               sending ||
-              Boolean(status.error) ||
-              status.isFetching
+              refreshing
             }
             onClick={() => void submit()}
           >
             {sending ? "Submitting answer…" : "Submit answer"}
           </Button>
         )}
-        {sent && pending && (
+        {sent && !resolution && (
           <Button
             size="sm"
             variant="ghost"
-            disabled={rechecking}
+            disabled={refreshing || recheck !== undefined}
             onClick={() => {
-              setRechecking(true);
-              void status
-                .refetch()
-                .unwrap()
-                .then((response) => {
-                  if (
-                    response.question.status === "pending" &&
-                    response.question.asked_at_ms ===
-                      initial.question.asked_at_ms
-                  ) {
-                    setSent(false);
-                    setError(false);
-                  }
-                })
-                .catch(() => setError(true))
-                .finally(() => setRechecking(false));
+              setRecheck(snapshotToken);
+              refresh();
             }}
           >
             Recheck before answering again
           </Button>
         )}
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            void status.refetch();
-          }}
-        >
+        <Button size="sm" variant="ghost" onClick={refresh}>
           Refresh decision status
         </Button>
       </div>
-      {sent && pending && (
+      {sent && !resolution && (
         <Text as="p" size="1" role="status" className={styles.note}>
           Answer queued. Waiting for the chat to confirm; this is not yet
           resolved.
         </Text>
       )}
-      {!status.error &&
-        question?.status === "answered" &&
-        question.asked_at_ms === initial.question.asked_at_ms &&
-        sameQuestions && (
-          <Text as="p" size="1" role="status" className={styles.note}>
-            Answered — confirmed by the chat.
-          </Text>
-        )}
-      {!status.error &&
-        question?.status === "cancelled" &&
-        question.asked_at_ms === initial.question.asked_at_ms &&
-        sameQuestions && (
-          <Text as="p" size="1" role="status" className={styles.note}>
-            Cancelled in the chat. No answer will be applied.
-          </Text>
-        )}
+      {resolution === "answered" && (
+        <Text as="p" size="1" role="status" className={styles.note}>
+          Answered — confirmed by the chat.
+        </Text>
+      )}
+      {resolution === "cancelled" && (
+        <Text as="p" size="1" role="status" className={styles.note}>
+          Cancelled in the chat. No answer will be applied.
+        </Text>
+      )}
       {question &&
         (!sameQuestions ||
           question.asked_at_ms !== initial.question.asked_at_ms) && (
@@ -393,7 +360,7 @@ function QuestionForm({
             This question changed. Refresh the question list before answering.
           </Text>
         )}
-      {(error || status.error) && (
+      {error && (
         <Text as="p" size="1" role="alert" className={styles.alert}>
           The chat hasn&apos;t confirmed this answer. Refresh status before
           retrying.
@@ -410,31 +377,9 @@ function Decisions({
   identity: string;
   hideError: boolean;
 }) {
-  const [halted, setHalted] = useState(false);
-  const refetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchRef.current());
-  const query = useGetBuddyNativeDecisionsQuery(
-    { endpoint_identity: identity },
-    {
-      pollingInterval: visible && !halted ? DECISION_POLLING_INTERVAL_MS : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  refetchRef.current = () => {
-    if (!halted && !query.error) void query.refetch();
-  };
-  const work = useGetBuddyNativeWorkQuery(
-    { endpoint_identity: identity },
-    {
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  const nativeWork = work.currentData;
+  const query = useBuddyNativeDecisions();
+  const work = useBuddyNativeWork();
+  const nativeWork = work.currentData?.body;
   const chatTitles = useMemo(() => {
     const titles = new Map<string, string>();
     if (!nativeWork) return titles;
@@ -450,11 +395,8 @@ function Decisions({
   }, [nativeWork]);
   const refetch = query.refetch;
   const [rendered, setRendered] = useState<NativeQuestionView[]>([]);
-  const snapshot = query.currentData;
+  const snapshot = query.currentData?.body;
   const failed = Boolean(query.error);
-  useEffect(() => {
-    setHalted(failed);
-  }, [failed]);
   useEffect(() => {
     if (!snapshot) return;
     setRendered((previous) =>
@@ -469,7 +411,7 @@ function Decisions({
   );
   const truncated = !failed && Boolean(snapshot?.truncated);
   if (!failed && !truncated && questions.length === 0) return null;
-  const visibleQuestions = failed ? [] : questions;
+  const visibleQuestions = failed || !snapshot ? [] : questions;
   const first = visibleQuestions.at(0);
   const rest = visibleQuestions.slice(1);
   const renderQuestion = (question: NativeQuestionView) => (
@@ -478,6 +420,23 @@ function Decisions({
         question.question.questions,
       )}`}
       initial={question}
+      current={snapshot?.questions.find(
+        (row) =>
+          row.chat_id === question.chat_id &&
+          row.question.tool_call_id === question.question.tool_call_id,
+      )}
+      resolution={
+        snapshot?.recent.find(
+          (row) =>
+            row.durable &&
+            row.chat_id === question.chat_id &&
+            row.tool_call_id === question.question.tool_call_id &&
+            row.asked_at_ms === question.question.asked_at_ms,
+        )?.status ?? null
+      }
+      refresh={refetch}
+      refreshing={query.isFetching}
+      snapshotToken={query.currentData}
       identity={identity}
       chatTitle={chatTitles.get(
         chatTitleKey(question.project_root, question.chat_id),
@@ -497,7 +456,7 @@ function Decisions({
           variant="ghost"
           icon={RefreshCw}
           aria-label="Refresh questions"
-          onClick={() => void refetch()}
+          onClick={refetch}
         />
       }
     >
@@ -507,7 +466,7 @@ function Decisions({
           thing="questions"
           error={query.error}
           retrying={query.isFetching}
-          onRetry={() => void refetch()}
+          onRetry={refetch}
         />
       )}
       {truncated && (

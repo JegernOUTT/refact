@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::response::Json;
 use hyper::StatusCode;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::app_state::AppState;
@@ -16,7 +16,7 @@ use crate::worktrees::types::{
     CreateWorktreeRequest, CreateWorktreeResponse, DeleteWorktreeResponse, MergeWorktreeRequest,
     MergeWorktreeResponse, OpenWorktreeResponse, WorktreeCleanupPlan, WorktreeCleanupRequest,
     WorktreeCleanupResult, WorktreeDiffResponse, WorktreeInventory, WorktreeListResponse,
-    WorktreeRecordView, WorktreeSyncRequest,
+    WorktreeSyncRequest,
 };
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
@@ -25,22 +25,6 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
 pub struct WorktreeQuery {
     #[serde(default)]
     pub source_workspace_root: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WorktreeListQuery {
-    #[serde(default)]
-    pub source_workspace_root: Option<String>,
-    #[serde(default)]
-    pub include_branches: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct WorktreeDiffQuery {
-    #[serde(default)]
-    pub source_workspace_root: Option<String>,
-    #[serde(default)]
-    pub max_patch_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,28 +184,35 @@ pub(crate) async fn service_for_request(
     ))
 }
 
-pub async fn handle_v1_worktrees_list(
-    State(app): State<AppState>,
-    Query(query): Query<WorktreeListQuery>,
-) -> ApiResult<WorktreeListResponse> {
-    let service = service_for_request(&app, query.source_workspace_root).await?;
-    service
-        .list_worktrees_with_branches(query.include_branches.unwrap_or(true))
+pub(crate) async fn projection_service(
+    gcx: Arc<GlobalContext>,
+    root: Option<String>,
+) -> Result<WorktreeService, StatusCode> {
+    let cache = gcx.cache_dir.clone();
+    let source = resolve_source_root(gcx, root)
         .await
-        .map(Json)
-        .map_err(map_service_error)
+        .map_err(|(status, _)| status)?;
+    WorktreeService::new_async(cache, source)
+        .await
+        .map_err(|error| status_for_error(&error))
 }
 
-pub async fn handle_v1_worktrees_summary(
-    State(app): State<AppState>,
-    Query(query): Query<WorktreeQuery>,
-) -> ApiResult<WorktreeInventory> {
-    let service = service_for_request(&app, query.source_workspace_root).await?;
-    service
-        .inspect_worktrees()
-        .await
-        .map(Json)
-        .map_err(map_service_error)
+#[derive(Serialize)]
+pub(crate) struct WorktreesProjection {
+    list: WorktreeListResponse,
+    summary: WorktreeInventory,
+}
+
+pub(crate) async fn project_worktrees_list(
+    service: &WorktreeService,
+    include_branches: bool,
+) -> Result<WorktreesProjection, String> {
+    let list = service.list_worktrees_fresh(include_branches).await?;
+    let summary = service.inspect_worktrees().await?;
+    Ok(WorktreesProjection {
+        list,
+        summary,
+    })
 }
 
 pub async fn handle_v1_worktrees_cleanup_dry_run(
@@ -246,6 +237,7 @@ pub async fn handle_v1_worktrees_cleanup(
     Query(query): Query<WorktreeQuery>,
     Json(request): Json<WorktreeCleanupRequest>,
 ) -> ApiResult<WorktreeCleanupResult> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let requested_root = request
         .source_workspace_root
         .clone()
@@ -262,6 +254,7 @@ pub async fn handle_v1_worktrees_create(
     State(app): State<AppState>,
     Json(request): Json<CreateWorktreeRequest>,
 ) -> ApiResult<CreateWorktreeResponse> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let service = service_for_request(&app, request.source_workspace_root.clone()).await?;
     service
         .create_worktree(request)
@@ -270,37 +263,38 @@ pub async fn handle_v1_worktrees_create(
         .map_err(map_service_error)
 }
 
-pub async fn handle_v1_worktrees_get(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    Query(query): Query<WorktreeQuery>,
-) -> ApiResult<WorktreeRecordView> {
-    let service = service_for_request(&app, query.source_workspace_root).await?;
-    service
-        .get_worktree(&id)
-        .await
-        .map(Json)
-        .map_err(map_service_error)
+pub(crate) async fn project_worktree_diff(
+    service: &WorktreeService,
+    id: &str,
+    max_patch_bytes: Option<usize>,
+) -> Result<WorktreeDiffResponse, String> {
+    match max_patch_bytes {
+        Some(limit) => service.diff_worktree_with_limit(id, limit).await,
+        None => service.diff_worktree(id).await,
+    }
 }
 
-pub async fn handle_v1_worktrees_diff(
-    State(app): State<AppState>,
-    Path(id): Path<String>,
-    Query(query): Query<WorktreeDiffQuery>,
-) -> ApiResult<WorktreeDiffResponse> {
-    let service = service_for_request(&app, query.source_workspace_root).await?;
-    match query.max_patch_bytes {
-        Some(max_patch_bytes) => service
-            .diff_worktree_with_limit(&id, max_patch_bytes.max(1).min(1_000_000))
-            .await
-            .map(Json)
-            .map_err(map_service_error),
-        None => service
-            .diff_worktree(&id)
-            .await
-            .map(Json)
-            .map_err(map_service_error),
-    }
+pub(crate) async fn project_worktree_sync(
+    gcx: Arc<GlobalContext>,
+    service: &WorktreeService,
+    id: &str,
+    target_branch: Option<String>,
+) -> Result<crate::worktrees::sync_runtime::SyncResponse, String> {
+    let app = AppState::from_gcx(gcx).await;
+    let writer_readiness =
+        crate::worktrees::sync_runtime::status_readiness(&app, service, id, None).await?;
+    let sync = service
+        .sync_worktree(
+            id,
+            WorktreeSyncRequest::Status {
+                target_branch,
+            },
+        )
+        .await?;
+    Ok(crate::worktrees::sync_runtime::SyncResponse {
+        sync,
+        writer_readiness: Some(writer_readiness),
+    })
 }
 
 pub async fn handle_v1_worktrees_merge(
@@ -309,6 +303,7 @@ pub async fn handle_v1_worktrees_merge(
     Query(query): Query<WorktreeQuery>,
     Json(mut request): Json<MergeWorktreeRequest>,
 ) -> ApiResult<MergeWorktreeResponse> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let service = service_for_request(&app, query.source_workspace_root).await?;
     if request.generate_commit_message
         && request
@@ -369,6 +364,8 @@ pub async fn handle_v1_worktrees_sync(
     Query(query): Query<WorktreeQuery>,
     Json(request): Json<WorktreeSyncRequest>,
 ) -> ApiResult<crate::worktrees::sync_runtime::SyncResponse> {
+    let _changed = (!matches!(request, WorktreeSyncRequest::Status { .. }))
+        .then(|| crate::event_bus::workspace_topics::WorktreeMutation);
     let service = service_for_request(&app, query.source_workspace_root).await?;
     let writer_readiness = if matches!(request, WorktreeSyncRequest::Status { .. }) {
         Some(
@@ -435,6 +432,7 @@ pub async fn handle_v1_worktrees_delete(
     Path(id): Path<String>,
     Query(query): Query<DeleteWorktreeQuery>,
 ) -> ApiResult<DeleteWorktreeResponse> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let service = service_for_request(&app, query.source_workspace_root).await?;
     service
         .delete_worktree(
@@ -452,6 +450,7 @@ pub async fn handle_v1_worktrees_open(
     Path(id): Path<String>,
     Query(query): Query<WorktreeQuery>,
 ) -> ApiResult<OpenWorktreeResponse> {
+    let _changed = crate::event_bus::workspace_topics::WorktreeMutation;
     let service = service_for_request(&app, query.source_workspace_root).await?;
     service
         .open_worktree(&id)

@@ -1,7 +1,10 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
+import { useMemo } from "react";
 
+import type { RootState } from "../../app/store";
+import { useAppSelector } from "../../hooks/useAppSelector";
 import type { EngineApiConfig } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
 
 const DEFAULT_DAEMON_PORT = 8488;
 
@@ -22,7 +25,6 @@ export type EngineRow = {
 };
 export type EnginesSnapshot = {
   schema_version: 1;
-  observed_at_ms: number;
   engines: EngineRow[];
 };
 export type LiveChat = {
@@ -37,7 +39,6 @@ export type LiveChat = {
 };
 export type LiveChatsSnapshot = {
   schema_version: 1;
-  observed_at_ms: number;
   engines: {
     engine_id: string;
     status: "available" | "stopped" | "unavailable" | "unsupported";
@@ -48,12 +49,15 @@ export type LiveChatsSnapshot = {
   }[];
 };
 
-export type DaemonStatus = {
+type DaemonIdentity = {
   pid: number;
   version: string;
-  executable_sha256?: string;
+  executable_sha256?: string | null;
   port: number;
   started_at_ms: number;
+};
+
+export type DaemonStatus = DaemonIdentity & {
   uptime_secs: number;
   workers: number;
   cron_pending: Record<string, number>;
@@ -93,6 +97,7 @@ export type DaemonSettings = {
   mdns_enabled: boolean;
   auth_enabled: boolean;
   username: string | null;
+  has_username: boolean;
   has_password: boolean;
   hostname_local: string;
   urls: DaemonUrls;
@@ -152,7 +157,7 @@ export type DaemonInfo = {
 };
 
 export type DaemonEvent = {
-  seq: number;
+  seq: string;
   ts_ms: number;
   kind: string;
   project_id: string | null;
@@ -247,13 +252,11 @@ export function resolveDaemonBaseUrl(config: EngineApiConfig): string {
 export function resolveDaemonLogsUrl(
   config: EngineApiConfig,
   projectId: string | null,
-  stream: boolean,
   tail: number,
 ): string {
   const params = new URLSearchParams({ tail: String(tail) });
   if (projectId) params.set("project_id", projectId);
-  const path = stream ? "/daemon/v1/logs/stream" : "/daemon/v1/logs";
-  return `${resolveDaemonBaseUrl(config)}${path}?${params.toString()}`;
+  return `${resolveDaemonBaseUrl(config)}/daemon/v1/logs?${params.toString()}`;
 }
 
 export function projectApiUrl(
@@ -266,69 +269,36 @@ export function projectApiUrl(
   return `${base}/p/${encodeURIComponent(projectId)}/v1${suffix}`;
 }
 
-function isWorkersEmptyBody(error: FetchBaseQueryError): boolean {
-  if (error.status !== "PARSING_ERROR") return false;
-  return error.originalStatus === 200 || error.originalStatus === 204;
+export function selectConnectedDaemonInstance(state: RootState) {
+  const { config, eventBus } = state;
+  const { identity } = eventBus;
+  return config.host === "web" &&
+    config.surface === "dashboard" &&
+    eventBus.status === "connected" &&
+    identity?.kind === "daemon" &&
+    identity.project_id === undefined
+    ? identity.instance_id
+    : undefined;
 }
 
-function parseDaemonEvents(body: string): DaemonEvent[] {
-  const events: DaemonEvent[] = [];
-  for (const block of body.split(/\r?\n\r?\n/)) {
-    const data = block
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).trimStart())
-      .join("\n");
-    if (!data) continue;
-    try {
-      const event = JSON.parse(data) as DaemonEvent;
-      if (
-        typeof event.seq === "number" &&
-        typeof event.ts_ms === "number" &&
-        typeof event.kind === "string"
-      ) {
-        events.push(event);
-      }
-    } catch {
-      continue;
-    }
-  }
-  return events;
+function daemonInstanceChanged() {
+  return {
+    error: {
+      status: "CUSTOM_ERROR" as const,
+      error: "The daemon connection changed.",
+      data: { error: "The daemon connection changed. Try again." },
+    },
+  };
 }
 
 export const daemonApi = createApi({
   reducerPath: "daemon",
-  tagTypes: ["Daemon", "Engines"],
   baseQuery: fetchBaseQuery({ timeout: 15_000 }),
   endpoints: (builder) => ({
-    getEngines: builder.query<EnginesSnapshot, undefined>({
-      providesTags: ["Engines"],
-      queryFn: async (_arg, api, _opts, baseQuery) => {
-        const { config } = api.getState() as { config: EngineApiConfig };
-        const result = await baseQuery(
-          `${resolveDaemonBaseUrl(config)}/daemon/v1/engines`,
-        );
-        return result.error
-          ? { error: result.error }
-          : { data: result.data as EnginesSnapshot };
-      },
-    }),
-    getLiveChats: builder.query<LiveChatsSnapshot, undefined>({
-      queryFn: async (_arg, api, _opts, baseQuery) => {
-        const { config } = api.getState() as { config: EngineApiConfig };
-        const result = await baseQuery(
-          `${resolveDaemonBaseUrl(config)}/daemon/v1/chats/live`,
-        );
-        return result.error
-          ? { error: result.error }
-          : { data: result.data as LiveChatsSnapshot };
-      },
-    }),
     attachEngine: builder.mutation<
       EngineRow,
       { host: "127.0.0.1" | "::1"; port: number; label?: string }
     >({
-      invalidatesTags: ["Engines"],
       queryFn: async (body, api, _opts, baseQuery) => {
         const { config } = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -342,7 +312,6 @@ export const daemonApi = createApi({
       },
     }),
     detachEngine: builder.mutation<{ detached: boolean }, string>({
-      invalidatesTags: ["Engines"],
       queryFn: async (id, api, _opts, baseQuery) => {
         const { config } = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -357,81 +326,10 @@ export const daemonApi = createApi({
       },
     }),
 
-    getDaemonInfo: builder.query<DaemonInfo, undefined>({
-      keepUnusedDataFor: 10,
-      providesTags: ["Daemon"],
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const root = resolveDaemonBaseUrl(state.config);
-        const statusResult = await baseQuery({
-          url: `${root}/daemon/v1/status`,
-        });
-
-        if (statusResult.error) {
-          return { error: statusResult.error };
-        }
-
-        const workersResult = await baseQuery({
-          url: `${root}/daemon/v1/workers`,
-        });
-
-        const status = statusResult.data as DaemonStatus;
-
-        if (workersResult.error) {
-          if (workersResult.error.status === 401) {
-            return {
-              data: {
-                status,
-                workers: [],
-                workersAccess: "auth_hidden",
-              },
-            };
-          }
-
-          if (isWorkersEmptyBody(workersResult.error)) {
-            return {
-              data: {
-                status,
-                workers: [],
-                workersAccess: "visible",
-              },
-            };
-          }
-
-          return { error: workersResult.error };
-        }
-
-        return {
-          data: {
-            status,
-            workers: Array.isArray(workersResult.data)
-              ? (workersResult.data as DaemonWorker[])
-              : [],
-            workersAccess: "visible",
-          },
-        };
-      },
-    }),
-    listProjects: builder.query<DaemonWorker[], undefined>({
-      providesTags: ["Daemon"],
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const result = await baseQuery({
-          url: `${resolveDaemonBaseUrl(state.config)}/daemon/v1/workers`,
-        });
-        if (result.error) return { error: result.error };
-        return {
-          data: Array.isArray(result.data)
-            ? (result.data as DaemonWorker[])
-            : [],
-        };
-      },
-    }),
     openProject: builder.mutation<
       DaemonProjectOpenResponse,
       DaemonProjectOpenRequest
     >({
-      invalidatesTags: ["Daemon"],
       queryFn: async (body, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -444,7 +342,6 @@ export const daemonApi = createApi({
       },
     }),
     forgetProject: builder.mutation<unknown, string>({
-      invalidatesTags: ["Daemon"],
       queryFn: async (projectId, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -461,7 +358,6 @@ export const daemonApi = createApi({
       unknown,
       { projectId: string; pinned: boolean }
     >({
-      invalidatesTags: ["Daemon"],
       queryFn: async ({ projectId, pinned }, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -476,7 +372,6 @@ export const daemonApi = createApi({
       },
     }),
     restartProject: builder.mutation<DaemonProjectWorker, string>({
-      invalidatesTags: ["Daemon"],
       queryFn: async (projectId, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -490,7 +385,6 @@ export const daemonApi = createApi({
       },
     }),
     stopProject: builder.mutation<unknown, string>({
-      invalidatesTags: ["Daemon"],
       queryFn: async (projectId, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const result = await baseQuery({
@@ -501,33 +395,6 @@ export const daemonApi = createApi({
         });
         if (result.error) return { error: result.error };
         return { data: result.data };
-      },
-    }),
-    getDaemonEvents: builder.query<DaemonEvent[], number | undefined>({
-      queryFn: async (afterSequence, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const params = new URLSearchParams({
-          after_seq: String(afterSequence ?? 0),
-          follow: "false",
-        });
-        const result = await baseQuery({
-          url: `${resolveDaemonBaseUrl(
-            state.config,
-          )}/daemon/v1/events?${params.toString()}`,
-          responseHandler: "text",
-        });
-        if (result.error) return { error: result.error };
-        return { data: parseDaemonEvents(String(result.data ?? "")) };
-      },
-    }),
-    getCronStatus: builder.query<DaemonCronStatus, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const result = await baseQuery({
-          url: `${resolveDaemonBaseUrl(state.config)}/cron/status`,
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as DaemonCronStatus };
       },
     }),
     browseFolders: builder.mutation<
@@ -545,36 +412,10 @@ export const daemonApi = createApi({
         return { data: result.data as DaemonFolderBrowseResponse };
       },
     }),
-    getDaemonSettings: builder.query<DaemonSettingsResponse, undefined>({
-      providesTags: ["Daemon"],
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const root = resolveDaemonBaseUrl(state.config);
-        const result = await baseQuery({
-          url: `${root}/daemon/v1/settings`,
-        });
-
-        if (result.error) {
-          if (result.error.status === 401) {
-            return { data: { settings: null, access: "auth_hidden" } };
-          }
-
-          return { error: result.error };
-        }
-
-        return {
-          data: {
-            settings: result.data as DaemonSettings,
-            access: "visible",
-          },
-        };
-      },
-    }),
     updateDaemonSettings: builder.mutation<
       { success: boolean; restarting: boolean },
       DaemonSettingsUpdate
     >({
-      invalidatesTags: ["Daemon"],
       queryFn: async (body, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const root = resolveDaemonBaseUrl(state.config);
@@ -593,11 +434,12 @@ export const daemonApi = createApi({
     }),
     restartDaemon: builder.mutation<
       { success: boolean; restarting: boolean },
-      undefined
+      { instance: string }
     >({
-      invalidatesTags: ["Daemon"],
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
+      queryFn: async ({ instance }, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        if (selectConnectedDaemonInstance(state) !== instance)
+          return daemonInstanceChanged();
         const root = resolveDaemonBaseUrl(state.config);
         const result = await baseQuery({
           url: `${root}/daemon/v1/restart`,
@@ -612,7 +454,6 @@ export const daemonApi = createApi({
       },
     }),
     shutdownDaemon: builder.mutation<unknown, { reason: string }>({
-      invalidatesTags: ["Daemon"],
       queryFn: async (body, api, _opts, baseQuery) => {
         const state = api.getState() as { config: EngineApiConfig };
         const root = resolveDaemonBaseUrl(state.config);
@@ -627,16 +468,14 @@ export const daemonApi = createApi({
         return { data: result.data };
       },
     }),
-    checkDaemonUpdate: builder.query<
-      DaemonUpdateCheck,
-      { refresh?: boolean } | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
+    checkDaemonUpdate: builder.query<DaemonUpdateCheck, { instance: string }>({
+      queryFn: async ({ instance }, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        if (selectConnectedDaemonInstance(state) !== instance)
+          return daemonInstanceChanged();
         const root = resolveDaemonBaseUrl(state.config);
-        const refresh = args?.refresh === true ? "true" : "false";
         const result = await baseQuery({
-          url: `${root}/daemon/v1/update/check?refresh=${refresh}`,
+          url: `${root}/daemon/v1/update/check?refresh=true`,
         });
 
         if (result.error) return { error: result.error };
@@ -646,15 +485,17 @@ export const daemonApi = createApi({
     }),
     installDaemonUpdate: builder.mutation<
       { started: boolean; target_version: string | null },
-      { version?: string }
+      { instance: string; version?: string }
     >({
-      queryFn: async (body, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
+      queryFn: async ({ instance, version }, api, _opts, baseQuery) => {
+        const state = api.getState() as RootState;
+        if (selectConnectedDaemonInstance(state) !== instance)
+          return daemonInstanceChanged();
         const root = resolveDaemonBaseUrl(state.config);
         const result = await baseQuery({
           url: `${root}/daemon/v1/update/install`,
           method: "POST",
-          body,
+          body: version ? { version } : {},
         });
 
         if (result.error) return { error: result.error };
@@ -667,39 +508,16 @@ export const daemonApi = createApi({
         };
       },
     }),
-    getDaemonUpdateStatus: builder.query<DaemonUpdateStatus, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as { config: EngineApiConfig };
-        const root = resolveDaemonBaseUrl(state.config);
-        const result = await baseQuery({
-          url: `${root}/daemon/v1/update/status`,
-        });
-
-        if (result.error) return { error: result.error };
-
-        return { data: result.data as DaemonUpdateStatus };
-      },
-    }),
   }),
 });
 
 export const {
-  useGetEnginesQuery,
-  useGetLiveChatsQuery,
   useAttachEngineMutation,
   useDetachEngineMutation,
   useBrowseFoldersMutation,
-  useCheckDaemonUpdateQuery,
   useForgetProjectMutation,
-  useGetCronStatusQuery,
-  useGetDaemonEventsQuery,
-  useGetDaemonInfoQuery,
-  useGetDaemonSettingsQuery,
-  useGetDaemonUpdateStatusQuery,
   useInstallDaemonUpdateMutation,
   useLazyCheckDaemonUpdateQuery,
-  useLazyGetDaemonEventsQuery,
-  useListProjectsQuery,
   useOpenProjectMutation,
   usePinProjectMutation,
   useRestartDaemonMutation,
@@ -708,3 +526,175 @@ export const {
   useStopProjectMutation,
   useUpdateDaemonSettingsMutation,
 } = daemonApi;
+
+export function useDaemonUpdateOffer() {
+  const instance = useAppSelector(selectConnectedDaemonInstance);
+  const [check, state] = useLazyCheckDaemonUpdateQuery();
+  const current =
+    instance !== undefined && state.originalArgs?.instance === instance;
+  return {
+    instance,
+    offer: current ? state.currentData : undefined,
+    error: current ? state.error : undefined,
+    isChecking: current && state.isFetching,
+    check: () => {
+      if (instance) void check({ instance });
+    },
+  };
+}
+
+type ConsoleProjection = {
+  schema_version: 1;
+  engines: EngineRow[];
+  observations: LiveChatsSnapshot["engines"];
+};
+
+function useConsoleProjection() {
+  return useBusProjection<ConsoleProjection>({ topic: "daemon.live_chats" });
+}
+
+export function useGetEnginesQuery() {
+  const query = useConsoleProjection();
+  return {
+    ...query,
+    data: query.data && {
+      schema_version: query.data.schema_version,
+      engines: query.data.engines,
+    },
+  };
+}
+
+export function useGetLiveChatsQuery(_arg?: undefined) {
+  const query = useConsoleProjection();
+  return {
+    ...query,
+    data: query.data && {
+      schema_version: query.data.schema_version,
+      engines: query.data.observations,
+    },
+  };
+}
+
+type WorkerProjection = Omit<DaemonWorker, "state"> & {
+  state: DaemonProjectWorker["state"];
+};
+
+export function useListProjectsQuery(_arg?: undefined) {
+  const query = useBusProjection<WorkerProjection[]>({
+    topic: "daemon.workers",
+  });
+  const data = useMemo(
+    () =>
+      query.data?.map(
+        (row): DaemonWorker => ({
+          ...row,
+          state: typeof row.state === "string" ? row.state : "failed",
+          last_error:
+            typeof row.state === "string"
+              ? row.last_error
+              : row.state.failed.reason,
+        }),
+      ),
+    [query.data],
+  );
+  return { ...query, data };
+}
+
+export function useGetDaemonIdentityQuery() {
+  return useBusProjection<DaemonIdentity>({ topic: "daemon.identity" });
+}
+
+export function useGetDaemonInfoQuery() {
+  const identity = useGetDaemonIdentityQuery();
+  const workers = useListProjectsQuery();
+  const authHidden = workers.error?.code === "unauthorized";
+  const error = identity.error ?? (authHidden ? undefined : workers.error);
+  const data: DaemonInfo | undefined =
+    identity.data && (workers.data !== undefined || authHidden)
+      ? {
+          status: {
+            ...identity.data,
+            uptime_secs: Math.max(
+              0,
+              Math.floor((Date.now() - identity.data.started_at_ms) / 1000),
+            ),
+            workers:
+              workers.data?.filter((row) => row.state !== "stopped").length ??
+              0,
+            cron_pending: Object.fromEntries(
+              (workers.data ?? []).flatMap((row) =>
+                row.cron_next_fire_ms == null
+                  ? []
+                  : [
+                      [
+                        row.slug,
+                        Math.max(0, row.cron_next_fire_ms - Date.now()),
+                      ],
+                    ],
+              ),
+            ),
+          },
+          workers: workers.data ?? [],
+          workersAccess: authHidden ? "auth_hidden" : "visible",
+        }
+      : undefined;
+  return {
+    data,
+    error,
+    isLoading: identity.isLoading || workers.isLoading,
+    isFetching: identity.isFetching || workers.isFetching,
+    isSuccess: data !== undefined,
+    isError: error !== undefined,
+    refetch: () => {
+      identity.refetch();
+      workers.refetch();
+    },
+  };
+}
+
+export function useGetDaemonSettingsQuery(_arg?: undefined) {
+  const query = useBusProjection<DaemonSettings>({ topic: "daemon.settings" });
+  const authHidden = query.error?.code === "unauthorized";
+  const data = useMemo<DaemonSettingsResponse | undefined>(
+    () =>
+      authHidden
+        ? { settings: null, access: "auth_hidden" }
+        : query.data
+          ? { settings: query.data, access: "visible" }
+          : undefined,
+    [authHidden, query.data],
+  );
+  return {
+    ...query,
+    data,
+    error: authHidden ? undefined : query.error,
+    isError: !authHidden && query.isError,
+    isSuccess: data !== undefined,
+  };
+}
+
+export function useGetDaemonUpdateStatusQuery() {
+  return useBusProjection<DaemonUpdateStatus>({ topic: "daemon.update" });
+}
+
+export function useGetDaemonSchedulerStatusQuery() {
+  return useBusProjection<DaemonCronStatus>({ topic: "daemon.scheduler" });
+}
+
+export type DaemonLogSnapshot = {
+  lines: string[];
+  retention_boundary: boolean;
+};
+
+export function useDaemonLogProjection(
+  projectId: string | null,
+  enabled: boolean,
+) {
+  return useBusProjection<DaemonLogSnapshot>(
+    !enabled
+      ? undefined
+      : projectId
+        ? { topic: "project.logs", project_id: projectId }
+        : { topic: "daemon.logs" },
+  );
+}

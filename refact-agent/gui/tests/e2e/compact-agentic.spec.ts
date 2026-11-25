@@ -89,12 +89,22 @@ test("controls stay unreachable while collapsed and only send on explicit click"
 }) => {
   const commands: unknown[] = [];
   await page.route("**/v1/chats/*/commands", async (route) => {
-    if (route.request().method() === "POST")
-      commands.push(route.request().postDataJSON());
+    const command = route.request().postDataJSON() as {
+      type?: string;
+      client_request_id?: string;
+    };
+    if (route.request().method() === "POST") commands.push(command);
+    const opened = command.type === "open_chat";
+    const incarnation = "12345678123442348223123456789abc";
     await route.fulfill({
-      status: 200,
+      status: opened ? 200 : 202,
       contentType: "application/json",
-      body: "{}",
+      json: {
+        status: opened ? "existing" : "queued",
+        incarnation,
+        client_request_id: command.client_request_id,
+        settings_revision: `${incarnation}.0000000000000000`,
+      },
       headers: { "Access-Control-Allow-Origin": "*" },
     });
   });
@@ -132,8 +142,9 @@ test("controls stay unreachable while collapsed and only send on explicit click"
   await expect
     .poll(() => commands)
     .toEqual([
+      expect.objectContaining({ type: "open_chat" }),
       expect.objectContaining({
-        type: "user_message",
+        type: "user_message_versioned",
         priority: true,
         content:
           'pause(target={"kind":"card","card_id":"T-14"}, reason="Paused from agent pulse view.")',

@@ -1,18 +1,37 @@
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
+import { setUpStore } from "../../../app/store";
+import { useBuddyStateBridge } from "../bus/useBuddyStateBridge";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "./buddyStateBusFixture";
 import { render, screen, waitFor } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
 import { BuddyAppliedChangesCard } from "../BuddyAppliedChangesCard";
 import type { BuddyReceipt } from "../types";
 
-const CONFIG_STATE = {
-  config: {
-    apiKey: "test",
-    lspPort: 8001,
-    themeProps: {},
-    host: "vscode" as const,
-  },
-};
+function AppliedChangesWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyAppliedChangesCard />;
+}
+
+function renderChanges(receipts: BuddyReceipt[], unavailable = false) {
+  const store = setUpStore({ config: withBuddyWebConfig() });
+  attachBuddyTestBus(store, [
+    unavailable
+      ? {
+          topic: "buddy.state",
+          type: "unavailable",
+          payload: { code: "unavailable" },
+        }
+      : buddyStateFrame(undefined, {
+          receipts: { receipts, next_after: null, authority: "legacy" },
+        }),
+  ]);
+  return render(<AppliedChangesWithBridge />, { store });
+}
 
 function makeReceipt(overrides?: Partial<BuddyReceipt>): BuddyReceipt {
   return {
@@ -30,9 +49,6 @@ describe("BuddyAppliedChangesCard", () => {
   it("lists an applied change and undoes it", async () => {
     let undoBody: unknown;
     server.use(
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({ receipts: [makeReceipt()] }),
-      ),
       http.post("*/v1/buddy/actions/undo", async ({ request }) => {
         undoBody = await request.json();
         return HttpResponse.json({
@@ -40,9 +56,7 @@ describe("BuddyAppliedChangesCard", () => {
         });
       }),
     );
-    const { user } = render(<BuddyAppliedChangesCard />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderChanges([makeReceipt()]);
 
     expect(
       await screen.findByTestId("buddy-applied-changes-card"),
@@ -62,12 +76,7 @@ describe("BuddyAppliedChangesCard", () => {
   });
 
   it("says plainly when nothing has been changed yet", async () => {
-    server.use(
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({ receipts: [] }),
-      ),
-    );
-    render(<BuddyAppliedChangesCard />, { preloadedState: CONFIG_STATE });
+    renderChanges([]);
 
     expect(
       await screen.findByText("Buddy has not changed any of your files yet."),
@@ -75,14 +84,7 @@ describe("BuddyAppliedChangesCard", () => {
   });
 
   it("hides changes that were already undone", async () => {
-    server.use(
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({
-          receipts: [makeReceipt({ undone: true, undone_at: "2026-07-03" })],
-        }),
-      ),
-    );
-    render(<BuddyAppliedChangesCard />, { preloadedState: CONFIG_STATE });
+    renderChanges([makeReceipt({ undone: true, undone_at: "2026-07-03" })]);
 
     expect(
       await screen.findByText("Buddy has not changed any of your files yet."),
@@ -93,12 +95,7 @@ describe("BuddyAppliedChangesCard", () => {
   });
 
   it("reports a failed request instead of claiming nothing was changed", async () => {
-    server.use(
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({ detail: "nope" }, { status: 500 }),
-      ),
-    );
-    render(<BuddyAppliedChangesCard />, { preloadedState: CONFIG_STATE });
+    renderChanges([], true);
 
     expect(
       await screen.findByText("Couldn't load changed files."),
@@ -111,9 +108,6 @@ describe("BuddyAppliedChangesCard", () => {
 
   it("surfaces the backend error message when undo fails", async () => {
     server.use(
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({ receipts: [makeReceipt()] }),
-      ),
       http.post("*/v1/buddy/actions/undo", () =>
         HttpResponse.json(
           { detail: "action denied by autonomy level" },
@@ -121,9 +115,7 @@ describe("BuddyAppliedChangesCard", () => {
         ),
       ),
     );
-    const { user } = render(<BuddyAppliedChangesCard />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderChanges([makeReceipt()]);
 
     expect(
       await screen.findByTestId("buddy-applied-changes-card"),
@@ -147,11 +139,8 @@ describe("BuddyAppliedChangesCard", () => {
         briefingRequested = true;
         return HttpResponse.json({ briefing: null });
       }),
-      http.get("*/v1/buddy/receipts", () =>
-        HttpResponse.json({ receipts: [makeReceipt()] }),
-      ),
     );
-    render(<BuddyAppliedChangesCard />, { preloadedState: CONFIG_STATE });
+    renderChanges([makeReceipt()]);
 
     expect(
       await screen.findByTestId("buddy-applied-changes-card"),

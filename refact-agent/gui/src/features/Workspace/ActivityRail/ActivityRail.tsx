@@ -2,7 +2,7 @@ import {
   isPythonRunExtra,
   isToolMessage,
 } from "../../../services/refact/types";
-import { useGetPythonWorkspaceQuery } from "../../../services/refact/pythonWorkspace";
+import { usePythonWorkspace } from "../../../services/refact/pythonWorkspace";
 import { AppRail } from "../../Apps/AppRail";
 import { BrowserRail } from "../../Browser/BrowserRail";
 import classNames from "classnames";
@@ -28,6 +28,7 @@ import {
   selectActiveBackgroundAgents,
   selectAllThreads,
   selectChatId,
+  selectRuntimeById,
 } from "../../Chat/Thread";
 import { popBackTo, selectCurrentPage } from "../../Pages/pagesSlice";
 import { collectTabIds } from "../../ChatPanes/panesTree";
@@ -142,7 +143,7 @@ export function ActivityRail() {
   const focusedChatId = useAppSelector(selectFocusedWorkspaceChatId);
   const hasPythonActivity = useAppSelector((state) => {
     const runtime = focusedChatId
-      ? state.chat.threads[focusedChatId]
+      ? selectRuntimeById(state, focusedChatId)
       : undefined;
     return Boolean(
       runtime &&
@@ -153,12 +154,14 @@ export function ActivityRail() {
           )),
     );
   });
-  const { currentData: pythonWorkspace } = useGetPythonWorkspaceQuery(
+  const {
+    currentData: pythonWorkspace,
+    isFetching: pythonWorkspaceRefreshing,
+  } = usePythonWorkspace(
     focusedChatId &&
       (hasPythonActivity || (dock.open && dock.section === "python"))
-      ? { chatId: focusedChatId }
-      : skipToken,
-    { refetchOnMountOrArgChange: true, refetchOnFocus: true },
+      ? focusedChatId
+      : undefined,
   );
   const homeChatId = useAppSelector(selectWorkspaceFocusedChatId);
   const contextRoots = useAppSelector(selectFocusedChatWorkspaceRoots);
@@ -182,6 +185,9 @@ export function ActivityRail() {
       0,
     ) ?? 0;
   const agentCount = activeAgents?.length ?? 0;
+  const artifactCount = pythonWorkspaceRefreshing
+    ? 0
+    : pythonWorkspace?.artifacts.length ?? 0;
   const isShowing = (section: WorkspaceDockSection) =>
     dock.open &&
     dock.section === section &&
@@ -255,7 +261,7 @@ export function ActivityRail() {
       {RAIL_ITEMS.map((item) => {
         const badgeCount =
           item.id === "python"
-            ? pythonWorkspace?.artifacts.length ?? 0
+            ? artifactCount
             : item.id === "agents"
               ? agentCount
               : item.id === "git"

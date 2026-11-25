@@ -2,19 +2,12 @@ import React from "react";
 import { GoalPlanSection } from "../../components/TaskProgressWidget/TaskProgressWidget";
 import { Markdown } from "../../components/Markdown";
 import { Button, Flex, Spinner, Text } from "../../components/ui";
-import { useGetTaskGoalQuery } from "../../services/refact/tasks";
+import { useTaskGoal } from "../../services/refact/tasks";
 
 /** The task owns this state; planner documents are reference material only. */
 export const TaskGoalPanel: React.FC<{ taskId: string }> = ({ taskId }) => {
-  const {
-    currentData: goal,
-    isFetching,
-    isError,
-    refetch,
-  } = useGetTaskGoalQuery(taskId, {
-    pollingInterval: 5000,
-    refetchOnMountOrArgChange: true,
-  });
+  const { data, isFetching, isError, refetch } = useTaskGoal(taskId);
+  const goal = data?.goal;
 
   return (
     <Flex direction="column" gap="3">
@@ -26,7 +19,7 @@ export const TaskGoalPanel: React.FC<{ taskId: string }> = ({ taskId }) => {
           size="sm"
           variant="soft"
           disabled={isFetching}
-          onClick={() => void refetch()}
+          onClick={refetch}
         >
           Reload goal
         </Button>

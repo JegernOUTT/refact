@@ -13,7 +13,9 @@ import {
   type BuddyWorkState,
 } from "./buddyPresenceMotion";
 import { useBuddyPlaySession } from "./hooks/useBuddyPlaySession";
+import { REQUEST_COOLDOWN_MS } from "./buddyPlaySessions";
 import { createBuddySpeechMemory } from "./buddySpeech";
+import type { BuddyPetState } from "./types";
 import { createInitialSemanticState } from "./state";
 import { PALETTES, STAGES } from "./constants";
 
@@ -23,13 +25,19 @@ function hidden(value: boolean) {
     document.dispatchEvent(new Event("visibilitychange"));
   });
 }
-function HookHarness() {
+function HookHarness({
+  pet,
+  offerBusy = true,
+}: {
+  pet?: BuddyPetState;
+  offerBusy?: boolean;
+}) {
   const memory = useRef(createBuddySpeechMemory());
   const play = useBuddyPlaySession({
     name: "Pixel",
-    pet: undefined,
+    pet,
     busy: false,
-    offerBusy: true,
+    offerBusy,
     buddyX: 50,
     directorIntentKind: null,
     directorIntentStartedAtMs: 0,
@@ -40,6 +48,14 @@ function HookHarness() {
       <button onClick={play.startFetch}>Fetch</button>
       <button onClick={() => play.handleSceneClick(36, 78)}>Aim</button>
       <button onClick={play.resumePlay}>Resume</button>
+      {play.requestPrompt?.controls.map((control) => (
+        <button
+          key={control.id}
+          onClick={() => play.handleLocalControl(control)}
+        >
+          {control.label}
+        </button>
+      ))}
       <output>
         {play.session?.phase ?? play.suspension?.reason ?? "none"}
       </output>
@@ -70,6 +86,47 @@ describe("mounted presence integrations", () => {
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+  it("offers immediately on eligibility and retries only at the visible cooldown deadline", async () => {
+    vi.setSystemTime(3 * REQUEST_COOLDOWN_MS);
+    const pet: BuddyPetState = {
+      needs: {
+        hunger: 0,
+        energy: 100,
+        hygiene: 100,
+        boredom: 80,
+        affection: 50,
+      },
+      condition: {
+        sleeping: false,
+        hungry: false,
+        sleepy: false,
+        dirty: false,
+        bored: true,
+        lonely: false,
+      },
+      evolution: {
+        care_score: 0,
+        neglect_score: 0,
+        open_seconds: 0,
+        last_evolved_at: null,
+      },
+    };
+    const tree = (offerBusy: boolean) => (
+      <BuddyPresencePreviewContext.Provider value={value()}>
+        <HookHarness pet={pet} offerBusy={offerBusy} />
+      </BuddyPresencePreviewContext.Provider>
+    );
+    const view = render(tree(true));
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    view.rerender(tree(false));
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    hidden(true);
+    await act(async () => vi.advanceTimersByTimeAsync(REQUEST_COOLDOWN_MS));
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    hidden(false);
+    expect(screen.getByRole("button", { name: "Later" })).toBeInTheDocument();
   });
   it("does not describe unavailable provider facts as idle", () => {
     render(

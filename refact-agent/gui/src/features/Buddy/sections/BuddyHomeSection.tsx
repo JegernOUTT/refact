@@ -2,10 +2,10 @@ import React from "react";
 import { MessageCircle } from "lucide-react";
 import classNames from "classnames";
 import { Button, Text } from "../../../components/ui";
-import { useAppSelector } from "../../../hooks";
-import { buddyOperatorIdentity } from "../../../services/refact/buddyOperator";
-import { useGetBuddyNativeDecisionsQuery } from "../../../services/refact/buddyDecisions";
-import { useGetBuddyNativeApprovalsQuery } from "../../../services/refact/buddyApprovals";
+import {
+  useBuddyNativeDecisions,
+  useBuddyNativeApprovals,
+} from "../bus/native";
 import type { ProjectIdentity } from "../operatorTypes";
 import type { EditorialFeedback } from "../../../services/refact/buddyEditorial";
 import { BuddyRecentChats } from "../BuddyRecentChats";
@@ -38,13 +38,8 @@ const EDITORIAL_CHOICES: { choice: EditorialFeedback; label: string }[] = [
 ];
 
 const BuddyHomeRequests: React.FC = () => {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const questions = useGetBuddyNativeDecisionsQuery({
-    endpoint_identity: identity,
-  });
-  const approvals = useGetBuddyNativeApprovalsQuery({
-    endpoint_identity: identity,
-  });
+  const questions = useBuddyNativeDecisions();
+  const approvals = useBuddyNativeApprovals();
   const bothFailed = Boolean(questions.error) && Boolean(approvals.error);
   return (
     <div className={styles.requests} data-testid="buddy-home-native">
@@ -54,8 +49,8 @@ const BuddyHomeRequests: React.FC = () => {
           error={questions.error}
           retrying={questions.isFetching || approvals.isFetching}
           onRetry={() => {
-            void questions.refetch();
-            void approvals.refetch();
+            questions.refetch();
+            approvals.refetch();
           }}
           testId="buddy-home-requests-error"
         />
@@ -67,8 +62,7 @@ const BuddyHomeRequests: React.FC = () => {
 };
 
 type EditorialProps = {
-  canFeedback: boolean;
-  speech: { text: string } | null | undefined;
+  claimedSpeech: { text: string } | null;
   sendFeedback: (choice: EditorialFeedback) => Promise<void>;
   feedbackStatus: string | null;
 };
@@ -77,14 +71,14 @@ const BuddyHomeEditorial: React.FC<{
   name: string;
   editorial: EditorialProps;
 }> = ({ name, editorial }) =>
-  editorial.canFeedback && editorial.speech ? (
+  editorial.claimedSpeech ? (
     <BuddySection
       title={`${buddyPossessive(name)} note`}
       icon={MessageCircle}
       aria-label="Buddy editorial message"
     >
       <Text as="p" size="2" className={styles.editorialText}>
-        {editorial.speech.text}
+        {editorial.claimedSpeech.text}
       </Text>
       <div className={styles.editorialActions}>
         {EDITORIAL_CHOICES.map(({ choice, label }) => (

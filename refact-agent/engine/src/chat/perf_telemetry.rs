@@ -130,6 +130,7 @@ impl ComponentCounters {
 }
 
 pub struct PerformanceTelemetry {
+    changes: tokio::sync::watch::Sender<u64>,
     enabled: AtomicBool,
     state_lock: RwLock<()>,
     collection_started_at_ms: AtomicU64,
@@ -139,6 +140,7 @@ pub struct PerformanceTelemetry {
 impl PerformanceTelemetry {
     pub fn new(enabled: bool) -> Self {
         Self {
+            changes: tokio::sync::watch::channel(0).0,
             enabled: AtomicBool::new(enabled),
             state_lock: RwLock::new(()),
             collection_started_at_ms: AtomicU64::new(now_ms()),
@@ -150,9 +152,25 @@ impl PerformanceTelemetry {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn notify_changed(&self) {
+        if self.changes.receiver_count() != 0 {
+            self.changes
+                .send_modify(|revision| *revision = revision.wrapping_add(1));
+        }
+    }
+
     pub fn set_enabled(&self, enabled: bool) {
-        let _guard = lock_write(&self.state_lock);
-        self.enabled.store(enabled, Ordering::Relaxed);
+        let changed = {
+            let _guard = lock_write(&self.state_lock);
+            self.enabled.swap(enabled, Ordering::Relaxed) != enabled
+        };
+        if changed {
+            self.notify_changed();
+        }
     }
 
     pub fn record(&self, event: &PerfEvent) -> bool {
@@ -170,6 +188,8 @@ impl PerformanceTelemetry {
             return false;
         }
         component.record(event);
+        drop(_guard);
+        self.notify_changed();
         true
     }
 
@@ -180,6 +200,8 @@ impl PerformanceTelemetry {
         }
         self.collection_started_at_ms
             .store(now_ms(), Ordering::Relaxed);
+        drop(_guard);
+        self.notify_changed();
     }
 
     pub fn snapshot(&self) -> PerformanceTelemetrySnapshot {
@@ -217,7 +239,6 @@ impl PerformanceTelemetry {
                     PerfComponent::SseSerialize,
                     PerfComponent::SseBroadcast,
                     PerfComponent::SseLagged,
-                    PerfComponent::TrajectorySaveMutexWait,
                     PerfComponent::TrajectoryMetricScan,
                     PerfComponent::TrajectoryIndexProjection,
                 ]),

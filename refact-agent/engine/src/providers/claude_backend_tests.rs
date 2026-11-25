@@ -1,5 +1,9 @@
 use super::*;
 
+fn operator_peer() -> Option<ConnectInfo<SocketAddr>> {
+    Some(ConnectInfo("127.0.0.1:12345".parse().unwrap()))
+}
+
 async fn json_body(response: Response<Body>) -> Value {
     serde_json::from_slice(&hyper::body::to_bytes(response.into_body()).await.unwrap()).unwrap()
 }
@@ -39,6 +43,8 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
             assert!(handle_v1_provider_oauth_start(
                 State(app.clone()),
                 path(),
+                operator_peer(),
+                HeaderMap::new(),
                 hyper::body::Bytes::new()
             )
             .await
@@ -47,13 +53,20 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
         assert!(handle_v1_provider_oauth_exchange(
             State(app.clone()),
             path(),
+            operator_peer(),
+            HeaderMap::new(),
             hyper::body::Bytes::from(r#"{"session_id":"unused","code":"unused"}"#)
         )
         .await
         .is_err());
-        let logout =
-            handle_v1_provider_oauth_logout(State(app.clone()), path(), hyper::body::Bytes::new())
-                .await;
+        let logout = handle_v1_provider_oauth_logout(
+            State(app.clone()),
+            path(),
+            operator_peer(),
+            HeaderMap::new(),
+            hyper::body::Bytes::new(),
+        )
+        .await;
         assert_eq!(
             logout.is_ok(),
             matches!(backend, "bedrock" | "vertex" | "foundry")
@@ -94,10 +107,7 @@ async fn native_backends_reject_oauth_codes_and_do_not_fetch_subscription_usage(
             ProviderQuotaSnapshot::unavailable("work-claude", "claude_code");
         cached_subscription.available = true;
         cached_subscription.source = ProviderQuotaSource::ClaudeCode;
-        gcx.quota_cache
-            .lock()
-            .await
-            .insert("work-claude".into(), cached_subscription);
+        seed_provider_quota(&gcx, cached_subscription).await;
         let quota = provider_quota_cached(gcx.clone(), "work-claude", "claude_code", false).await;
         assert!(!quota.available);
         assert_eq!(quota.source, ProviderQuotaSource::Unavailable);
@@ -217,11 +227,15 @@ async fn legacy_anthropic_alias_keeps_identity_and_models_without_oauth() {
     assert_eq!(detail["name"], "anthropic-work");
     assert_eq!(detail["base_provider"], "anthropic");
     assert_eq!(detail["display_name"], "Legacy work");
-    assert!(
-        handle_v1_provider_oauth_logout(State(app.clone()), path(), hyper::body::Bytes::new())
-            .await
-            .is_err()
-    );
+    assert!(handle_v1_provider_oauth_logout(
+        State(app.clone()),
+        path(),
+        operator_peer(),
+        HeaderMap::new(),
+        hyper::body::Bytes::new()
+    )
+    .await
+    .is_err());
     assert!(handle_v1_provider_models(State(app), path()).await.is_ok());
 }
 
@@ -292,9 +306,15 @@ async fn console_persistence_is_mode_bound_and_logout_preserves_subscription() {
     )
     .await;
     assert!(usage["error"].as_str().unwrap().contains("unsupported"));
-    handle_v1_provider_oauth_logout(State(app), path(), hyper::body::Bytes::new())
-        .await
-        .unwrap();
+    handle_v1_provider_oauth_logout(
+        State(app),
+        path(),
+        operator_peer(),
+        HeaderMap::new(),
+        hyper::body::Bytes::new(),
+    )
+    .await
+    .unwrap();
     let saved: serde_yaml::Value =
         serde_yaml::from_slice(&tokio::fs::read(&file).await.unwrap()).unwrap();
     assert_eq!(
@@ -332,6 +352,8 @@ async fn native_cleanup_after_backend_change_never_clears_oauth_tokens() {
         Path(ProviderPathParams {
             name: "work-native".into(),
         }),
+        operator_peer(),
+        HeaderMap::new(),
         hyper::body::Bytes::from(r#"{"session_id":"already-cancelled"}"#),
     )
     .await
@@ -348,6 +370,8 @@ async fn native_cleanup_after_backend_change_never_clears_oauth_tokens() {
         Path(ProviderPathParams {
             name: "work-native".into(),
         }),
+        operator_peer(),
+        HeaderMap::new(),
         hyper::body::Bytes::from(r#"{"session_id":"unknown","code":""}"#),
     )
     .await

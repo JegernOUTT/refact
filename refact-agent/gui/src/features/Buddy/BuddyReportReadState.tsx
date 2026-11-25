@@ -24,7 +24,7 @@ export function BuddyReportReadState({
     endpoint_identity: endpointIdentity,
   };
   const { currentData, error, isFetching, refetch } =
-    useGetBuddyWorkReadStateQuery(args, { refetchOnMountOrArgChange: true });
+    useGetBuddyWorkReadStateQuery(args);
   const [markRead, result] = useMarkBuddyWorkReadMutation();
   const pending = useRef(false);
   const [failed, setFailed] = useState(false);

@@ -6,9 +6,9 @@
 //! verifier execution itself: the isolated worktree is observed through the
 //! live native edit scope immediately BEFORE the verifier stream starts and
 //! again immediately AFTER the reply arrives. Only when both observations are
-//! byte-identical, the live authority is still valid after the stream, every
-//! changed path is one of the exact mandate targets, and the finalized native
-//! verdict for that very reply is MET does an immutable `EngineeringProof`
+//! byte-identical, the exact edit binding is live at registration and promotion,
+//! every changed path is one of the exact mandate targets, and the finalized
+//! native verdict for that very reply is MET does an immutable `EngineeringProof`
 //! become available to the parent supervisor.
 //!
 //! Nothing here marks a goal MET, edits goal criteria, or trusts worker text
@@ -17,10 +17,10 @@
 //! untracked, symlink-aware) plus direct target-file content hashing; no
 //! shell or arbitrary process is spawned for fingerprinting.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use chrono::Utc;
 use refact_buddy_core::operator_types::{ProjectIdentity, WorkerIdentity};
@@ -118,7 +118,7 @@ pub struct PendingCapture {
 struct PendingRecord {
     nonce: String,
     registered_at_ms: u64,
-    authority: refact_chat_api::SupervisionCommandGuard,
+    scope: Arc<NativeSnapshotScope>,
     goal_version: u32,
     goal_content: String,
     goal_criteria: Vec<GoalCriterion>,
@@ -466,22 +466,34 @@ pub async fn capture_before_stream(
 
 /// Native binding immediately AFTER the verifier reply. Re-validates the live
 /// authority, re-observes the source, and registers a private pending record
-/// keyed by the exact reply only when nothing changed. Any failure simply
-/// leaves no pending record: the verdict is untouched but no proof can exist.
+/// keyed by the exact reply only when nothing changed. Failure registers no
+/// new record and leaves the verdict untouched.
 pub async fn bind_after_stream(
     capture: PendingCapture,
     verifier_reply: &str,
 ) -> Result<(), String> {
     capture.scope.revalidate()?;
     let after = observe(&capture.cache_dir, &capture.scope).await?;
+    let record = prepare_pending(capture, after, verifier_reply)?;
+    let mut registry = registry()
+        .lock()
+        .map_err(|_| "proof registry unavailable")?;
+    register_pending(&mut registry, record)
+}
+
+fn prepare_pending(
+    capture: PendingCapture,
+    after: SourceObservation,
+    verifier_reply: &str,
+) -> Result<PendingRecord, String> {
     if after != capture.before {
         return Err("isolated source changed during native verification".into());
     }
     capture.scope.revalidate()?;
-    let record = PendingRecord {
+    Ok(PendingRecord {
         nonce: uuid::Uuid::new_v4().to_string(),
         registered_at_ms: now_ms(),
-        authority: capture.scope.authority().clone(),
+        scope: Arc::new(capture.scope),
         goal_version: capture.goal_version,
         goal_content: capture.goal_content,
         goal_criteria: capture.goal_criteria,
@@ -489,24 +501,33 @@ pub async fn bind_after_stream(
         observed_before_at: capture.observed_before_at,
         observed_after_at: Utc::now().to_rfc3339(),
         source: after,
-    };
-    let mut registry = registry()
-        .lock()
-        .map_err(|_| "proof registry unavailable")?;
-    prune(&mut registry, record.registered_at_ms);
-    registry.pending.retain(|(chat, existing)| {
-        chat != capture.scope.chat_id()
-            || existing.goal_version != record.goal_version
-            || existing.goal_content != record.goal_content
-            || existing.goal_criteria != record.goal_criteria
-            || existing.verifier_reply_digest != record.verifier_reply_digest
-    });
-    if registry.pending.len() >= MAX_PENDING {
-        registry.pending.remove(0);
+    })
+}
+
+fn register_pending(registry: &mut Registry, record: PendingRecord) -> Result<(), String> {
+    prune(registry, record.registered_at_ms);
+    let scope = record.scope.clone();
+    let pending = &mut registry.pending;
+    let displaced_index = pending
+        .iter()
+        .position(|(chat, existing)| {
+            chat == scope.chat_id()
+                && existing.goal_version == record.goal_version
+                && existing.goal_content == record.goal_content
+                && existing.goal_criteria == record.goal_criteria
+                && existing.verifier_reply_digest == record.verifier_reply_digest
+        })
+        .or_else(|| (pending.len() >= MAX_PENDING).then_some(0));
+    if displaced_index.is_none() {
+        pending.reserve(1);
     }
-    registry
-        .pending
-        .push((capture.scope.chat_id().to_string(), record));
+    let entry = (scope.chat_id().to_owned(), record);
+    let displaced = scope.with_live_proof_binding(scope.chat_id(), || {
+        let displaced = displaced_index.map(|index| pending.remove(index));
+        pending.push(entry);
+        displaced
+    })?;
+    drop(displaced);
     Ok(())
 }
 
@@ -526,7 +547,27 @@ pub fn finalize_met(
     let Ok(mut registry) = registry().lock() else {
         return false;
     };
-    prune(&mut registry, now_ms());
+    promote_pending(
+        &mut registry,
+        chat_id,
+        goal_version,
+        goal_content,
+        goal_criteria,
+        digest,
+        attempt_at_ms,
+    )
+}
+
+fn promote_pending(
+    registry: &mut Registry,
+    chat_id: &str,
+    goal_version: u32,
+    goal_content: &str,
+    goal_criteria: &[GoalCriterion],
+    digest: String,
+    attempt_at_ms: u64,
+) -> bool {
+    prune(registry, now_ms());
     let Some(index) = registry.pending.iter().position(|(chat, record)| {
         chat == chat_id
             && record.goal_version == goal_version
@@ -537,26 +578,20 @@ pub fn finalize_met(
         return false;
     };
     let (_, record) = registry.pending.remove(index);
-    // The authority must still be live at finalization: a proof is never
-    // minted for a revoked or expired mandate even if the stream succeeded.
-    if super::supervision_authority::with_command_guard(Some(&record.authority), chat_id, || Ok(()))
-        .is_err()
-    {
-        return false;
-    }
+    let authority = record.scope.authority();
     let proof = EngineeringProof {
         schema_version: SCHEMA_VERSION,
         project: ProjectIdentity {
-            project_id: record.authority.project_id.clone(),
+            project_id: authority.project_id.clone(),
             canonical_root: record.source.source_workspace_root.clone(),
         },
         worker: WorkerIdentity {
-            worker_id: record.authority.worker_id.clone(),
-            engine_instance_id: record.authority.engine_instance_id.clone(),
-            epoch: record.authority.worker_epoch,
+            worker_id: authority.worker_id.clone(),
+            engine_instance_id: authority.engine_instance_id.clone(),
+            epoch: authority.worker_epoch,
         },
-        mandate_id: record.authority.mandate_id.clone(),
-        owner_epoch: record.authority.owner_epoch,
+        mandate_id: authority.mandate_id.clone(),
+        owner_epoch: authority.owner_epoch,
         child_chat_id: chat_id.to_string(),
         goal_version,
         goal_content: record.goal_content,
@@ -568,23 +603,40 @@ pub fn finalize_met(
         source: record.source,
     };
     let _ = record.nonce;
-    if registry.authorized.len() >= MAX_AUTHORIZED && !registry.authorized.contains_key(chat_id) {
-        if let Some(oldest) = registry
+    let replacing = registry.authorized.contains_key(chat_id);
+    let oldest = if registry.authorized.len() >= MAX_AUTHORIZED && !replacing {
+        registry
             .authorized
             .iter()
             .min_by_key(|(_, record)| record.registered_at_ms)
             .map(|(chat, _)| chat.clone())
-        {
-            registry.authorized.remove(&oldest);
-        }
+    } else {
+        None
+    };
+    if !replacing {
+        registry.authorized.reserve(1);
     }
-    registry.authorized.insert(
-        chat_id.to_string(),
-        AuthorizedRecord {
-            registered_at_ms: now_ms(),
-            proof,
-        },
-    );
+    let slot = registry.authorized.entry(chat_id.to_owned());
+    let authorized = AuthorizedRecord {
+        registered_at_ms: now_ms(),
+        proof,
+    };
+    let Ok(displaced) = record
+        .scope
+        .with_live_proof_binding(chat_id, || match slot {
+            Entry::Occupied(mut slot) => Some(slot.insert(authorized)),
+            Entry::Vacant(slot) => {
+                slot.insert(authorized);
+                None
+            }
+        })
+    else {
+        return false;
+    };
+    drop(displaced);
+    if let Some(oldest) = oldest {
+        registry.authorized.remove(&oldest);
+    }
     true
 }
 
@@ -728,6 +780,7 @@ pub async fn compare_current_source(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use super::super::supervision_authority::{invalidate, test_engineering_spawn, NativeSpawnGuard};
     use crate::worktrees::types::CreateWorktreeRequest;
 
     fn git(cwd: &Path, args: &[&str]) {
@@ -802,8 +855,12 @@ pub(crate) mod tests {
     }
 
     fn facts(fx: &Fixture) -> SessionFacts {
+        facts_for_chat(&fx.chat_id)
+    }
+
+    fn facts_for_chat(chat_id: &str) -> SessionFacts {
         SessionFacts {
-            chat_id: fx.chat_id.clone(),
+            chat_id: chat_id.to_owned(),
             goal_version: 1,
             goal_content: "edit a".into(),
             goal_criteria: vec![GoalCriterion {
@@ -813,6 +870,158 @@ pub(crate) mod tests {
                 verify_command: None,
             }],
         }
+    }
+
+    const FIXTURE_REPLY: &str = "GOAL: MET\nCRITERION C1: MET";
+
+    struct InertProofFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        spawn: NativeSpawnGuard,
+        mandate_id: String,
+        facts: SessionFacts,
+    }
+
+    impl InertProofFixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(temp.path()).unwrap();
+            let facts = facts_for_chat(&uuid::Uuid::new_v4().to_string());
+            let (spawn, mandate_id) = test_engineering_spawn(&facts.chat_id, vec!["a.txt".into()]);
+            Self {
+                _temp: temp,
+                root,
+                spawn,
+                mandate_id,
+                facts,
+            }
+        }
+
+        fn bind(&self) -> NativeSnapshotScope {
+            let chat_id = &self.facts.chat_id;
+            self.spawn
+                .bind_edit_scope(chat_id, Some(&self.root))
+                .unwrap();
+            native_edit_scope_for_chat(chat_id)
+                .unwrap()
+                .validated_snapshot_scope(chat_id)
+                .unwrap()
+        }
+
+        fn prepare(&self, scope: NativeSnapshotScope) -> PendingRecord {
+            let source = SourceObservation {
+                worktree_id: "inert".into(),
+                worktree_root: self.root.to_string_lossy().into_owned(),
+                source_workspace_root: self.root.join("source").to_string_lossy().into_owned(),
+                baseline_head: "a".repeat(40),
+                current_head: "a".repeat(40),
+                patch_digest: "b".repeat(64),
+                content_digest: "c".repeat(64),
+                target_files: scope.target_files().to_vec(),
+                changed_files: Vec::new(),
+            };
+            let capture = PendingCapture {
+                scope,
+                cache_dir: self.root.clone(),
+                goal_version: self.facts.goal_version,
+                goal_content: self.facts.goal_content.clone(),
+                goal_criteria: self.facts.goal_criteria.clone(),
+                observed_before_at: Utc::now().to_rfc3339(),
+                before: source.clone(),
+            };
+            prepare_pending(capture, source, FIXTURE_REPLY).unwrap()
+        }
+
+        fn promote(&self, registry: &mut Registry) -> bool {
+            promote_pending(
+                registry,
+                &self.facts.chat_id,
+                self.facts.goal_version,
+                &self.facts.goal_content,
+                &self.facts.goal_criteria,
+                sha256_hex(FIXTURE_REPLY.as_bytes()),
+                now_ms(),
+            )
+        }
+    }
+
+    impl Drop for InertProofFixture {
+        fn drop(&mut self) {
+            invalidate(&self.mandate_id).unwrap();
+        }
+    }
+
+    #[test]
+    fn identical_rebinding_after_pending_refuses_promotion_without_eviction() {
+        let fx = InertProofFixture::new();
+        let scope = fx.bind();
+        let mut registry = Registry {
+            pending: Vec::new(),
+            authorized: HashMap::new(),
+        };
+        register_pending(&mut registry, fx.prepare(scope.clone())).unwrap();
+        assert!(fx.promote(&mut registry));
+        let chat = &fx.facts.chat_id;
+        let authorized = registry.authorized.remove(chat).unwrap();
+        assert_eq!(authorized.proof.mandate_id, fx.mandate_id);
+        for index in 0..MAX_AUTHORIZED {
+            let other = format!("retained-{index}");
+            let mut proof = authorized.proof.clone();
+            proof.child_chat_id = other.clone();
+            registry.authorized.insert(
+                other,
+                AuthorizedRecord {
+                    registered_at_ms: authorized.registered_at_ms,
+                    proof,
+                },
+            );
+        }
+        register_pending(&mut registry, fx.prepare(scope.clone())).unwrap();
+        let fresh = fx.bind();
+        assert_eq!(fresh.authority(), scope.authority());
+        assert_eq!(fresh.worktree_root(), scope.worktree_root());
+        assert_eq!(fresh.target_files(), scope.target_files());
+        assert!(!fx.promote(&mut registry));
+        assert!(!registry.authorized.contains_key(chat));
+        assert_eq!(registry.authorized.len(), MAX_AUTHORIZED);
+        assert!(registry.pending.is_empty());
+
+        register_pending(&mut registry, fx.prepare(fresh)).unwrap();
+        assert!(fx.promote(&mut registry));
+        let proof = &registry.authorized[chat].proof;
+        assert_eq!(proof.mandate_id, fx.mandate_id);
+        assert_eq!(
+            proof.verifier_reply_digest,
+            sha256_hex(FIXTURE_REPLY.as_bytes())
+        );
+        assert_eq!(proof.source, authorized.proof.source);
+        assert_eq!(registry.authorized.len(), MAX_AUTHORIZED);
+    }
+
+    #[test]
+    fn stale_prepared_registration_preserves_pending_capacity() {
+        let fx = InertProofFixture::new();
+        let prepared = fx.prepare(fx.bind());
+        let mut registry = Registry {
+            pending: (0..MAX_PENDING)
+                .map(|index| (format!("pending-{index}"), prepared.clone()))
+                .collect(),
+            authorized: HashMap::new(),
+        };
+        let fresh = fx.bind();
+        assert!(register_pending(&mut registry, prepared.clone()).is_err());
+        assert_eq!(registry.pending.len(), MAX_PENDING);
+        assert_eq!(registry.pending[0].0, "pending-0");
+
+        let current = fx.prepare(fresh);
+        let nonce = current.nonce.clone();
+        register_pending(&mut registry, current).unwrap();
+        assert_eq!(registry.pending.len(), MAX_PENDING);
+        assert_eq!(registry.pending[0].0, "pending-1");
+        assert!(register_pending(&mut registry, prepared).is_err());
+        let (chat, record) = registry.pending.last().unwrap();
+        assert_eq!(chat, &fx.facts.chat_id);
+        assert_eq!(record.nonce, nonce);
     }
 
     #[tokio::test]

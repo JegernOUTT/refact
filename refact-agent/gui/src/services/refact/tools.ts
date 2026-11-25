@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
 import {
@@ -28,33 +29,7 @@ export const toolsApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["TOOL_GROUPS"],
   endpoints: (builder) => ({
-    getToolGroups: builder.query<ToolGroup[], undefined>({
-      providesTags: ["TOOL_GROUPS"],
-      queryFn: async (_args, api, _extraOptions, baseQuery) => {
-        const getState = api.getState as () => RootState;
-        const state = getState();
-        const url = buildApiUrlFromState(state, TOOLS);
-        const result = await baseQuery({
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-        if (result.error) return result;
-        if (!Array.isArray(result.data)) {
-          return {
-            error: {
-              error: "Invalid response from tools",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-        const toolGroups = result.data.filter((d) => isToolGroup(d));
-        return { data: toolGroups };
-      },
-    }),
     updateToolGroups: builder.mutation<{ success: true }, ToolGroupUpdate[]>({
       queryFn: async (newToolGroups, api, _extraOptions, baseQuery) => {
         const getState = api.getState as () => RootState;
@@ -153,7 +128,6 @@ export const toolsApi = createApi({
       },
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
 export type ToolGroupUpdate = {
@@ -291,4 +265,8 @@ export function isToolEditResult(data: unknown): data is ToolEditResult {
   }
 
   return data.chunks.every(isDiffChunk);
+}
+
+export function useCatalogToolGroups() {
+  return useBusProjection<ToolGroup[]>({ topic: "catalog.tools" });
 }

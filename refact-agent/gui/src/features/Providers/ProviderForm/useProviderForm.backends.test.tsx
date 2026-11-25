@@ -64,7 +64,10 @@ describe("backend partial saves", () => {
       http.post("*/v1/providers/claude_code_work", async ({ request }) => {
         payload = await request.json();
         Object.assign(settings, payload);
-        return HttpResponse.json({ success: true });
+        return HttpResponse.json({
+          success: true,
+          provider: { ...provider, settings, runtime: null },
+        });
       }),
     );
     const { user } = render(<Harness />, {

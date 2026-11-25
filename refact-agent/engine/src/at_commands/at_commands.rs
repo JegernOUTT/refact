@@ -1,7 +1,7 @@
 use indexmap::IndexMap;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::mpsc;
 
 use async_trait::async_trait;
@@ -60,6 +60,7 @@ pub struct AtCommandsContext {
     pub abort_flag: Arc<AtomicBool>,
     /// Latched originating-turn cancellation, independent of a tool job's abort.
     pub execution_abort: Arc<AtomicBool>,
+    pub execution_cancellation: tokio_util::sync::CancellationToken,
     pub activity_stamp: Option<Arc<AtomicU64>>,
 }
 
@@ -168,20 +169,20 @@ impl AtCommandsContext {
         let global_context = app.gcx.clone();
         let session = app.chat.sessions.read().await.get(&chat_id).cloned();
         let abort_flag = abort_flag.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let (derived_privacy_zones, execution_abort) = match session {
+        let (derived_privacy_zones, execution_abort, session_cancellation) = match session {
             Some(session) => {
                 let session = session.lock().await;
-                let execution_abort = if Arc::ptr_eq(&abort_flag, &session.abort_flag) {
-                    session.execution_abort.clone()
+                let (execution_abort, cancellation) = if Arc::ptr_eq(&abort_flag, &session.abort_flag) {
+                    (session.execution_abort.clone(), Some(session.execution_cancellation.clone()))
                 } else {
-                    // Runner-owned contexts supply their own origin-bound flag.
-                    abort_flag.clone()
+                    (abort_flag.clone(), None)
                 };
-                (session.derived_privacy_zones.clone(), execution_abort)
+                (session.derived_privacy_zones.clone(), execution_abort, cancellation)
             }
             None => (
                 crate::privacy::records::new_derived_privacy_zones(),
                 abort_flag.clone(),
+                None,
             ),
         };
         let background_agent_id = if !chat_id.starts_with("subchat-") {
@@ -189,6 +190,14 @@ impl AtCommandsContext {
         } else {
             app.agents.find_agent_id_by_child_chat_id(&chat_id).await
         };
+        let execution_cancellation = match (session_cancellation, background_agent_id.as_ref()) {
+            (Some(token), _) => token,
+            (None, Some(agent_id)) => app.agents.abort_token_for(agent_id, &abort_flag).await.unwrap_or_default(),
+            (None, None) => tokio_util::sync::CancellationToken::new(),
+        };
+        if execution_abort.load(Ordering::Acquire) {
+            execution_cancellation.cancel();
+        }
         let child_tool_ceiling = background_agent_id.as_ref().map(|id| {
             app.agent_executions
                 .saved_config(id)
@@ -238,6 +247,7 @@ impl AtCommandsContext {
             subchat_rx: Arc::new(AMutex::new(rx)),
             abort_flag,
             execution_abort,
+            execution_cancellation,
             activity_stamp: None,
         }
     }
@@ -295,6 +305,7 @@ impl AtCommandsContext {
             subchat_rx: Arc::new(AMutex::new(rx)),
             abort_flag,
             execution_abort: self.execution_abort.clone(),
+            execution_cancellation: self.execution_cancellation.clone(),
             activity_stamp: self.activity_stamp.clone(),
         })
     }

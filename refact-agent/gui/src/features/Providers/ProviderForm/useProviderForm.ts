@@ -9,7 +9,7 @@ import {
   providersApi,
   useGetProviderSchemaQuery,
 } from "../../../services/refact";
-import { useAppDispatch } from "../../../hooks";
+import { useAppDispatch } from "../../../hooks/useAppDispatch";
 import type { SchemaFieldDef } from "./SchemaField";
 import {
   effectiveClaudeBackend,
@@ -90,10 +90,36 @@ export async function parseSchema(yamlStr: string): Promise<ParsedSchema> {
 
 export function useProviderForm({ providerName }: { providerName: string }) {
   const dispatch = useAppDispatch();
-  const { data: providerDetail, isSuccess: isProviderLoadedSuccessfully } =
-    useGetProviderQuery({ providerName });
-  const { data: schemaData } = useGetProviderSchemaQuery({ providerName });
+  const {
+    currentData: providerDetail,
+    isSuccess: isProviderLoadedSuccessfully,
+    isError: detailError,
+    refetch: reloadDetail,
+  } = useGetProviderQuery({ providerName });
+  const {
+    currentData: schemaData,
+    isError: schemaError,
+    refetch: reloadSchema,
+  } = useGetProviderSchemaQuery({ providerName });
   const { data: configuredProviders } = useGetConfiguredProvidersQuery();
+  const current = configuredProviders?.providers.find(
+    (item) => item.name === providerName,
+  );
+  const [reloadRequired, setReloadRequired] = useState(false);
+  const editorStale =
+    reloadRequired ||
+    (providerDetail !== undefined &&
+      ((current?.revision != null &&
+        current.revision !== providerDetail.revision) ||
+        (providerDetail.revision != null &&
+          configuredProviders !== undefined &&
+          current === undefined)));
+  const reloadEditor = useCallback(() => {
+    void Promise.all([reloadDetail().unwrap(), reloadSchema().unwrap()]).then(
+      () => setReloadRequired(false),
+      () => setReloadRequired(true),
+    );
+  }, [reloadDetail, reloadSchema]);
 
   const [parsedSchema, setParsedSchema] = useState<ParsedSchema | null>(null);
   const [areShowingExtraFields, setAreShowingExtraFields] = useState(false);
@@ -158,7 +184,8 @@ export function useProviderForm({ providerName }: { providerName: string }) {
 
   const handleSettingsSave = useCallback(
     async (settings: Record<string, unknown>) => {
-      if (!providerDetail) throw new Error("Provider not loaded");
+      if (!providerDetail || editorStale)
+        throw new Error("Reload the provider to edit its settings.");
       const response = await updateProvider({
         providerName,
         settings: {
@@ -169,21 +196,34 @@ export function useProviderForm({ providerName }: { providerName: string }) {
       if (response.error) {
         throw new Error("Failed to save");
       }
+      const savedProvider = response.data.provider;
+      if (!savedProvider) {
+        setReloadRequired(true);
+        return;
+      }
       dispatch(
-        providersApi.util.invalidateTags([
-          { type: "PROVIDER", id: providerName },
-          { type: "PROVIDERS", id: "LIST" },
-          { type: "AVAILABLE_MODELS", id: providerName },
-        ]),
+        providersApi.util.updateQueryData(
+          "getProvider",
+          { providerName },
+          (currentDetail) =>
+            currentDetail.revision != null &&
+            (savedProvider.revision == null ||
+              savedProvider.revision < currentDetail.revision)
+              ? currentDetail
+              : savedProvider,
+        ),
       );
+      return savedProvider;
     },
-    [providerDetail, providerName, updateProvider, dispatch],
+    [dispatch, providerDetail, providerName, updateProvider, editorStale],
   );
 
   const detailedProvider: ProviderDetailResponse | undefined = providerDetail;
 
   const handleFieldSave = useCallback(
-    (key: string, value: unknown) => handleSettingsSave({ [key]: value }),
+    async (key: string, value: unknown) => {
+      await handleSettingsSave({ [key]: value });
+    },
     [handleSettingsSave],
   );
 
@@ -199,5 +239,8 @@ export function useProviderForm({ providerName }: { providerName: string }) {
     configuredProviders,
     detailedProvider,
     isProviderLoadedSuccessfully,
+    editorStale,
+    editorError: detailError || schemaError,
+    reloadEditor,
   };
 }

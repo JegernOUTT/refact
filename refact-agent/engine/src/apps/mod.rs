@@ -12,7 +12,10 @@ pub mod protocol;
 mod tests;
 mod views;
 pub use commands::{execute, Caller, Command};
-pub use views::{EventEnvelope, Subscription};
+#[cfg(test)]
+pub(crate) use tests::subscribe_view;
+pub use views::EventEnvelope;
+pub(crate) use views::Views;
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use refact_apps_core::AppStore;
@@ -25,12 +28,13 @@ pub struct AppRuntime {
     pub store: AppStore,
     pub root: PathBuf,
     pub views: Arc<Mutex<views::Views>>,
-    pub events: Arc<views::EventBus>,
+    pub events: Arc<views::EventJournal>,
     pub activation: Mutex<()>,
     pub actions: Mutex<actions::ActionRuntime>,
     pub automation: Arc<refact_scheduler_core::sources::AutomationService>,
     pub generic: Arc<crate::scheduler::generic_runtime::GenericAutomationRuntime>,
     forwarder: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    _store_watcher: Option<notify::RecommendedWatcher>,
     pub process_sources: Arc<process_sources::ProcessSourceAdapter>,
     process_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -88,45 +92,76 @@ impl AppRuntimes {
             automation.clone(),
         )?;
         generic.tick().await?;
-        let process_sources =
-            process_sources::ProcessSourceAdapter::new(gcx, root.clone(), automation.clone());
+        let process_sources = process_sources::ProcessSourceAdapter::new(
+            gcx.clone(),
+            root.clone(),
+            automation.clone(),
+        );
         let process_task = process_sources.start();
         let mut subscription = automation.subscribe();
-        let events = Arc::new(views::EventBus::new());
+        automation.activate().await?;
+        let events = Arc::new(views::EventJournal::new());
         let forward_events = events.clone();
         let views = Arc::new(Mutex::new(views::Views::default()));
         let demand_views = views.clone();
         let demand_automation = automation.clone();
-        let demand_store = store.clone();
+        let closed = gcx.client_state.cancellation();
+        let mut interests = gcx.event_bus.interest_changes();
+        let mut membership = crate::event_bus::apps_topics::MEMBERSHIP.subscribe();
+        let mut workspace = gcx.workspace_changed_tx.as_ref().map(|tx| tx.subscribe());
         let forwarder = tokio::spawn(async move {
             let mut demands = std::collections::HashSet::new();
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut dirty = true;
             loop {
-                tokio::select! {
-                    event=subscription.recv()=>match event {
-                        Ok(event)=>forward_events.emit("source",serde_json::to_value(event).unwrap_or_default()),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_))=>forward_events.emit("reset",serde_json::json!({"reason":"source_gap"})),
-                        Err(_)=>break,
-                    },
-                    _=interval.tick()=>{
-                        let active=demand_views.lock().await.active();
-                        let mut next=std::collections::HashSet::new();
-                        for (id,view) in active {
-                            let Ok(record)=demand_store.get_by_id(view.app_id).await else{continue};
-                            let Ok(bundle)=demand_store.published(&record.slug).await else{continue};
-                            if bundle.revision!=view.revision{continue;}
-                            for source in bundle.manifest.sources {
-                                next.insert((view.app_id.to_string(),source.source_id,format!("view:{id}")));
-                            }
+                if dirty {
+                    let active = demand_views.lock().await.active();
+                    let mut next = std::collections::HashSet::new();
+                    for (id, view) in active {
+                        if !view.live() {
+                            continue;
                         }
-                        for (app,source,consumer) in demands.difference(&next){let _=demand_automation.set_demand(app,source,consumer,false).await;}
-                        for (app,source,consumer) in next.difference(&demands){let _=demand_automation.set_demand(app,source,consumer,true).await;}
-                        demands=next;
+                        for source in view.source_ids {
+                            next.insert((view.app_id.to_string(), source, format!("view:{id}")));
+                        }
                     }
+                    for (app, source, consumer) in demands.difference(&next) {
+                        let _ = demand_automation
+                            .set_demand(app, source, consumer, false)
+                            .await;
+                    }
+                    let mut applied = std::collections::HashSet::new();
+                    for (app, source, consumer) in next {
+                        if demands.contains(&(app.clone(), source.clone(), consumer.clone()))
+                            || demand_automation
+                                .set_demand(&app, &source, &consumer, true)
+                                .await
+                                .is_ok()
+                        {
+                            applied.insert((app, source, consumer));
+                        }
+                    }
+                    demands = applied;
+                    dirty = false;
+                }
+                tokio::select! {
+                    _ = closed.cancelled() => break,
+                    changed = workspace_signal(&mut workspace) => {
+                        if !changed { break; }
+                        demand_views.lock().await.clear();
+                        crate::event_bus::apps_topics::CHANGE.bump();
+                        dirty = true;
+                    }
+                    changed = interests.changed() => if changed.is_err() { break; } else { dirty = true; },
+                    changed = membership.changed() => if changed.is_err() { break; } else { dirty = true; },
+                    event = subscription.recv() => match event {
+                        Ok(event) => forward_events.emit_source(event),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { forward_events.emit("reset", serde_json::json!({"reason":"source_gap"})); },
+                        Err(_) => break,
+                    },
                 }
             }
         });
-        automation.activate().await?;
+        let store_watcher = watch_store(&root);
         let runtime = Arc::new(AppRuntime {
             store,
             root: root.clone(),
@@ -137,6 +172,7 @@ impl AppRuntimes {
             automation,
             generic,
             forwarder: Mutex::new(Some(forwarder)),
+            _store_watcher: store_watcher,
             process_sources,
             process_task: Mutex::new(Some(process_task)),
         });
@@ -147,7 +183,6 @@ impl AppRuntimes {
         let projects = std::mem::take(&mut *self.projects.lock().await);
         for runtime in projects.values() {
             runtime.views.lock().await.clear();
-            runtime.events.close();
             runtime.process_sources.shutdown().await;
             if let Some(handle) = runtime.process_task.lock().await.take() {
                 let _ = handle.await;
@@ -160,6 +195,52 @@ impl AppRuntimes {
             }
         }
     }
+}
+
+async fn workspace_signal(source: &mut Option<tokio::sync::broadcast::Receiver<()>>) -> bool {
+    match source {
+        Some(source) => !matches!(
+            source.recv().await,
+            Err(tokio::sync::broadcast::error::RecvError::Closed)
+        ),
+        None => std::future::pending().await,
+    }
+}
+
+fn watch_store(root: &std::path::Path) -> Option<notify::RecommendedWatcher> {
+    use notify::{RecursiveMode, Watcher};
+    let store = root.join(".refact/apps");
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_err()
+            || event.is_ok_and(|event| !matches!(event.kind, notify::EventKind::Access(_)))
+        {
+            crate::event_bus::apps_topics::store_changed();
+        }
+    })
+    .and_then(|mut watcher| {
+        watcher.watch(&store, RecursiveMode::Recursive)?;
+        Ok(watcher)
+    });
+    match watcher {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            tracing::warn!(%error, "could not watch app store");
+            None
+        }
+    }
+}
+
+pub(crate) async fn catalog(runtime: &AppRuntime) -> Result<serde_json::Value, String> {
+    let (listing, mut artwork) = runtime.store.list_projected(icon::project).await?;
+    let mut result = serde_json::to_value(&listing).map_err(|e| e.to_string())?;
+    if let Some(apps) = result["apps"].as_array_mut() {
+        for (value, record) in apps.iter_mut().zip(&listing.apps) {
+            if let Some(Some(icon)) = artwork.remove(&record.slug) {
+                value["icon_artwork"] = serde_json::to_value(icon).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    Ok(result)
 }
 
 pub(crate) async fn work_caller(
@@ -240,6 +321,9 @@ pub async fn validate_binding(
                 .cloned()
                 .ok_or("binding chat unavailable")?;
             let session = session.lock().await;
+            if session.closed {
+                return Err("binding chat unavailable".into());
+            }
             let workspace = session
                 .thread
                 .app_workspace
@@ -279,6 +363,16 @@ pub async fn document(
     chat_id: Option<String>,
     binding_id: Option<uuid::Uuid>,
 ) -> Result<serde_json::Value, String> {
+    document_at_revision(app, app_id, chat_id, binding_id, None).await
+}
+
+pub(crate) async fn document_at_revision(
+    app: &crate::app_state::AppState,
+    app_id: uuid::Uuid,
+    chat_id: Option<String>,
+    binding_id: Option<uuid::Uuid>,
+    expected_revision: Option<&str>,
+) -> Result<serde_json::Value, String> {
     let host = chat_id
         .as_ref()
         .map(|chat_id| Caller::HostChat {
@@ -301,6 +395,9 @@ pub async fn document(
     let _activation = runtime.activation.lock().await;
     let record = runtime.store.get_by_id(app_id).await?;
     let bundle = runtime.store.published(&record.slug).await?;
+    if expected_revision.is_some_and(|expected| expected != bundle.revision) {
+        return Err("published revision conflict".into());
+    }
     runtime
         .automation
         .configure(

@@ -161,23 +161,28 @@ describe("usePaneTabGeometry lifecycle", () => {
     vi.useRealTimers();
   });
 
-  it("recovers when the group mounts after the first frame and cancels missing-DOM retries", () => {
+  it("recovers from a late mount and removal without retry timers or resize", () => {
+    let deliverMutations: () => void = () => {
+      throw new Error("Mutation observer was not installed");
+    };
+    vi.stubGlobal(
+      "MutationObserver",
+      class extends MutationObserver {
+        constructor(callback: MutationCallback) {
+          super(callback);
+          deliverMutations = () => callback(this.takeRecords(), this);
+        }
+      },
+    );
     const view = render(createElement(Harness));
     bounds(latest.slotRef.current, slot.left, slot.right, 0);
     flushFrame();
     expect(latest.sections).toBeNull();
-    expect(vi.getTimerCount()).toBe(1);
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
-    flushFrame();
-    expect(latest.sections).toBeNull();
-    expect(vi.getTimerCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
 
     const { root, panes } = mountGroup();
-    act(() => {
-      vi.advanceTimersByTime(100);
-    });
+    deliverMutations();
+    expect(frames.size).toBe(1);
     flushFrame();
     expect(latest.sections).toEqual([
       { id: "a", left: 296, width: 300 },
@@ -190,11 +195,10 @@ describe("usePaneTabGeometry lifecycle", () => {
     expect(vi.getTimerCount()).toBe(0);
 
     root.remove();
-    act(() => {
-      window.dispatchEvent(new Event("resize"));
-    });
+    deliverMutations();
     flushFrame();
-    expect(vi.getTimerCount()).toBe(1);
+    expect(latest.sections).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
     view.unmount();
     expect(observer.disconnect).toHaveBeenCalled();
     expect(vi.getTimerCount()).toBe(0);
@@ -250,7 +254,7 @@ describe("usePaneTabGeometry lifecycle", () => {
     const slotBounds = bounds(latest.slotRef.current, slot.left, slot.right, 0);
     flushFrame();
     expect(latest.sections?.[0].left).toBe(296);
-    const queries = vi.spyOn(document, "querySelectorAll");
+    const queries = vi.spyOn(document, "querySelector");
     view.rerender(createElement(Harness));
     expect(queries).not.toHaveBeenCalled();
     expect(slotBounds).toHaveBeenCalledTimes(1);

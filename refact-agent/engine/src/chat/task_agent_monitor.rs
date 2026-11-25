@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AMutex;
 
 use chrono::Utc;
 use serde_json::json;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep_until};
 
 use crate::app_state::AppState;
 use crate::tasks::storage;
@@ -34,9 +34,6 @@ use crate::buddy::actor::make_runtime_event;
 
 /// Timeout for agent inactivity before considering it stuck (20 minutes)
 const AGENT_STUCK_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-
-/// How often to check for stuck agents (2 minutes)
-const MONITOR_INTERVAL: Duration = Duration::from_secs(2 * 60);
 
 /// Timeout for in-flight stream stall (Generating with no token activity)
 const STREAM_STALL_TIMEOUT: Duration = Duration::from_secs(4 * 60);
@@ -547,7 +544,7 @@ fn linked_agent_session_matches(session: &ChatSession, task_id: &str, card: &Boa
     true
 }
 
-fn agent_session_idle_stall_ready(
+fn agent_session_idle_stall_eligible(
     session: &ChatSession,
     task_id: &str,
     card: &BoardCard,
@@ -583,7 +580,13 @@ fn agent_session_idle_stall_ready(
     {
         return false;
     }
-    session.last_activity.elapsed() >= STALL_PLANNER_NOTIFY_GRACE
+    true
+}
+
+#[cfg(test)]
+fn agent_session_idle_stall_ready(session: &ChatSession, task_id: &str, card: &BoardCard, has_open_question: bool) -> bool {
+    agent_session_idle_stall_eligible(session, task_id, card, has_open_question)
+        && session.last_activity.elapsed() >= STALL_PLANNER_NOTIFY_GRACE
 }
 
 fn usage_summary(usage: Option<&ChatUsage>) -> String {
@@ -1671,127 +1674,165 @@ pub async fn get_last_agent_heartbeat(
     Some(heartbeat)
 }
 
-/// Background task that monitors for stuck agents
-pub async fn start_agent_monitor(app: AppState) {
-    tracing::info!("Starting task agent monitor");
+tokio::task_local! {
+    static MONITOR_SWEEP: ();
+}
 
-    loop {
-        let shutdown_flag = app.runtime.shutdown_flag.clone();
-        tokio::select! {
-            _ = sleep(MONITOR_INTERVAL) => {}
-            _ = async {
-                while !shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
-                }
-            } => {
-                tracing::info!("Task agent monitor: shutdown detected, stopping");
-                return;
-            }
+pub(crate) fn signal(changed: &tokio::sync::Notify) {
+    if MONITOR_SWEEP.try_with(|_| ()).is_err() {
+        changed.notify_one();
+    }
+}
+
+struct MonitorClock {
+    utc: chrono::DateTime<Utc>,
+    monotonic: Instant,
+}
+
+impl MonitorClock {
+    fn new() -> Self {
+        Self { utc: Utc::now(), monotonic: Instant::now() }
+    }
+}
+
+#[derive(Default)]
+struct Deadline(Option<Instant>);
+
+impl Deadline {
+    fn ready(&mut self, at: Instant) -> bool {
+        if at <= Instant::now() {
+            true
+        } else {
+            self.0 = Some(self.0.map_or(at, |old| old.min(at)));
+            false
         }
+    }
 
-        if let Err(e) = check_for_stuck_agents(app.clone()).await {
-            tracing::error!("Agent monitor error: {}", e);
+    fn wall_ready(&mut self, clock: &MonitorClock, at: chrono::DateTime<Utc>) -> bool {
+        match at.signed_duration_since(clock.utc).to_std() {
+            Ok(offset) => self.ready(clock.monotonic + offset),
+            Err(_) => true,
+        }
+    }
+
+    async fn wait(self) {
+        if let Some(at) = self.0 {
+            sleep_until(at).await;
+        } else {
+            std::future::pending::<()>().await;
         }
     }
 }
 
-async fn sweep_planner_wake_ups(app: AppState) -> Result<(), String> {
-    let now = Utc::now();
-    let task_metas = storage::list_tasks(app.gcx.clone()).await?;
+pub async fn start_agent_monitor(app: AppState) {
+    run_monitor(app, |_| {}).await;
+}
 
-    for task_meta in task_metas {
-        if task_meta.status != crate::tasks::types::TaskStatus::Active {
-            continue;
-        }
-        let task_id = task_meta.id.clone();
-
-        let all_session_arcs: Vec<_> = {
-            let sessions_read = app.chat.sessions.read().await;
-            sessions_read.values().cloned().collect()
+async fn run_monitor(app: AppState, mut reconciled: impl FnMut(Option<Instant>)) {
+    let clock = MonitorClock::new();
+    let questions = app.gcx.attention.questions().change_notifier();
+    loop {
+        let mut next = Deadline::default();
+        let changed = app.gcx.task_monitor_changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let questions_changed = questions.notified();
+        tokio::pin!(questions_changed);
+        questions_changed.as_mut().enable();
+        let result = tokio::select! {
+            _ = app.gcx.shutdown.cancelled() => return,
+            result = MONITOR_SWEEP.scope((), reconcile_monitor(&app, &clock, &mut next)) => result,
         };
+        if let Err(error) = result {
+            tracing::error!(%error, "Task agent monitor sweep failed");
+        }
+        reconciled(next.0);
+        tokio::select! {
+            _ = app.gcx.shutdown.cancelled() => return,
+            _ = changed => {},
+            _ = questions_changed => {},
+            _ = next.wait() => {},
+        }
+    }
+}
 
-        for session_arc in all_session_arcs {
-            let (should_wake, chat_id) = {
-                let session = session_arc.lock().await;
-                let is_planner_for_task = session
-                    .thread
-                    .task_meta
-                    .as_ref()
-                    .map(|m| m.role == "planner" && m.task_id == task_id)
-                    .unwrap_or(false);
-                if !is_planner_for_task {
-                    (false, String::new())
-                } else {
-                    let is_waiting = session.runtime.state == SessionState::WaitingUserInput;
-                    let past_deadline = session.wake_up_at.map(|t| now >= t).unwrap_or(false);
-                    let chat_id = session.chat_id.clone();
-                    (is_waiting && past_deadline, chat_id)
-                }
+async fn sweep_planner_wake_ups(
+    app: &AppState,
+    task_metas: &[crate::tasks::types::TaskMeta],
+    clock: &MonitorClock,
+    next: &mut Deadline,
+) -> Result<(), String> {
+    let all_session_arcs: Vec<_> = app.chat.sessions.read().await.values().cloned().collect();
+    for session_arc in all_session_arcs {
+        let (task_id, chat_id) = {
+            let mut session = session_arc.lock().await;
+            let Some(meta) = session.thread.task_meta.as_ref().filter(|m| m.role == "planner") else {
+                continue;
             };
-
-            if !should_wake {
+            if session.runtime.state != SessionState::WaitingUserInput
+                || !task_metas.iter().any(|task| task.id == meta.task_id)
+                || !session.wake_up_at.is_some_and(|at| next.wall_ready(clock, at))
+            {
                 continue;
             }
+            let task_id = meta.task_id.clone();
+            session.wake_up_at = None;
+            session.mark_persisted_runtime_changed();
+            (task_id, session.chat_id.clone())
+        };
 
-            {
-                let mut session = session_arc.lock().await;
-                session.wake_up_at = None;
-                session.mark_persisted_runtime_changed();
-            }
+        let statuses = crate::tools::tool_task_check_agents::get_agent_statuses(
+            app.gcx.clone(),
+            app.chat.facade.clone(),
+            &task_id,
+        )
+        .await
+        .unwrap_or_default();
 
-            let statuses = crate::tools::tool_task_check_agents::get_agent_statuses(
-                app.gcx.clone(),
-                app.chat.facade.clone(),
-                &task_id,
-            )
-            .await
-            .unwrap_or_default();
+        let empty_args: std::collections::HashMap<String, serde_json::Value> =
+            std::collections::HashMap::new();
+        let query = crate::tools::tool_task_check_agents::parse_agent_status_query(&empty_args)
+            .unwrap_or_else(|_| {
+                crate::tools::tool_task_check_agents::parse_agent_status_query(
+                    &std::collections::HashMap::new(),
+                )
+                .unwrap()
+            });
+        let status_text =
+            crate::tools::tool_task_check_agents::format_agent_statuses(&statuses, &query)
+                .unwrap_or_else(|_| "(status unavailable)".to_string());
 
-            let empty_args: std::collections::HashMap<String, serde_json::Value> =
-                std::collections::HashMap::new();
-            let query = crate::tools::tool_task_check_agents::parse_agent_status_query(&empty_args)
-                .unwrap_or_else(|_| {
-                    crate::tools::tool_task_check_agents::parse_agent_status_query(
-                        &std::collections::HashMap::new(),
-                    )
-                    .unwrap()
-                });
-            let status_text =
-                crate::tools::tool_task_check_agents::format_agent_statuses(&statuses, &query)
-                    .unwrap_or_else(|_| "(status unavailable)".to_string());
+        let message = format!(
+            "[AUTO WAKE] Your requested wait window expired. Current agent status:\n\n{}\n\nDecide whether to continue waiting, merge ready cards, or move on.",
+            status_text
+        );
+        let notice = task_agent_monitor_notice(
+            json!({
+                "kind": "planner_auto_wake",
+                "task_id": task_id,
+                "planner_chat_id": chat_id,
+                "status_text": status_text,
+            }),
+            message,
+        );
 
-            let message = format!(
-                "[AUTO WAKE] Your requested wait window expired. Current agent status:\n\n{}\n\nDecide whether to continue waiting, merge ready cards, or move on.",
-                status_text
-            );
-            let notice = task_agent_monitor_notice(
-                json!({
-                    "kind": "planner_auto_wake",
-                    "task_id": task_id,
-                    "planner_chat_id": chat_id,
-                    "status_text": status_text,
-                }),
-                message,
-            );
+        deliver_to_chat(
+            app.clone(),
+            &chat_id,
+            PendingDelivery::new(
+                vec![notice],
+                PushMode::Append,
+                TASK_AGENT_MONITOR_SOURCE,
+                true,
+            ),
+        )
+        .await?;
 
-            deliver_to_chat(
-                app.clone(),
-                &chat_id,
-                PendingDelivery::new(
-                    vec![notice],
-                    PushMode::Append,
-                    TASK_AGENT_MONITOR_SOURCE,
-                    true,
-                ),
-            )
-            .await?;
-
-            tracing::info!(
-                "Auto-woke planner {} for task {} (wake_up_at deadline passed)",
-                chat_id,
-                task_id
-            );
-        }
+        tracing::info!(
+            "Auto-woke planner {} for task {} (wake_up_at deadline passed)",
+            chat_id,
+            task_id
+        );
     }
 
     Ok(())
@@ -1802,14 +1843,22 @@ pub(crate) fn session_is_failure(session: &super::types::ChatSession) -> bool {
     session.runtime.state == SessionState::Error
 }
 
+#[cfg(test)]
 pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> {
-    let task_metas = storage::list_tasks(app.gcx.clone()).await?;
+    MONITOR_SWEEP.scope((), reconcile_monitor(&app, &MonitorClock::new(), &mut Deadline::default())).await
+}
 
-    for task_meta in task_metas {
-        if task_meta.status != crate::tasks::types::TaskStatus::Active {
-            continue;
-        }
+async fn reconcile_monitor(
+    app: &AppState,
+    clock: &MonitorClock,
+    next: &mut Deadline,
+) -> Result<(), String> {
+    let task_metas = storage::list_tasks(app.gcx.clone()).await?.into_iter()
+        .filter(|task| task.status == crate::tasks::types::TaskStatus::Active)
+        .collect::<Vec<_>>();
+    sweep_planner_wake_ups(app, &task_metas, clock, next).await?;
 
+    for task_meta in &task_metas {
         let task_id = &task_meta.id;
         let board = storage::load_board(app.gcx.clone(), task_id).await?;
         if let Some(owner) = board.owner_chat_id.as_deref() {
@@ -1835,40 +1884,26 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
 
             let last_activity_timestamp = card
                 .status_updates
-                .last()
+                .iter()
+                .rev()
+                .find(|update| !update.message.starts_with("Needs attention: "))
                 .map(|u| u.timestamp.as_str())
                 .or(card.started_at.as_deref())
                 .unwrap_or(&card.created_at);
+            let missing_session_deadline = chrono::DateTime::parse_from_rfc3339(last_activity_timestamp)
+                .ok()
+                .and_then(|last| last.with_timezone(&Utc).checked_add_signed(chrono::Duration::seconds(AGENT_STUCK_TIMEOUT.as_secs() as i64)));
 
             let agent_chat_id = match &card.agent_chat_id {
                 Some(id) => id,
                 None => {
-                    if let Ok(last_time) =
-                        chrono::DateTime::parse_from_rfc3339(last_activity_timestamp)
+                    if !attention_is(card, "no_session")
+                        && missing_session_deadline.is_some_and(|at| next.wall_ready(clock, at))
                     {
-                        let elapsed =
-                            Utc::now().signed_duration_since(last_time.with_timezone(&Utc));
-                        if elapsed.num_seconds() as u64 > AGENT_STUCK_TIMEOUT.as_secs() {
-                            tracing::warn!(
-                                "Agent for card {} has no agent_chat_id but is doing, stuck for {} ago",
-                                card.id,
-                                humantime::format_duration(Duration::from_secs(elapsed.num_seconds() as u64))
-                            );
-
-                            record_agent_attention(
-                                app.clone(),
-                                task_id,
-                                &card.id,
-                                card.assignee.as_deref(),
-                                None,
-                                "no_session",
-                                &format!(
-                                    "Agent appears stuck (no agent_chat_id, no activity for {})",
-                                    humantime::format_duration(AGENT_STUCK_TIMEOUT)
-                                ),
-                            )
-                            .await?;
-                        }
+                        record_agent_attention(
+                            app.clone(), task_id, &card.id, card.assignee.as_deref(), None,
+                            "no_session", &format!("Agent appears stuck (no agent_chat_id, no activity for {})", humantime::format_duration(AGENT_STUCK_TIMEOUT)),
+                        ).await?;
                     }
                     continue;
                 }
@@ -1903,12 +1938,8 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
                 if local_owner
                     && !crate::tasks::admission::is_tracked(agent_chat_id).await
                     && app.agent_executions.get(agent_chat_id).is_none()
-                    && chrono::DateTime::parse_from_rfc3339(last_activity_timestamp).is_ok_and(
-                        |last| {
-                            Utc::now().signed_duration_since(last).num_seconds()
-                                > AGENT_STUCK_TIMEOUT.as_secs() as i64
-                        },
-                    )
+                    && !attention_is(card, "no_session")
+                    && missing_session_deadline.is_some_and(|at| next.wall_ready(clock, at))
                 {
                     record_agent_attention(
                         app.clone(), task_id, &card.id, card.assignee.as_deref(),
@@ -1925,6 +1956,9 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
             }
 
             if let Some(interruption) = session.runtime.interruption.as_ref() {
+                if attention_is(card, "interrupted") {
+                    continue;
+                }
                 let reason = format!(
                     "Interrupted ({}); restart_agent(card_id=\"{}\", mode=\"resume\")",
                     interruption.condition, card.id
@@ -1967,6 +2001,9 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
 
                 let failure_kind = AgentFailureKind::from_error(&error_msg);
                 let failure_reason = failure_kind.final_report_reason(&error_msg);
+                if agent_failure_attention_kind(failure_kind).is_some_and(|kind| attention_is(card, kind)) {
+                    continue;
+                }
                 mark_agent_as_failed(
                     app.clone(),
                     task_id,
@@ -1980,56 +2017,35 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
                 continue;
             }
 
-            let elapsed = session.last_activity.elapsed();
-            let planner_chat_id = session
-                .thread
-                .task_meta
-                .as_ref()
-                .and_then(|meta| meta.planner_chat_id.clone());
-
+            let activity = Instant::from_std(session.last_activity);
+            let planner_chat_id = session.thread.task_meta.as_ref().and_then(|meta| meta.planner_chat_id.clone());
             let card_asker = crate::questions::board_card_asker(task_id, &card.id);
             let waiting_on_question = crate::questions::has_open_question(
-                &app,
+                app,
                 &[session.chat_id.as_str(), card_asker.as_str()],
             );
-            let stall_info: Option<(StallKind, Duration)> = if session.runtime.state
-                == SessionState::Completed
-                || agent_session_idle_stall_ready(&session, task_id, card, waiting_on_question)
-            {
-                let kind = match session.runtime.state {
-                    SessionState::Completed => StallKind::Completed,
-                    _ => StallKind::IdleNoFinish,
-                };
-                Some((kind, elapsed))
-            } else if session.runtime.state == SessionState::Generating
-                && session
-                    .last_stream_delta_at
-                    .map(|t| t.elapsed() > STREAM_STALL_TIMEOUT)
-                    .unwrap_or(elapsed > STREAM_STALL_TIMEOUT)
-            {
-                let stall_elapsed = session
-                    .last_stream_delta_at
-                    .map(|t| t.elapsed())
-                    .unwrap_or(elapsed);
-                Some((StallKind::GeneratingNoTokens, stall_elapsed))
-            } else if session.runtime.state == SessionState::ExecutingTools
-                && session
-                    .last_tool_progress_at
-                    .or(session.last_tool_started_at)
-                    .map(|t| t.elapsed() > TOOL_STALL_TIMEOUT)
-                    .unwrap_or(false)
-            {
-                let stall_elapsed = session
-                    .last_tool_progress_at
-                    .or(session.last_tool_started_at)
-                    .map(|t| t.elapsed())
-                    .unwrap_or(elapsed);
-                Some((StallKind::ExecutingToolsNoProgress, stall_elapsed))
-            } else {
-                None
+            let stall = match session.runtime.state {
+                SessionState::Completed => Some((StallKind::Completed, activity, Duration::ZERO)),
+                SessionState::Idle if agent_session_idle_stall_eligible(&session, task_id, card, waiting_on_question) => {
+                    Some((StallKind::IdleNoFinish, activity, STALL_PLANNER_NOTIFY_GRACE))
+                }
+                SessionState::Generating => Some((
+                    StallKind::GeneratingNoTokens,
+                    session.last_stream_delta_at.map(Instant::from_std).unwrap_or(activity),
+                    STREAM_STALL_TIMEOUT,
+                )),
+                SessionState::ExecutingTools => session.last_tool_progress_at.or(session.last_tool_started_at)
+                    .map(|at| (StallKind::ExecutingToolsNoProgress, Instant::from_std(at), TOOL_STALL_TIMEOUT)),
+                _ => None,
             };
+            let stall_info = stall.and_then(|(kind, at, timeout)| {
+                next.ready(at + timeout).then(|| (kind, at.elapsed()))
+            });
 
             if let Some((kind, stall_elapsed)) = stall_info {
+                if attention_is(card, "stall") {
+                    continue;
+                }
                 drop(session);
                 record_agent_attention(
                     app.clone(),
@@ -2048,7 +2064,7 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
                 continue;
             }
 
-            if session.runtime.state == SessionState::Paused {
+            if session.runtime.state == SessionState::Paused || card.attention.is_none() {
                 continue;
             }
             drop(session);
@@ -2056,14 +2072,54 @@ pub(crate) async fn check_for_stuck_agents(app: AppState) -> Result<(), String> 
         }
     }
 
-    sweep_planner_wake_ups(app).await?;
-
     Ok(())
+}
+
+fn attention_is(card: &BoardCard, kind: &str) -> bool {
+    card.attention.as_ref().is_some_and(|attention| attention.kind == kind)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn agent_monitor_sleeps_until_event_then_detects_stall_at_deadline() {
+        let (_temp, app, task_id, _, agent, _) =
+            setup_monitor_case("doing", SessionState::WaitingUserInput, Duration::ZERO, vec![]).await;
+        tokio::time::pause();
+        let _ = futures::FutureExt::now_or_never(app.gcx.task_monitor_changed.notified());
+        let (tx, mut sweeps) = tokio::sync::mpsc::unbounded_channel();
+        let monitor_app = app.clone();
+        let monitor = tokio::spawn(run_monitor(monitor_app, move |deadline| {
+            tx.send(deadline).unwrap();
+        }));
+        assert_eq!(sweeps.recv().await.unwrap(), None);
+        tokio::time::advance(Duration::from_secs(1200)).await;
+        tokio::task::yield_now().await;
+        assert!(sweeps.try_recv().is_err());
+
+        let started = tokio::time::Instant::now();
+        {
+            let mut session = agent.lock().await;
+            session.task_monitor_changed = Some(app.gcx.task_monitor_changed.clone());
+            session.set_runtime_state(SessionState::Generating, None);
+            session.last_activity = started.into_std();
+        }
+        assert_eq!(sweeps.recv().await.unwrap(), Some(started + STREAM_STALL_TIMEOUT));
+        tokio::time::advance(STREAM_STALL_TIMEOUT - Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(sweeps.try_recv().is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(sweeps.recv().await.unwrap(), None);
+        let board = storage::load_board(app.gcx.clone(), &task_id).await.unwrap();
+        assert_eq!(board.get_card("T-1").unwrap().attention.as_ref().unwrap().kind, "stall");
+        tokio::time::advance(Duration::from_secs(1200)).await;
+        tokio::task::yield_now().await;
+        assert!(sweeps.try_recv().is_err());
+        app.gcx.shutdown.cancel();
+        monitor.await.unwrap();
+    }
 
     #[tokio::test]
     async fn missing_local_agent_session_is_unknown_not_attention() {
@@ -2278,7 +2334,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
 
-        let session = make_test_agent_session(
+        let mut session = make_test_agent_session(
             &task.id,
             &card_id,
             &agent_id,
@@ -2286,6 +2342,7 @@ pub(crate) mod tests {
             state,
             idle_for,
         );
+        session.work_project_root = Some(dunce::canonicalize(temp.path()).unwrap());
         let session_arc = Arc::new(tokio::sync::Mutex::new(session));
         app.chat
             .sessions

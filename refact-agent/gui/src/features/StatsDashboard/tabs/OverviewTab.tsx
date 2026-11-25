@@ -5,6 +5,7 @@ import {
   Icon,
   ProviderQuota,
   Surface,
+  Button,
   type ProviderQuotaTone,
 } from "../../../components/ui";
 import {
@@ -18,7 +19,6 @@ import {
 } from "lucide-react";
 import { useGetStatsSummaryQuery } from "../../../services/refact/stats";
 import {
-  useGetProviderQuotasQuery,
   type ProviderQuotaFact,
   type ProviderQuotaSnapshot,
   type ProviderQuotaWindow,
@@ -27,7 +27,11 @@ import { Spinner } from "../../../components/Spinner";
 import { ErrorCallout } from "../../../components/Callout";
 import { StatCard } from "../components/StatCard";
 import { StatSection } from "../components/StatSection";
-import { useIsDocumentVisible } from "../../../hooks/useIsDocumentVisible";
+import {
+  useProviderQuotaRefresh,
+  useProviderQuotas,
+  useQuotaSnapshotStale,
+} from "../../../services/refact/providerUsage";
 import {
   formatCostDisplay,
   formatCostPrecise,
@@ -107,10 +111,13 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
   snapshot,
 }) => {
   const plan = getPlan(snapshot);
-  const fetchedAt = formatFetchedAt(snapshot.fetched_at);
+  const fetchedAt = formatFetchedAt(
+    snapshot.observed_at ?? snapshot.fetched_at,
+  );
+  const stale = useQuotaSnapshotStale(snapshot);
   const stateTone: ProviderQuotaTone = !snapshot.available
     ? "danger"
-    : snapshot.stale
+    : stale
       ? "warning"
       : "success";
 
@@ -121,7 +128,7 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
           <span className={styles.quotaName}>{snapshot.provider_name}</span>
           {plan && <Badge tone="accent">{plan}</Badge>}
           {!snapshot.available && <Badge tone="danger">Unavailable</Badge>}
-          {snapshot.stale && <Badge tone="warning">Stale</Badge>}
+          {stale && <Badge tone="warning">Stale</Badge>}
         </div>
         <span className={styles.quotaProvider}>{snapshot.base_provider}</span>
       </div>
@@ -163,7 +170,7 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
             value={formatWindowValue(window)}
             meta={meta || undefined}
             usedPercent={window.used_percent ?? undefined}
-            tone={snapshot.stale ? "warning" : windowTone(window)}
+            tone={stale ? "warning" : windowTone(window)}
           />
         );
       })}
@@ -173,7 +180,7 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
           key={fact.id}
           label={fact.label}
           value={formatFactValue(fact)}
-          tone={snapshot.stale ? "warning" : "muted"}
+          tone={stale ? "warning" : "muted"}
         />
       ))}
 
@@ -192,10 +199,9 @@ const ProviderQuotaCard: React.FC<{ snapshot: ProviderQuotaSnapshot }> = ({
 };
 
 const ProviderQuotaSection: React.FC = () => {
-  const visible = useIsDocumentVisible();
-  const { data, isLoading, isError } = useGetProviderQuotasQuery(undefined, {
-    pollingInterval: visible ? 5 * 60_000 : 0,
-  });
+  const { data, isLoading, isError } = useProviderQuotas();
+  const { onRefresh, isRefreshing, refreshError } =
+    useProviderQuotaRefresh(true);
   const snapshots = (data?.quotas ?? []).filter(
     (snapshot) => snapshot.available,
   );
@@ -206,6 +212,13 @@ const ProviderQuotaSection: React.FC = () => {
         <Icon icon={Gauge} size="md" tone="accent" />
         Provider Quotas
       </h3>
+      <Button onClick={onRefresh} disabled={isRefreshing}>
+        Refresh quotas
+      </Button>
+      {refreshError && (
+        <ErrorCallout>Failed to request a quota refresh</ErrorCallout>
+      )}
+      {data?.truncated && <p>Some quota snapshots are not shown.</p>}
       {isLoading && <Spinner spinning />}
       {isError && (
         <ErrorCallout>Failed to load provider quota snapshots</ErrorCallout>

@@ -110,18 +110,7 @@ async fn load_modes(dir: &Path, registry: &mut ProjectRegistry, skip_defaults: b
             continue;
         }
         match load_yaml_file::<ModeConfig>(&path).await {
-            Ok(config) => {
-                if config.base.is_some() && config.match_models.is_some() {
-                    registry.mode_overrides.push(config);
-                } else if registry.modes.contains_key(&config.id) {
-                    registry.errors.push(RegistryError {
-                        file_path: path.display().to_string(),
-                        error: format!("duplicate mode id '{}'", config.id),
-                    });
-                } else {
-                    registry.modes.insert(config.id.clone(), config);
-                }
-            }
+            Ok(config) => insert_mode(registry, &path, config),
             Err(e) => {
                 registry.errors.push(RegistryError {
                     file_path: path.display().to_string(),
@@ -129,6 +118,19 @@ async fn load_modes(dir: &Path, registry: &mut ProjectRegistry, skip_defaults: b
                 });
             }
         }
+    }
+}
+
+fn insert_mode(registry: &mut ProjectRegistry, path: &Path, config: ModeConfig) {
+    if config.base.is_some() && config.match_models.is_some() {
+        registry.mode_overrides.push(config);
+    } else if registry.modes.contains_key(&config.id) {
+        registry.errors.push(RegistryError {
+            file_path: path.display().to_string(),
+            error: format!("duplicate mode id '{}'", config.id),
+        });
+    } else {
+        registry.modes.insert(config.id.clone(), config);
     }
 }
 
@@ -572,6 +574,51 @@ pub async fn get_project_registry(gcx: Arc<GlobalContext>) -> Option<ProjectRegi
         .ok()
 }
 
+pub(crate) async fn load_unscoped_modes(gcx: &Arc<GlobalContext>) -> std::io::Result<ProjectRegistry> {
+    let project_root = get_project_dirs(gcx.clone()).await.into_iter().next();
+    let config_dir = gcx.config_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        use crate::files_in_workspace::read_config_yaml_dir;
+        let mut global = read_config_yaml_dir(&config_dir, "modes", |_| true)?;
+        for (filename, content) in crate::yaml_configs::project_configs_bootstrap::embedded_defaults("modes") {
+            global.entry(filename).or_insert(Ok(content));
+        }
+        let parse = |files: std::collections::BTreeMap<String, std::io::Result<String>>, local| {
+            let mut registry = ProjectRegistry::default();
+            for (filename, content) in files {
+                let Ok(content) = content else { continue; };
+                if local && get_default_checksum("modes", &filename).is_some_and(|checksum| checksum == compute_checksum(&content)) {
+                    continue;
+                }
+                if let Ok(config) = serde_yaml::from_str(&content) {
+                    insert_mode(&mut registry, Path::new(&filename), config);
+                }
+            }
+            registry
+        };
+        let local = match project_root {
+            Some(root) => match read_config_yaml_dir(&root.join(".refact"), "modes", |_| true) {
+                Ok(files) => parse(files, true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => ProjectRegistry::default(),
+                Err(error) => return Err(error),
+            },
+            None => ProjectRegistry::default(),
+        };
+        Ok(merge_registries(parse(global, false), local))
+    }).await.map_err(std::io::Error::other)?
+}
+
+async fn load_registry_with_defaults(
+    config_dir: &Path,
+    project_root: Option<&Path>,
+) -> ProjectRegistry {
+    let _ = global_configs_try_create_all(config_dir).await;
+    if let Some(root) = project_root {
+        let _ = project_configs_ensure_dirs(root).await;
+    }
+    load_merged_registry(config_dir, project_root).await
+}
+
 pub(crate) async fn get_project_registry_for_root(
     gcx: Arc<GlobalContext>,
     project_root: Option<PathBuf>,
@@ -595,11 +642,7 @@ pub(crate) async fn get_project_registry_for_root(
                 .customization
                 .load(std::sync::atomic::Ordering::Acquire)
         };
-        let _ = global_configs_try_create_all(&config_dir).await;
-        if let Some(ref root) = project_root {
-            let _ = project_configs_ensure_dirs(root).await;
-        }
-        let registry = load_merged_registry(&config_dir, project_root.as_deref()).await;
+        let registry = load_registry_with_defaults(&config_dir, project_root.as_deref()).await;
         #[cfg(test)]
         tests::before_registry_publication(&gcx, &cache_key, &registry);
         let mut cache = gcx
@@ -642,6 +685,8 @@ pub async fn invalidate_all_registry_caches(gcx: Arc<GlobalContext>) {
         .unwrap_or_else(|e| e.into_inner());
     cache.cache.clear();
     gcx.tool_catalog_generations.advance_customization();
+    gcx.client_state_refresh.modes_changed();
+    crate::event_bus::metadata::changed(&gcx);
 }
 
 pub async fn get_mode_config(
@@ -865,7 +910,6 @@ mod tests {
             },
             thread_defaults: ModeThreadDefaults {
                 include_project_info: Some(true),
-                checkpoints_enabled: Some(true),
                 auto_approve_editing_tools: Some(true),
                 auto_approve_dangerous_commands: Some(false),
             },
@@ -983,10 +1027,6 @@ mod tests {
         assert_eq!(
             resolved.thread_defaults.include_project_info,
             agent.thread_defaults.include_project_info
-        );
-        assert_eq!(
-            resolved.thread_defaults.checkpoints_enabled,
-            agent.thread_defaults.checkpoints_enabled
         );
         assert_eq!(
             resolved.thread_defaults.auto_approve_editing_tools,

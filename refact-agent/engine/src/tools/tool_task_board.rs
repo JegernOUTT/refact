@@ -2146,7 +2146,6 @@ mod tests {
             &workspace_root.join(".refact/tasks/task-1"),
             Some((&board, &provenance)),
         );
-        let (root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),
@@ -2159,13 +2158,15 @@ mod tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(root);
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut session = crate::chat::types::ChatSession::new("agent-two".into());
         session.thread.model = "test/model".into();

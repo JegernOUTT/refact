@@ -1,9 +1,17 @@
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "../utils/test-utils";
 import { server } from "../utils/mockServer";
 import { TaskList } from "../features/Tasks/TaskList";
 import type { TaskMeta } from "../services/refact/tasks";
+import { useSidebarSubscription } from "../hooks/useSidebarSubscription";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import { coreBusFixture } from "./coreBusFixture";
+import type { AppStore } from "../app/store";
+
+const act = rtlAct as typeof DomAct;
 
 const CONFIG_STATE = {
   config: {
@@ -11,6 +19,7 @@ const CONFIG_STATE = {
     lspPort: 8001,
     themeProps: {},
     host: "web" as const,
+    engineServed: true,
   },
 };
 
@@ -26,11 +35,46 @@ const TASK: TaskMeta = {
   agents_active: 0,
 };
 
+function TasksSurface() {
+  useSidebarSubscription();
+  return <TaskList />;
+}
+
+let store: AppStore | undefined;
+let fixture: ReturnType<typeof coreBusFixture> | undefined;
+function renderTasks(tasks: TaskMeta[], unavailable = false) {
+  fixture = coreBusFixture(
+    unavailable
+      ? [
+          {
+            topic: "tasks.list",
+            type: "unavailable",
+            payload: { code: "unavailable" },
+          },
+        ]
+      : [{ topic: "tasks.list", payload: { seq: 0, type: "snapshot", tasks } }],
+  );
+  server.use(...fixture.handlers);
+  const view = render(<TasksSurface />, { preloadedState: CONFIG_STATE });
+  store = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return { ...view, bus: fixture };
+}
+
+afterEach(() => {
+  if (store)
+    act(() => {
+      store?.dispatch(stopEventBus());
+    });
+  fixture?.close();
+});
+
 describe("TaskCreate", () => {
   it("task_create_form_posts_target_files_array", async () => {
     let postedBody: unknown;
     server.use(
-      http.get("*/v1/tasks", () => HttpResponse.json([])),
       http.post("*/v1/tasks", async ({ request }) => {
         postedBody = await request.json();
         return HttpResponse.json({
@@ -47,7 +91,7 @@ describe("TaskCreate", () => {
       }),
     );
 
-    const { user } = render(<TaskList />, { preloadedState: CONFIG_STATE });
+    const { user } = renderTasks([]);
 
     await user.click(await screen.findByRole("button", { name: /new task/i }));
     await user.type(screen.getByPlaceholderText("Task name..."), "New task");
@@ -66,21 +110,24 @@ describe("TaskCreate", () => {
   });
 
   it("list_error_is_not_an_empty_list_and_retry_recovers", async () => {
-    let fail = true;
-    server.use(
-      http.get("*/v1/tasks", () =>
-        fail
-          ? HttpResponse.json({ error: "List unavailable" }, { status: 500 })
-          : HttpResponse.json([TASK]),
-      ),
-    );
-    const { user } = render(<TaskList />, { preloadedState: CONFIG_STATE });
+    const { user, bus } = renderTasks([], true);
     expect(await screen.findByRole("alert")).toHaveTextContent(
-      "List unavailable",
+      /failed to load tasks/i,
     );
     expect(screen.queryByText(/No tasks yet/)).not.toBeInTheDocument();
-    fail = false;
     await user.click(screen.getByRole("button", { name: "Retry tasks" }));
+    await waitFor(() =>
+      expect(bus.controls.at(-1)?.reset).toEqual([
+        {
+          topic: "tasks.list",
+          scope: { kind: "project", project_id: "project-test" },
+        },
+      ]),
+    );
+    bus.push({
+      topic: "tasks.list",
+      payload: { seq: 1, type: "snapshot", tasks: [TASK] },
+    });
     expect(await screen.findByText(TASK.name)).toBeInTheDocument();
   });
 
@@ -91,7 +138,6 @@ describe("TaskCreate", () => {
     });
     const createCalls = vi.fn();
     server.use(
-      http.get("*/v1/tasks", () => HttpResponse.json([])),
       http.post("*/v1/tasks", async () => {
         createCalls();
         await pendingCreate;
@@ -101,7 +147,7 @@ describe("TaskCreate", () => {
         );
       }),
     );
-    const { user } = render(<TaskList />, { preloadedState: CONFIG_STATE });
+    const { user } = renderTasks([]);
     await user.click(await screen.findByRole("button", { name: "New Task" }));
     await user.type(screen.getByPlaceholderText("Task name..."), "Draft task");
     await user.type(screen.getByLabelText("Target files"), "src/draft.ts");
@@ -135,7 +181,6 @@ describe("TaskCreate", () => {
     });
     const deleteCalls: string[] = [];
     server.use(
-      http.get("*/v1/tasks", () => HttpResponse.json([TASK])),
       http.delete("*/v1/tasks/task-1", async ({ request }) => {
         deleteCalls.push(request.url);
         await pendingDelete;
@@ -145,7 +190,7 @@ describe("TaskCreate", () => {
         );
       }),
     );
-    const { user } = render(<TaskList />, { preloadedState: CONFIG_STATE });
+    const { user } = renderTasks([TASK]);
     await user.click(
       await screen.findByRole("button", { name: "delete task" }),
     );

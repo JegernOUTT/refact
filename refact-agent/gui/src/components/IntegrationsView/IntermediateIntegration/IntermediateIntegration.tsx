@@ -4,7 +4,6 @@ import { NotConfiguredIntegrationWithIconRecord } from "../../../services/refact
 import { Button } from "../../ui";
 import { CustomInputField } from "../CustomFieldsAndWidgets";
 import { Link } from "../../Link";
-import { useGetIntegrationDataByPathQuery } from "../../../hooks/useGetIntegrationDataByPathQuery";
 import { validateSnakeCase } from "../../../utils/validateSnakeCase";
 import { createProjectLabelsWithConflictMarkers } from "../../../utils/createProjectLabelsWithConflictMarkers";
 import { IntegrationPathField } from "./IntegrationPathField";
@@ -36,10 +35,6 @@ export const IntermediateIntegration: FC<IntegrationCmdlineProps> = ({
   );
   const [errorMessage, setErrorMessage] = useState("");
 
-  const { integration: relatedIntegration } = useGetIntegrationDataByPathQuery(
-    integration.integr_config_path[0],
-  );
-
   const projectLabels = useMemo(() => {
     const validProjectPaths = integration.project_path.filter(
       (path) => path !== "",
@@ -67,11 +62,6 @@ export const IntermediateIntegration: FC<IntegrationCmdlineProps> = ({
 
   return (
     <div className={styles.root}>
-      {relatedIntegration.data?.integr_schema.description && (
-        <p className={styles.text}>
-          {relatedIntegration.data.integr_schema.description}
-        </p>
-      )}
       <p className={styles.text}>
         Where do you want to configure this integration? Any project that has
         version control can have its own integrations configured.

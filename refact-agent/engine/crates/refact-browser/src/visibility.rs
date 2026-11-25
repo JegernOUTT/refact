@@ -440,17 +440,18 @@ pub(crate) struct Visibility {
 }
 
 impl Visibility {
-    pub(crate) fn new(shutdown: Arc<AtomicBool>, wake_scheduler: fn()) -> Self {
-        Self::with_clock(shutdown, wake_scheduler, Instant::now)
+    pub(crate) fn new(epoch: u64, shutdown: Arc<AtomicBool>, wake_scheduler: fn()) -> Self {
+        Self::with_clock(epoch, shutdown, wake_scheduler, Instant::now)
     }
 
     fn with_clock(
+        epoch: u64,
         shutdown: Arc<AtomicBool>,
         wake_scheduler: fn(),
         clock: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
         Self {
-            state: Mutex::new(State::new(0, clock())),
+            state: Mutex::new(State::new(epoch, clock())),
             changed: Condvar::new(),
             tick_running: AtomicBool::new(false),
             shutdown,
@@ -500,6 +501,7 @@ impl Visibility {
             }
             *state = next;
         }
+        drop(state);
         self.notify();
     }
 
@@ -1170,6 +1172,7 @@ mod tests {
             let clock = Arc::new(Mutex::new(Instant::now()));
             let read_clock = clock.clone();
             let visibility = Arc::new(Visibility::with_clock(
+                0,
                 Arc::new(AtomicBool::new(false)),
                 || {},
                 move || *read_clock.lock().unwrap(),

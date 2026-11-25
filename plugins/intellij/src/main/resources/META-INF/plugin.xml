@@ -79,7 +79,7 @@
         <projectService serviceImplementation="com.smallcloud.refactai.lsp.LSPProcessHolder"/>
         <projectService serviceImplementation="com.smallcloud.refactai.lsp.LSPActiveDocNotifierService"/>
         <projectService serviceImplementation="com.smallcloud.refactai.code_lens.CodeLensInlayService"/>
-        <projectService serviceImplementation="com.smallcloud.refactai.io.NotificationSSEClient"/>
+        <projectService serviceImplementation="com.smallcloud.refactai.notifications.BusNotificationClient"/>
         </extensions>
     <actions>
         <action id="RefactAI.NativeHostRelease"

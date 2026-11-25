@@ -1,13 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 
-import { IconButton, LoadingState, Tooltip } from "../../components/ui";
+import { Button, IconButton, LoadingState, Tooltip } from "../../components/ui";
 import {
   reviewErrorMessage,
-  useGetReviewStackByChatQuery,
-  useGetReviewStackMemberQuery,
-  useGetReviewStackCumulativeQuery,
-  useGetReviewStackCumulativeFileQuery,
+  useGetReviewQuery,
+  reviewApi,
   useRefreshReviewStackMutation,
   type Review,
   type StackManifest,
@@ -15,7 +13,16 @@ import {
 } from "../../services/refact/review";
 import { ReviewCanvas, StackHeaderContext } from "./ReviewCanvas";
 import { ReviewHeader } from "./ReviewHeader";
-import { ReviewReadOnlyContext } from "./readOnly";
+import {
+  ReviewAuthorityContext,
+  ReviewCacheOwnerContext,
+  ReviewReadOnlyContext,
+  usePinReviewCut,
+  useReviewCacheArgs,
+  useReviewCacheOwner,
+  useReviewReadSubscription,
+} from "./readOnly";
+import { isStaleReviewRead } from "./reviewAdmission";
 import { ReviewStackNavigator } from "./ReviewStackNavigator";
 import { DiffEditorsHost } from "../Workspace/GitPanel/diff/DiffEditorsHost";
 import { newRequestKey, shortOid } from "./model";
@@ -32,20 +39,28 @@ function CumulativeFile({
   comparison: ReviewStackCumulative;
   path: string;
 }) {
-  const { currentData, error, isFetching } =
-    useGetReviewStackCumulativeFileQuery({
+  const queryArgs = useMemo(
+    () => ({
       chatId,
       memberId,
       path,
       stackRevision: comparison.stack_revision,
-    });
+    }),
+    [chatId, memberId, path, comparison.stack_revision],
+  );
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewStackCumulativeFile;
+  const { currentData, error } = endpoint.useQueryState(args, {
+    skip: args.cacheOwner === undefined,
+  });
+  const staleRead = isStaleReviewRead(error);
+  useReviewReadSubscription(endpoint, args, true, error);
   if (!currentData)
-    return error ? (
+    return error && !staleRead ? (
       <p role="alert">{reviewErrorMessage(error)}</p>
     ) : (
       <LoadingState label="Loading stack comparison" />
     );
-  if (isFetching) return <LoadingState label="Refreshing stack comparison" />;
   const { base, head } = currentData;
   if (base.kind === "binary" || head.kind === "binary")
     return <p>Binary content cannot be shown as a text diff.</p>;
@@ -72,13 +87,19 @@ function CumulativeView({
   memberId: string;
   stack: StackManifest;
 }) {
-  const { currentData, error } = useGetReviewStackCumulativeQuery({
-    chatId,
-    memberId,
-    stackRevision: stack.revision,
+  const queryArgs = useMemo(
+    () => ({ chatId, memberId, stackRevision: stack.revision }),
+    [chatId, memberId, stack.revision],
+  );
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewStackCumulative;
+  const { currentData, error } = endpoint.useQueryState(args, {
+    skip: args.cacheOwner === undefined,
   });
+  const staleRead = isStaleReviewRead(error);
+  useReviewReadSubscription(endpoint, args, true, error);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
-  if (error)
+  if (!currentData && error && !staleRead)
     return (
       <p className={styles.message} role="alert">
         {reviewErrorMessage(error)}
@@ -146,61 +167,113 @@ function CumulativeView({
 
 function MemberView({
   chatId,
-  memberId,
+  reviewId,
   stale,
   active,
+  stackPin,
+  stackId,
+  memberId,
 }: {
   chatId: string;
-  memberId: string;
+  reviewId: string | null;
   stale: boolean;
   active: boolean;
+  stackPin: ReturnType<typeof usePinReviewCut>;
+  stackId: string;
+  memberId: string;
 }) {
-  const { data, currentData, error } = useGetReviewStackMemberQuery({
+  const { data, error, isFetching, refetch } = useGetReviewQuery(
+    { reviewId: reviewId ?? "" },
+    { skip: reviewId === null },
+  );
+  const available =
+    data?.id === reviewId && data.owner_chat_id === chatId ? data : undefined;
+  const pin = usePinReviewCut(
     chatId,
+    undefined,
+    reviewId ?? "",
+    available,
+    true,
+    stackPin,
+  );
+  const cacheOwner = useReviewCacheOwner(
+    reviewId ?? "",
+    undefined,
+    chatId,
+    available?.id,
+    stackId,
     memberId,
-  });
-  const available = currentData ?? data;
-  if (error && !available)
-    return (
-      <p className={styles.message} role="alert">
-        {reviewErrorMessage(error)}
-      </p>
-    );
-  if (available === undefined)
-    return <LoadingState label="Loading branch review" />;
-  if (available === null)
+  );
+  if (reviewId === null)
     return (
       <p className={styles.message}>
         This branch is in the review scope but has not been captured yet. Ask
         the owning chat to capture its pinned comparison.
       </p>
     );
+  if (!available)
+    return error ? (
+      <div className={styles.notice} role="alert">
+        <span>{reviewErrorMessage(error)}</span>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          loading={isFetching}
+          onClick={refetch}
+        >
+          Retry branch review
+        </Button>
+      </div>
+    ) : (
+      <LoadingState label="Loading branch review" />
+    );
   return (
     <>
-      {error && (
-        <p className={styles.notice} role="alert">
-          Branch refresh failed. Showing its last loaded review read-only.
+      {isFetching && (
+        <p className={styles.notice} role="status">
+          Waiting for a fresh branch review. Showing its last loaded review
+          read-only.
         </p>
       )}
-      <ReviewReadOnlyContext.Provider value={stale || error !== undefined}>
-        <ReviewCanvas key={available.id} review={available} active={active} />
-      </ReviewReadOnlyContext.Provider>
+      <ReviewAuthorityContext.Provider value={pin}>
+        <ReviewCacheOwnerContext.Provider value={cacheOwner}>
+          <ReviewReadOnlyContext.Provider
+            value={stale || isFetching || error !== undefined}
+          >
+            <ReviewCanvas
+              key={available.id}
+              review={available}
+              active={active}
+            />
+          </ReviewReadOnlyContext.Provider>
+        </ReviewCacheOwnerContext.Provider>
+      </ReviewAuthorityContext.Provider>
     </>
   );
 }
 
 export function ReviewStackSurface({
   chatId,
+  stack,
   review,
   stale,
+  reviewStale = false,
+  stackCut = stack ?? undefined,
 }: {
   chatId: string;
+  stack: StackManifest | null;
   review: Review | null;
   stale: boolean;
+  reviewStale?: boolean;
+  stackCut?: StackManifest | null;
 }) {
-  const { currentData: stack, error: stackError } =
-    useGetReviewStackByChatQuery({ chatId });
   const [chosenMember, setChosenMember] = useState<string | null>(null);
+  const selected = useRef<{
+    chatId: string;
+    stackId: string;
+    memberId: string | null;
+  }>();
   const [pendingNavigation, setPendingNavigation] = useState<{
     token: number;
     detail: unknown;
@@ -210,6 +283,22 @@ export function ReviewStackSurface({
     "parent",
   );
   const [refresh, refreshState] = useRefreshReviewStackMutation();
+  const stackPin = usePinReviewCut(chatId, "stack", chatId, stackCut, true);
+  const chatPin = usePinReviewCut(
+    chatId,
+    "chat",
+    chatId,
+    review ?? undefined,
+    true,
+    stackPin,
+  );
+  const chatCacheOwner = useReviewCacheOwner(
+    chatId,
+    "chat",
+    chatId,
+    stackCut === null ? review?.id : undefined,
+    null,
+  );
   useEffect(() => {
     const receive = (event: Event) => {
       if (!(event instanceof CustomEvent)) return;
@@ -240,24 +329,54 @@ export function ReviewStackSurface({
     window.addEventListener("refact:review-reveal", receive);
     return () => window.removeEventListener("refact:review-reveal", receive);
   }, [stack]);
+  const inScope =
+    stack?.members.filter(
+      (member) =>
+        member.state !== "removed" &&
+        (stack.scope_choice.scope === "whole" ||
+          member.id === stack.scope_choice.selected_member_id),
+    ) ?? [];
+  const previousMember =
+    selected.current?.chatId === chatId &&
+    selected.current.stackId === stack?.id
+      ? selected.current.memberId
+      : null;
+  const memberId =
+    [
+      chosenMember,
+      inScope.find((member) => member.review_id === review?.id)?.id,
+      previousMember,
+      stack?.scope_choice.selected_member_id,
+    ].find((id) => inScope.some((member) => member.id === id)) ?? null;
+  const stackId = stack?.id;
+  const selectedReady = inScope.some(
+    (member) => member.id === memberId && member.state === "ready",
+  );
+  const cumulativeCacheOwner = useReviewCacheOwner(
+    chatId,
+    "stack",
+    chatId,
+    selectedReady ? stackId : undefined,
+    undefined,
+    memberId ?? undefined,
+  );
+  useLayoutEffect(() => {
+    selected.current = stackId ? { chatId, stackId, memberId } : undefined;
+  }, [chatId, stackId, memberId]);
   if (!stack)
     return review ? (
-      <ReviewCanvas key={review.id} review={review} />
-    ) : stackError ? (
-      <p className={styles.message} role="alert">
-        {reviewErrorMessage(stackError)}
-      </p>
+      <ReviewAuthorityContext.Provider value={chatPin}>
+        <ReviewCacheOwnerContext.Provider value={chatCacheOwner}>
+          <ReviewReadOnlyContext.Provider value={stale || reviewStale}>
+            <ReviewCanvas key={review.id} review={review} />
+          </ReviewReadOnlyContext.Provider>
+        </ReviewCacheOwnerContext.Provider>
+      </ReviewAuthorityContext.Provider>
     ) : null;
-  const active = stack.members.find(
-    (member) => member.review_id === review?.id,
-  );
   const recorded = stack.members.some(
     (member) => member.reason?.startsWith("entry:recorded_comparisons:"),
   );
   const effectiveComparison = recorded ? "parent" : comparison;
-  const memberId = stack.members.some((member) => member.id === chosenMember)
-    ? chosenMember
-    : active?.id ?? stack.scope_choice.selected_member_id;
   const stackControls = (
     <div className={styles.navigation}>
       <ReviewStackNavigator
@@ -291,13 +410,14 @@ export function ReviewStackSurface({
               disabled={stale || refreshState.isLoading}
               title="Refresh local stack refs"
               loading={refreshState.isLoading}
-              onClick={() =>
+              onClick={() => {
+                if (stale || !stackPin()) return;
                 void refresh({
                   chatId,
                   expected_revision: stack.revision,
                   request_key: newRequestKey(),
-                })
-              }
+                });
+              }}
             />
           </Tooltip.Trigger>
           <Tooltip.Content>Refresh local stack refs</Tooltip.Content>
@@ -309,53 +429,70 @@ export function ReviewStackSurface({
     <span>Only this PR is in scope</span>
   );
   return (
-    <StackHeaderContext.Provider
-      value={{ controls: stackControls, status, pending: pendingNavigation }}
-    >
-      <div className={styles.surface}>
-        {(effectiveComparison === "cumulative" ||
-          !stack.members.find((member) => member.id === memberId)
-            ?.review_id) && (
-          <ReviewHeader
-            stackControls={stackControls}
-            identity="Stack review"
-            status={status}
-          />
-        )}
-        {refreshState.error && (
-          <p className={styles.notice} role="alert">
-            {reviewErrorMessage(refreshState.error)}
-          </p>
-        )}
-        {memberId &&
-          effectiveComparison === "cumulative" &&
-          stack.scope_choice.scope === "whole" && (
-            <CumulativeView
-              key={memberId}
-              chatId={chatId}
-              memberId={memberId}
-              stack={stack}
+    <ReviewAuthorityContext.Provider value={stackPin}>
+      <ReviewReadOnlyContext.Provider value={stale}>
+        <StackHeaderContext.Provider
+          value={{ controls: null, status: null, pending: pendingNavigation }}
+        >
+          <div className={styles.surface}>
+            <ReviewHeader
+              stackControls={stackControls}
+              identity="Stack review"
+              status={status}
             />
-          )}
-        {Array.from(
-          new Set([...visitedMembers, ...(memberId ? [memberId] : [])]),
-        )
-          .filter((id) => stack.members.some((member) => member.id === id))
-          .map((id) => (
-            <div
-              key={id}
-              className={styles.memberPane}
-              hidden={id !== memberId || effectiveComparison === "cumulative"}
-            >
-              <MemberView
-                chatId={chatId}
-                memberId={id}
-                stale={stale}
-                active={id === memberId && effectiveComparison === "parent"}
-              />
-            </div>
-          ))}
-      </div>
-    </StackHeaderContext.Provider>
+            {refreshState.error && (
+              <p className={styles.notice} role="alert">
+                {reviewErrorMessage(refreshState.error)}
+              </p>
+            )}
+            {memberId &&
+              selectedReady &&
+              effectiveComparison === "cumulative" &&
+              stack.scope_choice.scope === "whole" && (
+                <ReviewCacheOwnerContext.Provider value={cumulativeCacheOwner}>
+                  <CumulativeView
+                    key={memberId}
+                    chatId={chatId}
+                    memberId={memberId}
+                    stack={stack}
+                  />
+                </ReviewCacheOwnerContext.Provider>
+              )}
+            {Array.from(
+              new Set([...visitedMembers, ...(memberId ? [memberId] : [])]),
+            )
+              .flatMap((id) => inScope.filter((member) => member.id === id))
+              .map(({ id, review_id, state }) => (
+                <div
+                  key={id}
+                  className={styles.memberPane}
+                  hidden={
+                    id !== memberId ||
+                    (selectedReady && effectiveComparison === "cumulative")
+                  }
+                >
+                  {state === "ready" ? (
+                    <MemberView
+                      chatId={chatId}
+                      reviewId={review_id}
+                      stale={stale}
+                      active={
+                        id === memberId && effectiveComparison === "parent"
+                      }
+                      stackPin={stackPin}
+                      stackId={stack.id}
+                      memberId={id}
+                    />
+                  ) : (
+                    <p className={styles.message} role="status">
+                      This branch is not ready for review.
+                    </p>
+                  )}
+                </div>
+              ))}
+          </div>
+        </StackHeaderContext.Provider>
+      </ReviewReadOnlyContext.Provider>
+    </ReviewAuthorityContext.Provider>
   );
 }

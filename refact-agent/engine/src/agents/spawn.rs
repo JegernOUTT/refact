@@ -670,6 +670,21 @@ fn validate_stopped_cap(record: &BackgroundAgent, config: &SubchatConfig) -> Res
     Ok(())
 }
 
+async fn recovery_trajectory(
+    app: &AppState,
+    chat_id: &str,
+    owner: Option<&Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>>,
+) -> Result<crate::chat::trajectories::LoadedTrajectory, String> {
+    if let Some(owner) = owner {
+        let session = owner.lock().await;
+        resume_session_revision(&session)?;
+        return Ok(crate::chat::trajectories::LoadedTrajectory::from_live(&session));
+    }
+    crate::chat::trajectories::load_trajectory_for_recovery(app.gcx.clone(), chat_id)
+        .await
+        .ok_or_else(|| "saved child trajectory is unavailable".into())
+}
+
 fn validate_recovery_trajectory(
     record: &BackgroundAgent,
     config: &SubchatConfig,
@@ -1702,6 +1717,7 @@ async fn prepare_launch_for_parent_run(
             parent_tool_call_id: req.parent_tool_call_id.clone(),
             parent_subchat_tx: req.parent_subchat_tx.clone(),
             abort_flag: None,
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: None,
@@ -1775,6 +1791,7 @@ async fn prepare_launch_for_parent_run(
                 parent_tool_call_id: req.parent_tool_call_id.clone(),
                 parent_subchat_tx: req.parent_subchat_tx.clone(),
                 abort_flag: None,
+                abort_token: None,
                 soft_abort: false,
                 activity_stamp: None,
                 background_agent_id: None,
@@ -3202,16 +3219,11 @@ async fn resume_agent_for_parent_run(
     let mut live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
     let mut live_revision = if let Some(session) = &live_session {
         let revision = resume_session_revision(&*session.lock().await)?;
-        crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session.clone())
-            .await?;
         Some(revision)
     } else {
         None
     };
-    let mut trajectory =
-        crate::chat::trajectories::load_trajectory_for_recovery(app.gcx.clone(), &child_chat_id)
-            .await
-            .ok_or_else(|| "saved child trajectory is unavailable".to_string())?;
+    let mut trajectory = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
     validate_recovery_trajectory(
         &old,
         &config,
@@ -3564,12 +3576,7 @@ async fn resume_agent_for_parent_run(
                 }
                 messages.splice(continuation_start..continuation_start, followup_messages);
                 super::launch_spec::clear_current_context(&app.gcx, &messages, &model.base)?;
-                let current = crate::chat::trajectories::load_trajectory_for_recovery(
-                    app.gcx.clone(),
-                    &child_chat_id,
-                )
-                .await
-                .ok_or("saved child trajectory unavailable")?;
+                let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
                 if resume_trajectory_revision(&current)? != trajectory_revision {
                     let mut changed = Vec::new();
                     if recovery_thread_revision(&current.thread)?
@@ -3684,12 +3691,7 @@ async fn resume_agent_for_parent_run(
                             &messages,
                             &model.base,
                         )?;
-                        let current = crate::chat::trajectories::load_trajectory_for_recovery(
-                            app.gcx.clone(),
-                            &child_chat_id,
-                        )
-                        .await
-                        .ok_or("saved child trajectory unavailable")?;
+                        let current = recovery_trajectory(&app, &child_chat_id, live_session.as_ref()).await?;
                         if resume_trajectory_revision(&current)? != trajectory_revision {
                             return Err(
                                 "child trajectory changed while preparing continuation".into()
@@ -3776,18 +3778,8 @@ async fn resume_agent_for_parent_run(
                         .await?;
                         live_session = app.chat.sessions.read().await.get(&child_chat_id).cloned();
                         let session = live_session.as_ref().ok_or("child session unavailable")?;
-                        crate::chat::trajectories::flush_trajectory_for_session(
-                            app.clone(),
-                            session.clone(),
-                        )
-                        .await?;
                         live_revision = Some(resume_session_revision(&*session.lock().await)?);
-                        trajectory = crate::chat::trajectories::load_trajectory_for_recovery(
-                            app.gcx.clone(),
-                            &child_chat_id,
-                        )
-                        .await
-                        .ok_or("saved child trajectory unavailable")?;
+                        trajectory = recovery_trajectory(&app, &child_chat_id, Some(session)).await?;
                         isolated_worktree = Some(fresh);
                         Ok::<_, String>(())
                     }
@@ -3877,16 +3869,6 @@ async fn resume_agent_for_parent_run(
                     None,
                 )
                 .await?;
-                let session = app
-                    .chat
-                    .sessions
-                    .read()
-                    .await
-                    .get(&child_chat_id)
-                    .cloned()
-                    .ok_or("child session unavailable")?;
-                crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                    .await?;
                 for delivery in deliveries {
                     app.agents.consume_delivery(&agent_id, &delivery.id).await?;
                 }
@@ -4199,12 +4181,10 @@ pub(super) async fn install_resumed_session(
             trajectory.goal.clone(),
         );
         session.work_project_root = Some(source.to_path_buf());
+        trajectory.bind_resumed_session(&mut session);
         session.set_goal_ledger(trajectory.goal_ledger.clone());
         session.goal_verification_blocked_until_ms = trajectory.goal_verification_blocked_until_ms;
-        session.pending_deliveries = trajectory.pending_deliveries.clone().into();
-        if !start {
-            session.increment_version();
-        }
+        session.increment_version();
         let session = Arc::new(AMutex::new(session));
         let _transition = crate::chat::worktree_lifecycle::try_transition_lock(&session)?;
         let mut sessions = app.chat.sessions.write().await;
@@ -4496,25 +4476,17 @@ async fn run_spawned_agent(
     let result = if abort_flag.load(Ordering::Relaxed) || launch_stopping(&app) {
         Err("Aborted before execution".into())
     } else if let Some(guard) = &req.native_supervision_guard {
-        let run = guard.run(
-            &child_chat_id,
-            run_background_subchat(app.gcx.clone(), messages, config),
-        );
-        tokio::pin!(run);
-        let fenced = std::future::poll_fn(|cx| {
-            if abort_flag.load(Ordering::Acquire) {
-                std::task::Poll::Ready(Err("Aborted: native owner cancelled".into()))
-            } else {
-                std::future::Future::poll(run.as_mut(), cx)
+        let cancellation = app.agents.abort_token_for(&agent_id, &abort_flag).await;
+        if abort_flag.load(Ordering::Acquire) || cancellation.is_none() {
+            Err("Aborted: native owner cancelled".into())
+        } else {
+            let cancellation = cancellation.expect("retained native execution cancellation");
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err("Aborted: native owner cancelled".into()),
+                _ = app.gcx.shutdown.cancelled() => Err("Aborted: engine shutdown".into()),
+                result = guard.run(&child_chat_id, run_background_subchat(app.gcx.clone(), messages, config)) => result,
             }
-        });
-        tokio::select! {
-            result = fenced => result,
-            _ = async {
-                while !abort_flag.load(Ordering::Acquire) {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            } => Err("Aborted: native owner cancelled".into()),
         }
     } else {
         run_background_subchat(app.gcx.clone(), messages, config).await
@@ -5526,12 +5498,7 @@ async fn emit_background_agent_update_to_session(
     }
     let agent = crate::agents::types::BackgroundAgentSummary::from(record);
     session.upsert_background_agent(agent.clone());
-    let seq = session.event_seq.saturating_add(1);
-    session.emit(ChatEvent::BackgroundAgentUpdated {
-        chat_id: chat_id.to_string(),
-        seq,
-        agent,
-    });
+    session.emit(ChatEvent::BackgroundAgentUpdated { agent });
 }
 
 fn status_paths(root: &Path) -> Vec<String> {

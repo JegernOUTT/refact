@@ -1,10 +1,22 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, onTestFinished, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { setUpStore } from "../app/store";
 import { STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
 import { setError } from "../features/Errors/errorsSlice";
-import { capsApi, modelsApi, providersApi } from "../services/refact";
+import { modelsApi, providersApi } from "../services/refact";
+import { capsInterest } from "../services/refact/caps";
+import {
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../services/refact/eventBus/store";
 import { server } from "../utils/mockServer";
+
+const capsPayload = {
+  schema_version: 1,
+  sections: { caps: STUB_CAPS_RESPONSE },
+};
 
 async function seededStore() {
   server.use(
@@ -13,22 +25,56 @@ async function seededStore() {
     ),
   );
   const store = setUpStore({
-    config: { apiKey: "test", lspPort: 8001, themeProps: {}, host: "vscode" },
+    config: {
+      apiKey: "test",
+      lspPort: 8001,
+      lspUrl: "http://oauth.test",
+      themeProps: {},
+      host: "web",
+    },
   });
-  await store.dispatch(
-    capsApi.util.upsertQueryData("getCaps", undefined, STUB_CAPS_RESPONSE),
+  const bus = catalogEventBus({ "catalog.caps": capsPayload });
+  store.dispatch(startEventBus());
+  const unsubscribe = store.dispatch(
+    subscribeToBus(capsInterest, () => undefined),
   );
+  onTestFinished(() => {
+    store.dispatch(stopEventBus());
+    unsubscribe();
+    store.dispatch(modelsApi.util.resetApiState());
+  });
+  const readCaps = () =>
+    Object.values(store.getState().eventBus.byKey).find(
+      (entry) => entry?.frame?.topic === "catalog.caps",
+    )?.frame?.payload;
+  await vi.waitFor(() => expect(readCaps()).toEqual(capsPayload));
+  const pushCaps = (capsVersion: number) =>
+    bus.update("catalog.caps", {
+      schema_version: 1,
+      section: "caps",
+      value: { ...STUB_CAPS_RESPONSE, caps_version: capsVersion },
+    });
   await store.dispatch(
     modelsApi.util.upsertQueryData(
-      "getModels",
-      { providerName: "claude_code" },
+      "getModel",
+      { providerName: "claude_code", modelName: "example", modelType: "chat" },
       {
-        chat_models: [],
+        n_ctx: 8000,
+        name: "example",
+        tokenizer: "fake",
+        id: "claude_code/example",
+        supports_tools: true,
+        supports_multimodality: false,
+        supports_clicks: false,
+        supports_agent: true,
+        default_temperature: null,
+        enabled: true,
+        type: "chat",
       },
     ),
   );
   store.dispatch(setError("Keep this diagnostic"));
-  return store;
+  return { store, readCaps, pushCaps };
 }
 
 const exchangeArgs = {
@@ -50,20 +96,20 @@ describe("provider OAuth middleware", () => {
           }),
         ),
       );
-      const store = await seededStore();
+      const { store, readCaps } = await seededStore();
       const before = store.getState();
       const result = await store.dispatch(
         providersApi.endpoints.oauthExchange.initiate(exchangeArgs),
       );
       expect(result.data?.success).toBe(false);
       expect(store.getState().error).toEqual(before.error);
-      expect(store.getState().caps.queries).toEqual(before.caps.queries);
+      expect(readCaps()).toEqual(capsPayload);
       expect(store.getState().models.queries).toEqual(before.models.queries);
     },
   );
 
   test.each(["exchange", "save"])(
-    "retains cache resets and error clearing for successful %s",
+    "clears errors, preserves explicit model detail, and accepts pushed caps after successful %s",
     async (operation) => {
       server.use(
         http.post("*/v1/providers/claude_code/oauth/exchange", () =>
@@ -73,11 +119,13 @@ describe("provider OAuth middleware", () => {
           HttpResponse.json({ success: true }),
         ),
       );
-      const store = await seededStore();
+      const { store, readCaps, pushCaps } = await seededStore();
+      const openedModelQueries = store.getState().models.queries;
       if (operation === "exchange") {
-        await store.dispatch(
-          providersApi.endpoints.oauthExchange.initiate(exchangeArgs),
-        );
+        const result = await store
+          .dispatch(providersApi.endpoints.oauthExchange.initiate(exchangeArgs))
+          .unwrap();
+        expect(result.success).toBe(true);
       } else {
         await store
           .dispatch(
@@ -89,8 +137,16 @@ describe("provider OAuth middleware", () => {
           .unwrap();
       }
       expect(store.getState().error.message).toBeNull();
-      expect(store.getState().caps.queries).toEqual({});
-      expect(store.getState().models.queries).toEqual({});
+      expect(readCaps()).toEqual(capsPayload);
+      expect(store.getState().models.queries).toEqual(openedModelQueries);
+
+      const capsVersion = STUB_CAPS_RESPONSE.caps_version + 1;
+      pushCaps(capsVersion);
+      await vi.waitFor(() =>
+        expect(readCaps()).toMatchObject({
+          value: { caps_version: capsVersion },
+        }),
+      );
     },
   );
 });

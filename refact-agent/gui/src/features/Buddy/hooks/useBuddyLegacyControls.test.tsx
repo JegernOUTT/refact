@@ -1,19 +1,30 @@
 import React from "react";
 import { Provider } from "react-redux";
 import { renderHook, waitFor } from "@testing-library/react";
-import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
-import { server } from "../../../utils/mockServer";
+import { act } from "react-dom/test-utils";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { setUpStore } from "../../../app/store";
+import { topicKeyId } from "../../../services/refact/eventBus/protocol";
 import type { OperatorStatus } from "../../../services/refact/buddyOperator";
 import {
   isLegacyWorkControl,
   useBuddyLegacyControls,
 } from "./useBuddyLegacyControls";
 import type { BuddyControl } from "../types";
+import {
+  installBuddyBus,
+  operatorFrame,
+  startBuddyBus,
+  stopBuddyBuses,
+} from "../__tests__/buddyBusFixture";
 
 const config = {
-  config: { lspPort: 8001, host: "vscode" as const, themeProps: {} },
+  config: {
+    host: "web" as const,
+    lspUrl: "http://127.0.0.1:18123",
+    lspPort: 18123,
+    themeProps: {},
+  },
 };
 const project = { project_id: "project", canonical_root: "/scratch/project" };
 
@@ -36,12 +47,30 @@ function status(mode: OperatorStatus["mode"]): OperatorStatus {
   };
 }
 
-function renderGate() {
+function renderGate(frame?: ReturnType<typeof operatorFrame>) {
   const store = setUpStore(config);
+  const bus = installBuddyBus(frame ? [frame] : []);
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <Provider store={store}>{children}</Provider>
   );
-  return renderHook(() => useBuddyLegacyControls(), { wrapper });
+  const observeOperator = () => {
+    const { eventBus } = store.getState();
+    const projectId = eventBus.identity?.project_id;
+    if (!projectId) return;
+    return eventBus.byKey[
+      topicKeyId({
+        topic: "buddy.operator",
+        scope: { kind: "project", project_id: projectId },
+      })
+    ];
+  };
+  const view = renderHook(() => useBuddyLegacyControls(), { wrapper });
+  startBuddyBus(store);
+  onTestFinished(() => {
+    stopBuddyBuses();
+    bus.close();
+  });
+  return { ...view, bus, observeOperator };
 }
 
 function control(action: string): BuddyControl {
@@ -86,44 +115,40 @@ describe("useBuddyLegacyControls", () => {
   it.each(modes)(
     "returns %s gate value for operator mode",
     async (mode, expected) => {
-      server.use(
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json(status(mode)),
-        ),
+      const frame = operatorFrame(status(mode));
+      const { result, observeOperator } = renderGate(frame);
+      await waitFor(() =>
+        expect(observeOperator()?.frame?.payload).toEqual(frame.payload),
       );
-      const { result } = renderGate();
-      await waitFor(() => expect(result.current).toBe(expected));
       expect(result.current).toBe(expected);
     },
   );
 
   it("keeps legacy controls hidden when operator authority cannot be read", async () => {
-    let requests = 0;
-    server.use(
-      http.get("*/v1/buddy/operator/status", () => {
-        requests += 1;
-        return HttpResponse.json({ detail: "unavailable" }, { status: 503 });
-      }),
+    const { result, bus, observeOperator } = renderGate({
+      topic: "buddy.operator",
+      type: "unavailable",
+      payload: { code: "unavailable" },
+    });
+    await waitFor(() =>
+      expect(observeOperator()?.error?.code).toBe("unavailable"),
     );
-    const { result } = renderGate();
-    await waitFor(() => expect(requests).toBe(1));
-    await waitFor(() => expect(result.current).toBe(false));
+    expect(bus.requests).toHaveLength(1);
+    expect(result.current).toBe(false);
   });
 
   it("keeps legacy controls hidden while operator authority is still loading", async () => {
-    let release: (() => void) | undefined;
-    const pending = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    server.use(
-      http.get("*/v1/buddy/operator/status", async () => {
-        await pending;
-        return HttpResponse.json(status("disabled"));
-      }),
+    const { result, bus } = renderGate();
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (request) =>
+            request.replace?.some(({ topic }) => topic === "buddy.operator"),
+        ),
+      ).toBe(true),
     );
-    const { result } = renderGate();
     expect(result.current).toBe(false);
-    release?.();
+    act(() => bus.push(operatorFrame(status("disabled"))));
     await waitFor(() => expect(result.current).toBe(true));
   });
 });

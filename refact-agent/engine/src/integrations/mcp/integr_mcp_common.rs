@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::global_context::GlobalContext;
 use crate::integrations::integr_abstract::IntegrationCommon;
+use crate::integrations::sessions::IntegrationSession;
 use crate::integrations::utils::{serialize_num_to_str, deserialize_str_to_num};
 use rmcp::transport::auth::AuthClient;
 use super::session_mcp::{
@@ -22,7 +23,6 @@ use super::mcp_auth::{
     MCPAuthSettings, MCPTokenManager, AuthType, create_auth_manager_from_tokens,
     load_tokens_from_config, mcp_oauth_refresh_task, probe_mcp_auth, save_tokens_to_config,
 };
-use super::mcp_metrics::new_shared_metrics;
 use super::tool_mcp::ToolMCP;
 
 #[derive(Deserialize, Serialize, Clone, PartialEq, Debug)]
@@ -237,7 +237,25 @@ pub fn tool_catalog_cache_remove(config_path: &str) {
     }
 }
 
-type SessionArc = Arc<AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>>;
+type SessionSlot = AMutex<Box<dyn IntegrationSession>>;
+type SessionArc = Arc<SessionSlot>;
+
+tokio::task_local! {
+    // Both HTTP and legacy SSE reach the same auth writer through the initializer.
+    // These awaits are scoped in native startup/recovery, not in detached operator probes.
+    static NATIVE_TRANSPORT_LIFECYCLE: (Weak<SessionSlot>, u64);
+}
+
+fn transport_auth_epoch(session: &SessionArc, mcp: &SessionMCP) -> Option<u64> {
+    match NATIVE_TRANSPORT_LIFECYCLE.try_with(|(owner, epoch)| {
+        (owner.ptr_eq(&Arc::downgrade(session)) && mcp.accepts_status_epoch(*epoch)).then_some(*epoch)
+    }) {
+        Ok(epoch) => epoch,
+        // Detached callers retain their existing auth behavior; an unscoped caller cannot
+        // write or publish through an enrolled native session.
+        Err(_) => mcp.allows_unscoped_transport_auth().then_some(mcp.lifecycle_epoch),
+    }
+}
 
 static MCP_LIFECYCLE_LOCKS: std::sync::Mutex<Option<HashMap<String, Weak<AMutex<()>>>>> =
     std::sync::Mutex::new(None);
@@ -327,14 +345,12 @@ async fn remove_mcp_session_locked(gcx: Arc<GlobalContext>, config_path: &str) {
         .get(config_path)
         .cloned();
     if let Some(session) = session {
-        if session
-            .lock()
-            .await
-            .as_any_mut()
-            .downcast_mut::<SessionMCP>()
-            .is_none()
         {
-            return;
+            let mut locked = session.lock().await;
+            let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
+                return;
+            };
+            mcp.retire_native_status();
         }
         {
             let mut sessions = gcx.integration_sessions.lock().await;
@@ -680,8 +696,12 @@ pub(crate) async fn build_auth_client_for_mcp(
                         return None;
                     }
                 };
-                mcp_session.connection_status = MCPConnectionStatus::NeedsAuth;
-                mcp_session.auth_status = MCPAuthStatus::NeedsLogin;
+                let epoch = transport_auth_epoch(&session, mcp_session)?;
+                mcp_session.set_status(
+                    epoch,
+                    Some(MCPConnectionStatus::NeedsAuth),
+                    Some(MCPAuthStatus::NeedsLogin),
+                );
             }
             return None;
         }
@@ -757,8 +777,9 @@ pub(crate) async fn build_auth_client_for_mcp(
                 return None;
             }
         };
+        let epoch = transport_auth_epoch(&session, mcp_session)?;
         mcp_session.auth_manager = Some(auth_manager_arc);
-        mcp_session.auth_status = MCPAuthStatus::Authenticated;
+        mcp_session.set_status(epoch, None, Some(MCPAuthStatus::Authenticated));
     }
     Some(auth_client)
 }
@@ -1054,19 +1075,19 @@ fn prepare_mcp_session_for_start(
     session: &mut SessionMCP,
     new_cfg_value: Value,
     config_changed: bool,
-) {
+) -> u64 {
     session.launched_cfg = new_cfg_value;
-    session.connection_status = MCPConnectionStatus::Connecting;
     session.last_logged_status = None;
     if config_changed {
         session.oauth_probe = None;
         session.auth_manager = None;
         session.auth_status = MCPAuthStatus::NotApplicable;
-        if let Some(refresh_task) = session.oauth_refresh_task_handle.take() {
-            refresh_task.abort();
-        }
+    }
+    if let Some(refresh_task) = session.oauth_refresh_task_handle.take() {
+        refresh_task.abort();
     }
     session.sampling_session_approved = false;
+    session.begin_lifecycle(MCPConnectionStatus::Connecting)
 }
 
 pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync + 'static>(
@@ -1095,6 +1116,7 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
         remove_mcp_session_locked(gcx, &config_path).await;
         return;
     }
+    super::event_state::configure_native(&gcx, &config_path, &new_cfg_value);
     let session_key = format!("{}", config_path);
 
     let session_arc = {
@@ -1102,37 +1124,10 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
         let mut integration_sessions = integration_sessions.lock().await;
         let session = integration_sessions.get(&session_key).cloned();
         if session.is_none() {
-            let new_session: Arc<
-                AMutex<Box<dyn crate::integrations::sessions::IntegrationSession>>,
-            > = Arc::new(AMutex::new(Box::new(SessionMCP {
-                debug_name: session_key.clone(),
-                config_path: config_path.clone(),
-                launched_cfg: new_cfg_value.clone(),
-                mcp_client: None,
-                mcp_tools: Vec::new(),
-                mcp_resources: Vec::new(),
-                mcp_prompts: Vec::new(),
-                server_info: None,
-                startup_task_handles: None,
-                health_task_handle: None,
-                recovery_task: None,
-                lifecycle_epoch: 0,
-                logs: Arc::new(AMutex::new(Vec::new())),
-                stderr_file_path: None,
-                stderr_cursor: Arc::new(AMutex::new(0)),
-                connection_status: MCPConnectionStatus::Connecting,
-                last_successful_connection: None,
-                metrics: new_shared_metrics(),
-                #[cfg(target_os = "linux")]
-                observation: None,
-                auth_manager: None,
-                auth_status: MCPAuthStatus::NotApplicable,
-                oauth_refresh_task_handle: None,
-                oauth_probe: None,
-                sampling_session_approved: false,
-                active_progress: Vec::new(),
-                last_logged_status: None,
-            })));
+            let new_session: SessionArc = Arc::new(AMutex::new(Box::new(SessionMCP::native(
+                &config_path,
+                new_cfg_value.clone(),
+            ))));
             tracing::info!("MCP START SESSION {:?}", session_key);
             integration_sessions.insert(session_key.clone(), new_session.clone());
             new_session
@@ -1157,6 +1152,7 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
             }
         };
 
+        session_downcasted.attach_event_owner(&gcx);
         let config_changed = new_cfg_value != session_downcasted.launched_cfg;
         if should_skip_mcp_session_setup(session_downcasted, &new_cfg_value) {
             return;
@@ -1172,19 +1168,22 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
             recovery_task.abort();
         }
 
-        prepare_mcp_session_for_start(session_downcasted, new_cfg_value.clone(), config_changed);
-        session_downcasted.lifecycle_epoch = session_downcasted.lifecycle_epoch.wrapping_add(1);
-        let epoch = session_downcasted.lifecycle_epoch;
+        let epoch = prepare_mcp_session_for_start(
+            session_downcasted,
+            new_cfg_value.clone(),
+            config_changed,
+        );
         set_retry_deadline(&config_path, None);
 
         let peer_arc: Arc<AMutex<Option<Peer<RoleClient>>>> = Arc::new(AMutex::new(None));
         let peer_arc_clone = peer_arc.clone();
+        session_downcasted.register_native_peer(epoch, &peer_arc);
 
         let startup_task_join_handle = tokio::spawn(async move {
             let (mcp_client, logs, debug_name, stderr_file) = {
                 let mut session_locked = session_arc_clone.lock().await;
                 let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                    Some(s) if s.lifecycle_epoch == epoch => s,
+                    Some(s) if s.accepts_status_epoch(epoch) => s,
                     _ => return,
                 };
                 mcp_session.stderr_cursor = Arc::new(AMutex::new(0));
@@ -1249,14 +1248,17 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                 prompt_refresh_handle: Arc::new(AMutex::new(None)),
             };
 
-            let client = match transport_initializer
-                .init_mcp_transport(
-                    logs.clone(),
-                    debug_name.clone(),
-                    init_timeout,
-                    request_timeout,
-                    session_arc_clone.clone(),
-                    handler,
+            let client = match NATIVE_TRANSPORT_LIFECYCLE
+                .scope(
+                    (Arc::downgrade(&session_arc_clone), epoch),
+                    transport_initializer.init_mcp_transport(
+                        logs.clone(),
+                        debug_name.clone(),
+                        init_timeout,
+                        request_timeout,
+                        session_arc_clone.clone(),
+                        handler,
+                    ),
                 )
                 .await
             {
@@ -1306,7 +1308,7 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                     let mut session_locked = session_arc_clone.lock().await;
                     let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>()
                     {
-                        Some(s) if s.lifecycle_epoch == epoch => s,
+                        Some(s) if s.accepts_status_epoch(epoch) => s,
                         _ => return,
                     };
                     if !matches!(
@@ -1315,20 +1317,28 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                     ) {
                         match probe_result {
                             Some(p) if p.needs_auth && p.oauth_available => {
-                                mcp_session.connection_status = MCPConnectionStatus::NeedsAuth;
-                                mcp_session.auth_status = MCPAuthStatus::NeedsLogin;
                                 mcp_session.oauth_probe = Some(p);
+                                mcp_session.set_status(
+                                    epoch,
+                                    Some(MCPConnectionStatus::NeedsAuth),
+                                    Some(MCPAuthStatus::NeedsLogin),
+                                );
                             }
                             Some(p) if p.needs_auth => {
-                                mcp_session.connection_status = MCPConnectionStatus::Failed {
+                                let status = MCPConnectionStatus::Failed {
                                     message: p.failure_message(),
                                 };
                                 mcp_session.oauth_probe = Some(p);
+                                mcp_session.set_status(epoch, Some(status), None);
                             }
                             _ => {
-                                mcp_session.connection_status = MCPConnectionStatus::Failed {
-                                    message: "Transport initialization failed".to_string(),
-                                };
+                                mcp_session.set_status(
+                                    epoch,
+                                    Some(MCPConnectionStatus::Failed {
+                                        message: "Transport initialization failed".to_string(),
+                                    }),
+                                    None,
+                                );
                             }
                         }
                     }
@@ -1370,12 +1380,16 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                     let mut session_locked = session_arc_clone.lock().await;
                     let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>()
                     {
-                        Some(s) if s.lifecycle_epoch == epoch => s,
+                        Some(s) if s.accepts_status_epoch(epoch) => s,
                         _ => return,
                     };
-                    mcp_session.connection_status = MCPConnectionStatus::Failed {
-                        message: format!("Failed to list tools: {:?}", tools_error),
-                    };
+                    mcp_session.set_status(
+                        epoch,
+                        Some(MCPConnectionStatus::Failed {
+                            message: format!("Failed to list tools: {:?}", tools_error),
+                        }),
+                        None,
+                    );
                     drop(session_locked);
                     cancel_mcp_client(
                         &debug_name,
@@ -1409,12 +1423,16 @@ pub async fn mcp_session_setup<T: MCPTransportInitializer + Clone + Send + Sync 
                     let mut session_locked = session_arc_clone.lock().await;
                     let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>()
                     {
-                        Some(s) if s.lifecycle_epoch == epoch => s,
+                        Some(s) if s.accepts_status_epoch(epoch) => s,
                         _ => return,
                     };
-                    mcp_session.connection_status = MCPConnectionStatus::Failed {
-                        message: "List tools timed out".to_string(),
-                    };
+                    mcp_session.set_status(
+                        epoch,
+                        Some(MCPConnectionStatus::Failed {
+                            message: "List tools timed out".to_string(),
+                        }),
+                        None,
+                    );
                     drop(session_locked);
                     cancel_mcp_client(
                         &debug_name,
@@ -1519,7 +1537,7 @@ async fn recover_initial_connection<T: MCPTransportInitializer + Clone + Send + 
         let Some(session) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
             return;
         };
-        if session.lifecycle_epoch != epoch
+        if !session.accepts_status_epoch(epoch)
             || matches!(session.connection_status, MCPConnectionStatus::NeedsAuth)
             || session
                 .oauth_probe
@@ -1578,7 +1596,7 @@ async fn spawn_initial_recovery<T: MCPTransportInitializer + Clone + Send + Sync
     let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
         return;
     };
-    if mcp.lifecycle_epoch != epoch {
+    if !mcp.accepts_status_epoch(epoch) {
         return;
     }
     let task = tokio::spawn(recover_initial_connection(
@@ -1615,7 +1633,7 @@ async fn install_health_monitor<T: MCPTransportInitializer + Clone + Send + Sync
     let Some(mcp) = locked.as_any_mut().downcast_mut::<SessionMCP>() else {
         return;
     };
-    if mcp.lifecycle_epoch != epoch {
+    if !mcp.accepts_status_epoch(epoch) {
         return;
     }
     let health = tokio::spawn(mcp_health_monitor(
@@ -1704,7 +1722,7 @@ async fn publish_connected_client(
     let metrics = {
         let mut locked = session.lock().await;
         let mcp = match locked.as_any_mut().downcast_mut::<SessionMCP>() {
-            Some(mcp) if mcp.lifecycle_epoch == epoch => mcp,
+            Some(mcp) if mcp.accepts_status_epoch(epoch) => mcp,
             _ => {
                 drop(locked);
                 cancel_mcp_client(debug_name, client_arc.clone(), logs.clone()).await;
@@ -1722,11 +1740,14 @@ async fn publish_connected_client(
         mcp.mcp_prompts = prompts;
         mcp.server_info = server_info;
         set_retry_deadline(&config_path, None);
-        mcp.connection_status = MCPConnectionStatus::Connected;
         mcp.last_logged_status = None;
         mcp.last_successful_connection = Some(Instant::now());
-        if mcp.auth_manager.is_some() {
-            let refresh_task = tokio::spawn(mcp_oauth_refresh_task(session.clone(), config_path));
+        mcp.set_status(epoch, Some(MCPConnectionStatus::Connected), None);
+        mcp.publish_event_state(true);
+        if let Some(auth_manager) = mcp.auth_manager.clone() {
+            let refresh_task = tokio::spawn(mcp_oauth_refresh_task(
+                session.clone(), config_path, epoch, auth_manager,
+            ));
             if let Some(old) = mcp
                 .oauth_refresh_task_handle
                 .replace(refresh_task.abort_handle())
@@ -1820,14 +1841,14 @@ async fn mcp_health_monitor<T: MCPTransportInitializer + Clone>(
             if !reconnected {
                 let mut locked = session_arc.lock().await;
                 if let Some(session) = locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                    if session.lifecycle_epoch != epoch {
+                    if !session.accepts_status_epoch(epoch) {
                         return;
                     }
                     if matches!(
                         session.auth_status,
                         MCPAuthStatus::NeedsReauth | MCPAuthStatus::NeedsLogin
                     ) {
-                        session.connection_status = MCPConnectionStatus::NeedsAuth;
+                        session.set_status(epoch, Some(MCPConnectionStatus::NeedsAuth), None);
                     }
                     set_retry_deadline(&session.config_path, None);
                 }
@@ -1871,7 +1892,7 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
         let reauthentication_required = {
             let mut session_locked = session_arc.lock().await;
             let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                Some(s) if s.lifecycle_epoch == epoch => s,
+                Some(s) if s.accepts_status_epoch(epoch) => s,
                 _ => return false,
             };
             matches!(
@@ -1903,13 +1924,17 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
         {
             let mut session_locked = session_arc.lock().await;
             let mcp_session = match session_locked.as_any_mut().downcast_mut::<SessionMCP>() {
-                Some(s) if s.lifecycle_epoch == epoch => s,
+                Some(s) if s.accepts_status_epoch(epoch) => s,
                 _ => return false,
             };
             set_retry_deadline(&mcp_session.config_path, Some(delay));
-            mcp_session.connection_status = MCPConnectionStatus::Reconnecting {
-                attempt: attempt.min(u32::MAX as u64) as u32,
-            };
+            mcp_session.set_status(
+                epoch,
+                Some(MCPConnectionStatus::Reconnecting {
+                    attempt: attempt.min(u32::MAX as u64) as u32,
+                }),
+                None,
+            );
         }
 
         let msg = format!(
@@ -1936,6 +1961,13 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
         }
 
         let peer_arc: Arc<AMutex<Option<Peer<RoleClient>>>> = Arc::new(AMutex::new(None));
+        {
+            let mut guard = session_arc.lock().await;
+            let Some(mcp) = guard.as_any_mut().downcast_mut::<SessionMCP>() else { return false };
+            if !mcp.register_native_peer(epoch, &peer_arc) {
+                return false;
+            }
+        }
         let handler = McpClientHandler {
             restricted: false,
             peer_arc: peer_arc.clone(),
@@ -1950,14 +1982,17 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
         };
 
         cancel_mcp_client(debug_name, client_arc.clone(), logs.clone()).await;
-        let new_client = transport_initializer
-            .init_mcp_transport(
-                logs.clone(),
-                debug_name.to_string(),
-                init_timeout,
-                request_timeout,
-                session_arc.clone(),
-                handler,
+        let new_client = NATIVE_TRANSPORT_LIFECYCLE
+            .scope(
+                (Arc::downgrade(&session_arc), epoch),
+                transport_initializer.init_mcp_transport(
+                    logs.clone(),
+                    debug_name.to_string(),
+                    init_timeout,
+                    request_timeout,
+                    session_arc.clone(),
+                    handler,
+                ),
             )
             .await;
 
@@ -2044,41 +2079,200 @@ async fn reconnect_with_backoff<T: MCPTransportInitializer>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::session_mcp::{NativeMcpAuth, NativeMcpConnection, NativeMcpStatus};
     use std::sync::atomic::{AtomicU32, Ordering};
-    use crate::integrations::sessions::IntegrationSession;
 
-    fn make_session_arc(status: MCPConnectionStatus) -> Arc<AMutex<Box<dyn IntegrationSession>>> {
-        Arc::new(AMutex::new(
-            Box::new(super::super::session_mcp::SessionMCP {
-                debug_name: "test".to_string(),
-                config_path: "/tmp/test.yaml".to_string(),
-                launched_cfg: serde_json::Value::Null,
-                mcp_client: None,
-                mcp_tools: Vec::new(),
-                mcp_resources: Vec::new(),
-                mcp_prompts: Vec::new(),
-                server_info: None,
-                startup_task_handles: None,
-                health_task_handle: None,
-                recovery_task: None,
-                lifecycle_epoch: 0,
-                logs: Arc::new(AMutex::new(Vec::new())),
-                stderr_file_path: None,
-                stderr_cursor: Arc::new(AMutex::new(0)),
-                connection_status: status,
-                last_successful_connection: None,
-                metrics: super::super::mcp_metrics::new_shared_metrics(),
-                #[cfg(target_os = "linux")]
-                observation: None,
-                auth_manager: None,
-                auth_status: super::super::session_mcp::MCPAuthStatus::NotApplicable,
-                oauth_refresh_task_handle: None,
-                oauth_probe: None,
-                sampling_session_approved: false,
-                active_progress: Vec::new(),
-                last_logged_status: None,
-            }) as Box<dyn IntegrationSession>,
-        ))
+    fn make_session_arc(status: MCPConnectionStatus) -> SessionArc {
+        let mut session = SessionMCP::detached("/tmp/test.yaml");
+        session.debug_name = "test".into();
+        session.connection_status = status;
+        Arc::new(AMutex::new(Box::new(session)))
+    }
+
+    #[test]
+    fn native_status_coalesces_details_and_keeps_auth_distinct() {
+        let mut session = SessionMCP::native("fixture", Value::Null);
+        let epoch = session.lifecycle_epoch;
+        let mut status = session.test_status_receiver().unwrap();
+        assert_eq!(status.borrow().connection, NativeMcpConnection::Connecting);
+
+        for attempt in [1, 2] {
+            assert!(session.set_status(
+                epoch,
+                Some(MCPConnectionStatus::Reconnecting { attempt }),
+                None,
+            ));
+            assert_eq!(status.has_changed().unwrap(), attempt == 1);
+            assert_eq!(status.borrow_and_update().connection, NativeMcpConnection::Reconnecting);
+        }
+        for detail in ["first", "second"] {
+            assert!(session.set_status(
+                epoch,
+                Some(MCPConnectionStatus::Failed { message: detail.into() }),
+                Some(MCPAuthStatus::Error(detail.into())),
+            ));
+            assert_eq!(status.has_changed().unwrap(), detail == "first");
+            assert_eq!(
+                *status.borrow_and_update(),
+                NativeMcpStatus {
+                    connection: NativeMcpConnection::Failed,
+                    auth: NativeMcpAuth::Error,
+                },
+            );
+        }
+        assert!(session.set_status(
+            epoch,
+            Some(MCPConnectionStatus::NeedsAuth),
+            Some(MCPAuthStatus::NeedsLogin),
+        ));
+        assert!(status.has_changed().unwrap());
+        assert_eq!(
+            *status.borrow_and_update(),
+            NativeMcpStatus {
+                connection: NativeMcpConnection::NeedsAuth,
+                auth: NativeMcpAuth::NeedsLogin,
+            },
+        );
+        assert!(session.set_status(epoch, None, Some(MCPAuthStatus::NeedsReauth)));
+        assert!(status.has_changed().unwrap());
+        assert_eq!(
+            *status.borrow_and_update(),
+            NativeMcpStatus {
+                connection: NativeMcpConnection::NeedsAuth,
+                auth: NativeMcpAuth::NeedsReauth,
+            },
+        );
+    }
+
+    #[test]
+    fn native_status_rotates_without_waiting_for_the_old_watch_borrow() {
+        let mut session = SessionMCP::native("fixture", Value::Null);
+        let old_epoch = session.lifecycle_epoch;
+        let old = session.test_status_receiver().unwrap();
+        let old_value = old.borrow();
+        let (done, finished) = std::sync::mpsc::channel();
+        let rotation = std::thread::spawn(move || {
+            let epoch = session.begin_lifecycle(MCPConnectionStatus::Reconnecting { attempt: 0 });
+            let mut current = session.test_status_receiver().unwrap();
+            assert!(!session.set_status(old_epoch, Some(MCPConnectionStatus::Connected), None));
+            assert!(!current.has_changed().unwrap());
+            assert_eq!(session.connection_status, MCPConnectionStatus::Reconnecting { attempt: 0 });
+            assert!(session.set_status(epoch, Some(MCPConnectionStatus::Connected), None));
+            assert_eq!(current.borrow_and_update().connection, NativeMcpConnection::Connected);
+            done.send(()).unwrap();
+        });
+        let completed_while_borrowed = finished.recv_timeout(Duration::from_secs(5));
+        assert_eq!(old_value.connection, NativeMcpConnection::Connecting);
+        drop(old_value);
+        rotation.join().unwrap();
+        completed_while_borrowed.expect("old lifecycle borrow blocked new lifecycle");
+        assert!(old.has_changed().is_err());
+    }
+
+    #[tokio::test]
+    async fn native_status_transport_auth_requires_the_exact_session_and_epoch() {
+        let item = || -> SessionArc {
+            Arc::new(AMutex::new(Box::new(SessionMCP::native("same-path", Value::Null))))
+        };
+        let session = item();
+        let other = item();
+        let mut locked = session.lock().await;
+        let mcp = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
+        let epoch = mcp.lifecycle_epoch;
+        assert!(transport_auth_epoch(&session, mcp).is_none());
+        NATIVE_TRANSPORT_LIFECYCLE
+            .scope((Arc::downgrade(&other), epoch), async {
+                assert!(transport_auth_epoch(&session, mcp).is_none());
+            })
+            .await;
+        NATIVE_TRANSPORT_LIFECYCLE
+            .scope((Arc::downgrade(&session), epoch), async {
+                assert_eq!(transport_auth_epoch(&session, mcp), Some(epoch));
+                mcp.begin_lifecycle(MCPConnectionStatus::Connecting);
+                assert!(transport_auth_epoch(&session, mcp).is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn native_status_follows_startup_and_removal_for_the_exact_entry() {
+        #[derive(Clone)]
+        struct GatedFailure(Arc<tokio::sync::Notify>);
+
+        #[async_trait]
+        impl MCPTransportInitializer for GatedFailure {
+            async fn init_mcp_transport(
+                &self,
+                _logs: Arc<AMutex<Vec<String>>>,
+                _name: String,
+                _init_timeout: u64,
+                _request_timeout: u64,
+                _session: SessionArc,
+                _handler: McpClientHandler,
+            ) -> Option<McpRunningService> {
+                self.0.notified().await;
+                None
+            }
+        }
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let path = "/tmp/mcp_status_fixture.yaml";
+        let setup = |gate| {
+            mcp_session_setup(
+                gcx.clone(),
+                path.into(),
+                serde_json::json!({}),
+                GatedFailure(gate),
+                1,
+                1,
+                1,
+                0,
+                false,
+            )
+        };
+        let gate = Arc::new(tokio::sync::Notify::new());
+        setup(gate.clone()).await;
+        let (old, mut status) = {
+            let old = gcx.integration_sessions.lock().await.get(path).cloned().unwrap();
+            let status = old
+                .lock()
+                .await
+                .as_any_mut()
+                .downcast_mut::<SessionMCP>()
+                .unwrap()
+                .test_status_receiver()
+                .unwrap();
+            (old, status)
+        };
+        assert_eq!(status.borrow().connection, NativeMcpConnection::Connecting);
+        gate.notify_one();
+        timeout(Duration::from_secs(5), status.changed()).await.unwrap().unwrap();
+        assert_eq!(status.borrow_and_update().connection, NativeMcpConnection::Failed);
+
+        remove_mcp_session_for_config(gcx.clone(), path).await;
+        assert!(!gcx.integration_sessions.lock().await.contains_key(path));
+        assert!(status.has_changed().is_err());
+        {
+            let mut locked = old.lock().await;
+            let old = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
+            assert!(!old.set_status(old.lifecycle_epoch, Some(MCPConnectionStatus::Connected), None));
+            assert!(old.test_status_receiver().is_none());
+        }
+        setup(Arc::new(tokio::sync::Notify::new())).await;
+        let replacement = gcx.integration_sessions.lock().await.get(path).cloned().unwrap();
+        assert!(!Arc::ptr_eq(&old, &replacement));
+        let replacement_status = replacement
+            .lock()
+            .await
+            .as_any_mut()
+            .downcast_mut::<SessionMCP>()
+            .unwrap()
+            .test_status_receiver()
+            .unwrap();
+        assert_eq!(replacement_status.borrow().connection, NativeMcpConnection::Connecting);
+        assert_eq!(status.borrow().connection, NativeMcpConnection::Failed);
+        assert!(status.has_changed().is_err());
+        remove_mcp_session_for_config(gcx.clone(), path).await;
     }
 
     #[tokio::test]
@@ -2488,6 +2682,8 @@ mod tests {
                 let mut locked = session.lock().await;
                 let session = locked.as_any_mut().downcast_mut::<SessionMCP>().unwrap();
                 if session.connection_status == MCPConnectionStatus::Connected {
+                    let status = session.test_status_receiver().unwrap();
+                    assert_eq!(status.borrow().connection, NativeMcpConnection::Connected);
                     assert_eq!(session.mcp_tools[0].name, "read");
                     assert_eq!(
                         session.server_info.as_ref().unwrap().server_info.name,
@@ -2952,57 +3148,38 @@ mod tests {
 
     #[tokio::test]
     async fn test_build_auth_client_no_tokens_sets_needs_auth() {
-        use super::super::session_mcp::SessionMCP;
-        use super::super::mcp_metrics::new_shared_metrics;
-        use crate::integrations::sessions::IntegrationSession;
-
         let tmp = tempfile::NamedTempFile::new().unwrap();
         let config_path = tmp.path().to_str().unwrap().to_string();
         let logs = Arc::new(AMutex::new(Vec::new()));
+        let session = SessionMCP::native(&config_path, Value::Null);
+        let mut status = session.test_status_receiver().unwrap();
+        let epoch = session.lifecycle_epoch;
+        let session_arc: SessionArc = Arc::new(AMutex::new(Box::new(session)));
 
-        let session_arc: Arc<AMutex<Box<dyn IntegrationSession>>> =
-            Arc::new(AMutex::new(Box::new(SessionMCP {
-                debug_name: "test".to_string(),
-                config_path: config_path.clone(),
-                launched_cfg: serde_json::Value::Null,
-                mcp_client: None,
-                mcp_tools: Vec::new(),
-                mcp_resources: Vec::new(),
-                mcp_prompts: Vec::new(),
-                server_info: None,
-                startup_task_handles: None,
-                health_task_handle: None,
-                recovery_task: None,
-                lifecycle_epoch: 0,
-                logs: logs.clone(),
-                stderr_file_path: None,
-                stderr_cursor: Arc::new(AMutex::new(0)),
-                connection_status: MCPConnectionStatus::Connecting,
-                last_successful_connection: None,
-                metrics: new_shared_metrics(),
-                #[cfg(target_os = "linux")]
-                observation: None,
-                auth_manager: None,
-                auth_status: MCPAuthStatus::NotApplicable,
-                oauth_refresh_task_handle: None,
-                oauth_probe: None,
-                sampling_session_approved: false,
-                active_progress: Vec::new(),
-                last_logged_status: None,
-            }) as Box<dyn IntegrationSession>));
-
-        let result = super::build_auth_client_for_mcp(
-            "http://localhost:8080",
-            &HashMap::new(),
-            &config_path,
-            "Streamable HTTP",
-            logs,
-            "test_server",
-            session_arc.clone(),
+        let headers = HashMap::new();
+        let result = NATIVE_TRANSPORT_LIFECYCLE.scope(
+            (Arc::downgrade(&session_arc), epoch),
+            super::build_auth_client_for_mcp(
+                "http://localhost:8080",
+                &headers,
+                &config_path,
+                "legacy SSE",
+                logs,
+                "test_server",
+                session_arc.clone(),
+            ),
         )
         .await;
 
         assert!(result.is_none(), "Should return None when no tokens");
+        assert!(status.has_changed().unwrap());
+        assert_eq!(
+            *status.borrow_and_update(),
+            NativeMcpStatus {
+                connection: NativeMcpConnection::NeedsAuth,
+                auth: NativeMcpAuth::NeedsLogin,
+            },
+        );
 
         let mut session_locked = session_arc.lock().await;
         let mcp_session = session_locked

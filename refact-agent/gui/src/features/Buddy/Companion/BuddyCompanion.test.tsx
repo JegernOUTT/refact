@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { fireEvent } from "@testing-library/react";
 import {
@@ -8,11 +7,18 @@ import {
   waitFor,
   createDefaultChatState,
 } from "../../../utils/test-utils";
-import { server } from "../../../utils/mockServer";
 import type {
   AttentionRow,
   AttentionSnapshot,
 } from "../../../services/refact/buddyCompanion";
+import {
+  installNativeBuddyBus,
+  nativeBuddySnapshot,
+} from "../__tests__/nativeBuddyBusFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { BuddyCompanion } from "./BuddyCompanion";
 import { buddyNamespace } from "./buddyNamespace";
 import { BuddyRailButton } from "./BuddyRailButton";
@@ -35,7 +41,8 @@ vi.mock("../../../hooks/useInternalNavigation", () => ({
 }));
 
 const config = {
-  host: "vscode" as const,
+  host: "web" as const,
+  lspUrl: "http://127.0.0.1:8001",
   lspPort: 8001,
   themeProps: {},
 };
@@ -73,15 +80,15 @@ function snapshot(rows: AttentionRow[]): AttentionSnapshot {
   };
 }
 
-function attentionHandler(rows: AttentionRow[]) {
-  return http.get("*/v1/buddy/attention", () =>
-    HttpResponse.json(snapshot(rows)),
-  );
+function attentionFrame(rows: AttentionRow[]) {
+  return nativeBuddySnapshot("buddy.attention", snapshot(rows));
 }
 
+const companionStores = new Set<ReturnType<typeof render>["store"]>();
+
 function renderBuddy(rows: AttentionRow[] = []) {
-  server.use(attentionHandler(rows));
-  return render(
+  const bus = installNativeBuddyBus([attentionFrame(rows)]);
+  const view = render(
     <>
       <nav>
         <BuddyRailButton />
@@ -100,6 +107,16 @@ function renderBuddy(rows: AttentionRow[] = []) {
       },
     },
   );
+  companionStores.add(view.store);
+  view.store.dispatch(startEventBus());
+  return {
+    ...view,
+    bus,
+    unmount: () => {
+      view.store.dispatch(stopEventBus());
+      view.unmount();
+    },
+  };
 }
 
 const setPointerCapture = vi.fn();
@@ -127,6 +144,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  for (const store of companionStores) store.dispatch(stopEventBus());
+  companionStores.clear();
   resetBuddyCompanion();
 });
 
@@ -408,58 +427,45 @@ describe("Buddy popover", () => {
   });
 });
 
-describe("Buddy attention polling", () => {
-  it("stops polling after a 404", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+describe("Buddy attention snapshots", () => {
+  it("does not show inaccessible attention and registers only one stream", async () => {
+    const { bus, unmount } = renderBuddy([row(1)]);
     try {
-      const requests = vi.fn();
-      server.use(
-        http.get("*/v1/buddy/attention", () => {
-          requests();
-          return new HttpResponse("missing", { status: 404 });
-        }),
+      await screen.findByTestId("buddy-attention-badge");
+      await act(async () =>
+        bus.push(
+          nativeBuddySnapshot("buddy.attention", { status: "unavailable" }, 2),
+        ),
       );
-      render(<BuddyCompanion />, {
-        preloadedState: {
-          config,
-          chat: createDefaultChatState(),
-          pages: [{ name: "history" }],
-        },
-      });
-      await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(70_000);
-      });
-      expect(requests).toHaveBeenCalledTimes(1);
+      await screen.findByRole("button", { name: "Buddy" });
+      expect(bus.requests).toHaveLength(1);
+      expect(bus.buddyRequests).toEqual([]);
     } finally {
-      vi.useRealTimers();
+      unmount();
     }
   });
 
-  it("keeps polling healthy engines", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+  it("updates the badge on a new snapshot without another request", async () => {
+    const { bus, unmount } = renderBuddy();
     try {
-      const requests = vi.fn();
-      server.use(
-        http.get("*/v1/buddy/attention", () => {
-          requests();
-          return HttpResponse.json(snapshot([]));
-        }),
+      await waitFor(() =>
+        expect(
+          bus.controls.some(
+            ({ replace }) =>
+              replace?.some(({ topic }) => topic === "buddy.attention"),
+          ),
+        ).toBe(true),
       );
-      render(<BuddyCompanion />, {
-        preloadedState: {
-          config,
-          chat: createDefaultChatState(),
-          pages: [{ name: "history" }],
-        },
-      });
-      await waitFor(() => expect(requests).toHaveBeenCalledTimes(1));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5_100);
-      });
-      await waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+      await act(async () =>
+        bus.push(
+          nativeBuddySnapshot("buddy.attention", snapshot([row(1), row(2)]), 2),
+        ),
+      );
+      await screen.findByRole("button", { name: "Buddy, 2 need you" });
+      expect(bus.requests).toHaveLength(1);
+      expect(bus.buddyRequests).toEqual([]);
     } finally {
-      vi.useRealTimers();
+      unmount();
     }
   });
 });

@@ -746,7 +746,6 @@ export const ChatContent: React.FC<ChatContentProps> = ({
               }
               messageIndex={item.index}
               messageId={item.message.message_id}
-              checkpoints={item.message.checkpoints}
               onBranch={isCompanionChat ? undefined : handleBranch}
               onDelete={isCompanionChat ? undefined : handleDelete}
             >
@@ -867,7 +866,7 @@ export const ChatContent: React.FC<ChatContentProps> = ({
     [renderChatId, renderDisplayItem],
   );
 
-  if (subscriptionFailure && !snapshotReceived && messages.length === 0) {
+  if (subscriptionFailure) {
     return (
       <Flex
         direction="column"

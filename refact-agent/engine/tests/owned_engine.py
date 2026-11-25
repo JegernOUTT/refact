@@ -15,6 +15,7 @@ import uuid
 
 from aiohttp import web
 import aiohttp
+from event_bus_test_client import chat_events, fixture_command, worker_bus, worker_ready
 
 ENGINE_PORT = 8017
 PROVIDER_PORT = 8018
@@ -166,26 +167,24 @@ class HTTP:
         async with self.session.request(method, self.base + path, json=body,
                 timeout=aiohttp.ClientTimeout(total=20)) as response:
             text = await response.text()
-            data = text if path == "/ping" else json.loads(text)
+            data = json.loads(text)
             assert response.status < 300, f"{method} {path}: HTTP {response.status}: {data}"
             return data
 
+    async def ready(self):
+        return await worker_ready(self.session, self.base.removesuffix("/v1"))
+
     async def command(self, chat, kind, **kwargs):
-        return await self.request("POST", f"/chats/{chat}/commands", {
+        return await fixture_command(self.session, self.base.removesuffix("/v1"), chat, {
             "client_request_id": "tool-jobs-smoke-" + uuid.uuid4().hex,
-            "type": kind, **kwargs})
+            "type": kind, **kwargs,
+        })
 
     async def snapshot(self, chat):
-        async with self.session.get(self.base + "/chats/subscribe", params={"chat_id": chat},
-                timeout=aiohttp.ClientTimeout(total=15)) as response:
-            assert response.status == 200
-            while True:
-                line = await response.content.readline()
-                assert line, "SSE ended without snapshot"
-                if line.startswith(b"data: "):
-                    event = json.loads(line[6:])
-                    if event.get("type") == "snapshot":
-                        return event
+        async with chat_events(self.session, self.base.removesuffix("/v1"), chat, timeout=15) as feed:
+            event = await anext(feed)
+            assert event["type"] == "snapshot", event
+            return event
 
 
 async def until(label, callback, seconds=PHASE_TIMEOUT_SECONDS):
@@ -198,7 +197,7 @@ async def until(label, callback, seconds=PHASE_TIMEOUT_SECONDS):
     raise AssertionError(label + ": finite timeout")
 
 
-def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int):
+def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int, *, model_context=32768):
     workspace.mkdir(parents=True)
     (workspace / ".refact" / "integrations.d").mkdir(parents=True)
     (workspace / ".refact" / "integrations.d" / "cmdline_smoke.yaml").write_text(
@@ -232,7 +231,7 @@ def write_fixture(workspace: Path, config: Path, cache: Path, provider_port: int
         "base_provider: custom\ndisplay_name: Local stub smoke\nenabled: true\napi_key: local-only\n"
         f"chat_endpoint: http://127.0.0.1:{provider_port}/v1/chat/completions\n"
         "wire_format: openai_chat_completions\nenabled_models: [foreground-smoke]\n"
-        "custom_models:\n  foreground-smoke:\n    n_ctx: 32768\n    supports_tools: true\n"
+        f"custom_models:\n  foreground-smoke:\n    n_ctx: {model_context}\n    supports_tools: true\n"
         f"    tokenizer: {tokenizer.as_uri()}\n    max_output_tokens: 2048\n")
     (config / ".config" / "refact" / "privacy.yaml").write_text(
         "privacy_rules:\n  zones:\n    - name: local-smoke-only\n      patterns: ['*']\n"
@@ -311,6 +310,16 @@ async def owned_engine(request, tmp_path):
                 raise BaseExceptionGroup("Owned fixture cleanup failed", cleanup_errors)
 
 
+TERMINAL_JOB_STATES = {"succeeded", "failed", "cancelled", "unknown"}
+
+
+async def terminal_job_status(feed):
+    while True:
+        record = await feed.record()
+        if record["topic"] == "jobs.status" and record["payload"]["status"] in TERMINAL_JOB_STATES:
+            return record["payload"]
+
+
 async def native_messages(client, base_url, chat_id, data):
     messages = data["messages"]
     resolved = []
@@ -319,22 +328,18 @@ async def native_messages(client, base_url, chat_id, data):
         if not job:
             resolved.append(message)
             continue
-        deadline = time.monotonic() + RECEIPT_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            response = await client.get(f"{base_url}/v1/chats/{chat_id}/tool-jobs/{job['job_id']}")
-            response.raise_for_status()
-            state = response.json()
-            if state.get("result") is not None:
-                assert state["status"] == "succeeded", state
-                native = state["result"]["messages"]
-                expected_call = message.get("tool_call_id") or job.get("tool_call_id")
-                assert expected_call, f"receipt lacks tool call identity: {message}"
-                assert native and all(m.get("tool_call_id") == expected_call for m in native), state
-                resolved.extend(native)
-                break
-            await asyncio.sleep(.1)
-        else:
-            raise AssertionError(f"native tool job did not complete: {job}")
+        async with worker_bus(client, base_url, timeout=RECEIPT_TIMEOUT_SECONDS) as feed:
+            await feed.subscribe(("jobs.status", chat_id, job["job_id"]))
+            state = await terminal_job_status(feed)
+        assert state["status"] == "succeeded", state
+        response = await client.get(f"{base_url}/v1/chats/{chat_id}/tool-jobs/{job['job_id']}/result")
+        response.raise_for_status()
+        result = response.json()
+        native = result["result"]["messages"]
+        expected_call = message.get("tool_call_id") or job.get("tool_call_id")
+        assert expected_call, f"receipt lacks tool call identity: {message}"
+        assert native and all(m.get("tool_call_id") == expected_call for m in native), result
+        resolved.extend(native)
     assert resolved, data
     assert all(not m.get("tool_failed") for m in resolved), resolved
     return resolved

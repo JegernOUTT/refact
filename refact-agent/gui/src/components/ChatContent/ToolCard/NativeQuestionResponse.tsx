@@ -135,11 +135,10 @@ function ResponseInstance({
     lock.current = false;
     setSent(false);
     setError(
-      "The server rejected this response. Your draft is kept; refresh and try again.",
+      "The server rejected this response. Your draft is kept; try again.",
     );
     retry.current = null;
-    dispatch(requestSseRefresh({ chatId: threadId }));
-  }, [ack, dispatch, pending, stopWaiting, threadId]);
+  }, [ack, pending, stopWaiting]);
 
   useEffect(() => {
     if (!pending || !cancelled) return;
@@ -175,7 +174,6 @@ function ResponseInstance({
           setError(
             "Timed out waiting for confirmation. The server outcome is unknown. Your draft is kept; check status before retrying.",
           );
-          dispatch(requestSseRefresh({ chatId: threadId }));
         }, QUESTION_RESPONSE_WAIT_MS),
       };
       active.current = attempt;
@@ -192,7 +190,6 @@ function ResponseInstance({
         );
         if (active.current !== attempt) return;
         setSent(true);
-        dispatch(requestSseRefresh({ chatId: threadId }));
       } catch (e) {
         if (active.current !== attempt) return;
         lock.current = false;
@@ -212,7 +209,6 @@ function ResponseInstance({
     [
       apiKey,
       config,
-      dispatch,
       pending,
       set.asked_at_ms,
       set.tool_call_id,

@@ -1,3 +1,12 @@
+import { operatorFrame } from "../features/Buddy/__tests__/buddyBusFixture";
+import type { ReactElement } from "react";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../features/Buddy/__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
+
 import {
   fireEvent,
   render,
@@ -8,10 +17,9 @@ import {
 import { http, HttpResponse } from "msw";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { renderHook } from "@testing-library/react";
 import { Provider } from "react-redux";
-import { QueryStatus } from "@reduxjs/toolkit/query";
 import { Theme } from "@radix-ui/themes";
 import { server } from "../utils/mockServer";
 import { setUpStore } from "../app/store";
@@ -38,11 +46,7 @@ import { useExecuteBuddyAction } from "../features/Buddy/hooks/useExecuteBuddyAc
 import { executeBuddyNavigation } from "../features/Buddy/executeBuddyAction";
 import { PALETTES, STAGES } from "../features/Buddy/constants";
 import { SETUP_MODES } from "../features/Setup/setupModes";
-import { buddyApi } from "../services/refact/buddy";
-import {
-  buddyOperatorApi,
-  buddyOperatorIdentity,
-} from "../services/refact/buddyOperator";
+import { selectBuddyOperatorStatus } from "../features/Buddy/bus/operatorStatus";
 import type {
   BuddyRuntimeEvent,
   BuddySemanticState,
@@ -60,14 +64,28 @@ import {
   makeSuggestion,
 } from "../features/Buddy/__tests__/buddyHomeFixtures";
 
-// Existing legacy tests explicitly exercise the disabled compatibility contract.
-beforeEach(() => {
-  server.use(
-    http.get("*/v1/buddy/operator/status", () =>
-      HttpResponse.json(operatorStatus("disabled")),
-    ),
-  );
-});
+function StateBridge({ children }: { children: ReactElement }) {
+  useBuddyStateBridge(true);
+  return children;
+}
+
+function renderRecentChats(
+  ui: ReactElement,
+  entries: BuddyConversationEntry[],
+) {
+  const store = setUpStore({ config: withBuddyWebConfig(CONFIG_STATE.config) });
+  attachBuddyTestBus(store, [
+    buddyStateFrame(undefined, {
+      conversations: { entries, diagnostics: null },
+    }),
+  ]);
+  return render(<StateBridge>{ui}</StateBridge>, { store });
+}
+
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
 
 vi.mock("../features/Buddy/BuddyCharacter", async () => {
   const { mockBuddyCharacterModule } = await import(
@@ -169,14 +187,6 @@ describe("BuddyHome single work authority", () => {
   it.each(["enabled", "unavailable", "disabled"] as const)(
     "gates exact producer controls on Companion when %s",
     async (mode) => {
-      server.use(
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json(operatorStatus(mode)),
-        ),
-        http.get("*/v1/buddy/opportunities", () =>
-          HttpResponse.json({ opportunities: [] }),
-        ),
-      );
       const controls = [
         {
           id: "worktree-pulse",
@@ -201,7 +211,9 @@ describe("BuddyHome single work authority", () => {
       for (const [surfaceIndex, Surface] of (
         [() => <BuddyChatCompanion chatId="producer-fixture" />] as const
       ).entries()) {
-        const store = setUpStore({ ...CONFIG_STATE });
+        const store = setUpStore({
+          config: withBuddyWebConfig(CONFIG_STATE.config),
+        });
         store.dispatch(
           setBuddySnapshot(
             makeSnapshot(undefined, {
@@ -215,18 +227,7 @@ describe("BuddyHome single work authority", () => {
             }),
           ),
         );
-        await store
-          .dispatch(
-            buddyOperatorApi.endpoints.getBuddyOperatorStatus.initiate(
-              buddyOperatorIdentity(store.getState()),
-            ),
-          )
-          .unwrap();
-        if (mode === "disabled") {
-          await store
-            .dispatch(buddyApi.endpoints.getOpportunities.initiate(undefined))
-            .unwrap();
-        }
+        attachBuddyTestBus(store, [], operatorStatus(mode));
         const view = render(<Surface />, { store });
         expect(
           await screen.findByText("Review cleanup candidates"),
@@ -239,12 +240,8 @@ describe("BuddyHome single work authority", () => {
         } else {
           await waitFor(() =>
             expect(
-              Object.values(store.getState().buddyApi.queries).some(
-                (query) =>
-                  query?.endpointName === "getBuddyOperatorStatus" &&
-                  query.status === QueryStatus.fulfilled,
-              ),
-            ).toBe(true),
+              selectBuddyOperatorStatus(store.getState()).status?.mode,
+            ).toBe(mode),
           );
           expect(
             screen.queryByText("Create Worktrees pulse report"),
@@ -269,9 +266,6 @@ describe("BuddyHome single work authority", () => {
       let legacyRequests = 0;
       let workRequests = 0;
       server.use(
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json(operatorStatus(mode)),
-        ),
         http.get("*/v1/buddy/work", () => {
           workRequests += 1;
           return HttpResponse.json({
@@ -281,23 +275,28 @@ describe("BuddyHome single work authority", () => {
             next_cursor: null,
           });
         }),
-        http.get("*/v1/buddy/briefing", () => {
+        http.get(/\/v1\/buddy\/briefing$/, () => {
           legacyRequests += 1;
-          return HttpResponse.json({});
+          return HttpResponse.json(null, { status: 410 });
         }),
         http.get("*/v1/buddy/drafts/expired", () => {
           legacyRequests += 1;
           return new HttpResponse(null, { status: 404 });
         }),
       );
-      const store = setUpStore({ ...CONFIG_STATE });
-      store.dispatch(setBuddySnapshot(makeSnapshot()));
-      store.dispatch(push({ name: "buddy", draftId: "expired" }));
-      const { user } = render(<BuddyHome />, { store });
-      expect(screen.getByRole("tab", { name: "Reports" })).toHaveAttribute(
-        "aria-selected",
-        "true",
+      const store = setUpStore({
+        config: withBuddyWebConfig(CONFIG_STATE.config),
+      });
+      attachBuddyTestBus(
+        store,
+        [buddyStateFrame(makeSnapshot())],
+        operatorStatus(mode),
       );
+      store.dispatch(push({ name: "buddy", draftId: "expired" }));
+      const { user } = render(<BuddyHomeWithBridge />, { store });
+      expect(
+        await screen.findByRole("tab", { name: "Reports" }),
+      ).toHaveAttribute("aria-selected", "true");
       if (mode === "enabled") await screen.findByTestId("buddy-desk");
       else await screen.findByRole("button", { name: "Check connection" });
       expect(
@@ -332,9 +331,6 @@ describe("BuddyHome_renders_all_sections", () => {
       created_at: new Date().toISOString(),
     } satisfies BuddyRuntimeEvent;
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
       http.get("*/v1/setup/status", () =>
         HttpResponse.json({ configured: true, reasons: [], detail: {} }),
       ),
@@ -403,7 +399,6 @@ describe("BuddyHome_renders_all_sections", () => {
 
 describe("BuddyHome_layout_contract", () => {
   const layoutHandlers = [
-    http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -414,16 +409,13 @@ describe("BuddyHome_layout_contract", () => {
     ),
   ];
   it("mounts one scene at a time: a portrait on Home and the full scene on Play", async () => {
-    server.use(
-      ...layoutHandlers,
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-    );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    server.use(...layoutHandlers);
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot(makePulse()))]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     const overview = await screen.findByTestId("buddy-home-overview");
     expect(within(overview).getByTestId("buddy-world")).toBeInTheDocument();
@@ -445,16 +437,13 @@ describe("BuddyHome_layout_contract", () => {
   });
 
   it("exposes a real heading outline instead of styled spans", async () => {
-    server.use(
-      ...layoutHandlers,
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-    );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    server.use(...layoutHandlers);
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [buddyStateFrame(makeSnapshot(makePulse()))]);
 
-    render(<BuddyHome />, { store });
+    render(<BuddyHomeWithBridge />, { store });
     await screen.findByTestId("buddy-home-content");
 
     const headings = screen.getAllByRole("heading");
@@ -510,10 +499,6 @@ describe("BuddyHome_operator_surface", () => {
     last_material_change_at: "2026-01-01T00:00:00Z",
   });
   const surfaceHandlers = [
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
-    http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 50, successful_calls: 48, total_tokens: 900 },
@@ -528,9 +513,6 @@ describe("BuddyHome_operator_surface", () => {
     const item = workItem("preview-open", "Preview finding");
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", ({ request }) => {
         const url = new URL(request.url);
         if (url.searchParams.get("view") === "needs_you")
@@ -542,15 +524,22 @@ describe("BuddyHome_operator_surface", () => {
         return HttpResponse.json(envelope(record(item)));
       }),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot(makePulse())),
+      operatorFrame(operatorStatus("enabled"), {
+        home: { needs_you: envelope([record(item)]), delivered: envelope([]) },
+      }),
+    ]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await user.click(
       await screen.findByRole("button", { name: "Open Preview finding" }),
     );
-    expect(screen.getByRole("tab", { name: "Reports" })).toHaveAttribute(
+    expect(await screen.findByRole("tab", { name: "Reports" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -562,23 +551,26 @@ describe("BuddyHome_operator_surface", () => {
     const item = workItem("linked-work", "Linked finding");
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
       http.get("*/v1/buddy/work/linked-work", () =>
         HttpResponse.json(envelope(record(item))),
       ),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot(makePulse()))],
+      operatorStatus("enabled"),
+    );
     store.dispatch(
       push({ name: "buddy", workId: "linked-work", workProjectId: "fixture" }),
     );
 
-    render(<BuddyHome />, { store });
+    render(<BuddyHomeWithBridge />, { store });
 
-    expect(screen.getByRole("tab", { name: "Reports" })).toHaveAttribute(
+    expect(await screen.findByRole("tab", { name: "Reports" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -592,9 +584,6 @@ describe("BuddyHome_operator_surface", () => {
     const requested: string[] = [];
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", ({ request }) => {
         const url = new URL(request.url);
         if (url.searchParams.get("view") === "needs_you")
@@ -608,10 +597,17 @@ describe("BuddyHome_operator_surface", () => {
         );
       }),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot(makePulse())),
+      operatorFrame(operatorStatus("enabled"), {
+        home: { needs_you: envelope([record(first)]), delivered: envelope([]) },
+      }),
+    ]);
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await user.click(
       await screen.findByRole("button", { name: "Open First preview" }),
@@ -629,7 +625,7 @@ describe("BuddyHome_operator_surface", () => {
         }),
       );
     });
-    expect(screen.getByRole("tab", { name: "Reports" })).toHaveAttribute(
+    expect(await screen.findByRole("tab", { name: "Reports" })).toHaveAttribute(
       "aria-selected",
       "true",
     );
@@ -641,15 +637,18 @@ describe("BuddyHome_operator_surface", () => {
     async (mode) => {
       server.use(
         ...surfaceHandlers,
-        http.get("*/v1/buddy/operator/status", () =>
-          HttpResponse.json(operatorStatus(mode)),
-        ),
         http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
       );
-      const store = setUpStore({ ...CONFIG_STATE });
-      store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+      const store = setUpStore({
+        config: withBuddyWebConfig(CONFIG_STATE.config),
+      });
+      attachBuddyTestBus(
+        store,
+        [buddyStateFrame(makeSnapshot(makePulse()))],
+        operatorStatus(mode),
+      );
 
-      const { user } = render(<BuddyHome />, { store });
+      const { user } = render(<BuddyHomeWithBridge />, { store });
 
       await screen.findByTestId("buddy-home-content");
       expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
@@ -690,16 +689,17 @@ describe("BuddyHome_operator_surface", () => {
   );
 
   it("stops rendering cached progress and blocks setup runs when work authority fails", async () => {
-    server.use(
-      ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("unavailable")),
-      ),
+    server.use(...surfaceHandlers);
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot(makePulse()))],
+      operatorStatus("unavailable"),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     const banner = await screen.findByTestId("buddy-operator-degraded");
     expect(banner).toHaveAttribute("role", "alert");
@@ -732,16 +732,17 @@ describe("BuddyHome_operator_surface", () => {
   });
 
   it("keeps the legacy surface whole when the operator is deliberately off", async () => {
-    server.use(
-      ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("disabled")),
-      ),
+    server.use(...surfaceHandlers);
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot(makePulse()))],
+      operatorStatus("disabled"),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     await screen.findByTestId("buddy-home-content");
     expect(screen.getByTestId("buddy-world")).toBeInTheDocument();
@@ -2526,12 +2527,6 @@ describe("useExecuteBuddyAction_open_page", () => {
   });
 
   it("useExecuteBuddyAction hook pushes page via buddy navigation", async () => {
-    server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-    );
-
     const store = setUpStore({ ...CONFIG_STATE });
     const wrapper = ({ children }: { children: React.ReactNode }) => (
       <Provider store={store}>
@@ -2555,21 +2550,19 @@ describe("useExecuteBuddyAction_open_page", () => {
 
 describe("BuddyHome_disabled_state", () => {
   it("disabled Buddy Home shows settings gear and Buddy enabled switch for re-enable", async () => {
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot(undefined, {
           enabled: false,
           settings: { ...makeSnapshot().settings, enabled: false },
         }),
       ),
-    );
+    ]);
 
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -2580,7 +2573,7 @@ describe("BuddyHome_disabled_state", () => {
       ),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     const settingsBtn = await screen.findByRole("button", {
       name: "Settings",
@@ -2604,21 +2597,19 @@ describe("BuddyHome_disabled_state", () => {
 
   it("disabled Buddy Home enable button sends exact enabled patch", async () => {
     let capturedBody: unknown;
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot(undefined, {
           enabled: false,
           settings: { ...makeSnapshot().settings, enabled: false },
         }),
       ),
-    );
+    ]);
 
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [] }),
-      ),
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.get("*/v1/stats/llm/summary", () =>
         HttpResponse.json({
           totals: { total_calls: 0, successful_calls: 0, total_tokens: 0 },
@@ -2633,7 +2624,7 @@ describe("BuddyHome_disabled_state", () => {
       }),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     expect(
       await screen.findByTestId("buddy-home-disabled"),
@@ -2646,15 +2637,17 @@ describe("BuddyHome_disabled_state", () => {
   });
 
   it("settings.enabled false shows disabled UI when top-level enabled is stale", async () => {
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(
-      setBuddySnapshot(
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(
         makeSnapshot(undefined, {
           enabled: true,
           settings: { ...makeSnapshot().settings, enabled: false },
         }),
       ),
-    );
+    ]);
 
     server.use(
       http.get("*/v1/stats/llm/summary", () =>
@@ -2667,7 +2660,7 @@ describe("BuddyHome_disabled_state", () => {
       ),
     );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     expect(
       await screen.findByTestId("buddy-home-disabled"),
@@ -2687,27 +2680,22 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
   it("system recent rows are not enabled focusable no-op buttons", async () => {
     let trajectoryCalled = false;
     server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([
-          makeConversation({
-            id: "system-row",
-            kind: "system",
-            title: "System maintenance note",
-            badge: "System",
-            status: "active",
-            message_count: 0,
-          }),
-        ]),
-      ),
       http.get("*/v1/trajectories/:id", () => {
         trajectoryCalled = true;
         return HttpResponse.json({});
       }),
     );
 
-    render(<BuddyRecentChats showFilters={false} compact />, {
-      preloadedState: CONFIG_STATE,
-    });
+    renderRecentChats(<BuddyRecentChats showFilters={false} compact />, [
+      makeConversation({
+        id: "system-row",
+        kind: "system",
+        title: "System maintenance note",
+        badge: "System",
+        status: "active",
+        message_count: 0,
+      }),
+    ]);
 
     const title = await screen.findByText("System maintenance note");
     expect(title.closest("button")).toBeNull();
@@ -2721,34 +2709,29 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
   });
 
   it("hides stale empty placeholders ahead of real Buddy chats", async () => {
-    server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([
-          makeConversation({
-            id: "old-empty-placeholder",
-            kind: "chat",
-            title: "New Conversation",
-            created_at: "2024-01-01T00:00:00Z",
-            updated_at: "2024-01-01T00:00:00Z",
-            status: "active",
-            message_count: 0,
-          }),
-          makeConversation({
-            id: "real-buddy-chat",
-            kind: "chat",
-            title: "Real Buddy Chat",
-            created_at: "2026-01-01T00:00:00Z",
-            updated_at: "2026-01-02T00:00:00Z",
-            status: "active",
-            message_count: 2,
-          }),
-        ]),
-      ),
+    renderRecentChats(
+      <BuddyRecentChats showFilters={false} compact maxItems={1} />,
+      [
+        makeConversation({
+          id: "old-empty-placeholder",
+          kind: "chat",
+          title: "New Conversation",
+          created_at: "2024-01-01T00:00:00Z",
+          updated_at: "2024-01-01T00:00:00Z",
+          status: "active",
+          message_count: 0,
+        }),
+        makeConversation({
+          id: "real-buddy-chat",
+          kind: "chat",
+          title: "Real Buddy Chat",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-02T00:00:00Z",
+          status: "active",
+          message_count: 2,
+        }),
+      ],
     );
-
-    render(<BuddyRecentChats showFilters={false} compact maxItems={1} />, {
-      preloadedState: CONFIG_STATE,
-    });
 
     expect(await screen.findByText("Real Buddy Chat")).toBeInTheDocument();
     expect(screen.queryByText("New Conversation")).not.toBeInTheDocument();
@@ -2757,16 +2740,6 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
   it("clicking an existing chat row calls trajectory API and navigates to chat with buddy_meta", async () => {
     let trajectoryCalled = false;
     server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([
-          makeConversation({
-            id: "existing-buddy-chat",
-            kind: "chat",
-            title: "My Buddy Chat",
-            message_count: 5,
-          }),
-        ]),
-      ),
       http.get("*/v1/trajectories/existing-buddy-chat", () => {
         trajectoryCalled = true;
         return HttpResponse.json({
@@ -2782,10 +2755,30 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
       }),
     );
 
-    const store = setUpStore({ ...CONFIG_STATE });
-    const { user } = render(<BuddyRecentChats showFilters={false} />, {
-      store,
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
     });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(undefined, {
+        conversations: {
+          entries: [
+            makeConversation({
+              id: "existing-buddy-chat",
+              kind: "chat",
+              title: "My Buddy Chat",
+              message_count: 5,
+            }),
+          ],
+          diagnostics: null,
+        },
+      }),
+    ]);
+    const { user } = render(
+      <StateBridge>
+        <BuddyRecentChats showFilters={false} />
+      </StateBridge>,
+      { store },
+    );
 
     const chatRow = await screen.findByText("My Buddy Chat");
     await user.click(chatRow);
@@ -2807,17 +2800,6 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
   it("clicking a workflow recent row opens the Buddy workflow trajectory", async () => {
     let trajectoryCalled = false;
     server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([
-          makeConversation({
-            id: "buddy_memory_garden",
-            kind: "workflow",
-            title: "Workflow Buddy Chat",
-            badge: "Memory Garden",
-            message_count: 4,
-          }),
-        ]),
-      ),
       http.get("*/v1/trajectories/buddy_memory_garden", () => {
         trajectoryCalled = true;
         return HttpResponse.json({
@@ -2839,10 +2821,31 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
       }),
     );
 
-    const store = setUpStore({ ...CONFIG_STATE });
-    const { user } = render(<BuddyRecentChats showFilters={false} />, {
-      store,
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
     });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(undefined, {
+        conversations: {
+          entries: [
+            makeConversation({
+              id: "buddy_memory_garden",
+              kind: "workflow",
+              title: "Workflow Buddy Chat",
+              badge: "Memory Garden",
+              message_count: 4,
+            }),
+          ],
+          diagnostics: null,
+        },
+      }),
+    ]);
+    const { user } = render(
+      <StateBridge>
+        <BuddyRecentChats showFilters={false} />
+      </StateBridge>,
+      { store },
+    );
 
     const chatRow = await screen.findByText("Workflow Buddy Chat");
     await user.click(chatRow);
@@ -2868,7 +2871,6 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
     let createConversationCalled = false;
     let trajectoryCalled = false;
     server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
       http.post("*/v1/buddy/conversations", () => {
         createConversationCalled = true;
         return HttpResponse.json({
@@ -2885,8 +2887,20 @@ describe("BuddyRecentChats_opens_existing_chat", () => {
       }),
     );
 
-    const store = setUpStore({ ...CONFIG_STATE });
-    const { user } = render(<BuddyRecentChats compact={false} />, { store });
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(undefined, {
+        conversations: { entries: [], diagnostics: null },
+      }),
+    ]);
+    const { user } = render(
+      <StateBridge>
+        <BuddyRecentChats compact={false} />
+      </StateBridge>,
+      { store },
+    );
 
     const newChatBtn = await screen.findByRole("button", { name: /new chat/i });
     await user.click(newChatBtn);

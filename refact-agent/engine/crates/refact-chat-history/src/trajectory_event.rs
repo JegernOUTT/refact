@@ -7,6 +7,8 @@ pub struct TrajectoryEvent {
     pub event_type: String,
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence_pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,

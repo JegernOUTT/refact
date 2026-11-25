@@ -1,8 +1,18 @@
+import { useCallback } from "react";
+import { useAppDispatch } from "../../hooks/useAppDispatch";
+import { useBuddyProjection } from "../../features/Buddy/bus/useBuddyProjection";
+import { isRecord } from "../../utils/isRecord";
 import { buddyApi } from "./buddy";
 import { buildApiUrlFromState, type EngineApiConfig } from "./apiUrl";
 import { buddyOperatorIdentity } from "./buddyOperator";
 
 export type EditorialFeedback = "useful" | "noisy" | "less_like_this";
+export type PanelEditorialClaim =
+  | { claimed: false }
+  | {
+      claimed: true;
+      text: string;
+    };
 export type EditorialIdentity = {
   endpoint_identity: string;
   project: import("../../features/Buddy/operatorTypes").ProjectIdentity;
@@ -31,14 +41,69 @@ export function parseEditorialAck(
     throw new Error("Editorial feedback cannot grant permission");
   return v[field];
 }
+
+export function parsePanelEditorialClaim(value: unknown): PanelEditorialClaim {
+  if (isRecord(value) && value.permission_granted === false) {
+    if (value.claimed === false && Object.keys(value).length === 2)
+      return { claimed: false };
+    if (
+      value.claimed === true &&
+      Object.keys(value).length === 3 &&
+      typeof value.text === "string" &&
+      value.text.trim() !== ""
+    )
+      return { claimed: true, text: value.text };
+  }
+  throw new Error("Invalid editorial panel claim");
+}
+
 export function validateSpeechId(id: string): void {
   if (!/^[a-zA-Z0-9_:-]{1,128}$/.test(id))
     throw new Error("Invalid speech identity");
 }
+type EditorialMetrics = {
+  generated: number;
+  eligible: number;
+  selected: number;
+  delivered: number;
+  skipped: number;
+};
+
+function metricCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw new Error("Invalid editorial metric");
+  return value;
+}
+
+export function parseBuddyEditorialBody(body: Record<string, unknown>): {
+  privileged: boolean;
+  metrics: EditorialMetrics | null;
+} {
+  const { metrics, privileged } = body;
+  if (typeof privileged !== "boolean")
+    throw new Error("Invalid editorial privilege flag");
+  if (metrics === null) return { privileged, metrics: null };
+  if (!isRecord(metrics)) throw new Error("Invalid editorial metrics");
+  return {
+    privileged,
+    metrics: {
+      generated: metricCount(metrics.generated),
+      eligible: metricCount(metrics.eligible),
+      selected: metricCount(metrics.selected),
+      delivered: metricCount(metrics.delivered),
+      skipped: metricCount(metrics.skipped),
+    },
+  };
+}
+
+export function useBuddyEditorialProjection(skip = false) {
+  return useBuddyProjection("buddy.editorial", parseBuddyEditorialBody, skip);
+}
+
 export const buddyEditorialApi = buddyApi.injectEndpoints({
   endpoints: (builder) => ({
     claimBuddyEditorial: builder.mutation<
-      boolean,
+      PanelEditorialClaim | boolean,
       EditorialIdentity & {
         speech_id: string;
         surface: "panel" | "notification";
@@ -65,7 +130,12 @@ export const buddyEditorialApi = buddyApi.injectEndpoints({
           });
           assertEditorialIdentity(api.getState(), args.endpoint_identity);
           if (result.error) return { error: result.error };
-          return { data: parseEditorialAck(result.data, "claimed") };
+          return {
+            data:
+              args.surface === "panel"
+                ? parsePanelEditorialClaim(result.data)
+                : parseEditorialAck(result.data, "claimed"),
+          };
         } catch {
           return {
             error: {
@@ -114,7 +184,14 @@ export const buddyEditorialApi = buddyApi.injectEndpoints({
     }),
   }),
 });
-export const {
-  useClaimBuddyEditorialMutation,
-  useFeedbackBuddyEditorialMutation,
-} = buddyEditorialApi;
+const { initiate: initiateClaim } =
+  buddyEditorialApi.endpoints.claimBuddyEditorial;
+export function useClaimBuddyEditorial() {
+  const dispatch = useAppDispatch();
+  return useCallback(
+    (args: Parameters<typeof initiateClaim>[0]) =>
+      dispatch(initiateClaim(args, { track: false })),
+    [dispatch],
+  );
+}
+export const { useFeedbackBuddyEditorialMutation } = buddyEditorialApi;

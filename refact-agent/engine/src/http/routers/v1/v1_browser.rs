@@ -42,6 +42,36 @@ fn eval_overlay(
         })
 }
 
+fn prepare_overlay(
+    rt: &crate::integrations::browser_runtime::BrowserRuntime,
+    tab: &headless_chrome::Tab,
+    chat_id: &str,
+) -> Result<(), ScratchError> {
+    let (epoch, prepared) = rt
+        .ownership
+        .with_chat_owner(chat_id, |epoch| {
+            (
+                epoch,
+                rt.world_manager
+                    .overlay_needs_reset(tab.get_target_id(), epoch),
+            )
+        })
+        .ok_or_else(|| {
+            ScratchError::new(StatusCode::NOT_FOUND, "No browser runtime for chat".into())
+        })?;
+    if prepared {
+        eval_overlay(
+            rt,
+            tab,
+            "releaseAll",
+            serde_json::json!([]),
+            "Failed to reset browser overlays",
+        )?;
+        rt.world_manager.prepare_overlay(tab.get_target_id(), epoch);
+    }
+    Ok(())
+}
+
 async fn image_policy_for_chat(app: &AppState, chat_id: &str) -> ImagePolicy {
     let model_id = {
         let sessions = app.chat.sessions.read().await;
@@ -638,66 +668,39 @@ pub async fn handle_browser_element_pick(
             "No active tab".to_string(),
         )
     })?;
+    prepare_overlay(&rt, &tab, &post.chat_id)?;
 
-    eval_overlay(
+    let tab_id = tab.get_target_id();
+    let token = rt.world_manager.begin_picker(tab_id);
+    match eval_overlay(
         &rt,
         &tab,
         "startPicker",
-        serde_json::json!([PICKER_PAGE_TIMEOUT_MS]),
+        serde_json::json!([PICKER_PAGE_TIMEOUT_MS, token]),
         "Failed to start element picker",
-    )?;
+    ) {
+        Ok(result) if result.as_str() == Some("started") => {}
+        Ok(_) => {
+            rt.world_manager.end_picker(tab_id, Some(token));
+            return Err(ScratchError::new(
+                StatusCode::CONFLICT,
+                "Browser picker has no active document".into(),
+            ));
+        }
+        Err(error) => {
+            rt.world_manager.end_picker(tab_id, Some(token));
+            return Err(error);
+        }
+    }
 
     Ok(json_response(
         StatusCode::OK,
         serde_json::json!({
-            "status": "picker_active"
+            "status": "picker_active",
+            "token": token,
+            "tab_id": tab_id
         }),
     ))
-}
-
-pub async fn handle_browser_element_pick_result(
-    State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let post: ChatIdBody = serde_json::from_slice(&body_bytes).map_err(|e| {
-        ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON problem: {}", e),
-        )
-    })?;
-
-    let (_, runtime_arc) = find_runtime_by_chat_id(app.clone(), &post.chat_id)
-        .await
-        .ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::NOT_FOUND,
-                format!("No browser runtime for chat_id={}", post.chat_id),
-            )
-        })?;
-
-    let rt = runtime_arc.lock().await;
-
-    let tab = rt.get_active_tab().ok_or_else(|| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "No active tab".to_string(),
-        )
-    })?;
-
-    let parsed = eval_overlay(
-        &rt,
-        &tab,
-        "readPicked",
-        serde_json::json!([]),
-        "Failed to read picker result",
-    )?;
-    if parsed.is_null() {
-        return Ok(json_response(
-            StatusCode::OK,
-            serde_json::json!({ "status": "waiting" }),
-        ));
-    }
-    Ok(json_response(StatusCode::OK, parsed))
 }
 
 pub async fn handle_browser_element_pick_cancel(
@@ -728,14 +731,17 @@ pub async fn handle_browser_element_pick_cancel(
             "No active tab".to_string(),
         )
     })?;
+    prepare_overlay(&rt, &tab, &post.chat_id)?;
 
-    eval_overlay(
+    let cancelled = eval_overlay(
         &rt,
         &tab,
         "cancelPicker",
         serde_json::json!([]),
         "Failed to cancel picker",
-    )?;
+    );
+    rt.world_manager.end_picker(tab.get_target_id(), None);
+    cancelled?;
 
     Ok(json_response(
         StatusCode::OK,
@@ -773,12 +779,14 @@ pub async fn handle_browser_annotate_start(
             "No active tab".to_string(),
         )
     })?;
+    prepare_overlay(&rt, &tab, &post.chat_id)?;
 
+    let token = rt.world_manager.annotation_token(tab.get_target_id());
     let result = eval_overlay(
         &rt,
         &tab,
         "startAnnotate",
-        serde_json::json!([]),
+        serde_json::json!([token]),
         "Failed to start annotation overlay",
     )?;
     let status = result.as_str().unwrap_or("started").to_string();
@@ -789,51 +797,6 @@ pub async fn handle_browser_annotate_start(
             "status": status
         }),
     ))
-}
-
-pub async fn handle_browser_annotate_result(
-    State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let post: ChatIdBody = serde_json::from_slice(&body_bytes).map_err(|e| {
-        ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON problem: {}", e),
-        )
-    })?;
-
-    let (_, runtime_arc) = find_runtime_by_chat_id(app.clone(), &post.chat_id)
-        .await
-        .ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::NOT_FOUND,
-                format!("No browser runtime for chat_id={}", post.chat_id),
-            )
-        })?;
-
-    let rt = runtime_arc.lock().await;
-
-    let tab = rt.get_active_tab().ok_or_else(|| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "No active tab".to_string(),
-        )
-    })?;
-
-    let parsed = eval_overlay(
-        &rt,
-        &tab,
-        "readAnnotations",
-        serde_json::json!([]),
-        "Failed to read annotations",
-    )?;
-    if parsed.is_null() {
-        return Ok(json_response(
-            StatusCode::OK,
-            serde_json::json!({ "annotations": [], "active": false }),
-        ));
-    }
-    Ok(json_response(StatusCode::OK, parsed))
 }
 
 pub async fn handle_browser_annotate_clear(
@@ -864,6 +827,7 @@ pub async fn handle_browser_annotate_clear(
             "No active tab".to_string(),
         )
     })?;
+    prepare_overlay(&rt, &tab, &post.chat_id)?;
 
     eval_overlay(
         &rt,
@@ -1464,79 +1428,6 @@ pub async fn handle_browser_handoff(
             "attach_screenshot_on_send": attach_screenshot
         }),
     ))
-}
-
-pub async fn handle_browser_status(
-    State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let post: ChatIdBody = serde_json::from_slice(&body_bytes).map_err(|e| {
-        ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON problem: {}", e),
-        )
-    })?;
-
-    match find_runtime_by_chat_id(app.clone(), &post.chat_id).await {
-        Some((rid, runtime_arc)) => {
-            let Ok(rt) = tokio::time::timeout(
-                crate::integrations::browser_runtime::SNAPSHOT_LOCK_GRACE,
-                runtime_arc.lock(),
-            )
-            .await
-            else {
-                let record = crate::integrations::browser_runtime::runtime_owner_record(&rid);
-                let (connected, headless) = record
-                    .map(|record| (record.is_connected(), record.launch_options().headless))
-                    .unwrap_or((false, false));
-                return Ok(json_response(
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "runtime_id": rid,
-                        "connected": connected,
-                        "headless": headless,
-                        "busy": true,
-                        "tabs": [],
-                        "tab_urls": []
-                    }),
-                ));
-            };
-            let tab_infos = rt.list_tab_infos();
-            let tab_urls: Vec<String> = tab_infos.iter().map(|t| t.url.clone()).collect();
-            let (url, title) = match rt.get_active_tab() {
-                Some(tab) => (tab.get_url(), tab.get_title().unwrap_or_default()),
-                None => (String::new(), String::new()),
-            };
-
-            Ok(json_response(
-                StatusCode::OK,
-                serde_json::json!({
-                    "runtime_id": rid,
-                    "connected": rt.is_connected,
-                    "headless": rt.headless(),
-                    "window_bounds": rt.window_bounds(),
-                    "active_tab": rt.active_tab_target_id().map(|s| s.to_string()),
-                    "url": url,
-                    "title": title,
-                    "tab_urls": tab_urls,
-                    "tabs": tab_infos.iter().map(|t| serde_json::json!({
-                        "tab_id": t.id,
-                        "url": t.url,
-                        "title": t.title,
-                    })).collect::<Vec<_>>(),
-                    "idle_seconds": rt.last_activity.elapsed().as_secs(),
-                    "idle_timeout": rt.idle_timeout.as_secs()
-                }),
-            ))
-        }
-        None => Ok(json_response(
-            StatusCode::OK,
-            serde_json::json!({
-                "runtime_id": null,
-                "connected": false
-            }),
-        )),
-    }
 }
 
 pub async fn handle_browser_action(

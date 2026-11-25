@@ -57,14 +57,7 @@ const GROUPS = [
 ] as const;
 
 export const WebSearchSettingsSection: React.FC = () => {
-  const {
-    data: cachedData,
-    currentData,
-    error,
-    isLoading,
-    refetch,
-  } = useGetWebSearchSettingsQuery(undefined);
-  const data = currentData ?? cachedData;
+  const { data, error, isLoading, refetch } = useGetWebSearchSettingsQuery();
   const [updateSettings, saveState] = useUpdateWebSearchSettingsMutation();
   const [testProviders, testState] = useTestWebSearchProvidersMutation();
   const [patch, setPatch] = useState<WebSearchConfigPatch>({});
@@ -177,7 +170,7 @@ export const WebSearchSettingsSection: React.FC = () => {
     return (
       <div role="alert">
         <p>Could not load Web Search settings: {errorMessage(error)}</p>
-        <Button onClick={() => void refetch()}>Retry</Button>
+        <Button onClick={refetch}>Retry</Button>
       </div>
     );
   const config = { ...data.config, ...patch };

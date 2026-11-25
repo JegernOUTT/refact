@@ -1,4 +1,4 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use axum::response::Json;
 use hyper::StatusCode;
 use serde::Deserialize;
@@ -9,11 +9,6 @@ use crate::agents::types::{BackgroundAgent, BackgroundAgentSummary};
 use crate::app_state::AppState;
 
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<Value>)>;
-
-#[derive(Debug, Deserialize)]
-pub struct BackgroundAgentsQuery {
-    pub chat_id: String,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct CancelRequest {
@@ -76,32 +71,8 @@ fn verify_optional_chat_ownership(
     }
 }
 
-async fn root_chat_id(app: &AppState, chat_id: &str) -> String {
-    app.agents
-        .list_all()
-        .await
-        .into_iter()
-        .find(|record| record.child_chat_id.as_deref() == Some(chat_id))
-        .and_then(|record| record.parent_root_chat_id)
-        .unwrap_or_else(|| chat_id.to_string())
-}
-
 fn summary(record: &BackgroundAgent) -> BackgroundAgentSummary {
     BackgroundAgentSummary::from(record)
-}
-
-pub async fn handle_v1_background_agents_get(
-    State(app): State<AppState>,
-    Query(query): Query<BackgroundAgentsQuery>,
-) -> Json<Vec<BackgroundAgentSummary>> {
-    let root_chat_id = root_chat_id(&app, &query.chat_id).await;
-    let records = crate::tools::tool_agent_interact::records_for_root(&app, &root_chat_id).await;
-    Json(
-        records
-            .into_iter()
-            .map(|(record, _)| summary(&record))
-            .collect(),
-    )
 }
 
 pub async fn handle_v1_background_agents_cancel(
@@ -311,15 +282,31 @@ mod tests {
             .await
             .unwrap();
 
-        let (status, tree) = request(
-            app.clone(),
-            "GET",
-            "/v1/background-agents?chat_id=child-chat".to_string(),
-            Value::Null,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(tree.as_array().unwrap().len(), 2);
+        for id in ["root", "child-chat"] {
+            let session = crate::chat::types::ChatSession::new(id.to_string());
+            app.chat.sessions.write().await.insert(id.into(), std::sync::Arc::new(tokio::sync::Mutex::new(session)));
+        }
+        crate::event_bus::agent_rosters::start(app.clone());
+        let key = crate::event_bus::chat_key(&app.gcx, refact_runtime_api::event_bus::Topic::AgentsStatus, "child-chat");
+        let hub = &app.gcx.event_bus;
+        let principal = crate::event_bus::hub::Principal::new("roster-fixture".into());
+        let mut conn = hub.open(principal.clone(), crate::event_bus::identity(&app.gcx)).unwrap();
+        let hello = serde_json::to_value(conn.next().await.unwrap()).unwrap();
+        let control = serde_json::from_value(json!({
+            "connection_id": hello["payload"]["connection_id"],
+            "request_id": 1,
+            "replace": [{"topic": key.topic,"scope":key.scope}]
+        })).unwrap();
+        hub.commit_with_fresh_snapshots(&principal, control, |_| Ok(crate::event_bus::hub::Partition::Project), |_| true).unwrap();
+        let _ = conn.next().await.unwrap();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), conn.next()).await.unwrap().unwrap();
+        let values = serde_json::to_value(frame).unwrap();
+        assert_eq!(values["type"], "snapshot");
+        let rows = values["payload"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["agentId"], child.agent_id);
+        assert_eq!(rows[1]["agentId"], grandchild.agent_id);
+        hub.close();
 
         let (status, cancelled) = request(
             app,

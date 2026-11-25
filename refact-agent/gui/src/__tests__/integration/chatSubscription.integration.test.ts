@@ -10,14 +10,22 @@ import {
   ChatCommandHttpError,
   resetChatParamsSyncState,
   sendChatCommand,
-  sendUserMessage,
+  sendVersionedUserMessage,
   updateChatParams,
 } from "../../services/refact/chatCommands";
 import {
-  subscribeToChatEvents,
+  decodeChatThreadEvent,
   type EventEnvelope,
 } from "../../services/refact/chatSubscription";
+import { busKey } from "../chatBusFixture";
 import { startChatSubscriptionFixture } from "./chatSubscriptionFixture";
+import {
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../../services/refact/eventBus/store";
+import { setUpStore, type AppStore } from "../../app/store";
+import { v4 as uuidv4 } from "uuid";
 
 describe(
   "Chat subscription frontend transport (owned HTTP fixture)",
@@ -25,13 +33,24 @@ describe(
   () => {
     let fixture: Awaited<ReturnType<typeof startChatSubscriptionFixture>>;
     const stops: (() => void)[] = [];
+    let store: AppStore;
     beforeEach(async () => {
       resetChatParamsSyncState();
       fixture = await startChatSubscriptionFixture();
+      store = setUpStore({
+        config: {
+          host: "web",
+          lspPort: 0,
+          lspUrl: `http://127.0.0.1:${fixture.port}`,
+          themeProps: {},
+        },
+      });
+      store.dispatch(startEventBus());
     });
     afterEach(async () => {
       try {
         for (const stop of stops.splice(0)) stop();
+        store.dispatch(stopEventBus());
         await fixture.close();
         expect(fixture.failures).toEqual([]);
       } finally {
@@ -41,19 +60,37 @@ describe(
 
     async function connect(chatId: string) {
       const events: EventEnvelope[] = [];
-      const errors: Error[] = [];
-      const disconnected = vi.fn();
-      const activity = vi.fn();
-      const stop = subscribeToChatEvents(chatId, fixture.config, {
-        onEvent: (event) => events.push(event),
-        onError: (error) => errors.push(error),
-        onDisconnected: disconnected,
-        onActivity: activity,
-      });
+      const errors: unknown[] = [];
+      const stop = store.dispatch(
+        subscribeToBus({ topic: "chat.thread", chat_id: chatId }, (frame) => {
+          if (frame.type === "unavailable") {
+            errors.push(frame.payload);
+            return;
+          }
+          const decoded = decodeChatThreadEvent(
+            frame.payload,
+            chatId,
+            frame.type,
+          );
+          if (decoded) events.push(decoded.envelope);
+        }),
+      );
       stops.push(stop);
       await vi.waitFor(() => expect(events[0]?.type).toBe("snapshot"));
-      return { events, errors, disconnected, activity, stop };
+      return { events, errors, stop };
     }
+
+    const send = (id: string, text: string) =>
+      sendVersionedUserMessage(
+        id,
+        text,
+        fixture.port,
+        { revision: fixture.revision },
+        {
+          clientMessageId: uuidv4(),
+          requestId: `00000000000000000000000000000001.00000000000000000000000000000001.${uuidv4()}`,
+        },
+      );
 
     it("sends abort through the command API and returns its request ID", async () => {
       const id = await sendChatCommand("abort", fixture.port, undefined, {
@@ -79,11 +116,11 @@ describe(
     });
 
     it("serializes client user-message content and URL-encodes chat IDs", async () => {
-      await sendUserMessage("chat /?é", "Hello 🌍", fixture.port);
+      await send("chat /?é", "Hello 🌍");
       expect(fixture.requests[0]).toMatchObject({
         chatId: "chat /?é",
         command: {
-          type: "user_message",
+          type: "user_message_versioned",
           content: "Hello 🌍",
           client_request_id: expect.any(String) as unknown,
         },
@@ -128,17 +165,18 @@ describe(
     });
 
     it("receives a snapshot through the production subscriber", async () => {
-      const chat = await connect("snapshot /é");
+      const chat = await connect("snapshot");
       expect(chat.events[0]).toMatchObject({
-        chat_id: "snapshot /é",
+        chat_id: "snapshot",
         seq: "1",
-        thread: { id: "snapshot /é" },
+        thread: { id: "snapshot" },
         runtime: { state: "idle" },
         messages: [],
       });
-      expect(fixture.subscriptions[0].searchParams.get("snapshot_chunks")).toBe(
-        "1",
-      );
+      expect(fixture.subscriptions.at(-1)?.replace?.[0]).toMatchObject({
+        topic: "chat.thread",
+        scope: { chat_id: "snapshot" },
+      });
       expect(chat.errors).toEqual([]);
     });
 
@@ -149,7 +187,7 @@ describe(
         { model: "fixture-model" },
         fixture.port,
       );
-      await sendUserMessage("events", "Say hi", fixture.port);
+      await send("events", "Say hi");
       await vi.waitFor(() =>
         expect(chat.events.map((event) => event.type)).toEqual([
           "snapshot",
@@ -165,21 +203,20 @@ describe(
       ).toMatchObject({ message: { content: "Say hi", role: "user" } });
     });
 
-    it("parses fragmented UTF-8/CRLF stream deltas and completion, ignoring invalid frames", async () => {
+    it("parses fragmented UTF-8/CRLF stream deltas and completion", async () => {
       const chat = await connect("stream");
-      await sendUserMessage("stream", "Say hello", fixture.port);
+      await send("stream", "Say hello");
       await vi.waitFor(() =>
         expect(chat.events.at(-1)?.type).toBe("stream_started"),
       );
-      chat.activity.mockClear();
-      await fixture.wire(
-        "stream",
-        ': heartbeat\r\n\r\ndata: not-json\r\n\r\ndata: [DONE]\r\n\r\ndata: {"type":"stream_delta","chat_id":"stream","seq":42,"message_id":"assistant-1","ops":[{"op":"append_content","text":"hé🌍"}]}\r\n\r\n',
-      );
+      await fixture.fragmented("stream", {
+        type: "stream_delta",
+        message_id: "assistant-1",
+        ops: [{ op: "append_content", text: "hé🌍" }],
+      });
       await vi.waitFor(() =>
         expect(chat.events.at(-1)?.type).toBe("stream_delta"),
       );
-      expect(chat.activity.mock.calls.length).toBeGreaterThan(1);
       fixture.emit("stream", {
         type: "stream_finished",
         message_id: "assistant-1",
@@ -194,7 +231,7 @@ describe(
         {
           type: "stream_delta",
           chat_id: "stream",
-          seq: "42",
+          seq: "5",
           message_id: "assistant-1",
           ops: [{ op: "append_content", text: "hé🌍" }],
         },
@@ -204,7 +241,7 @@ describe(
 
     it("sends client abort and delivers the fixture removal event", async () => {
       const chat = await connect("abort-stream");
-      await sendUserMessage("abort-stream", "Long response", fixture.port);
+      await send("abort-stream", "Long response");
       await vi.waitFor(() =>
         expect(chat.events.at(-1)?.type).toBe("stream_started"),
       );
@@ -224,12 +261,14 @@ describe(
     it("isolates independent chats and filters misrouted envelopes", async () => {
       const first = await connect("one");
       const second = await connect("two");
-      await sendUserMessage("one", "first", fixture.port);
-      await sendUserMessage("two", "second", fixture.port);
-      await fixture.wire(
-        "one",
-        'data: {"type":"stream_started","chat_id":"two","seq":"999","message_id":"wrong"}\n\n',
-      );
+      await send("one", "first");
+      await send("two", "second");
+      await fixture.fragmented("one", {
+        type: "stream_started",
+        chat_id: "two",
+        seq: "999",
+        message_id: "wrong",
+      });
       fixture.emit("one", {
         type: "stream_finished",
         message_id: "assistant-1",
@@ -245,20 +284,35 @@ describe(
       );
     });
 
-    it("explicitly re-subscribes after EOF and releases both sessions", async () => {
-      const first = await connect("reconnect");
-      fixture.end("reconnect");
-      await vi.waitFor(() => expect(first.disconnected).toHaveBeenCalledOnce());
-      const second = await connect("reconnect");
-      expect(second.events[0].seq).toBe("2");
-      fixture.emit("reconnect", { type: "stream_started", message_id: "new" });
-      await vi.waitFor(() =>
-        expect(second.events.at(-1)?.type).toBe("stream_started"),
-      );
-      expect(first.events).toHaveLength(1);
-      second.stop();
-      await vi.waitFor(() => expect(fixture.active("reconnect")).toBe(0));
-      expect(second.errors).toEqual([]);
+    it("reattaches existing interests with a fresh snapshot after the shared stream disconnects", async () => {
+      const chatId = "reconnect";
+      const chat = await connect(chatId);
+      const snapshots = ["1", "2"].map((seq) => ({
+        ...fixture.snapshot(chatId),
+        seq,
+      }));
+      expect(fixture.connections).toHaveLength(1);
+      fixture.end(chatId);
+      await vi.waitFor(() => expect(chat.events[1]?.type).toBe("snapshot"), {
+        timeout: 2000,
+      });
+      expect(fixture.connections).toHaveLength(2);
+      expect(fixture.active(chatId)).toBe(1);
+      const reattachment = fixture.subscriptions.at(-1);
+      expect(reattachment?.connection_id).toBe(fixture.connections[1]);
+      expect(reattachment?.replace).toStrictEqual([busKey(chatId)]);
+      expect(chat.events).toMatchObject(snapshots);
+
+      const delta = fixture.emit(chatId, {
+        type: "stream_started",
+        message_id: "new",
+      });
+      await vi.waitFor(() => expect(chat.events.at(-1)).toEqual(delta));
+      expect(chat.events).toMatchObject([...snapshots, delta]);
+      chat.stop();
+      await vi.waitFor(() => expect(fixture.active(chatId)).toBe(0));
+      expect(fixture.connections).toHaveLength(2);
+      expect(chat.errors).toEqual([]);
     });
 
     it("cancels subscriptions without delivering late events or abort errors", async () => {
@@ -268,40 +322,20 @@ describe(
       await vi.waitFor(() => expect(fixture.active("cancel")).toBe(0));
       expect(chat.events).toHaveLength(1);
       expect(chat.errors).toEqual([]);
-      expect(chat.disconnected).not.toHaveBeenCalled();
     });
 
     it("assembles chunked snapshots before exposing messages to consumers", async () => {
       const chat = await connect("chunks");
-      fixture.emit("chunks", {
+      const projection = {
         ...fixture.snapshot("chunks"),
         seq: "100",
-        snapshot_chunked: true,
-        chunk_count: 2,
-        message_count: 2,
-      });
-      fixture.emit("chunks", {
-        type: "snapshot_chunk",
-        seq: "100",
-        chunk_index: 0,
-        chunk_count: 2,
-        messages: [{ role: "user", content: "first" }],
-      });
-      await fixture.wire("chunks", ": chunk boundary\n\n");
+        messages: [
+          { role: "user", content: "first" },
+          { role: "assistant", content: "second" },
+        ],
+      };
       expect(chat.events).toHaveLength(1);
-      fixture.emit("chunks", {
-        type: "snapshot_chunk",
-        seq: "100",
-        chunk_index: 1,
-        chunk_count: 2,
-        messages: [{ role: "assistant", content: "second" }],
-      });
-      fixture.emit("chunks", {
-        type: "snapshot_end",
-        seq: "100",
-        chunk_count: 2,
-        message_count: 2,
-      });
+      fixture.emitChunked("chunks", projection);
       await vi.waitFor(() => expect(chat.events).toHaveLength(2));
       expect(chat.events[1]).toMatchObject({
         type: "snapshot",
@@ -311,39 +345,47 @@ describe(
       expect(chat.errors).toEqual([]);
     });
 
-    it("reports truncated chunked-snapshot EOF without exposing partial messages", async () => {
-      const chat = await connect("truncated");
-      fixture.emit("truncated", {
-        ...fixture.snapshot("truncated"),
-        seq: "100",
-        snapshot_chunked: true,
-        chunk_count: 2,
-        message_count: 2,
-      });
-      fixture.emit("truncated", {
-        type: "snapshot_chunk",
-        seq: "100",
-        chunk_index: 0,
-        chunk_count: 2,
-        messages: [{ role: "user", content: "partial" }],
-      });
-      fixture.end("truncated");
-      await vi.waitFor(() => expect(chat.errors).toHaveLength(1));
-      expect(chat.errors[0].message).toBe(
-        "SSE stream ended before chunked snapshot completed; reconnecting",
+    it("recovers from truncated chunked-snapshot EOF without exposing partial messages", async () => {
+      const chatId = "truncated";
+      const chat = await connect(chatId);
+      const fullSnapshot = fixture.snapshot(chatId);
+      expect(fixture.connections).toHaveLength(1);
+      fixture.emitChunked(
+        chatId,
+        {
+          ...fullSnapshot,
+          seq: "100",
+          messages: [{ role: "user", content: "partial" }],
+        },
+        false,
+      );
+      fixture.end(chatId);
+      await vi.waitFor(() =>
+        expect(store.getState().eventBus.status).toBe("reconnecting"),
       );
       expect(chat.events).toHaveLength(1);
-      expect(chat.disconnected).not.toHaveBeenCalled();
-      await vi.waitFor(() => expect(fixture.active("truncated")).toBe(0));
+      await vi.waitFor(() => expect(chat.events[1]?.type).toBe("snapshot"), {
+        timeout: 2000,
+      });
+      const snapshots = ["1", "2"].map((seq) => ({ ...fullSnapshot, seq }));
+      expect(chat.events).toMatchObject(snapshots);
+      expect(store.getState().eventBus.status).toBe("connected");
+
+      const delta = fixture.emit(chatId, {
+        type: "stream_started",
+        message_id: "recovered",
+      });
+      await vi.waitFor(() => expect(chat.events.at(-1)).toEqual(delta));
+      expect(chat.events).toMatchObject([...snapshots, delta]);
+      expect(fixture.connections).toHaveLength(2);
+      expect(chat.errors).toEqual([]);
     });
 
     it("propagates HTTP command rejection instead of silently accepting it", async () => {
-      await expect(
-        sendUserMessage("reject", "no", fixture.port),
-      ).rejects.toBeInstanceOf(ChatCommandHttpError);
-      await expect(
-        sendUserMessage("reject", "no", fixture.port),
-      ).rejects.toMatchObject({
+      await expect(send("reject", "no")).rejects.toBeInstanceOf(
+        ChatCommandHttpError,
+      );
+      await expect(send("reject", "no")).rejects.toMatchObject({
         status: 409,
         message: expect.stringContaining("fixture rejection") as unknown,
       });

@@ -1,150 +1,76 @@
 use super::*;
-use hyper::body::Bytes;
+use base64::Engine;
 use refact_browser::project_frame_stream::{
-    Frame, ProjectFrameStream, StreamFailure, StreamIdentity, Viewport, MAX_JPEG_BYTES,
+    Frame, FrameStamp, ProjectFrameStream, StreamControl, StreamFailure, StreamIdentity,
 };
 use refact_browser::screencast::ScreencastBusy;
-use serde::Serialize;
-use std::convert::Infallible;
+use refact_browser::visibility::{ADMISSION_BUDGET, LeaseKind};
+use refact_runtime_api::event_bus::browser_payloads::{BrowserFramePayload, BrowserFrameViewport};
+use refact_runtime_api::event_bus::{GapReason, TopicKey};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
-const CONTENT_TYPE: &str = "application/x-refact-browser-frames";
-const MAX_HEADER_BYTES: usize = 32 * 1024;
+use crate::event_bus::hub::{Hub, Partition};
+
 const MAX_FRAME_URL_JSON_BYTES: usize = 24 * 1024;
 const MAX_FRAME_TITLE_BYTES: usize = 1024;
 const DEFAULT_STREAM_SIDE: u32 = 1600;
 const MAX_STREAM_SIDE: u32 = 2560;
 const STREAM_JPEG_QUALITY: u32 = 78;
-const HEARTBEAT: Duration = Duration::from_secs(10);
-const PANE_SYNC_INTERVAL: Duration = Duration::from_millis(500);
-const VIEWER_RECONNECT_GRACE: Duration = Duration::from_secs(3);
-const VIEWER_RECONNECT_POLL: Duration = Duration::from_millis(25);
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SubscribeBody {
-    tab_id: String,
-    runtime_id: String,
-    max_side: Option<u32>,
+pub(crate) fn stream_side(pane: Option<PaneMetrics>) -> u32 {
+    pane.map_or(DEFAULT_STREAM_SIDE, |pane| {
+        (f64::from(pane.width.max(pane.height)) * pane.device_scale_factor.unwrap_or(1.0)).ceil()
+            as u32
+    })
+    .clamp(MIN_FRAME_SIDE, MAX_STREAM_SIDE)
 }
 
-#[derive(Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Record<'a> {
-    Frame {
-        runtime_id: &'a str,
-        tab_id: &'a str,
-        mime: &'static str,
-        width: u32,
-        height: u32,
-        url: &'a str,
-        title: &'a str,
-        viewport: Viewport,
-        spatial_revision: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        spatial_input: Option<bool>,
-    },
-    Heartbeat,
-    Error {
-        status: u16,
-        detail: &'static str,
-    },
-}
-
-struct HeaderBuffer(Vec<u8>);
-
-impl std::io::Write for HeaderBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_HEADER_BYTES - self.0.len() {
-            return Err(std::io::Error::other(
-                "frame header exceeded its byte limit",
-            ));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encode(header: Record<'_>, payload: &[u8]) -> Option<Bytes> {
-    if payload.len() > MAX_JPEG_BYTES
-        || matches!(header, Record::Frame { .. }) == payload.is_empty()
-    {
-        return None;
-    }
-    let mut json = HeaderBuffer(Vec::new());
-    serde_json::to_writer(&mut json, &header).ok()?;
-    let mut record = Vec::with_capacity(8 + json.0.len() + payload.len());
-    record.extend_from_slice(&(json.0.len() as u32).to_be_bytes());
-    record.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    record.extend_from_slice(&json.0);
-    record.extend_from_slice(payload);
-    Some(Bytes::from(record))
-}
-
-fn encode_frame(frame: &Frame, runtime_id: &str, tab_id: &str) -> Option<Bytes> {
+fn frame_payload(frame: &Frame, runtime_id: &str, tab_id: &str) -> BrowserFramePayload {
     let url = if frame.url.len() <= MAX_FRAME_URL_JSON_BYTES
-        && serde_json::to_vec(&frame.url).ok()?.len() <= MAX_FRAME_URL_JSON_BYTES
+        && serde_json::to_vec(&frame.url).is_ok_and(|json| json.len() <= MAX_FRAME_URL_JSON_BYTES)
     {
-        frame.url.as_str()
+        frame.url.clone()
     } else {
-        ""
+        String::new()
     };
     let title = if frame.title.len() <= MAX_FRAME_TITLE_BYTES {
-        std::borrow::Cow::Borrowed(frame.title.as_str())
+        frame.title.clone()
     } else {
         let end = frame
             .title
             .floor_char_boundary(MAX_FRAME_TITLE_BYTES - '…'.len_utf8());
-        std::borrow::Cow::Owned(format!("{}…", &frame.title[..end]))
+        format!("{}…", &frame.title[..end])
     };
-    encode(
-        Record::Frame {
-            runtime_id,
-            tab_id,
-            mime: "image/jpeg",
-            width: frame.width,
-            height: frame.height,
-            url,
-            title: &title,
-            viewport: frame.viewport,
-            spatial_revision: if frame.spatial_input {
-                frame.revision.to_string()
-            } else {
-                format!("display-{}", frame.revision)
-            },
-            spatial_input: (!frame.spatial_input).then_some(false),
+    BrowserFramePayload {
+        runtime_id: runtime_id.to_string(),
+        tab_id: tab_id.to_string(),
+        mime: "image/jpeg".to_string(),
+        width: frame.width,
+        height: frame.height,
+        url,
+        title,
+        viewport: BrowserFrameViewport {
+            width: frame.viewport.width,
+            height: frame.viewport.height,
+            device_scale_factor: frame.viewport.device_scale_factor,
         },
-        &frame.jpeg,
-    )
+        spatial_input: frame.spatial_input,
+        spatial_revision: if frame.spatial_input {
+            frame.stamp.revision.to_string()
+        } else {
+            String::new()
+        },
+        data: base64::prelude::BASE64_STANDARD.encode(&frame.jpeg),
+    }
 }
 
-fn encode_error(failure: StreamFailure) -> Option<Bytes> {
-    let (status, detail) = match failure {
-        StreamFailure::Replaced => (409, "the project browser was replaced or reconnected"),
-        StreamFailure::Closed => (410, "stale tab_id: no such tab"),
-        StreamFailure::ScopeChanged => (409, "the current project changed"),
-        StreamFailure::Unavailable => (502, "the browser frame stream became unavailable"),
-        StreamFailure::Stopped => return None,
-    };
-    encode(
-        Record::Error {
-            status,
-            detail,
-        },
-        &[],
-    )
-}
-
+#[derive(Clone)]
 struct ScopeFence {
-    folders: Arc<Mutex<Vec<PathBuf>>>,
+    folders: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     selected: Vec<PathBuf>,
 }
 
@@ -172,17 +98,31 @@ impl ScopeFence {
             Err(StreamFailure::ScopeChanged)
         }
     }
+    fn while_current<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, StreamFailure>,
+    ) -> Result<T, StreamFailure> {
+        let folders = self
+            .folders
+            .lock()
+            .map_err(|_| StreamFailure::ScopeChanged)?;
+        if *folders != self.selected {
+            return Err(StreamFailure::ScopeChanged);
+        }
+        f()
+    }
 }
 
 struct StreamGuard {
     identity: StreamIdentity,
     scope: Option<ScopeFence>,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    control: Arc<StreamControl>,
 }
 
 impl StreamGuard {
     fn check(&self) -> Result<(), StreamFailure> {
-        if self.shutdown.load(Ordering::Relaxed) {
+        if self.shutdown.load(Ordering::Relaxed) || self.control.is_stopped() {
             return Err(StreamFailure::Stopped);
         }
         if let Some(scope) = &self.scope {
@@ -192,359 +132,603 @@ impl StreamGuard {
     }
 }
 
-#[derive(Clone)]
-enum Update {
-    Pending,
-    Frame(Arc<Frame>),
-    Terminal(StreamFailure),
+#[derive(Default)]
+struct FrameSlot {
+    latest: Option<(Arc<StreamGuard>, FrameStamp, BrowserFramePayload)>,
+    stopped: bool,
+    unavailable: bool,
 }
 
-async fn reserve_after_viewer<T, F>(mut reserve: impl FnMut() -> F) -> Result<T, ScratchError>
-where
-    F: Future<Output = Result<Result<T, ScreencastBusy>, ScratchError>>,
-{
-    let conflict = |busy: ScreencastBusy| fail(StatusCode::CONFLICT, busy.to_string());
-    match reserve().await? {
-        Ok(stream) => return Ok(stream),
-        Err(ScreencastBusy::Tool) => return Err(conflict(ScreencastBusy::Tool)),
-        Err(ScreencastBusy::ProjectView) => {}
+#[derive(Clone, Default)]
+pub(crate) struct FrameKeyState {
+    slot: Arc<Mutex<FrameSlot>>,
+    retry: Arc<Notify>,
+}
+
+impl FrameKeyState {
+    pub(crate) fn stop(&self) {
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        slot.stopped = true;
+        slot.latest = None;
     }
 
-    tokio::time::timeout(VIEWER_RECONNECT_GRACE, async {
-        loop {
-            tokio::time::sleep(VIEWER_RECONNECT_POLL).await;
-            match reserve().await? {
-                Ok(stream) => return Ok(stream),
-                Err(ScreencastBusy::Tool) => return Err(conflict(ScreencastBusy::Tool)),
-                Err(ScreencastBusy::ProjectView) => {}
+    /// Serves a subscriber waiting for a fresh cut of this key from the newest published frame,
+    /// or asks an unavailable producer to try the tab again.
+    pub(crate) fn checkpoint(&self, hub: &Hub, key: &TopicKey) {
+        let mut slot = self.slot.lock().unwrap_or_else(|error| error.into_inner());
+        if slot.stopped || !hub.needs_checkpoint(&Partition::Project, key) {
+            return;
+        }
+        if let Some((guard, stamp, latest)) = &mut slot.latest {
+            if replace_frame(hub, key, guard, *stamp, latest, false).unwrap_or(false) {
+                return;
             }
+            slot.latest = None;
+            slot.unavailable = true;
+            hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
+        }
+        if slot.unavailable {
+            hub.finish_remote_checkpoint(&Partition::Project, key);
+            self.retry.notify_one();
+        }
+    }
+}
+
+type SharedFrameSlot = Arc<Mutex<FrameSlot>>;
+
+fn mark_unavailable(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.stopped {
+        return;
+    }
+    if !slot.unavailable {
+        slot.unavailable = true;
+        slot.latest = None;
+        hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
+    }
+    hub.finish_remote_checkpoint(&Partition::Project, key);
+}
+
+fn forget_stale_frame(slot: &SharedFrameSlot, hub: &Hub, key: &TopicKey) {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.latest.as_ref().is_some_and(|(guard, stamp, _)| {
+        guard.check().is_err() || !guard.identity.is_current_revision(stamp.revision)
+    }) {
+        slot.latest = None;
+        slot.unavailable = true;
+        hub.invalidate(Partition::Project, key.clone(), GapReason::SourceLag);
+        hub.finish_remote_checkpoint(&Partition::Project, key);
+    }
+}
+
+fn replace_frame(
+    hub: &Hub,
+    key: &TopicKey,
+    guard: &StreamGuard,
+    stamp: FrameStamp,
+    payload: &mut BrowserFramePayload,
+    live: bool,
+) -> Result<bool, StreamFailure> {
+    guard.check()?;
+    guard
+        .identity
+        .with_publication(stamp, payload.spatial_input, live, |spatial| {
+            if !spatial {
+                payload.spatial_input = false;
+                payload.spatial_revision.clear();
+            }
+            let publish = || {
+                if guard.shutdown.load(Ordering::Acquire) || guard.control.is_stopped() {
+                    return Err(StreamFailure::Stopped);
+                }
+                hub.replace(Partition::Project, key.clone(), payload)
+                    .map_err(|_| StreamFailure::Unavailable)
+            };
+            match &guard.scope {
+                Some(scope) => scope.while_current(publish),
+                None => publish(),
+            }
+        })
+}
+
+fn publish_frame(
+    slot: &SharedFrameSlot,
+    hub: &Hub,
+    key: &TopicKey,
+    guard: &Arc<StreamGuard>,
+    stamp: FrameStamp,
+    mut payload: BrowserFramePayload,
+) -> Result<bool, StreamFailure> {
+    let mut slot = slot.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.stopped {
+        return Err(StreamFailure::Stopped);
+    }
+    if !replace_frame(hub, key, guard, stamp, &mut payload, true)? {
+        return Ok(false);
+    }
+    slot.latest = Some((guard.clone(), stamp, payload));
+    slot.unavailable = false;
+    Ok(true)
+}
+
+pub(crate) async fn tab_exists(app: &AppState, tab_id: &str) -> bool {
+    let Ok(scope) = scope(app).await else {
+        return false;
+    };
+    let Some((runtime_id, _)) = find_project_runtime(app, &scope).await else {
+        return false;
+    };
+    crate::integrations::browser_runtime::runtime_owner_record(&runtime_id)
+        .is_some_and(|record| record.is_current_generation() && record.has_tab(tab_id))
+}
+
+pub(crate) async fn reserve_when_released<T, F>(
+    mut reserve: impl FnMut() -> F,
+    released: &mut watch::Receiver<u64>,
+    mut busy: impl FnMut(ScreencastBusy),
+) -> Result<T, StreamFailure>
+where
+    F: Future<Output = Result<Result<T, ScreencastBusy>, StreamFailure>>,
+{
+    loop {
+        released.borrow_and_update();
+        match reserve().await? {
+            Ok(reserved) => return Ok(reserved),
+            Err(holder) => {
+                busy(holder);
+                if released.changed().await.is_err() {
+                    return Err(StreamFailure::Stopped);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) enum FrameEnd {
+    Gone,
+    Stopped,
+}
+
+struct Opened {
+    stream: ProjectFrameStream,
+    runtime_id: String,
+    runtime: RuntimeArc,
+    fence: TabFence,
+    gate: Arc<TabGate>,
+    guard: Arc<StreamGuard>,
+    control: Arc<StreamControl>,
+}
+
+struct StopOnDrop(Arc<StreamControl>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+#[derive(Default)]
+struct ViewerAdmission(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ViewerAdmission {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn opening_failure(error: ScratchError) -> StreamFailure {
+    match error.status_code {
+        StatusCode::GONE => StreamFailure::Closed,
+        StatusCode::CONFLICT => StreamFailure::Replaced,
+        _ => StreamFailure::Unavailable,
+    }
+}
+
+pub(crate) async fn produce(
+    app: AppState,
+    key: TopicKey,
+    tab_id: String,
+    state: FrameKeyState,
+    mut changes: watch::Receiver<u64>,
+) -> FrameEnd {
+    let hub = app.gcx.event_bus.clone();
+    let slot = &state.slot;
+    let mut workspace = app.chat.workspace_changed_tx.subscribe();
+    let follows_workspace = pinned_project_scope(&app).is_none();
+    let mut reopen = false;
+    loop {
+        if app.gcx.shutdown_flag.load(Ordering::Relaxed) {
+            return FrameEnd::Stopped;
+        }
+        changes.borrow_and_update();
+        let workspace_fence = follows_workspace.then(|| ScopeFence::new(&app));
+        let failure = tokio::select! {
+            biased;
+            _ = async {
+                while !matches!(workspace.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                    if workspace_fence.as_ref().is_some_and(|fence| fence.check().is_err()) { break; }
+                }
+            }, if follows_workspace => {
+                mark_unavailable(slot, &hub, &key);
+                StreamFailure::ScopeChanged
+            }
+            result = async {
+                match open(&app, &tab_id, &mut changes, &hub, &key, slot, workspace_fence.clone()).await {
+                    Ok(opened) => stream(opened, &hub, &key, &tab_id, slot, &mut changes).await,
+                    Err(failure) => failure,
+                }
+            } => result,
+        };
+        match failure {
+            StreamFailure::Closed => return FrameEnd::Gone,
+            StreamFailure::Stopped => return FrameEnd::Stopped,
+            StreamFailure::Replaced | StreamFailure::ScopeChanged if !reopen => {
+                mark_unavailable(slot, &hub, &key);
+                reopen = true;
+            }
+            StreamFailure::Replaced | StreamFailure::Unavailable | StreamFailure::ScopeChanged => {
+                reopen = false;
+                changes.borrow_and_update();
+                mark_unavailable(slot, &hub, &key);
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return FrameEnd::Stopped; },
+                    _ = state.retry.notified() => {},
+                    _ = workspace.recv(), if follows_workspace => {}
+                }
+            }
+        }
+    }
+}
+
+async fn open(
+    app: &AppState,
+    tab_id: &str,
+    changes: &mut watch::Receiver<u64>,
+    hub: &Hub,
+    key: &TopicKey,
+    slot: &SharedFrameSlot,
+    scope_fence: Option<ScopeFence>,
+) -> Result<Opened, StreamFailure> {
+    let check_scope = || scope_fence.as_ref().map_or(Ok(()), ScopeFence::check);
+    let scope = scope(app).await.map_err(|_| StreamFailure::Unavailable)?;
+    check_scope()?;
+    let Some((runtime_id, runtime)) = find_project_runtime(app, &scope).await else {
+        return Err(StreamFailure::Unavailable);
+    };
+    let (tab, gate, fence, desired) = {
+        let mut rt = match tokio::time::timeout(UI_LOCK_WAIT, runtime.lock()).await {
+            Ok(rt) => rt,
+            Err(_) => {
+                mark_unavailable(slot, hub, key);
+                runtime.lock().await
+            }
+        };
+        if !rt.ownership.is_current_generation() {
+            return Err(StreamFailure::Replaced);
+        }
+        let tab = tab_by_id(&rt, tab_id).ok_or(StreamFailure::Closed)?;
+        let gate = rt.tab_gate(tab_id);
+        let fence = TabFence::new(&rt, tab.clone());
+        (tab, gate, fence, rt.pane.desired(Some(tab_id)))
+    };
+    let admission = ViewerAdmission::default();
+    let visibility = tokio::task::spawn_blocking({
+        let owner = fence.ownership.clone();
+        let epoch = fence.epoch;
+        let tab = tab.clone();
+        let cancelled = admission.0.clone();
+        let shutdown = app.gcx.shutdown_flag.clone();
+        let scope = scope_fence.clone();
+        move || {
+            let check = || {
+                if cancelled.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+                    return Err(StreamFailure::Stopped);
+                }
+                if let Some(scope) = &scope {
+                    scope.check()?;
+                }
+                if !owner.is_connection_epoch(epoch) {
+                    return Err(StreamFailure::Replaced);
+                }
+                Ok(())
+            };
+            check()?;
+            let lease = owner.acquire_visibility(
+                epoch,
+                &tab,
+                LeaseKind::Viewer,
+                Instant::now() + ADMISSION_BUDGET,
+            );
+            check()?;
+            Ok(lease)
         }
     })
     .await
-    .map_err(|_| conflict(ScreencastBusy::ProjectView))?
-}
-
-fn sync_pending_pane(
-    runtime: &RuntimeArc,
-    fence: &TabFence,
-    tab_gate: &Arc<TabGate>,
-    active: &AtomicBool,
-) {
-    let Ok(gate) = tab_gate.acquire(GateUse::Resize, Instant::now()) else {
-        return;
-    };
-    let tab_id = fence.tab.get_target_id();
-    let size = {
-        let Ok(rt) = runtime.try_lock() else { return };
-        if fence.validate(&rt, "").is_err() {
-            return;
-        }
-        pane_to_apply(&rt, &gate, tab_id)
-    };
-    let Some(size) = size.filter(|_| active.load(Ordering::Acquire)) else {
-        return;
-    };
-    let _deadline = headless_chrome::browser::transport::CommandDeadlineGuard::new(
-        Instant::now() + PANE_SYNC_INTERVAL,
-    );
-    if apply_pane_viewport(&fence.tab, &gate, size).is_ok() && active.load(Ordering::Acquire) {
-        if let Ok(mut rt) = runtime.try_lock() {
-            if fence.validate(&rt, "").is_ok() {
-                rt.pane.keep_tab_size(tab_id, size);
-                gate.update_view(|view| view.applied_pane = Some(size));
-            }
-        }
-    }
-}
-
-pub(super) async fn subscribe(
-    State(app): State<AppState>,
-    body: Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let post: SubscribeBody = parse_body(&body)?;
-    if post.tab_id.trim().is_empty() || post.runtime_id.trim().is_empty() {
-        return Err(unprocessable(
-            "runtime_id and tab_id must be nonempty".into(),
-        ));
-    }
-    let max_side = post
-        .max_side
-        .unwrap_or(DEFAULT_STREAM_SIDE)
-        .clamp(MIN_FRAME_SIDE, MAX_STREAM_SIDE);
-    let scope_fence = pinned_project_scope(&app)
-        .is_none()
-        .then(|| ScopeFence::new(&app));
-    let scope = scope(&app).await?;
-    let check_scope = || {
-        scope_fence
-            .as_ref()
-            .map_or(Ok(()), ScopeFence::check)
-            .map_err(|_| fail(StatusCode::CONFLICT, "the current project changed"))
-    };
+    .map_err(|_| StreamFailure::Unavailable)??;
     check_scope()?;
-    let (runtime_id, runtime) = live_runtime(&app, &scope).await?;
-    let (tab, tab_gate, fence) = {
-        let mut rt = lock_runtime(&runtime).await?;
-        let tab = tab_by_id(&rt, &post.tab_id);
-        check_fence(&post.runtime_id, &runtime_id, tab.is_some()).map_err(fence_error)?;
-        let tab = tab.ok_or_else(stale_tab)?;
-        let gate = rt.tab_gate(&post.tab_id);
-        let fence = TabFence::new(&rt, tab.clone());
-        (tab, gate, fence)
+    let visibility = {
+        let rt = runtime.lock().await;
+        fence.validate(&rt, "").map_err(opening_failure)?;
+        visibility.map_err(|_| StreamFailure::Unavailable)?
     };
-    let viewer = fence.lease(LeaseKind::Viewer)?;
-    let stream = reserve_after_viewer(|| async {
-        check_scope()?;
-        let rt = fence.lock(&runtime, "").await?;
-        check_scope()?;
-        Ok(ProjectFrameStream::reserve(
-            tab.clone(),
-            rt.ownership.clone(),
-            rt.world_manager.clone(),
-            tab_gate.clone(),
-        ))
-    })
+    let mut stream = reserve_when_released(
+        || async {
+            check_scope()?;
+            let rt = runtime.lock().await;
+            fence.validate(&rt, "").map_err(opening_failure)?;
+            Ok(ProjectFrameStream::reserve(
+                tab.clone(),
+                rt.ownership.clone(),
+                rt.world_manager.clone(),
+                gate.clone(),
+            ))
+        },
+        changes,
+        |_| mark_unavailable(slot, hub, key),
+    )
     .await?;
+    stream.keep_visibility(visibility);
+    check_scope()?;
+    let control = StreamControl::new(stream_side(desired));
     let guard = Arc::new(StreamGuard {
         identity: stream.identity(),
         scope: scope_fence,
         shutdown: app.gcx.shutdown_flag.clone(),
+        control: control.clone(),
     });
-    guard.check().map_err(|failure| match failure {
-        StreamFailure::Closed => stale_tab(),
-        StreamFailure::Replaced => fence.replaced(""),
-        StreamFailure::ScopeChanged => fail(StatusCode::CONFLICT, "the current project changed"),
-        _ => fail(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the browser frame stream is unavailable",
-        ),
-    })?;
+    guard.check()?;
+    Ok(Opened {
+        stream,
+        runtime_id,
+        runtime,
+        fence,
+        gate,
+        guard,
+        control,
+    })
+}
 
-    let (updates, mut receive) = watch::channel(Update::Pending);
-    let active = Arc::new(AtomicBool::new(true));
-    let worker_guard = guard.clone();
-    let worker = tokio::task::spawn_blocking(move || {
-        let _viewer = viewer;
-        let maintenance_active = active.clone();
-        let maintenance_guard = worker_guard.clone();
-        let result = stream.run(
-            STREAM_JPEG_QUALITY,
-            max_side,
-            || {
-                if updates.is_closed() {
-                    return Err(StreamFailure::Stopped);
-                }
-                worker_guard.check()
-            },
-            move || {
-                if maintenance_guard.check().is_ok() {
-                    sync_pending_pane(&runtime, &fence, &tab_gate, &maintenance_active);
-                }
-            },
-            |frame| {
-                updates
-                    .send(Update::Frame(Arc::new(frame)))
-                    .map_err(|_| StreamFailure::Stopped)
-            },
-        );
-        active.store(false, Ordering::Release);
-        if let Err(failure) = result {
-            let _ = updates.send(Update::Terminal(failure));
+async fn stream(
+    opened: Opened,
+    hub: &Arc<Hub>,
+    key: &TopicKey,
+    tab_id: &str,
+    slot: &SharedFrameSlot,
+    changes: &mut watch::Receiver<u64>,
+) -> StreamFailure {
+    let Opened {
+        stream,
+        runtime_id,
+        runtime,
+        fence,
+        gate,
+        guard,
+        control,
+    } = opened;
+    let _stop = StopOnDrop(control.clone());
+    let pane = Arc::new(Notify::new());
+    let released = Arc::new(Notify::new());
+    gate.set_release_waker(Some(Arc::new({
+        let released = released.clone();
+        move || released.notify_one()
+    })));
+    let _release_waker = ReleaseWaker(gate.clone());
+    let mut pane_due = true;
+    let mut pump = tokio::task::spawn_blocking({
+        let control = control.clone();
+        let pane = pane.clone();
+        let hub = hub.clone();
+        let key = key.clone();
+        let slot = slot.clone();
+        let tab_id = tab_id.to_string();
+        let guard = guard.clone();
+        move || {
+            let publish = |frame: Frame| {
+                let payload = frame_payload(&frame, &runtime_id, &tab_id);
+                publish_frame(&slot, &hub, &key, &guard, frame.stamp, payload)
+            };
+            match stream.run(
+                STREAM_JPEG_QUALITY,
+                &control,
+                || guard.check(),
+                || pane.notify_one(),
+                Arc::new({
+                    let (slot, hub, key) = (slot.clone(), hub.clone(), key.clone());
+                    move || forget_stale_frame(&slot, &hub, &key)
+                }),
+                publish,
+            ) {
+                Ok(()) => StreamFailure::Stopped,
+                Err(failure) => failure,
+            }
         }
     });
-    let body = async_stream::stream! {
-        let _worker = worker;
-        loop {
+    let mut waiting_for_release = false;
+    loop {
+        if pane_due {
             if let Err(failure) = guard.check() {
-                if let Some(bytes) = encode_error(failure) {
-                    yield Ok::<_, Infallible>(bytes);
-                }
-                break;
+                mark_unavailable(slot, hub, key);
+                return failure;
             }
-            let changed = tokio::time::timeout(HEARTBEAT, receive.changed()).await;
-            // Never release a buffered record once its tab, project, or runtime retired.
-            if let Err(failure) = guard.check() {
-                if let Some(bytes) = encode_error(failure) {
-                    yield Ok(bytes);
-                }
-                break;
-            }
-            let update = match changed {
-                Ok(Ok(())) => receive.borrow_and_update().clone(),
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    yield Ok(encode(Record::Heartbeat, &[]).expect("fixed heartbeat"));
+            tokio::select! {
+                result = &mut pump => return result.unwrap_or(StreamFailure::Unavailable),
+                settled = sync_pane(&runtime, &fence, &gate, tab_id, &control) => {
+                    waiting_for_release = !settled;
+                    pane_due = false;
+                    continue;
+                },
+                changed = changes.changed() => {
+                    if changed.is_err() { return StreamFailure::Stopped; }
+                    control.nudge();
                     continue;
                 }
-            };
-            match update {
-                Update::Frame(frame) if guard.identity.is_current_frame(&frame) => {
-                    let Some(record) = encode_frame(&frame, &runtime_id, &post.tab_id) else {
-                        drop(receive);
-                        tracing::warn!("frame record encoding failed");
-                        if let Some(bytes) = encode_error(StreamFailure::Unavailable) {
-                            yield Ok(bytes);
-                        }
-                        break;
-                    };
-                    if let Err(failure) = guard.check() {
-                        if let Some(bytes) = encode_error(failure) {
-                            yield Ok(bytes);
-                        }
-                        break;
-                    }
-                    if guard.identity.admit_publication(&frame) {
-                        yield Ok(record);
-                    }
-                }
-                Update::Terminal(failure) => {
-                    if let Some(bytes) = encode_error(failure) {
-                        yield Ok(bytes);
-                    }
-                    break;
-                }
-                _ => {}
             }
         }
+        tokio::select! {
+            result = &mut pump => return result.unwrap_or(StreamFailure::Unavailable),
+            changed = changes.changed() => {
+                if changed.is_err() { return StreamFailure::Stopped; }
+                control.nudge();
+                pane_due = true;
+            }
+            _ = pane.notified() => pane_due = true,
+            _ = released.notified(), if waiting_for_release => pane_due = true,
+        }
+    }
+}
+
+struct ReleaseWaker(Arc<TabGate>);
+
+impl Drop for ReleaseWaker {
+    fn drop(&mut self) {
+        self.0.set_release_waker(None);
+    }
+}
+
+async fn sync_pane(
+    runtime: &RuntimeArc,
+    fence: &TabFence,
+    gate: &Arc<TabGate>,
+    tab_id: &str,
+    control: &StreamControl,
+) -> bool {
+    let (desired, tool_override) = {
+        let rt = runtime.lock().await;
+        if fence.validate(&rt, "").is_err() {
+            return true;
+        }
+        (
+            rt.pane.desired(Some(tab_id)),
+            tool_override_active(&rt, Some(tab_id)),
+        )
     };
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, CONTENT_TYPE)
-        .body(Body::wrap_stream(body))
-        .expect("fixed stream response headers"))
+    control.set_max_side(stream_side(desired));
+    if tool_override || desired.is_none() || gate.applied_pane() == desired {
+        return true;
+    }
+    let Ok(guard) = gate.acquire(GateUse::Resize, Instant::now()) else {
+        return false;
+    };
+    let size = match fence.lock(runtime, "").await {
+        Ok(rt) => pane_to_apply(&rt, &guard, tab_id),
+        Err(_) => return true,
+    };
+    let Some(size) = size else {
+        return true;
+    };
+    if blocking_within(RENDERER_DEADLINE, || {
+        apply_pane_viewport(&fence.tab, &guard, size)
+    })
+    .is_err()
+    {
+        guard.update_view(|view| view.applied_pane = None);
+        return true;
+    }
+    match fence.lock(runtime, "").await {
+        Ok(mut rt) => {
+            rt.pane.keep_tab_size(tab_id, size);
+            guard.update_view(|view| view.applied_pane = Some(size));
+            true
+        }
+        Err(_) => {
+            guard.update_view(|view| view.applied_pane = None);
+            true
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use refact_browser::project_frame_stream::Viewport;
     use std::cell::Cell;
 
     #[tokio::test(start_paused = true)]
-    async fn reconnect_admission_waits_for_the_prior_viewer_to_release() {
+    async fn viewer_admission_waits_for_a_release_signal_not_a_timer() {
         let state = Cell::new(Some(ScreencastBusy::ProjectView));
         let attempts = Cell::new(0);
-        let admission = reserve_after_viewer(|| {
-            attempts.set(attempts.get() + 1);
-            std::future::ready(Ok(state.get().map_or(Ok(7), Err)))
-        });
+        let busy = Cell::new(0);
+        let (released, mut receiver) = watch::channel(0u64);
+        let admission = reserve_when_released(
+            || {
+                attempts.set(attempts.get() + 1);
+                std::future::ready(Ok(state.get().map_or(Ok(7), Err)))
+            },
+            &mut receiver,
+            |_| busy.set(busy.get() + 1),
+        );
         tokio::pin!(admission);
         assert!(futures::poll!(&mut admission).is_pending());
-        assert_eq!(attempts.get(), 1);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(futures::poll!(&mut admission).is_pending());
+        assert_eq!((attempts.get(), busy.get()), (1, 1));
         state.set(None);
-        tokio::time::advance(VIEWER_RECONNECT_POLL).await;
+        released.send_modify(|n| *n += 1);
         assert_eq!(admission.await.unwrap(), 7);
         assert_eq!(attempts.get(), 2);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn reconnect_admission_cannot_displace_an_active_viewer_or_wait_for_a_tool() {
-        let now = tokio::time::Instant::now();
-        let tool = reserve_after_viewer(|| {
-            std::future::ready(Ok::<_, ScratchError>(Err::<(), _>(ScreencastBusy::Tool)))
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(tokio::time::Instant::now(), now);
-        assert_eq!(tool.status_code, StatusCode::CONFLICT);
-        assert_eq!(tool.message, ScreencastBusy::Tool.to_string());
-
-        let viewer = reserve_after_viewer(|| {
-            std::future::ready(Ok::<_, ScratchError>(Err::<(), _>(
-                ScreencastBusy::ProjectView,
-            )))
-        })
-        .await
-        .unwrap_err();
-        assert!(
-            (VIEWER_RECONNECT_GRACE..VIEWER_RECONNECT_GRACE + VIEWER_RECONNECT_POLL)
-                .contains(&now.elapsed())
-        );
-        assert_eq!(viewer.status_code, StatusCode::CONFLICT);
-        assert_eq!(viewer.message, ScreencastBusy::ProjectView.to_string());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn reconnect_admission_rechecks_the_fence_before_reserving() {
+    async fn viewer_admission_rechecks_the_fence_and_stops_with_its_signal() {
         let retired = Cell::new(false);
-        let admission = reserve_after_viewer(|| {
-            std::future::ready(if retired.get() {
-                Err(stale_tab())
-            } else {
-                Ok(Err::<(), _>(ScreencastBusy::ProjectView))
-            })
-        });
+        let (released, mut receiver) = watch::channel(0u64);
+        let admission = reserve_when_released(
+            || {
+                std::future::ready(if retired.get() {
+                    Err(StreamFailure::Closed)
+                } else {
+                    Ok(Err::<(), _>(ScreencastBusy::Tool))
+                })
+            },
+            &mut receiver,
+            |_| {},
+        );
         tokio::pin!(admission);
         assert!(futures::poll!(&mut admission).is_pending());
         retired.set(true);
-        tokio::time::advance(VIEWER_RECONNECT_POLL).await;
-        assert_eq!(admission.await.unwrap_err().status_code, StatusCode::GONE);
-    }
+        released.send_modify(|n| *n += 1);
+        assert_eq!(admission.await.err(), Some(StreamFailure::Closed));
 
-    fn decode(bytes: &[u8]) -> (serde_json::Value, &[u8]) {
-        let header_len = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-        let payload_len = u32::from_be_bytes(bytes[4..8].try_into().unwrap()) as usize;
-        assert_eq!(bytes.len(), 8 + header_len + payload_len);
-        let header = serde_json::from_slice(&bytes[8..8 + header_len]).unwrap();
-        (header, &bytes[8 + header_len..])
+        let (released, mut receiver) = watch::channel(0u64);
+        let admission = reserve_when_released(
+            || std::future::ready(Ok(Err::<(), _>(ScreencastBusy::ProjectView))),
+            &mut receiver,
+            |_| {},
+        );
+        drop(released);
+        assert_eq!(admission.await.err(), Some(StreamFailure::Stopped));
     }
 
     #[test]
-    fn control_records_have_bounded_utf8_headers_and_no_payload() {
-        let heartbeat = encode(Record::Heartbeat, &[]).unwrap();
-        assert_eq!(&heartbeat[..8], &[0, 0, 0, 20, 0, 0, 0, 0]);
-        assert_eq!(
-            decode(&heartbeat).0,
-            serde_json::json!({"type": "heartbeat"})
-        );
-        let closed = encode_error(StreamFailure::Closed).unwrap();
-        assert_eq!(
-            decode(&closed).0,
-            serde_json::json!({
-                "type": "error", "status": 410, "detail": "stale tab_id: no such tab"
+    fn stream_side_follows_the_applied_pane_within_bounds() {
+        let pane = |width, height, dpr| {
+            Some(PaneMetrics {
+                width,
+                height,
+                device_scale_factor: dpr,
             })
-        );
-        assert!(encode(Record::Heartbeat, &[1]).is_none());
-        assert!(encode_error(StreamFailure::Stopped).is_none());
-    }
-
-    #[test]
-    fn header_payload_limits_are_on_wire_bytes_and_jpeg_is_verbatim() {
-        let header = |url| Record::Frame {
-            runtime_id: "r1",
-            tab_id: "t1",
-            mime: "image/jpeg",
-            width: 1,
-            height: 1,
-            url,
-            title: "Käse",
-            spatial_revision: "3".into(),
-            spatial_input: None,
-            viewport: Viewport {
-                width: 2.0,
-                height: 2.0,
-                device_scale_factor: 2.0,
-            },
         };
-        let payload = vec![0xA5; MAX_JPEG_BYTES];
-        let record = encode(header("about:blank"), &payload).unwrap();
-        let (meta, encoded) = decode(&record);
-        assert_eq!(meta["title"], "Käse");
-        assert_eq!(meta["viewport"]["device_scale_factor"], 2.0);
-        assert_eq!(encoded, payload);
-        assert!(encode(header("about:blank"), &[]).is_none());
-        assert!(encode(header("about:blank"), &vec![0; MAX_JPEG_BYTES + 1]).is_none());
-        let escaped = "\\".repeat(MAX_HEADER_BYTES / 2);
-        assert!(encode(header(&escaped), &[1]).is_none());
+        assert_eq!(stream_side(None), DEFAULT_STREAM_SIDE);
+        assert_eq!(stream_side(pane(800, 600, Some(2.0))), 1600);
+        assert_eq!(stream_side(pane(641, 480, Some(1.25))), 802);
+        assert_eq!(stream_side(pane(1920, 1080, Some(2.0))), MAX_STREAM_SIDE);
+        assert_eq!(stream_side(pane(120, 120, None)), MIN_FRAME_SIDE);
     }
 
     #[test]
-    fn long_page_metadata_does_not_end_the_jpeg_stream_or_forge_a_url() {
+    fn frame_payload_bounds_page_metadata_and_keeps_the_jpeg_verbatim() {
         let frame = Frame {
+            stamp: FrameStamp {
+                revision: 3,
+                raster: 1,
+            },
             spatial_input: true,
-            revision: 3,
-            sharp_raster: None,
             width: 4,
             height: 3,
-            url: format!("https://example.test/{}", "x".repeat(MAX_HEADER_BYTES)),
+            url: format!(
+                "https://example.test/{}",
+                "x".repeat(MAX_FRAME_URL_JSON_BYTES)
+            ),
             title: "🎞\u{0001}".repeat(MAX_FRAME_TITLE_BYTES),
             viewport: Viewport {
                 width: 4.0,
@@ -553,25 +737,32 @@ mod tests {
             },
             jpeg: Arc::from([0xff, 0xd8, 0xff, 0xd9]),
         };
-        let encoded = encode_frame(&frame, "rt", "t").unwrap();
-        let (header, payload) = decode(&encoded);
-        assert_eq!(header["type"], "frame");
-        assert_eq!(header["url"], "");
-        let title = header["title"].as_str().unwrap();
-        assert!(title.len() <= MAX_FRAME_TITLE_BYTES && title.ends_with('…'));
-        assert!(frame.title.starts_with(title.trim_end_matches('…')));
-        assert_eq!(payload, frame.jpeg.as_ref());
-        assert!(header.get("spatial_input").is_none());
-        assert_eq!(header["spatial_revision"], "3");
-
-        let display = Frame {
-            spatial_input: false,
-            ..frame
-        };
-        let encoded = encode_frame(&display, "rt", "t").unwrap();
-        let (header, payload) = decode(&encoded);
-        assert_eq!(header["spatial_input"], false);
-        assert_eq!(header["spatial_revision"], "display-3");
-        assert_eq!(payload, display.jpeg.as_ref());
+        let payload = frame_payload(&frame, "rt", "t");
+        assert_eq!(payload.url, "");
+        assert!(payload.title.len() <= MAX_FRAME_TITLE_BYTES && payload.title.ends_with('…'));
+        assert!(frame.title.starts_with(payload.title.trim_end_matches('…')));
+        assert_eq!(payload.spatial_revision, "3");
+        assert_eq!(
+            base64::prelude::BASE64_STANDARD
+                .decode(&payload.data)
+                .unwrap(),
+            frame.jpeg.as_ref()
+        );
+        let wire = serde_json::to_value(&payload).unwrap();
+        assert_eq!(wire["mime"], "image/jpeg");
+        assert_eq!(wire["viewport"]["device_scale_factor"], 1.0);
+        assert_eq!(wire["tab_id"], "t");
+        assert_eq!(wire["spatial_input"], true);
+        let display_only = frame_payload(
+            &Frame {
+                spatial_input: false,
+                ..frame
+            },
+            "rt",
+            "t",
+        );
+        assert!(!display_only.spatial_input);
+        assert!(display_only.spatial_revision.is_empty());
+        assert_eq!(display_only.data, payload.data);
     }
 }

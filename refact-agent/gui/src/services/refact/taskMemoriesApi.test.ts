@@ -220,7 +220,7 @@ describe("taskMemoriesApi URLs", () => {
     fetchMock.mockResolvedValueOnce(
       jsonResponse({
         ok: true,
-        filename: "decision.md",
+        filename: "notes/decision.md",
         pinned: true,
         changed: true,
       }),
@@ -240,7 +240,7 @@ describe("taskMemoriesApi URLs", () => {
         pinned: true,
       }),
     );
-    await request;
+    await expect(request.unwrap()).resolves.toMatchObject({ ok: true });
 
     const fetchRequest = firstRequest(fetchMock);
     expect(relativeUrlPath(fetchRequest.url)).toBe(
@@ -250,5 +250,86 @@ describe("taskMemoriesApi URLs", () => {
     await expect(fetchRequest.clone().json()).resolves.toEqual({
       pinned: true,
     });
+  });
+});
+
+describe("taskMemoriesApi explicit reads", () => {
+  it("never refreshes active list and facets queries on memory mutations", async () => {
+    const fetchMock = vi.fn<FetchLike>();
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({ ...validMemoriesResponse, memories: [validEntry] }),
+      )
+      .mockResolvedValueOnce(jsonResponse(validFacetsResponse))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          filename: "decision.md",
+          pinned: true,
+          changed: true,
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          ok: true,
+          filename: "decision.md",
+          archived_filename: "archived/decision.md",
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({ ok: true, cursor: "2026-05-22T03:00:00Z" }),
+      );
+    const store = createTestStore({
+      host: "web",
+      engineServed: true,
+      lspPort: 8123,
+      apiKey: null,
+    });
+    const args = { taskId: "task-1" };
+    const list = store.dispatch(
+      taskMemoriesApi.endpoints.listTaskMemories.initiate(args),
+    );
+    const facets = store.dispatch(
+      taskMemoriesApi.endpoints.getTaskMemoryFacets.initiate(args),
+    );
+    const selectList = () =>
+      taskMemoriesApi.endpoints.listTaskMemories.select(args)(store.getState())
+        .data;
+    try {
+      await Promise.all([list.unwrap(), facets.unwrap()]);
+      await store
+        .dispatch(
+          taskMemoriesApi.endpoints.pinTaskMemory.initiate({
+            ...args,
+            filename: "decision.md",
+            pinned: true,
+          }),
+        )
+        .unwrap();
+      expect(selectList()?.memories[0]?.pinned).toBe(true);
+      await store
+        .dispatch(
+          taskMemoriesApi.endpoints.archiveTaskMemory.initiate({
+            ...args,
+            filename: "decision.md",
+          }),
+        )
+        .unwrap();
+      expect(selectList()?.memories).toEqual([]);
+      await store
+        .dispatch(taskMemoriesApi.endpoints.triageTaskMemories.initiate(args))
+        .unwrap();
+      expect(selectList()?.since).toBe("2026-05-22T03:00:00Z");
+      expect(
+        fetchMock.mock.calls.map(([input, init]) =>
+          input instanceof Request ? input.method : init?.method,
+        ),
+      ).toEqual(["GET", "GET", "POST", "POST", "POST"]);
+    } finally {
+      list.unsubscribe();
+      facets.unsubscribe();
+      store.dispatch(taskMemoriesApi.util.resetApiState());
+    }
   });
 });

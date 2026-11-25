@@ -139,33 +139,24 @@ tokio::task_local! {
 /// or the run deadline; then the observation is reported unavailable.
 async fn observation_until_stopped(
     wait: impl std::future::Future<Output = refact_exec::ObservationStatus>,
-    abort: &std::sync::atomic::AtomicBool,
+    abort: &tokio_util::sync::CancellationToken,
+    shutdown: &tokio_util::sync::CancellationToken,
     deadline: Option<tokio::time::Instant>,
 ) -> refact_exec::ObservationStatus {
-    tokio::pin!(wait);
     let deadline = async {
         match deadline {
             Some(deadline) => tokio::time::sleep_until(deadline).await,
             None => std::future::pending().await,
         }
     };
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            biased;
-            status = &mut wait => return status,
-            _ = &mut deadline => {
-                return refact_exec::ObservationStatus::Unavailable(
-                    "observation did not finish before the Python run deadline".into(),
-                )
-            }
-            _ = tokio::time::sleep(Duration::from_millis(25)) => {
-                if abort.load(std::sync::atomic::Ordering::Acquire) {
-                    return refact_exec::ObservationStatus::Unavailable(
-                        "stopped before observation finished".into(),
-                    );
-                }
-            }
+    tokio::select! {
+        biased;
+        status = wait => status,
+        _ = deadline => refact_exec::ObservationStatus::Unavailable(
+            "observation did not finish before the Python run deadline".into(),
+        ),
+        _ = async { tokio::select! { _ = abort.cancelled() => {}, _ = shutdown.cancelled() => {} } } => {
+            refact_exec::ObservationStatus::Unavailable("stopped before observation finished".into())
         }
     }
 }
@@ -324,12 +315,13 @@ impl Tool for ToolShell {
         args: &HashMap<String, Value>,
     ) -> Result<(bool, Vec<ContextEnum>), String> {
         let prepare_span = perf_diagnostics::span(PerfComponent::ShellPrepare, None, None);
-        let (gcx, exec_registry, abort_flag, execution_scope, chat_id, derived_privacy_zones) = {
+        let (gcx, exec_registry, abort_flag, cancellation, execution_scope, chat_id, derived_privacy_zones) = {
             let ccx_lock = ccx.lock().await;
             (
                 ccx_lock.app.gcx.clone(),
                 ccx_lock.app.runtime.exec_registry.clone(),
                 ccx_lock.execution_abort.clone(),
+                ccx_lock.execution_cancellation.clone(),
                 ccx_lock.execution_scope.clone(),
                 ccx_lock.chat_id.clone(),
                 ccx_lock.derived_privacy_zones.clone(),
@@ -583,7 +575,7 @@ impl Tool for ToolShell {
         scope_keys.dedup();
         let lease = jobs
             .scopes
-            .acquire_wait(&scope_keys, abort_flag.clone())
+            .acquire_wait(&scope_keys, abort_flag.clone(), cancellation.clone())
             .await
             .map_err(|error| {
                 if error == crate::tool_jobs::ScopeChangeError::Closed {
@@ -597,7 +589,7 @@ impl Tool for ToolShell {
         ));
         let scope_guard = Arc::new(ShellScopeGuard(std::sync::Mutex::new(Some(lease))));
         request.execution_guard = Some(scope_guard.clone());
-        let abort_flag_for_observation = abort_flag.clone();
+        let shutdown_for_observation = gcx.shutdown.clone();
         request = request.with_abort_flag(abort_flag);
         request.return_after_monitor_attach = !parsed.run_in_background;
         let mut result = match exec_registry.spawn(request).await {
@@ -634,7 +626,8 @@ impl Tool for ToolShell {
                     Some(reader) if nested_python => Some(
                         observation_until_stopped(
                             reader.wait_status(),
-                            &abort_flag_for_observation,
+                            &cancellation,
+                            &shutdown_for_observation,
                             nested_deadline,
                         )
                         .await,
@@ -1609,47 +1602,23 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nested_observation_wait_stops_on_abort_and_deadline() {
-        let abort = Arc::new(AtomicBool::new(false));
-        let flag = abort.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            flag.store(true, Ordering::Release);
-        });
-        let status = tokio::time::timeout(
-            Duration::from_secs(5),
-            observation_until_stopped(
-                std::future::pending::<refact_exec::ObservationStatus>(),
-                &abort,
-                None,
-            ),
-        )
-        .await
-        .expect("abort did not end the observation wait");
-        assert!(matches!(
-            status,
-            refact_exec::ObservationStatus::Unavailable(_)
-        ));
-        let status = tokio::time::timeout(
-            Duration::from_secs(5),
-            observation_until_stopped(
-                std::future::pending::<refact_exec::ObservationStatus>(),
-                &AtomicBool::new(false),
-                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
-            ),
-        )
-        .await
-        .expect("deadline did not end the observation wait");
-        assert!(matches!(
-            status,
-            refact_exec::ObservationStatus::Unavailable(_)
-        ));
+        let abort = tokio_util::sync::CancellationToken::new();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let now = tokio::time::Instant::now();
+        let wait = observation_until_stopped(std::future::pending(), &abort, &shutdown, None);
+        tokio::pin!(wait);
+        assert!(futures::poll!(&mut wait).is_pending());
+        abort.cancel();
+        assert!(matches!(wait.await, refact_exec::ObservationStatus::Unavailable(_)));
+        assert_eq!(tokio::time::Instant::now(), now);
+        let deadline = now + Duration::from_secs(1);
+        let status = observation_until_stopped(std::future::pending(), &Default::default(), &shutdown, Some(deadline)).await;
+        assert!(matches!(status, refact_exec::ObservationStatus::Unavailable(_)));
+        assert_eq!(tokio::time::Instant::now(), deadline);
         let ready = refact_exec::ObservationStatus::Unavailable("ready".into());
-        assert_eq!(
-            observation_until_stopped(async { ready.clone() }, &AtomicBool::new(true), None).await,
-            ready
-        );
+        assert_eq!(observation_until_stopped(async { ready.clone() }, &abort, &shutdown, None).await, ready);
     }
 
     #[test]

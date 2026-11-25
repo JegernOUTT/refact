@@ -15,8 +15,6 @@ const TERMINAL_PHASES = new Set([
   "metadata_archived",
 ]);
 
-const noop = () => undefined;
-
 class StaleSourceError extends Error {}
 
 export function isSyncOperationActive(
@@ -57,7 +55,7 @@ type PostSync = (request: WorktreeSyncRequest) => Promise<WorktreeSyncResponse>;
 
 type PublishedResponse = {
   key: string;
-  at: number;
+  precedingSnapshot: WorktreeSyncResponse | null;
   response: WorktreeSyncResponse;
 };
 
@@ -116,13 +114,11 @@ export function useWorktreeSync({
   const [consentKey, setConsentKey] = useState<string | null>(null);
   const busyRef = useRef<typeof busyOwner>(null);
   const runSequence = useRef(0);
-  const refetchRef = useRef<() => void>(noop);
-  refetchRef.current = skip ? noop : () => void statusQuery.refetch();
-
-  const queryData = skip ? null : statusQuery.currentData ?? null;
-  const queryAt = statusQuery.fulfilledTimeStamp ?? 0;
+  const queryData = skip ? null : statusQuery.data ?? null;
+  const queryRef = useRef(queryData);
+  queryRef.current = queryData;
   const latest =
-    published !== null && published.key === sourceKey && published.at >= queryAt
+    published?.key === sourceKey && published.precedingSnapshot === queryData
       ? published.response
       : null;
   const current = skip ? null : latest ?? queryData;
@@ -164,6 +160,7 @@ export function useWorktreeSync({
       };
       const post: PostSync = async (request) => {
         assertCurrent();
+        const precedingSnapshot = queryRef.current;
         const response = await syncWorktree({
           id,
           source_workspace_root: sourceWorkspaceRoot,
@@ -172,7 +169,7 @@ export function useWorktreeSync({
         assertCurrent();
         setPublished({
           key,
-          at: Date.now(),
+          precedingSnapshot,
           response: {
             ...response,
             writer_readiness:
@@ -196,7 +193,6 @@ export function useWorktreeSync({
         }
         setPublished(null);
         setErrorState({ key, message: worktreeErrorText(caught) });
-        refetchRef.current();
         return null;
       } finally {
         if (busyRef.current === owner) busyRef.current = null;
@@ -247,13 +243,11 @@ export function useWorktreeSync({
     [checkpointConsent, requestedTarget, run, sourceDirty],
   );
 
-  const refresh = useCallback(async () => {
-    const result = await run((post) =>
-      post({ action: "status", target_branch: requestedTarget }),
-    );
-    refetchRef.current();
-    return result;
-  }, [requestedTarget, run]);
+  const refresh = useCallback(
+    () =>
+      run((post) => post({ action: "status", target_branch: requestedTarget })),
+    [requestedTarget, run],
+  );
 
   const withOperation = useCallback(
     (

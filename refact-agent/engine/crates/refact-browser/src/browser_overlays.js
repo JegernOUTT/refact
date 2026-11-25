@@ -51,13 +51,22 @@
         return el;
     }
 
+    function report(payload) {
+        var binding = globalThis.__refact_binding;
+        if (typeof binding !== 'function') return;
+        try {
+            binding(JSON.stringify({ name: 'overlay', payload: payload }));
+        } catch (e) {}
+    }
+
     var picker = {
         active: false,
         overlay: null,
         highlighted: null,
         keyHandler: null,
         timer: null,
-        result: null
+        result: null,
+        token: 0
     };
 
     function clearPickerHighlight() {
@@ -83,15 +92,18 @@
         }
         var stale = document.getElementById(PICKER_OVERLAY_ID);
         if (stale) stale.remove();
+        var wasActive = picker.active;
         picker.active = false;
         window.__refact_picker_active = false;
+        if (wasActive) report({ kind: 'picker', token: picker.token, picked: picker.result });
     }
 
-    function startPicker(timeoutMs) {
-        if (picker.active) return 'already_active';
+    function startPicker(timeoutMs, token) {
+        if (picker.active) releasePicker();
         var root = documentRoot();
         if (!root) return 'no_document';
         picker.result = null;
+        picker.token = Number(token) || 0;
         picker.active = true;
         window.__refact_picker_active = true;
 
@@ -140,10 +152,6 @@
             picker.timer = setTimeout(releasePicker, limit);
         }
         return 'started';
-    }
-
-    function readPicked() {
-        return picker.result;
     }
 
     var annotate = {
@@ -277,6 +285,7 @@
         restoreAnnotatedElements();
         annotate.entries = [];
         annotate.nextIndex = 1;
+        reportAnnotations();
     }
 
     function clearHovered() {
@@ -312,12 +321,18 @@
         annotate.active = false;
         window.__refact_annotate_active = false;
         syncToolbarAnnotateState(false);
+        reportAnnotations();
+    }
+
+    function reportAnnotations() {
+        report({ kind: 'annotations', token: annotate.token, active: annotate.active, items: annotate.entries.slice() });
     }
 
     function undoLast() {
         if (annotate.entries.length === 0) return;
         var last = annotate.entries.pop();
         annotate.nextIndex--;
+        reportAnnotations();
         var markers = document.querySelectorAll('.' + MARKER_CLASS);
         if (markers.length > 0) markers[markers.length - 1].remove();
         var labels = document.querySelectorAll('.' + LABEL_CLASS);
@@ -357,6 +372,7 @@
                 caption: caption || '',
                 bbox: bbox
             });
+            reportAnnotations();
             addCaptionLabel(caption, point.left, point.top);
         });
     }
@@ -381,18 +397,21 @@
                 caption: caption || '',
                 bbox: bbox
             });
+            reportAnnotations();
             addCaptionLabel(caption, point.left, point.top);
         });
     }
 
-    function startAnnotate() {
+    function startAnnotate(token) {
         if (annotate.active) return 'already_active';
         var root = documentRoot();
         if (!root) return 'no_document';
+        annotate.token = Number(token) || 0;
         annotate.active = true;
         window.__refact_annotate_active = true;
         annotate.nextIndex = annotate.entries.length + 1;
         syncToolbarAnnotateState(true);
+        reportAnnotations();
 
         var overlay = document.createElement('div');
         overlay.id = ANNOTATE_OVERLAY_ID;
@@ -483,10 +502,6 @@
         return 'started';
     }
 
-    function readAnnotations() {
-        return { annotations: annotate.entries.slice(), active: annotate.active };
-    }
-
     function clearAnnotations() {
         clearAnnotationArtifacts();
         exitAnnotate();
@@ -504,9 +519,7 @@
             zToolbarHost: Z_TOOLBAR_HOST,
             startPicker: startPicker,
             cancelPicker: releasePicker,
-            readPicked: readPicked,
             startAnnotate: startAnnotate,
-            readAnnotations: readAnnotations,
             clearAnnotations: clearAnnotations,
             releaseAll: releaseAll
         };

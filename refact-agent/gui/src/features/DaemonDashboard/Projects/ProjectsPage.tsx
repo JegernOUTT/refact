@@ -1,4 +1,3 @@
-import { useObservationPolling } from "../useObservationPolling";
 import { useEffect, useMemo, useState } from "react";
 import { FolderKanban, Plus } from "lucide-react";
 
@@ -71,10 +70,7 @@ export function ProjectsPage() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [sort, setSort] = useState("recent");
-  const { data, error, isLoading, refetch } = useListProjectsQuery(
-    undefined,
-    useObservationPolling(),
-  );
+  const { data, error, isLoading, refetch } = useListProjectsQuery();
   const workers = useMemo(() => data ?? [], [data]);
 
   useEffect(() => {
@@ -138,7 +134,7 @@ export function ProjectsPage() {
         title="Projects are unavailable"
         error={error}
         retry={
-          <Button onClick={() => void refetch()} variant="soft">
+          <Button onClick={refetch} variant="soft">
             Retry
           </Button>
         }
@@ -242,7 +238,7 @@ export function ProjectsPage() {
           title="Project refresh failed"
           error={error}
           retry={
-            <Button onClick={() => void refetch()} size="sm" variant="soft">
+            <Button onClick={refetch} size="sm" variant="soft">
               Retry
             </Button>
           }
@@ -286,7 +282,6 @@ export function ProjectsPage() {
                       <ProjectCard
                         daemonBase={daemonBase}
                         key={worker.project_id}
-                        onMutated={() => void refetch()}
                         worker={worker}
                       />
                     ))}
@@ -296,10 +291,7 @@ export function ProjectsPage() {
             </div>
           ) : null}
           {missing.length > 0 ? (
-            <MissingProjectsSection
-              onMutated={() => void refetch()}
-              workers={missing}
-            />
+            <MissingProjectsSection workers={missing} />
           ) : null}
         </>
       )}
@@ -310,7 +302,6 @@ export function ProjectsPage() {
         onOpening={(root) => setOptimisticWorker(pendingWorker(root))}
         onProjectOpened={(response) => {
           setOptimisticWorker(openedPendingWorker(response));
-          void refetch();
         }}
         open={dialogOpen}
       />

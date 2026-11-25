@@ -62,12 +62,15 @@ async fn install_test_caps(gcx: Arc<crate::global_context::GlobalContext>) {
         }),
     );
     caps.defaults.chat_default_model = model_id.to_string();
-    let mut caps_state = gcx.caps_state.write().await;
-    caps_state.caps = Some(Arc::new(caps));
-    caps_state.last_attempted_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    crate::global_context::tests::install_stamped_caps(
+        &gcx,
+        Arc::new(caps),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .await;
 }
 
 async fn fixture() -> (AppState, tempfile::TempDir, Arc<AMutex<AtCommandsContext>>) {

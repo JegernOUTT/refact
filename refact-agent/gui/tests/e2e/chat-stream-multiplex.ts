@@ -1,6 +1,7 @@
-import { createChatEventMultiplexer } from "../../src/services/refact/chatSubscription";
+import { EventBusClient } from "../../src/services/refact/eventBus/client";
+import { fetchBusTransport } from "../../src/services/refact/eventBus/transport";
 import {
-  sendChatCommand,
+  sendVersionedUserMessage,
   submitQuestionResponse,
 } from "../../src/services/refact/chatCommands";
 
@@ -11,7 +12,8 @@ const chatIds = Array.from(
 const ready = new Set<string>();
 const errors: string[] = [];
 const controllers: AbortController[] = [];
-const subscriptions: (() => void)[] = [];
+let bus: EventBusClient | undefined;
+const revisions = new Map<string, string>();
 let commandState = "idle";
 
 const harness = {
@@ -26,27 +28,59 @@ const harness = {
       if (!response.ok)
         throw new Error(`Panel stream failed: ${response.status}`);
     }
-    const multiplexer = createChatEventMultiplexer(config);
-    for (const chatId of chatIds) {
-      subscriptions.push(
-        multiplexer.subscribe(chatId, {
-          onEvent: (event) => ready.add(event.chat_id),
-          onError: (error) => errors.push(error.message),
-        }),
-      );
-    }
+    bus = new EventBusClient(
+      fetchBusTransport(`${config.lspUrl}/v1/event-bus`),
+      {
+        hello(identity) {
+          if (identity.kind === "worker")
+            bus?.replace(
+              chatIds.map((chat_id) => ({
+                topic: "chat.thread",
+                scope: {
+                  kind: "project",
+                  project_id: identity.project_id,
+                  chat_id,
+                },
+              })),
+            );
+        },
+        frame(_id, frame) {
+          if (
+            frame.type !== "snapshot" ||
+            frame.scope.kind !== "project" ||
+            !frame.scope.chat_id ||
+            !frame.payload ||
+            typeof frame.payload !== "object" ||
+            !("settings_revision" in frame.payload) ||
+            typeof frame.payload.settings_revision !== "string"
+          )
+            return;
+          revisions.set(frame.scope.chat_id, frame.payload.settings_revision);
+          ready.add(frame.scope.chat_id);
+        },
+        status(_status, error) {
+          if (error) errors.push(error.message);
+        },
+        topicError(_id, error) {
+          errors.push(error.message);
+        },
+        invalidate() {},
+      },
+    );
+    bus.start();
   },
   send(engineUrl: string) {
     commandState = "pending";
     const config = { host: "web" as const, lspUrl: engineUrl };
+    const revision = revisions.get(chatIds[0]);
+    if (!revision) throw new Error("Missing scoped initial chat revision");
     void Promise.all([
-      sendChatCommand(
+      sendVersionedUserMessage(
         chatIds[0],
+        "socket regression",
         config,
-        undefined,
-        { type: "user_message", content: "socket regression" },
-        undefined,
-        "message-request",
+        { revision },
+        { clientMessageId: "message-request" },
       ),
       submitQuestionResponse(
         chatIds[1],
@@ -73,7 +107,7 @@ const harness = {
     return { ready: [...ready].sort(), commandState, errors: [...errors] };
   },
   stop() {
-    subscriptions.splice(0).forEach((unsubscribe) => unsubscribe());
+    bus?.stop();
     controllers.splice(0).forEach((controller) => controller.abort());
   },
 };

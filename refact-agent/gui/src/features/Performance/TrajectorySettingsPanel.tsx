@@ -213,10 +213,7 @@ function backendErrorForField(
 }
 
 export function TrajectorySettingsPanel() {
-  const { data, error, isFetching } = useGetTrajectorySettingsQuery(undefined, {
-    refetchOnFocus: true,
-    refetchOnReconnect: true,
-  });
+  const { data, error, isFetching } = useGetTrajectorySettingsQuery();
   const [saveSettings, saveState] = useSaveTrajectorySettingsMutation();
   const [draft, setDraft] = useState<TrajectorySettingsConfig | null>(null);
   const [loaded, setLoaded] = useState<TrajectorySettingsConfig | null>(null);

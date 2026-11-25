@@ -57,11 +57,17 @@ fn not_attempted_reason(detail: impl Into<String>) -> OperatorUnavailableReason 
 /// the durable store is open and Buddy's bound project root is still a workspace
 /// root, `unavailable` otherwise — including a service that has not started yet, a
 /// store that failed to open, and a workspace that no longer contains Buddy's root.
-pub async fn handle_operator_status(
-    State(app): State<AppState>,
-) -> Result<axum::Json<OperatorStatus>, ScratchError> {
+/// Published as `status` of the `buddy.operator` bus projection.
+pub(crate) async fn operator_status(app: &AppState) -> OperatorStatus {
+    operator_status_with_runtime(app).await.0
+}
+
+/// The status plus the runtime it reports as `enabled` (None in every other mode).
+pub(crate) async fn operator_status_with_runtime(
+    app: &AppState,
+) -> (OperatorStatus, Option<OutcomeRuntime>) {
     use crate::buddy::operator_runtime::BuddyRootScope;
-    let scope = crate::buddy::operator_runtime::buddy_root_scope(&app).await;
+    let scope = crate::buddy::operator_runtime::buddy_root_scope(app).await;
     let buddy = app.buddy.buddy.lock().await;
     let service = buddy.as_ref();
     let features = service.map(|s| s.operator_features).unwrap_or_default();
@@ -83,21 +89,24 @@ pub async fn handle_operator_status(
         }
         None => not_attempted_reason("Buddy needs an open project before it can open saved work."),
     });
-    Ok(axum::Json(OperatorStatus {
+    let status = OperatorStatus {
         schema_version: 1,
         mode,
         features,
         project: runtime.map(OutcomeRuntime::project),
         worker: runtime.map(OutcomeRuntime::worker),
         unavailable_reason,
-    }))
+    };
+    let runtime = (mode == "enabled").then(|| runtime.cloned()).flatten();
+    (status, runtime)
 }
 
 pub async fn handle_operator_reopen(
     State(app): State<AppState>,
 ) -> Result<axum::Json<OperatorStatus>, ScratchError> {
     crate::buddy::actor::reopen_operator_now(&app.buddy.buddy).await;
-    handle_operator_status(State(app)).await
+    crate::buddy::operator_runtime::notify_operator_lifecycle();
+    Ok(axum::Json(operator_status(&app).await))
 }
 
 #[derive(Deserialize)]
@@ -263,7 +272,6 @@ pub async fn handle_resource_draft(
         "providers" => typed!(providers::ProviderDraft),
         "memory" => typed!(memory::MemoryDraft),
         "history" => typed!(history::HistoryDraft),
-        "project_code" => typed!(project_code::ProjectCodeDraft),
         "candidate_installation" => {
             typed!(crate::buddy::improvement::installation::InstallationDraft)
         }
@@ -1091,7 +1099,7 @@ mod resource_http_tests {
         service.enable_operator_from_settings();
         *app.buddy.buddy.lock().await = Some(service);
 
-        let unavailable = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let unavailable = operator_status(&app).await;
         assert_eq!(unavailable.mode, "unavailable");
         let reason = unavailable.unavailable_reason.unwrap();
         assert_eq!(reason.kind, "already_owned");
@@ -1155,7 +1163,7 @@ mod resource_http_tests {
         service.enable_operator_from_settings();
         assert!(service.outcome_runtime.is_none());
         *app.buddy.buddy.lock().await = Some(service);
-        let contended = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let contended = operator_status(&app).await;
         assert_eq!(contended.mode, "unavailable");
         assert_eq!(contended.unavailable_reason.unwrap().kind, "already_owned");
 
@@ -1165,7 +1173,7 @@ mod resource_http_tests {
         assert!(reopened.unavailable_reason.is_none());
         let project = reopened.project.unwrap();
         assert_eq!(project.canonical_root, root.to_string_lossy());
-        let status = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let status = operator_status(&app).await;
         assert_eq!(status.mode, "enabled");
         assert_eq!(status.project.unwrap(), project);
         let runtime = gated_runtime(&app, OperatorCapability::Storage)
@@ -1174,7 +1182,7 @@ mod resource_http_tests {
         assert_eq!(runtime.project(), project);
 
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![extra.clone()];
-        let detached = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let detached = operator_status(&app).await;
         assert_eq!(detached.mode, "unavailable");
         assert!(detached.project.is_none());
         assert_eq!(
@@ -1188,7 +1196,7 @@ mod resource_http_tests {
             .is_err());
 
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![];
-        let empty = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let empty = operator_status(&app).await;
         assert_eq!(empty.mode, "unavailable");
         assert_eq!(empty.unavailable_reason.unwrap().kind, "not_attempted");
         assert!(gated_runtime(&app, OperatorCapability::Storage)
@@ -1207,14 +1215,7 @@ mod resource_http_tests {
         .await;
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![root.path().to_path_buf()];
         let app = AppState::from_gcx(gcx).await;
-        assert_eq!(
-            handle_operator_status(State(app.clone()))
-                .await
-                .unwrap()
-                .0
-                .mode,
-            "unavailable"
-        );
+        assert_eq!(operator_status(&app).await.mode, "unavailable");
         let (tx, _) = tokio::sync::broadcast::channel(16);
         let mut settings = crate::buddy::settings::BuddySettings::default();
         settings.operator_enabled = false;
@@ -1228,7 +1229,7 @@ mod resource_http_tests {
             None,
         );
         *app.buddy.buddy.lock().await = Some(service);
-        let status = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let status = operator_status(&app).await;
         assert_eq!(status.mode, "disabled");
         assert!(!status.features.storage);
         assert!(!status.features.actions);
@@ -1240,10 +1241,7 @@ mod resource_http_tests {
             .unwrap()
             .operator_features
             .storage = true;
-        assert_eq!(
-            handle_operator_status(State(app)).await.unwrap().0.mode,
-            "unavailable"
-        );
+        assert_eq!(operator_status(&app).await.mode, "unavailable");
     }
 
     #[tokio::test]
@@ -1276,7 +1274,7 @@ mod resource_http_tests {
         let runtime = service.outcome_runtime.clone().unwrap();
         let project = runtime.project();
         *app.buddy.buddy.lock().await = Some(service);
-        let status = handle_operator_status(State(app.clone())).await.unwrap().0;
+        let status = operator_status(&app).await;
         assert_eq!(status.mode, "enabled");
         assert!(status.features.storage);
         assert_eq!(status.project.unwrap(), project);
@@ -1301,10 +1299,7 @@ mod resource_http_tests {
         assert!(blocked.operator_features.storage);
         assert!(blocked.outcome_runtime.is_none());
         *app.buddy.buddy.lock().await = Some(blocked);
-        assert_eq!(
-            handle_operator_status(State(app)).await.unwrap().0.mode,
-            "unavailable"
-        );
+        assert_eq!(operator_status(&app).await.mode, "unavailable");
         assert_eq!(std::fs::read(&database).unwrap(), before);
         holder.shutdown().await;
         runtime.shutdown().await;

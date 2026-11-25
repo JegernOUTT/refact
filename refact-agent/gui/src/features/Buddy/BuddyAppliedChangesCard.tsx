@@ -2,11 +2,9 @@ import React, { useState } from "react";
 import { FileClock, FileText, Undo2 } from "lucide-react";
 import { Button } from "../../components/ui";
 import { useAppSelector } from "../../hooks";
-import {
-  useGetBuddyReceiptsQuery,
-  useUndoBuddyActionMutation,
-} from "../../services/refact/buddy";
-import { selectBuddyState } from "./buddySlice";
+import { useUndoBuddyActionMutation } from "../../services/refact/buddy";
+import { selectBuddyState, selectBuddyStateProjection } from "./buddySlice";
+import { useBuddyStateLoad } from "./bus/useBuddyStateBridge";
 import { formatOpportunityActionError } from "./hooks/useExecuteBuddyAction";
 import {
   BuddyEmptyState,
@@ -20,13 +18,11 @@ import styles from "./BuddyAppliedChangesCard.module.css";
 
 export const BuddyAppliedChangesCard: React.FC = () => {
   const name = buddyName(useAppSelector(selectBuddyState)?.identity.name);
-  const {
-    data: receipts,
-    isError,
-    error,
-    isFetching,
-    refetch,
-  } = useGetBuddyReceiptsQuery(undefined);
+  const receipts = useAppSelector(
+    (state) => selectBuddyStateProjection(state)?.body.receipts.receipts,
+  );
+  const { error, isFetching, refetch } = useBuddyStateLoad();
+  const isError = error !== undefined;
   const [undoAction] = useUndoBuddyActionMutation();
   const [undoError, setUndoError] = useState<string | null>(null);
 
@@ -58,7 +54,7 @@ export const BuddyAppliedChangesCard: React.FC = () => {
           thing="changed files"
           error={error}
           retrying={isFetching}
-          onRetry={() => void refetch()}
+          onRetry={refetch}
         />
       ) : null}
       {!isError && undoable.length === 0 ? (

@@ -10,10 +10,6 @@ use refact_core::model_caps::{resolve_model_caps, ModelCapabilities};
 use refact_core::provider_types::{available_model_from_catalog_and_live, LiveModelFields};
 use refact_core::llm_types::WireFormat;
 use crate::config::{is_legacy_refact_model, resolve_env_var};
-use crate::llm_http_retry::{
-    insert_llm_http_header_retry_config, LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-    LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-};
 use crate::traits::{
     AvailableModel, CustomModelConfig, ModelPricing, ModelSource, ProviderRuntime, ProviderTrait,
     merge_custom_models, parse_enabled_models, parse_custom_models, set_model_enabled_impl,
@@ -129,13 +125,7 @@ available:
             )
         };
 
-        let mut extra_headers = HashMap::new();
-        insert_llm_http_header_retry_config(
-            &mut extra_headers,
-            true,
-            LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
-            LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-        );
+        let extra_headers = HashMap::new();
 
         Ok(ProviderRuntime {
             name: self.name().to_string(),

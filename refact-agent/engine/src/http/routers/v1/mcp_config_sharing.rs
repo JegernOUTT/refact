@@ -662,10 +662,22 @@ pub async fn handle_v1_mcp_import(
     })))
 }
 
-pub async fn handle_v1_mcp_project_config(
-    State(app): State<AppState>,
-) -> Result<Json<Value>, ScratchError> {
-    let gcx = app.gcx.clone();
+#[derive(Serialize)]
+pub(crate) struct ProjectMcpConfig {
+    project_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server_count: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_servers: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'static str>,
+}
+
+pub(crate) async fn project_mcp_configs(
+    gcx: &crate::global_context::GlobalContext,
+) -> Vec<ProjectMcpConfig> {
     let workspace_folders = {
         let folders = gcx
             .documents_state
@@ -676,8 +688,8 @@ pub async fn handle_v1_mcp_project_config(
         folders
     };
 
-    let mut project_configs: Vec<Value> = Vec::new();
-    for folder in &workspace_folders {
+    let mut project_configs = Vec::new();
+    for folder in workspace_folders.iter().take(64) {
         let config_path = folder.join(".refact").join("mcp-servers.json");
         if !config_path.exists() {
             continue;
@@ -697,7 +709,7 @@ pub async fn handle_v1_mcp_project_config(
         // bundle and a Claude/VS Code style `mcpServers` map.
         let bundle: ExportBundle = match serde_json::from_str::<ExportBundle>(&content) {
             Ok(b) => b,
-            Err(bundle_err) => {
+            Err(_) => {
                 let as_value: Option<Value> = serde_json::from_str(&content).ok();
                 let converted = as_value
                     .as_ref()
@@ -720,10 +732,13 @@ pub async fn handle_v1_mcp_project_config(
                 match converted {
                     Some(b) => b,
                     None => {
-                        project_configs.push(json!({
-                            "project_dir": folder.display().to_string(),
-                            "error": format!("failed to parse mcp-servers.json: {}", bundle_err),
-                        }));
+                        project_configs.push(ProjectMcpConfig {
+                            project_dir: folder.display().to_string(),
+                            config_path: None,
+                            server_count: None,
+                            missing_servers: Vec::new(),
+                            error: Some("Could not parse mcp-servers.json"),
+                        });
                         continue;
                     }
                 }
@@ -734,9 +749,8 @@ pub async fn handle_v1_mcp_project_config(
         let integrations_dir = config_dir.join("integrations.d");
 
         let mut missing_servers = Vec::new();
-        for server in &bundle.servers {
+        for server in bundle.servers.iter().take(128) {
             if mcp_naming::validate_config_filename(&server.config_name).is_err() {
-                missing_servers.push(server.config_name.clone());
                 continue;
             }
             let prefix = mcp_naming::config_prefix_for_transport(&server.transport);
@@ -749,7 +763,6 @@ pub async fn handle_v1_mcp_project_config(
                 format!("{}{}", prefix, server.config_name)
             };
             if mcp_naming::validate_config_filename(&config_name).is_err() {
-                missing_servers.push(server.config_name.clone());
                 continue;
             }
             let config_path = integrations_dir.join(format!("{}.yaml", config_name));
@@ -758,15 +771,16 @@ pub async fn handle_v1_mcp_project_config(
             }
         }
 
-        project_configs.push(json!({
-            "project_dir": folder.display().to_string(),
-            "config_path": config_path.display().to_string(),
-            "server_count": bundle.servers.len(),
-            "missing_servers": missing_servers,
-        }));
+        project_configs.push(ProjectMcpConfig {
+            project_dir: folder.display().to_string(),
+            config_path: Some(config_path.display().to_string()),
+            server_count: Some(bundle.servers.len()),
+            missing_servers,
+            error: None,
+        });
     }
 
-    Ok(Json(json!({ "project_configs": project_configs })))
+    project_configs
 }
 
 #[cfg(test)]

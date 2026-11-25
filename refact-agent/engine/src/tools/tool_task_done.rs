@@ -125,12 +125,14 @@ impl Tool for ToolTaskDone {
         {
             let gcx_read = gcx.clone();
             if let Some(ref tx) = gcx_read.notification_events_tx {
-                let _ = tx.send(NotificationEvent::TaskDone {
+                let event = NotificationEvent::TaskDone {
                     chat_id: chat_id.clone(),
                     tool_call_id: tool_call_id.clone(),
                     summary: summary.clone(),
                     knowledge_path: None,
-                });
+                };
+                crate::event_bus::projections::publish_notification(&gcx_read, &event);
+                let _ = tx.send(event);
             }
         }
 

@@ -1,7 +1,9 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, State};
 use hyper::StatusCode;
 use refact_chat_api::{PendingQuestionSet, PendingQuestionStatus};
 use serde::{Deserialize, Serialize};
+use std::pin::Pin;
+use tokio::sync::futures::OwnedNotified;
 
 use crate::{app_state::AppState, custom_error::ScratchError};
 
@@ -59,11 +61,25 @@ pub struct NativeQuestionView {
 
 #[derive(Serialize)]
 pub struct NativeDecisionSnapshot {
-    schema_version: u16,
+    status: &'static str,
     project_root: String,
     coverage: &'static str,
     truncated: bool,
     questions: Vec<NativeQuestionView>,
+    recent: Vec<RecentQuestionView>,
+    #[serde(skip)]
+    pub(crate) commit_notices: Vec<Pin<Box<OwnedNotified>>>,
+}
+
+#[derive(Serialize)]
+struct RecentQuestionView {
+    project_root: String,
+    chat_id: String,
+    tool_call_id: String,
+    asked_at_ms: u64,
+    durable: bool,
+    resolution_id: Option<String>,
+    status: Option<PendingQuestionStatus>,
 }
 
 pub(crate) async fn decision_root(app: &AppState) -> Result<String, ScratchError> {
@@ -96,79 +112,96 @@ pub(crate) async fn decision_root(app: &AppState) -> Result<String, ScratchError
     Ok(root.to_string_lossy().into_owned())
 }
 
-pub async fn handle_current_decisions(
-    State(app): State<AppState>,
-) -> Result<axum::Json<NativeDecisionSnapshot>, ScratchError> {
-    let root = decision_root(&app).await?;
-    let mut sessions: Vec<_> = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .iter()
-        .map(|(id, session)| (id.clone(), session.clone()))
-        .collect();
-    sessions.sort_by(|a, b| a.0.cmp(&b.0));
+pub(crate) async fn loaded_sessions(app: &AppState) -> Vec<(String, std::sync::Arc<tokio::sync::Mutex<crate::chat::types::ChatSession>>)> {
+    let mut rows: Vec<_> = app.chat.sessions.read().await.iter()
+        .map(|(id, session)| (id.clone(), session.clone())).collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+pub(crate) fn fits_budget(row: &impl Serialize, used: &mut usize) -> bool {
+    const MAX_ROWS_BYTES: usize = 192 * 1024;
+    let Ok(encoded) = serde_json::to_vec(row) else { return false };
+    let next = *used + encoded.len() + 1;
+    if next > MAX_ROWS_BYTES { return false; }
+    *used = next;
+    true
+}
+
+/// Inspect up to 200 loaded sessions, retaining up to 100 pending and 64 recent
+/// question sets with a shared 192 KiB encoded row budget.
+pub(crate) async fn build_decisions(app: &AppState, root: &str) -> NativeDecisionSnapshot {
+    let mut snapshot = NativeDecisionSnapshot {
+        status: if root.is_empty() { "unavailable" } else { "ready" },
+        project_root: root.into(),
+        coverage: "loaded_native_sessions",
+        truncated: false,
+        questions: Vec::new(),
+        recent: Vec::new(),
+        commit_notices: Vec::new(),
+    };
+    if root.is_empty() { return snapshot; }
     let filter = crate::buddy::attribution::BuddyRootFilter::new(
-        app.gcx.clone(),
-        std::path::Path::new(&root),
-    )
-    .await;
-    let mut truncated = false;
-    let mut scanned = 0usize;
-    let mut questions = Vec::new();
-    'sessions: for (chat_id, session) in sessions {
-        let session = match next_native_row(
-            &app,
-            &filter,
-            &chat_id,
-            &session,
-            scanned,
-            200,
-            std::time::Duration::from_millis(100),
-        )
-        .await
-        .map_err(|_| {
-            ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "native decisions are busy; retry the snapshot".into(),
-            )
-        })? {
-            NativeRow::Take(session) => session,
-            NativeRow::Skip => continue,
-            NativeRow::More => {
-                truncated = true;
-                break;
+        app.gcx.clone(), std::path::Path::new(root),
+    ).await;
+    let mut scanned = 0;
+    let mut bytes = 0;
+    let mut recent = std::collections::BTreeMap::new();
+    for (chat_id, session) in loaded_sessions(app).await {
+        let session = match next_native_row(app, &filter, &chat_id, &session, scanned, 200,
+            std::time::Duration::from_millis(100)).await
+        {
+            Ok(NativeRow::Take(session)) => session,
+            Ok(NativeRow::Skip) => continue,
+            Ok(NativeRow::More) => { snapshot.truncated = true; break; }
+            Err(()) => {
+                snapshot.status = "busy";
+                snapshot.questions.clear();
+                return snapshot;
             }
         };
         scanned += 1;
+        if session.trajectory_dirty && snapshot.commit_notices.len() < 100 &&
+            (session.pending_questions.iter().any(|q| q.status != PendingQuestionStatus::Pending)
+                || !session.native_decision_receipts.is_empty())
+        {
+            let mut notice = Box::pin(session.trajectory_commit_notify.clone().notified_owned());
+            notice.as_mut().enable();
+            snapshot.commit_notices.push(notice);
+        }
         for question in &session.pending_questions {
-            if question.status != PendingQuestionStatus::Pending {
+            if question.status == PendingQuestionStatus::Pending {
+                let row = NativeQuestionView {
+                    project_root: root.into(), chat_id: chat_id.clone(), question: question.clone(),
+                };
+                if snapshot.questions.len() == 100 || !fits_budget(&row, &mut bytes) {
+                    snapshot.truncated = true;
+                } else {
+                    snapshot.questions.push(row);
+                }
                 continue;
             }
-            if questions.len() == 100 {
-                truncated = true;
-                break 'sessions;
+            let key = (question.asked_at_ms, chat_id.clone(), question.tool_call_id.clone());
+            if recent.len() == 64 {
+                snapshot.truncated = true;
+                if recent.first_key_value().is_some_and(|(oldest, _)| *oldest >= key) { continue; }
+                recent.pop_first();
             }
-            questions.push(NativeQuestionView {
-                project_root: root.clone(),
-                chat_id: chat_id.clone(),
-                question: question.clone(),
+            let durable = !session.trajectory_dirty;
+            recent.insert(key, RecentQuestionView {
+                project_root: root.into(), chat_id: chat_id.clone(),
+                tool_call_id: question.tool_call_id.clone(), asked_at_ms: question.asked_at_ms,
+                durable,
+                resolution_id: if durable { question.resolution_id.clone() } else { None },
+                status: durable.then(|| question.status.clone()),
             });
         }
     }
-    Ok(axum::Json(NativeDecisionSnapshot {
-        schema_version: 1,
-        project_root: root,
-        coverage: "loaded_native_sessions",
-        truncated,
-        questions,
-    }))
-}
-
-#[derive(Deserialize)]
-pub struct DecisionProjectQuery {
-    project_root: String,
+    for (_, row) in recent.into_iter().rev() {
+        if !fits_budget(&row, &mut bytes) { snapshot.truncated = true; break; }
+        snapshot.recent.push(row);
+    }
+    snapshot
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,20 +326,6 @@ pub async fn handle_question_answer(
         )
         .map_err(|e| ScratchError::new(StatusCode::CONFLICT, e))?;
     }
-    if let Err(error) =
-        crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session.clone()).await
-    {
-        crate::buddy::decision_receipts::transition(
-            &mut *session.lock().await,
-            &request.client_request_id,
-            "unknown",
-            Some("Decision admission durability is uncertain; no command was dispatched".into()),
-        );
-        let _ =
-            crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session.clone())
-                .await;
-        return Err(ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error));
-    }
     let command = if let Some(response) = request.response {
         serde_json::json!({
             "type": "submit_question_response", "tool_call_id": tool_call_id,
@@ -339,63 +358,21 @@ pub async fn handle_question_answer(
                 "Native command admission was not acknowledged; not automatically replayed".into(),
             ),
         );
-        let _ = crate::chat::trajectories::flush_trajectory_for_session(app, session).await;
     }
     result
 }
 
-pub async fn handle_question_state(
-    State(app): State<AppState>,
-    Path((chat_id, tool_call_id)): Path<(String, String)>,
-    Query(query): Query<DecisionProjectQuery>,
-) -> Result<axum::Json<NativeQuestionView>, ScratchError> {
-    let root = decision_root(&app).await?;
-    if root != query.project_root {
-        return Err(ScratchError::new(
-            StatusCode::CONFLICT,
-            "native decision project changed".into(),
-        ));
+#[cfg(test)]
+pub(crate) async fn native_snapshot(app: &AppState, topic: refact_runtime_api::event_bus::Topic) -> serde_json::Value {
+    use crate::event_bus::buddy::common::test_support::Probe;
+    crate::event_bus::start(&app.gcx).await;
+    let mut probe = Probe::open(&app.gcx, "native-test").await;
+    probe.subscribe(&app.gcx, &[topic]).await.unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let record = tokio::time::timeout_at(deadline, probe.next_data()).await.expect("native snapshot");
+        if record.data_type == refact_runtime_api::event_bus::DataType::Snapshot { return record.payload; }
     }
-    let session = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .get(&chat_id)
-        .cloned()
-        .ok_or_else(|| {
-            ScratchError::new(StatusCode::NOT_FOUND, "native session is not loaded".into())
-        })?;
-    let session = session.lock().await;
-    if crate::coordination::scope::session_source_root(&session)
-        .is_none_or(|source| !same_native_project_root(&source, std::path::Path::new(&root)))
-    {
-        return Err(ScratchError::new(
-            StatusCode::CONFLICT,
-            "Question source belongs to another project".into(),
-        ));
-    }
-    let question = session
-        .pending_questions
-        .iter()
-        .find(|question| question.tool_call_id == tool_call_id)
-        .ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::NOT_FOUND,
-                "native decision is unavailable".into(),
-            )
-        })?;
-    if question.status != PendingQuestionStatus::Pending && session.trajectory_dirty {
-        return Err(ScratchError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "native decision is awaiting durable acknowledgment".into(),
-        ));
-    }
-    Ok(axum::Json(NativeQuestionView {
-        project_root: root,
-        chat_id,
-        question: question.clone(),
-    }))
 }
 
 #[cfg(test)]
@@ -470,73 +447,114 @@ mod tests {
         insert_question_session(&app, "buddy-chat", &buddy_root).await;
         insert_question_session(&app, "extra-chat", &extra).await;
 
-        let projection = handle_current_decisions(State(app.clone()))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(projection.project_root, buddy_root.to_string_lossy());
-        let chats: Vec<_> = projection
-            .questions
-            .iter()
-            .map(|view| view.chat_id.as_str())
-            .collect();
-        assert_eq!(chats, vec!["buddy-chat"]);
-        assert!(projection
-            .questions
-            .iter()
-            .all(|view| view.project_root == projection.project_root));
-        let work = super::super::buddy_native_work::handle_native_work(
-            State(app.clone()),
-            Query(serde_json::from_value(serde_json::json!({})).unwrap()),
-        )
-        .await
-        .unwrap()
-        .0;
-        let work = serde_json::to_value(&work).unwrap();
-        assert_eq!(work["project_root"], buddy_root.to_string_lossy().as_ref());
-        let chats: Vec<_> = work["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|session| session["chat_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(chats, vec!["buddy-chat"]);
-        let extra_answer = handle_question_state(
-            State(app.clone()),
-            Path(("extra-chat".into(), "extra-chat-question".into())),
-            Query(DecisionProjectQuery {
-                project_root: extra.to_string_lossy().into_owned(),
-            }),
-        )
-        .await
-        .err()
-        .unwrap();
-        assert_eq!(extra_answer.status_code, StatusCode::CONFLICT);
-        let bypass = handle_question_state(
-            State(app.clone()),
-            Path(("extra-chat".into(), "extra-chat-question".into())),
-            Query(DecisionProjectQuery {
-                project_root: buddy_root.to_string_lossy().into_owned(),
-            }),
-        )
-        .await
-        .err()
-        .expect("bound root must not authorize a foreign question");
-        assert_eq!(bypass.status_code, StatusCode::CONFLICT);
-
+        use refact_runtime_api::event_bus::Topic;
+        let projection = native_snapshot(&app, Topic::BuddyDecisions).await;
+        assert_eq!(projection["project_root"], buddy_root.to_string_lossy().as_ref());
+        assert_eq!(projection["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(projection["questions"][0]["chat_id"], "buddy-chat");
+        assert_eq!(projection["questions"][0]["project_root"], projection["project_root"]);
+        let work = native_snapshot(&app, Topic::BuddyWork).await;
+        assert_eq!(work["project_root"], projection["project_root"]);
+        assert_eq!(work["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(work["sessions"][0]["chat_id"], "buddy-chat");
+        for project_root in [extra.as_path(), buddy_root.as_path()] {
+            let err = handle_question_answer(State(app.clone()),
+                Path(("extra-chat".into(), "extra-chat-question".into())),
+                axum::Json(DecisionAnswerRequest {
+                    project_root: project_root.to_string_lossy().into_owned(), asked_at_ms: 1,
+                    client_request_id: "test".into(), answers: Vec::new(), response: None,
+                })).await.unwrap_err();
+            assert_eq!(err.status_code, StatusCode::CONFLICT);
+        }
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![extra.clone()];
-        let detached = handle_current_decisions(State(app.clone()))
-            .await
-            .err()
-            .unwrap();
-        assert_eq!(detached.status_code, StatusCode::SERVICE_UNAVAILABLE);
-
+        assert_eq!(decision_root(&app).await.unwrap_err().status_code, StatusCode::SERVICE_UNAVAILABLE);
         *gcx.documents_state.workspace_folders.lock().unwrap() = vec![];
-        let empty = handle_current_decisions(State(app.clone()))
+        assert_eq!(decision_root(&app).await.unwrap_err().status_code, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn recent_decisions_only_report_truncation_on_overflow() {
+        let temp = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            temp.path().join("cache"),
+            temp.path().join("config"),
+        )
+        .await;
+        let app = AppState::from_gcx(gcx).await;
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let root = root.to_str().unwrap();
+        let resolved = |asked_at_ms| PendingQuestionSet {
+            asked_at_ms,
+            status: PendingQuestionStatus::Cancelled,
+            ..pending_question(&format!("question-{asked_at_ms}"))
+        };
+        let mut base = ChatSession::new("base".into());
+        base.work_project_root = Some(root.into());
+        base.pending_questions.push(pending_question("pending"));
+        base.pending_questions.extend((1..=64).map(resolved));
+        app.chat
+            .sessions
+            .write()
             .await
-            .err()
-            .unwrap();
-        assert_eq!(empty.status_code, StatusCode::SERVICE_UNAVAILABLE);
+            .insert("base".into(), Arc::new(Mutex::new(base)));
+
+        for (extra, expected) in [(None, 1_u64..=64), (Some(0), 1..=64), (Some(65), 2..=65)] {
+            if let Some(asked_at_ms) = extra {
+                let mut overflow = ChatSession::new("overflow".into());
+                overflow.work_project_root = Some(root.into());
+                overflow.pending_questions.push(resolved(asked_at_ms));
+                app.chat
+                    .sessions
+                    .write()
+                    .await
+                    .insert("overflow".into(), Arc::new(Mutex::new(overflow)));
+            }
+
+            let snapshot = build_decisions(&app, root).await;
+            assert_eq!(snapshot.status, "ready");
+            assert_eq!(snapshot.truncated, extra.is_some(), "extra: {extra:?}");
+            assert_eq!(snapshot.questions.len(), 1);
+            let times: Vec<_> = snapshot.recent.iter().map(|row| row.asked_at_ms).collect();
+            assert_eq!(times, expected.rev().collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn native_buddy_cancelled_question_wakes_after_a_real_save_without_a_normal_event() {
+        use crate::event_bus::buddy::common::test_support::Probe;
+        use refact_runtime_api::event_bus::Topic;
+        let dir = tempfile::tempdir().unwrap();
+        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(dir.path().join("cache"), dir.path().join("config")).await;
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().to_path_buf()];
+        let app = AppState::from_gcx(gcx.clone()).await;
+        let mut chat = ChatSession::new("buddy-decision".into());
+        chat.work_project_root = Some(dir.path().to_path_buf());
+        chat.thread.mode = "buddy".into();
+        chat.thread.buddy_meta = Some(refact_chat_api::BuddyThreadMeta {
+            is_buddy_chat: true, buddy_chat_kind: "investigation".into(), workflow_id: None,
+            source_chat_id: None, source_project: None, source_created_at: None,
+        });
+        let chat = Arc::new(Mutex::new(chat));
+        app.chat.sessions.write().await.insert("buddy-decision".into(), chat.clone());
+        let initial = native_snapshot(&app, Topic::BuddyDecisions).await;
+        assert_eq!(initial["questions"], serde_json::json!([]));
+        let mut probe = Probe::open(&gcx, "buddy-save").await;
+        probe.subscribe(&gcx, &[Topic::BuddyDecisions]).await.unwrap();
+        assert_eq!(probe.next_data().await.payload, initial);
+        chat.lock().await.register_pending_questions(pending_question("new-question")).unwrap();
+        let next = std::time::Duration::from_secs(5);
+        let pending = probe.next_data_within(next).await.unwrap().payload;
+        assert_eq!(pending["questions"][0]["question"]["status"], "pending");
+        assert!(chat.lock().await.cancel_pending_questions());
+        let before = probe.next_data_within(next).await.unwrap().payload;
+        assert_eq!(before["recent"][0]["durable"], false);
+        assert_eq!(before["recent"][0]["status"], serde_json::Value::Null);
+        let mut trajectory = app.chat.trajectory_events_tx.subscribe();
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &chat).await;
+        let after = probe.next_data_within(next).await.expect("Buddy commit must wake the native producer").payload;
+        assert_eq!(after["recent"][0]["durable"], true);
+        assert_eq!(after["recent"][0]["status"], "cancelled");
+        assert!(trajectory.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -580,17 +598,21 @@ mod tests {
             .write()
             .await
             .insert("native-chat".into(), session.clone());
-        let projection = handle_current_decisions(State(app.clone()))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(projection.coverage, "loaded_native_sessions");
-        assert_eq!(projection.questions.len(), 1);
-        assert_eq!(projection.questions[0].chat_id, "native-chat");
-        assert_eq!(
-            projection.questions[0].question.tool_call_id,
-            "native-question"
-        );
+        use refact_runtime_api::event_bus::Topic;
+        use crate::event_bus::buddy::common::test_support::Probe;
+        let mut probe = Probe::open(&app.gcx, "durable-test").await;
+        probe.subscribe(&app.gcx, &[Topic::BuddyDecisions]).await.unwrap();
+        let projection = native_snapshot(&app, Topic::BuddyDecisions).await;
+        let next = |record: refact_runtime_api::event_bus::DataEnvelope| record.payload["status"] == "ready";
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop { let frame = probe.next_data().await; if next(frame.clone()) { break frame.payload; } }
+        }).await.unwrap();
+        assert_eq!(first, projection);
+        let project_root = projection["project_root"].as_str().unwrap().to_owned();
+        assert_eq!(projection["coverage"], "loaded_native_sessions");
+        assert_eq!(projection["questions"].as_array().unwrap().len(), 1);
+        assert_eq!(projection["questions"][0]["chat_id"], "native-chat");
+        assert_eq!(projection["questions"][0]["question"]["tool_call_id"], "native-question");
         let invalid = handle_question_answer(
             State(app.clone()),
             Path(("native-chat".into(), "native-question".into())),
@@ -622,7 +644,7 @@ mod tests {
                 State(app.clone()),
                 Path(("native-chat".into(), "native-question".into())),
                 axum::Json(DecisionAnswerRequest {
-                    project_root: projection.project_root.clone(),
+                    project_root: project_root.clone(),
                     asked_at_ms: 7,
                     client_request_id: "unavailable-source".into(),
                     answers: vec![QuestionAnswer {
@@ -655,7 +677,7 @@ mod tests {
             State(app.clone()),
             Path(("native-chat".into(), "native-question".into())),
             axum::Json(DecisionAnswerRequest {
-                project_root: projection.project_root.clone(),
+                project_root: project_root.clone(),
                 asked_at_ms: 7,
                 client_request_id: "native-forwarded".into(),
                 answers: vec![QuestionAnswer {
@@ -684,15 +706,7 @@ mod tests {
                 .queue_processor_running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
-        assert!(handle_question_state(
-            State(app.clone()),
-            Path(("native-chat".into(), "foreign".into())),
-            Query(DecisionProjectQuery {
-                project_root: projection.project_root.clone()
-            })
-        )
-        .await
-        .is_err());
+        assert!(first["recent"].as_array().unwrap().is_empty());
         session
             .lock()
             .await
@@ -705,33 +719,20 @@ mod tests {
                 "request".into(),
             )
             .unwrap();
-        assert!(handle_question_state(
-            State(app.clone()),
-            Path(("native-chat".into(), "native-question".into())),
-            Query(DecisionProjectQuery {
-                project_root: projection.project_root.clone()
-            })
-        )
-        .await
-        .is_err());
-        session.lock().await.trajectory_dirty = false;
-        let state = handle_question_state(
-            State(app.clone()),
-            Path(("native-chat".into(), "native-question".into())),
-            Query(DecisionProjectQuery {
-                project_root: projection.project_root.clone(),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(state.question.status, PendingQuestionStatus::Answered);
-        assert_eq!(state.question.resolution_id.as_deref(), Some("request"));
-        assert!(handle_current_decisions(State(app))
-            .await
-            .unwrap()
-            .0
-            .questions
-            .is_empty());
+        let before = probe.next_data_within(std::time::Duration::from_secs(5)).await.expect("question answer emits a projection").payload;
+        assert!(before["questions"].as_array().unwrap().is_empty());
+        assert_eq!(before["recent"][0]["durable"], false);
+        assert!(before["recent"][0]["status"].is_null());
+        assert_eq!(
+            before["recent"][0].get("resolution_id"),
+            Some(&serde_json::Value::Null)
+        );
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
+        let after = probe.next_data_within(std::time::Duration::from_secs(5)).await
+            .expect("the real durable save must wake the snapshot producer").payload;
+        assert!(after["questions"].as_array().unwrap().is_empty());
+        assert_eq!(after["recent"][0]["durable"], true);
+        assert_eq!(after["recent"][0]["status"], "answered");
+        assert_eq!(after["recent"][0]["resolution_id"].as_str(), Some("request"));
     }
 }

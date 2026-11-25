@@ -83,6 +83,11 @@ pub async fn import_parent_ledger(
     let workspace = artifacts
         .parent()
         .ok_or("Invalid parent artifacts directory")?;
+    let check = workspace.to_path_buf();
+    if tokio::task::spawn_blocking(move || super::workspace::run_privacy_pending(&check))
+        .await.map_err(|error| error.to_string())? {
+        return Err("Parent Python artifacts are awaiting privacy publication".into());
+    }
     let ledger = read_ledger(workspace).await?;
     match tokio::fs::symlink_metadata(artifacts).await {
         Ok(meta) if meta.file_type().is_symlink() || is_reparse_point(&meta) => {
@@ -877,9 +882,25 @@ pub async fn written_files_budget(
     captures: &BTreeMap<String, WriteOriginal>,
     renames: &BTreeMap<String, String>,
     run_dir: &Path,
-    mut budget: usize,
+    budget: usize,
 ) -> Result<Vec<Value>, String> {
+    let (files, spilled) = collect_written_files(writes, captures, renames, budget, |_| true).await?;
+    for (name, bytes) in spilled {
+        super::workspace::atomic_write(&run_dir.join(name), &bytes).await?;
+    }
+    Ok(files)
+}
+
+pub(crate) async fn collect_written_files(
+    writes: &BTreeMap<String, u64>,
+    captures: &BTreeMap<String, WriteOriginal>,
+    renames: &BTreeMap<String, String>,
+    mut budget: usize,
+    visible: impl Fn(&String) -> bool,
+) -> Result<(Vec<Value>, Vec<(String, Vec<u8>)>), String> {
     let mut files = Vec::new();
+    let mut spilled = Vec::new();
+    let mut spill_budget: usize = 8 * 1024 * 1024;
 
     for (path, bytes) in writes {
         if renames.values().any(|dst| dst == path) {
@@ -908,18 +929,25 @@ pub async fn written_files_budget(
         };
         let encoded = serde_json::to_vec(&chunks).map_err(|e| e.to_string())?;
         let mut note = Value::Null;
-        let diffs = if encoded.len() <= budget {
+        let inline = visible(path) && renames.get(path).is_none_or(&visible);
+        let diffs = if chunks.is_empty() {
+            json!([])
+        } else if inline && encoded.len() <= budget {
             budget -= encoded.len();
             json!(chunks)
-        } else {
+        } else if encoded.len() <= spill_budget {
+            spill_budget -= encoded.len();
             let name = format!("diff-{}.json", files.len());
-            super::workspace::atomic_write(&run_dir.join(&name), &encoded).await?;
             note = json!(format!("Diff is in the run directory: {name}"));
+            spilled.push((name, encoded));
+            json!([])
+        } else {
+            note = json!("Diff exceeds the run's file storage budget");
             json!([])
         };
         files.push(json!({"path":path,"bytes":bytes,"diffs":diffs,"note":note}));
     }
-    Ok(files)
+    Ok((files, spilled))
 }
 /// An entry that is there but is not a regular file: a link or a folder changes as an entry,
 /// and nothing behind it is read.

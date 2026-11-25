@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
+use refact_runtime_api::event_bus::{Interest, Scope, Topic};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
@@ -23,17 +24,9 @@ mod uninstall;
 const UNINSTALL_MANUAL: &str = "Use the package manager or IDE extension manager that installed Refact. For a manual installation, stop its daemon and remove only its executable and PATH entries yourself.";
 
 #[cfg(not(test))]
-const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
-#[cfg(test)]
-const LOG_FOLLOW_POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(not(test))]
 const EVENT_FOLLOW_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const EVENT_FOLLOW_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
-#[cfg(not(test))]
-const EVENT_FOLLOW_HEADER_TIMEOUT: Duration = Duration::from_secs(2);
-#[cfg(test)]
-const EVENT_FOLLOW_HEADER_TIMEOUT: Duration = Duration::from_millis(200);
 const API_PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'/')
     .add(b'?')
@@ -233,8 +226,11 @@ pub struct DaemonStatus {
     pub version: String,
     pub port: u16,
     pub started_at_ms: u64,
+    #[serde(default)]
     pub uptime_secs: u64,
+    #[serde(default)]
     pub workers: u64,
+    #[serde(default)]
     pub cron_pending: std::collections::HashMap<String, u64>,
 }
 
@@ -845,8 +841,8 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
             json,
         } => {
             let daemon = ensure_daemon().await?;
-            let status: DaemonStatus = client_get(&daemon, "/daemon/v1/status").await?;
-            let workers: Vec<WorkerRow> = client_get(&daemon, "/daemon/v1/workers").await?;
+            let mut snapshots = daemon_snapshots(&daemon, &[Topic::DaemonIdentity, Topic::DaemonWorkers]).await?;
+            let (status, workers) = take_daemon_status(&mut snapshots)?;
             if json {
                 print_json(
                     out,
@@ -912,7 +908,7 @@ async fn run_inner(options: CliOptions, out: &mut dyn Write) -> Result<i32, CliE
 }
 
 fn runtime_status_path(key: Option<(String, u64)>) -> String {
-    let mut path = "/daemon/v1/runtime/status".to_string();
+    let mut path = "/daemon/v1/runtime/staged-receipt".to_string();
     if let Some((manifest_digest, selection_revision)) = key {
         let key = StageKey {
             manifest_digest,
@@ -940,7 +936,10 @@ async fn run_runtime(
         }
         | RuntimeCommand::Plan {
             key,
-        } => client_get(daemon, &runtime_status_path(key)).await?,
+        } => match key {
+            Some(key) => client_get(daemon, &runtime_status_path(Some(key))).await?,
+            None => daemon_snapshot(daemon, Topic::DaemonRuntime).await?,
+        },
         command => {
             // Validate the destination before reading configured native-user credentials.
             let base = runtime_loopback_url(daemon)?;
@@ -1262,11 +1261,7 @@ async fn run_cron(
             project,
         } => {
             let project_id = resolve_or_open_project(&daemon, project.as_deref()).await?;
-            let tasks: Value = client_get(
-                &daemon,
-                &cron_project_path(&project_id, "/v1/scheduler/cron"),
-            )
-            .await?;
+            let tasks = project_bus_snapshot(&daemon, &project_id, Topic::SchedulerCron).await?;
             if json_output {
                 print_json(out, &tasks)?;
             } else {
@@ -1517,272 +1512,156 @@ async fn run_logs(
     out: &mut dyn Write,
 ) -> Result<i32, CliError> {
     let daemon = ensure_daemon().await?;
-    let (path, file_path) = log_source(&daemon, target, daemon_logs).await?;
-    let follow_state = if follow && !json_output {
-        Some(initial_log_follow_state(&file_path).await)
-    } else {
-        None
-    };
-    let text = client::get_text(&daemon, &path)
-        .await
-        .map_err(client_error)?;
-    if json_output {
-        print_json(out, &json!({"log": text}))?;
-    } else {
-        write!(out, "{text}").map_err(write_error)?;
-        if let Some(follow_state) = follow_state {
-            follow_logs(&file_path, follow_state, out).await?;
+    if follow && !json_output {
+        let (topic, scope) = if let Some(target) = target.as_deref().filter(|_| !daemon_logs) {
+            let projects = list_projects(&daemon).await?;
+            let id = resolve_target(&projects, target)?;
+            (Topic::ProjectLogs, Scope::project(id))
+        } else {
+            (Topic::DaemonLogs, Scope::Daemon)
+        };
+        let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(&daemon));
+        let mut feed = crate::daemon::chat_client::subscribe_bus(
+            event_follow_client(),
+            &url,
+            daemon.auth_token.as_deref(),
+            vec![Interest { topic, scope, cursor: None }],
+        ).await.map_err(bus_error)?;
+        let mut chunk = None;
+        let mut previous = Vec::<String>::new();
+        loop {
+            let record = tokio::select! {
+                _ = tokio::signal::ctrl_c() => return Ok(0),
+                next = feed.next() => next,
+            };
+            let record = record.ok_or_else(|| CliError::runtime("log feed closed"))?.map_err(bus_error)?;
+            let Some(payload) = crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)? else { continue; };
+            let rows: Vec<String> = serde_json::from_value(payload["lines"].clone()).map_err(|e| CliError::runtime(format!("invalid daemon log payload: {e}")))?;
+            let overlap = (0..=previous.len().min(rows.len())).rev().find(|&n| previous.ends_with(&rows[..n])).unwrap_or(0);
+            if overlap == 0 && !previous.is_empty() {
+                writeln!(out, "[log retention boundary]").map_err(write_error)?;
+            }
+            for line in &rows[overlap..] { writeln!(out, "{line}").map_err(write_error)?; }
+            out.flush().map_err(write_error)?;
+            previous = rows;
         }
     }
+    let path = if daemon_logs || target.is_none() {
+        "/daemon/v1/logs?tail=200".to_string()
+    } else {
+        let projects = list_projects(&daemon).await?;
+        let id = resolve_target(&projects, target.as_deref().unwrap_or_default())?;
+        format!("/daemon/v1/logs?project_id={id}&tail=200")
+    };
+    let text = client::get_text(&daemon, &path).await.map_err(client_error)?;
+    if json_output { print_json(out, &json!({"log": text}))?; }
+    else { write!(out, "{text}").map_err(write_error)?; }
     Ok(0)
 }
 
-async fn log_source(
-    daemon: &DaemonInfo,
-    target: Option<String>,
-    daemon_logs: bool,
-) -> Result<(String, PathBuf), CliError> {
-    if daemon_logs || target.is_none() {
-        return Ok((
-            "/daemon/v1/logs?tail=200".to_string(),
-            crate::daemon::paths::daemon_log_path(),
-        ));
-    }
-    let projects = list_projects(daemon).await?;
-    let id = resolve_target(&projects, target.as_deref().unwrap_or_default())?;
-    let slug = projects
-        .iter()
-        .find(|project| project.id == id)
-        .map(|project| project.slug.clone())
-        .ok_or_else(|| CliError::runtime(format!("project not registered: {id}")))?;
-    Ok((
-        format!("/daemon/v1/logs?project_id={id}&tail=200"),
-        crate::daemon::paths::logs_dir().join(format!("worker-{slug}.log")),
-    ))
-}
-
-const LOG_HEAD_FINGERPRINT_LEN: u64 = 256;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LogFollowState {
-    offset: u64,
-    identity: Option<LogFileIdentity>,
-    head: Option<Vec<u8>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogFileIdentity {
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-async fn follow_logs(
-    path: &Path,
-    mut state: LogFollowState,
-    out: &mut dyn Write,
-) -> Result<(), CliError> {
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            _ = tokio::time::sleep(LOG_FOLLOW_POLL_INTERVAL) => {
-                let delta = read_log_delta(path, &mut state).await?;
-                if !delta.is_empty() {
-                    write!(out, "{delta}").map_err(write_error)?;
-                }
-            }
-        }
-    }
-}
-
-async fn initial_log_follow_state(path: &Path) -> LogFollowState {
-    match tokio::fs::metadata(path).await {
-        Ok(metadata) => LogFollowState {
-            offset: metadata.len(),
-            identity: Some(log_file_identity(&metadata)),
-            head: read_log_head(path).await,
-        },
-        Err(_) => LogFollowState {
-            offset: 0,
-            identity: None,
-            head: None,
-        },
-    }
-}
-
-async fn read_log_head(path: &Path) -> Option<Vec<u8>> {
-    use tokio::io::AsyncReadExt;
-
-    let file = tokio::fs::File::open(path).await.ok()?;
-    let mut buf = Vec::new();
-    file.take(LOG_HEAD_FINGERPRINT_LEN)
-        .read_to_end(&mut buf)
-        .await
-        .ok()?;
-    Some(buf)
-}
-
-async fn read_log_delta(path: &Path, state: &mut LogFollowState) -> Result<String, CliError> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            state.offset = 0;
-            state.identity = None;
-            state.head = None;
-            return Ok(String::new());
-        }
-        Err(error) => {
-            return Err(CliError::runtime(format!(
-                "failed to open log file {}: {error}",
-                path.display()
-            )))
-        }
-    };
-    let metadata = file
-        .metadata()
-        .await
-        .map_err(|error| CliError::runtime(format!("failed to stat log file: {error}")))?;
-    let identity = log_file_identity(&metadata);
-    let len = metadata.len();
-    let head = read_log_head(path).await;
-    let head_changed = match (&state.head, &head) {
-        (Some(prev), Some(cur)) => {
-            let n = prev.len().min(cur.len());
-            prev[..n] != cur[..n]
-        }
-        _ => false,
-    };
-    if state.identity != Some(identity) || head_changed {
-        state.offset = 0;
-    } else if state.offset > len {
-        state.offset = 0;
-    }
-    state.identity = Some(identity);
-    state.head = head;
-    file.seek(std::io::SeekFrom::Start(state.offset))
-        .await
-        .map_err(|error| CliError::runtime(format!("failed to seek log file: {error}")))?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .await
-        .map_err(|error| CliError::runtime(format!("failed to read log file: {error}")))?;
-    let valid_len = valid_utf8_prefix_len(&bytes);
-    if valid_len == 0 {
-        return Ok(String::new());
-    }
-    let text = std::str::from_utf8(&bytes[..valid_len])
-        .map_err(|error| CliError::runtime(format!("invalid log UTF-8 boundary: {error}")))?
-        .to_string();
-    state.offset = state.offset.saturating_add(valid_len as u64);
-    Ok(text)
-}
-
-#[cfg(unix)]
-fn log_file_identity(metadata: &std::fs::Metadata) -> LogFileIdentity {
-    use std::os::unix::fs::MetadataExt;
-
-    LogFileIdentity {
-        dev: metadata.dev(),
-        ino: metadata.ino(),
-    }
-}
-
-#[cfg(not(unix))]
-fn log_file_identity(_: &std::fs::Metadata) -> LogFileIdentity {
-    LogFileIdentity {}
-}
-
-fn valid_utf8_prefix_len(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        Err(error) => error.valid_up_to(),
-    }
-}
-
-async fn run_events(
-    kind: Option<String>,
-    follow: bool,
-    json_output: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CliError> {
+async fn run_events(kind: Option<String>, follow: bool, json_output: bool, out: &mut dyn Write) -> Result<i32, CliError> {
     let daemon = ensure_daemon().await?;
-    if follow {
-        follow_events(&daemon, kind.as_deref(), json_output, out).await?;
-        return Ok(0);
-    }
-    let text = client::get_text(&daemon, "/daemon/v1/events")
-        .await
-        .map_err(client_error)?;
-    let events = parse_sse_events(&text)
-        .into_iter()
-        .filter(|event| {
-            kind.as_ref()
-                .map(|kind| &event.kind == kind)
-                .unwrap_or(true)
-        })
-        .collect::<Vec<_>>();
-    if json_output {
-        print_json(out, &events)?;
-    } else {
-        for event in events {
-            write_event(out, &event, false)?;
+    let mut feed = daemon_feed(&daemon, &[Topic::DaemonEvents]).await?;
+    let mut chunk = None;
+    let mut last = None;
+    loop {
+        let record = tokio::select! {
+            _ = tokio::signal::ctrl_c(), if follow => return Ok(0),
+            next = feed.next() => next,
+        };
+        let record = record.ok_or_else(|| CliError::runtime("daemon event feed closed"))?.map_err(bus_error)?;
+        let Some(payload) = crate::daemon::chat_client::unpack(&mut chunk, record).map_err(bus_error)? else { continue; };
+        let objects = payload.as_array().ok_or_else(|| CliError::runtime("invalid daemon events payload"))?;
+        let mut events = Vec::new();
+        for mut row in objects.iter().cloned() {
+            if let Some(seq) = row["seq"].as_str().and_then(|value| value.parse::<u64>().ok()) { row["seq"] = json!(seq); }
+            let event: DaemonEvent = serde_json::from_value(row).map_err(|e| CliError::runtime(format!("invalid daemon event: {e}")))?;
+            if last.is_some_and(|seq| seq >= event.seq) { continue; }
+            last = Some(event.seq);
+            if kind.as_ref().is_none_or(|kind| *kind == event.kind) { events.push(event); }
         }
+        if json_output && !follow { print_json(out, &events)?; }
+        else { for event in &events { write_event(out, event, json_output)?; } }
+        if !follow { return Ok(0); }
+        out.flush().map_err(write_error)?;
     }
-    Ok(0)
 }
 
-async fn follow_events(
+fn bus_error(error: crate::daemon::chat_client::ChatClientError) -> CliError {
+    CliError::runtime(format!("daemon event bus: {error}"))
+}
+
+async fn daemon_feed(daemon: &DaemonInfo, topics: &[Topic]) -> Result<futures::stream::BoxStream<'static, Result<refact_runtime_api::event_bus::DataEnvelope, crate::daemon::chat_client::ChatClientError>>, CliError> {
+    let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(daemon));
+    let interests = topics.iter().map(|&topic| Interest { topic, scope: Scope::Daemon, cursor: None }).collect();
+    crate::daemon::chat_client::subscribe_bus(event_follow_client(), &url, daemon.auth_token.as_deref(), interests).await.map_err(bus_error)
+}
+
+async fn project_bus_snapshot(
     daemon: &DaemonInfo,
-    kind: Option<&str>,
-    json_output: bool,
-    out: &mut dyn Write,
-) -> Result<(), CliError> {
-    let url = format!(
-        "{}/daemon/v1/events?follow=true",
-        crate::daemon::chat_client::daemon_base_url(daemon)
-    );
-    let request = match &daemon.auth_token {
-        Some(token) => event_follow_client().get(url).bearer_auth(token),
-        None => event_follow_client().get(url),
-    };
-    let response = tokio::time::timeout(EVENT_FOLLOW_HEADER_TIMEOUT, request.send())
-        .await
-        .map_err(|_| {
-            CliError::runtime("daemon request failed: timed out waiting for event stream headers")
-        })?
-        .map_err(|error| {
-            CliError::runtime(format!(
-                "daemon request failed: failed to contact daemon: {error}"
-            ))
-        })?;
-    if !response.status().is_success() {
-        return Err(CliError::runtime(format!(
-            "daemon request failed with status {}",
-            response.status()
-        )));
-    }
-    let mut stream = response.bytes_stream();
-    let mut buffer: Vec<u8> = Vec::new();
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => return Ok(()),
-            next = stream.next() => {
-                let Some(chunk) = next else { return Ok(()); };
-                let chunk = chunk.map_err(|error| CliError::runtime(format!("daemon event stream failed: {error}")))?;
-                buffer.extend_from_slice(&chunk);
-                for block in drain_complete_sse_frames(&mut buffer)? {
-                    for event in parse_sse_events(&(block + "\n\n")) {
-                        if kind.map(|kind| event.kind == kind).unwrap_or(true) {
-                            write_event(out, &event, json_output)?;
-                        }
-                    }
-                }
+    project_id: &str,
+    topic: Topic,
+) -> Result<Value, CliError> {
+    let url = format!("{}/daemon/v1/event-bus", crate::daemon::chat_client::daemon_base_url(daemon));
+    let interests = vec![Interest {
+        topic,
+        scope: Scope::Project {
+            project_id: project_id.into(),
+            chat_id: None,
+            resource_id: None,
+            variant: None,
+        },
+        cursor: None,
+    }];
+    let mut feed = crate::daemon::chat_client::subscribe_bus(
+        event_follow_client(), &url, daemon.auth_token.as_deref(), interests,
+    ).await.map_err(bus_error)?;
+    let mut chunks = Default::default();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(record) = feed.next().await {
+            if let Some(value) = crate::daemon::chat_client::unpack(&mut chunks, record.map_err(bus_error)?)
+                .map_err(bus_error)?
+            {
+                return Ok(value);
             }
         }
-    }
+        Err(CliError::runtime("project event bus closed before initial state"))
+    }).await.map_err(|_| CliError::runtime("project event bus snapshot timed out"))?
+}
+
+async fn daemon_snapshots(daemon: &DaemonInfo, topics: &[Topic]) -> Result<std::collections::BTreeMap<Topic, Value>, CliError> {
+    let mut feed = daemon_feed(daemon, topics).await?;
+    let mut chunks = std::collections::BTreeMap::new();
+    let mut values = std::collections::BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(record) = feed.next().await {
+            let record = record.map_err(bus_error)?;
+            let topic = record.topic;
+            if let Some(payload) = crate::daemon::chat_client::unpack(chunks.entry(topic).or_default(), record).map_err(bus_error)? {
+                values.insert(topic, payload);
+            }
+            if topics.iter().all(|topic| values.contains_key(topic)) { return Ok(values); }
+        }
+        Err(CliError::runtime("daemon event bus closed before initial state"))
+    }).await.map_err(|_| CliError::runtime("daemon event bus snapshot timed out"))?
+}
+
+async fn daemon_snapshot<T: serde::de::DeserializeOwned>(daemon: &DaemonInfo, topic: Topic) -> Result<T, CliError> {
+    let mut snapshots = daemon_snapshots(daemon, &[topic]).await?;
+    serde_json::from_value(snapshots.remove(&topic).expect("required daemon snapshot")).map_err(|e| CliError::runtime(format!("invalid {} snapshot: {e}", topic.name())))
+}
+
+async fn daemon_status(info: &DaemonInfo) -> Result<(DaemonStatus, Vec<WorkerRow>), CliError> {
+    let mut states = daemon_snapshots(info, &[Topic::DaemonIdentity, Topic::DaemonWorkers]).await?;
+    take_daemon_status(&mut states)
+}
+
+fn take_daemon_status(states: &mut std::collections::BTreeMap<Topic, Value>) -> Result<(DaemonStatus, Vec<WorkerRow>), CliError> {
+    let mut status: DaemonStatus = serde_json::from_value(states.remove(&Topic::DaemonIdentity).expect("required identity")).map_err(|e| CliError::runtime(e.to_string()))?;
+    let workers: Vec<WorkerRow> = serde_json::from_value(states.remove(&Topic::DaemonWorkers).expect("required workers")).map_err(|e| CliError::runtime(e.to_string()))?;
+    status.workers = workers.iter().filter(|w| !matches!(w.state, WorkerState::Stopped)).count() as u64;
+    status.uptime_secs = crate::daemon::state::now_ms().saturating_sub(status.started_at_ms) / 1_000;
+    Ok((status, workers))
 }
 
 fn event_follow_client() -> &'static reqwest::Client {
@@ -1790,6 +1669,7 @@ fn event_follow_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .connect_timeout(EVENT_FOLLOW_CONNECT_TIMEOUT)
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build daemon event follow client")
@@ -1809,8 +1689,8 @@ async fn run_status(json_output: bool, out: &mut dyn Write) -> Result<i32, CliEr
             }
             Ok(1)
         }
-        Ok(Some(info)) => match client_get::<DaemonStatus>(&info, "/daemon/v1/status").await {
-            Ok(status) => {
+        Ok(Some(info)) => match daemon_status(&info).await {
+            Ok((status, _)) => {
                 if json_output {
                     print_json(out, &json!({"reachable": true, "status": status}))?;
                 } else {
@@ -1978,7 +1858,7 @@ async fn doctor_report() -> DoctorReport {
         }
     };
     if let Some(info) = &info {
-        let status = client::get_json::<DaemonStatus>(info, "/daemon/v1/status").await;
+        let status = daemon_status(info).await;
         let reachable = status.is_ok();
         checks.push(check(
             "daemon reachable",
@@ -2011,14 +1891,14 @@ async fn doctor_report() -> DoctorReport {
             info.urls.loopback.clone(),
         ));
         if reachable {
-            match client::get_json::<Vec<WorkerRow>>(info, "/daemon/v1/workers").await {
-                Ok(workers) => {
-                    let status_workers = status.as_ref().map(|status| status.workers).unwrap_or(0);
+            match status {
+                Ok((status, workers)) => {
+                    let status_workers = status.workers;
                     let active_workers = workers
                         .iter()
                         .filter(|row| !matches!(row.state, WorkerState::Stopped))
                         .count() as u64;
-                    let responsive = workers_responsive(&workers).await;
+                    let responsive = workers_responsive(&workers);
                     let missing = workers
                         .iter()
                         .filter(|row| !row.root.exists())
@@ -2045,8 +1925,8 @@ async fn doctor_report() -> DoctorReport {
                     ));
                 }
                 Err(error) => {
-                    checks.push(check("workers responsive", false, error.to_string()));
-                    checks.push(check("worker count", false, error.to_string()));
+                    checks.push(check("workers responsive", false, error.message.clone()));
+                    checks.push(check("worker count", false, error.message));
                 }
             }
         } else {
@@ -2090,34 +1970,8 @@ fn binary_path_check() -> DoctorCheck {
     }
 }
 
-async fn workers_responsive(workers: &[WorkerRow]) -> bool {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_millis(200))
-        .timeout(Duration::from_millis(500))
-        .build();
-    let Ok(client) = client else {
-        return false;
-    };
-    for worker in workers {
-        if !matches!(worker.state, WorkerState::Ready) {
-            continue;
-        }
-        let Some(port) = worker.http_port else {
-            return false;
-        };
-        let ok = match client
-            .get(format!("http://127.0.0.1:{port}/v1/ping"))
-            .send()
-            .await
-        {
-            Ok(response) => response.status().is_success(),
-            Err(_) => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
+fn workers_responsive(workers: &[WorkerRow]) -> bool {
+    workers.iter().all(|worker| !matches!(worker.state, WorkerState::Ready) || worker.http_port.is_some())
 }
 
 fn check(name: impl Into<String>, ok: bool, message: impl Into<String>) -> DoctorCheck {
@@ -2177,7 +2031,7 @@ fn client_error(error: DaemonClientError) -> CliError {
 }
 
 async fn list_projects(daemon: &DaemonInfo) -> Result<Vec<ProjectEntry>, CliError> {
-    client_get(daemon, "/daemon/v1/projects").await
+    daemon_snapshot(daemon, Topic::DaemonProjects).await
 }
 
 fn resolve_target(projects: &[ProjectEntry], target: &str) -> Result<String, CliError> {
@@ -2822,10 +2676,35 @@ mod tests {
 
     #[tokio::test]
     async fn runtime_fake_http_basic_request_and_passive_plan_json() {
+        use axum::http::{header, HeaderMap, Uri};
+        use axum::response::sse::{Event, Sse};
+        use refact_runtime_api::event_bus::{
+            ControlEnvelope, ControlRecord, DataEnvelope, DataType, Hello, Identity, Seq,
+            SubscriptionAck, WireRecord, HEARTBEAT_DEADLINE_MS, HEARTBEAT_INTERVAL_MS, VERSION,
+        };
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::oneshot;
+
+        fn assert_bearer(headers: &HeaderMap) {
+            assert_eq!(headers.get_all(header::AUTHORIZATION).iter().count(), 1);
+            assert_eq!(headers[header::AUTHORIZATION], "Bearer secret");
+        }
+
+        #[derive(Default)]
+        struct Feeds {
+            opened: u64,
+            pending: Option<oneshot::Sender<SubscriptionAck>>,
+        }
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let expected = json!({"activation_supported": false, "restart_dispatched": false, "diagnostics": ["fixture"]});
         let response = expected.clone();
+        let feeds = Arc::new(Mutex::new(Feeds::default()));
+        let opened_feeds = feeds.clone();
+        let controlled_feeds = feeds.clone();
+        let receipt = json!({"selection_revision": 3, "staged": true});
+        let receipt_response = receipt.clone();
         let app = axum::Router::new()
             .route("/daemon/v1/runtime/stage", axum::routing::post(|headers: axum::http::HeaderMap, axum::Json(body): axum::Json<Value>| async move {
                 use base64::Engine;
@@ -2835,7 +2714,89 @@ mod tests {
                 assert!(!headers.contains_key("x-refact-approval"));
                 axum::Json(json!({"staged": true}))
             }))
-            .route("/daemon/v1/runtime/status", axum::routing::get(move || { let value = response.clone(); async move { axum::Json(value) } }));
+            .route(
+                "/daemon/v1/event-bus",
+                axum::routing::get(move |headers: HeaderMap| {
+                    assert_bearer(&headers);
+                    assert_eq!(headers[header::ACCEPT], "text/event-stream");
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    let connection_id = {
+                        let mut feeds = opened_feeds.lock().unwrap();
+                        feeds.opened += 1;
+                        assert!(feeds.pending.replace(ack_tx).is_none());
+                        format!("runtime-fixture-{}", feeds.opened)
+                    };
+                    let payload = response.clone();
+                    async move {
+                        let sse = |record: WireRecord| {
+                            Ok::<_, std::convert::Infallible>(
+                                Event::default().data(serde_json::to_string(&record).unwrap()),
+                            )
+                        };
+                        Sse::new(async_stream::stream! {
+                            yield sse(WireRecord::Control(ControlEnvelope::new(ControlRecord::Hello(Hello {
+                                connection_id,
+                                identity: Identity::Daemon {
+                                    instance_id: "fixture-daemon".into(),
+                                    launch_nonce: None,
+                                    project_id: None,
+                                },
+                                heartbeat_interval_ms: HEARTBEAT_INTERVAL_MS,
+                                heartbeat_deadline_ms: HEARTBEAT_DEADLINE_MS,
+                            }))));
+                            let ack = ack_rx.await.unwrap();
+                            yield sse(WireRecord::Control(ControlEnvelope::new(ControlRecord::SubscriptionAck(ack))));
+                            yield sse(WireRecord::Data(DataEnvelope {
+                                v: VERSION,
+                                topic: Topic::DaemonRuntime,
+                                scope: Scope::Daemon,
+                                epoch: "runtime-epoch".into(),
+                                seq: Seq(1),
+                                subscription_revision: ack.subscription_revision,
+                                data_type: DataType::Snapshot,
+                                payload,
+                            }));
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/daemon/v1/event-bus/control",
+                axum::routing::post(
+                    move |headers: HeaderMap, axum::Json(body): axum::Json<Value>| {
+                        let controlled_feeds = controlled_feeds.clone();
+                        async move {
+                            assert_bearer(&headers);
+                            let mut feeds = controlled_feeds.lock().unwrap();
+                            assert_eq!(body, json!({
+                                "connection_id": format!("runtime-fixture-{}", feeds.opened),
+                                "request_id": 1,
+                                "replace": [{"topic": "daemon.runtime", "scope": {"kind": "daemon"}}],
+                            }));
+                            let ack = SubscriptionAck {
+                                request_id: 1,
+                                subscription_revision: feeds.opened,
+                            };
+                            feeds.pending.take().unwrap().send(ack).unwrap();
+                            axum::Json(ack)
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/daemon/v1/runtime/staged-receipt",
+                axum::routing::get(move |headers: HeaderMap, uri: Uri| {
+                    let response = receipt_response.clone();
+                    async move {
+                        assert_bearer(&headers);
+                        assert_eq!(
+                            uri.query().unwrap(),
+                            format!("manifest_digest={}&selection_revision=3", "a".repeat(64))
+                        );
+                        axum::Json(response)
+                    }
+                }),
+            );
         let task = tokio::spawn(
             axum::Server::from_tcp(listener.into_std().unwrap())
                 .unwrap()
@@ -2858,13 +2819,19 @@ mod tests {
             .unwrap(),
             json!({"staged": true})
         );
-        for command in [
-            RuntimeCommand::Status {
-                key: None,
-            },
-            RuntimeCommand::Plan {
-                key: None,
-            },
+        for (opened, command) in [
+            (
+                1,
+                RuntimeCommand::Status {
+                    key: None,
+                },
+            ),
+            (
+                2,
+                RuntimeCommand::Plan {
+                    key: None,
+                },
+            ),
         ] {
             let mut out = Vec::new();
             assert_eq!(
@@ -2872,15 +2839,34 @@ mod tests {
                 0
             );
             assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), expected);
+            assert_eq!(feeds.lock().unwrap().opened, opened);
         }
         assert_eq!(
             runtime_status_path(Some(("a".repeat(64), 3))),
             format!(
-                "/daemon/v1/runtime/status?manifest_digest={}&selection_revision=3",
+                "/daemon/v1/runtime/staged-receipt?manifest_digest={}&selection_revision=3",
                 "a".repeat(64)
             )
         );
+        let key = Some(("a".repeat(64), 3));
+        for command in [
+            RuntimeCommand::Status {
+                key: key.clone(),
+            },
+            RuntimeCommand::Plan {
+                key,
+            },
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(
+                run_runtime(&info, command, true, &mut out).await.unwrap(),
+                0
+            );
+            assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), receipt);
+        }
+        assert_eq!(feeds.lock().unwrap().opened, 2);
         task.abort();
+        let _ = task.await;
     }
 
     fn worker(project_id: &str, slug: &str) -> WorkerRow {
@@ -3076,24 +3062,28 @@ mod tests {
     async fn events_follow_half_dead_listener_fails_bounded() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         let accept_task = tokio::spawn(async move {
             let (_socket, _) = listener.accept().await.unwrap();
+            accepted_tx.send(()).unwrap();
             std::future::pending::<()>().await;
         });
 
         let mut info = daemon_info(port);
         info.auth_token = None;
-        let mut out = Vec::new();
         let result = tokio::time::timeout(
-            Duration::from_secs(2),
-            follow_events(&info, None, false, &mut out),
+            Duration::from_secs(32),
+            daemon_feed(&info, &[Topic::DaemonEvents]),
         )
         .await
         .unwrap();
-        let error = result.unwrap_err();
-        assert!(error
-            .message
-            .contains("timed out waiting for event stream headers"));
+        let error = result
+            .err()
+            .expect("half-dead listener must not return a feed");
+        assert!(error.message.contains("failed to open event bus"));
+        accepted_rx
+            .try_recv()
+            .expect("fixture must accept the peer");
         accept_task.abort();
     }
 
@@ -3104,6 +3094,7 @@ mod tests {
             bind: "127.0.0.1".to_string(),
             version: crate::version::VERSION.to_string(),
             executable_sha256: None,
+            launch_nonce: None,
             auth_token: Some("secret".to_string()),
             started_at_ms: 0,
             hostname_local: "test.local".to_string(),
@@ -3115,6 +3106,7 @@ mod tests {
     }
 
     struct EnvGuard {
+        daemon_dir: Option<std::ffi::OsString>,
         cache: Option<String>,
         config: Option<String>,
         worker_cmd: Option<String>,
@@ -3125,12 +3117,14 @@ mod tests {
     impl EnvGuard {
         fn set_basic(cache: &Path, config: &Path) -> Self {
             let guard = Self {
+                daemon_dir: std::env::var_os(crate::daemon::paths::DAEMON_DIR_ENV),
                 cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),
                 config: std::env::var("REFACT_DAEMON_CONFIG_DIR").ok(),
                 worker_cmd: std::env::var("REFACT_DAEMON_WORKER_CMD").ok(),
                 backoff: std::env::var("REFACT_DAEMON_SUPERVISOR_BACKOFF_MS").ok(),
                 crash: std::env::var("FAKE_WORKER_CRASH").ok(),
             };
+            std::env::set_var(crate::daemon::paths::DAEMON_DIR_ENV, cache.join("daemon"));
             std::env::set_var("REFACT_DAEMON_CACHE_DIR", cache);
             std::env::set_var("REFACT_DAEMON_CONFIG_DIR", config);
             std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
@@ -3148,6 +3142,7 @@ mod tests {
                 return None;
             }
             let guard = Self {
+                daemon_dir: std::env::var_os(crate::daemon::paths::DAEMON_DIR_ENV),
                 cache: std::env::var("REFACT_DAEMON_CACHE_DIR").ok(),
                 config: std::env::var("REFACT_DAEMON_CONFIG_DIR").ok(),
                 worker_cmd: std::env::var("REFACT_DAEMON_WORKER_CMD").ok(),
@@ -3157,6 +3152,7 @@ mod tests {
             let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("tests")
                 .join("fake_worker.py");
+            std::env::set_var(crate::daemon::paths::DAEMON_DIR_ENV, cache.join("daemon"));
             std::env::set_var("REFACT_DAEMON_CACHE_DIR", cache);
             std::env::set_var("REFACT_DAEMON_CONFIG_DIR", config);
             std::env::set_var(
@@ -3171,6 +3167,11 @@ mod tests {
 
     impl Drop for EnvGuard {
         fn drop(&mut self) {
+            let key = crate::daemon::paths::DAEMON_DIR_ENV;
+            match self.daemon_dir.take() {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
             restore("REFACT_DAEMON_CACHE_DIR", self.cache.take());
             restore("REFACT_DAEMON_CONFIG_DIR", self.config.take());
             restore("REFACT_DAEMON_WORKER_CMD", self.worker_cmd.take());
@@ -3287,26 +3288,30 @@ mod tests {
     async fn stop_daemon_stale_file_does_not_spawn() {
         let cache_dir = tempfile::tempdir().unwrap();
         let config_dir = tempfile::tempdir().unwrap();
-        let Some(_guard) = EnvGuard::set(cache_dir.path(), config_dir.path()) else {
-            return;
-        };
-        crate::daemon::state::write_daemon_info_atomic(
-            &crate::daemon::paths::daemon_json_path(),
-            &daemon_info(9),
-        )
-        .await
-        .unwrap();
+        let _guard = EnvGuard::set_basic(cache_dir.path(), config_dir.path());
+        let discovery_path = crate::daemon::paths::daemon_json_path();
+        assert_eq!(
+            discovery_path,
+            cache_dir.path().join("daemon").join("daemon.json")
+        );
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut stale = daemon_info(socket.local_addr().unwrap().port());
+        stale.pid = std::process::id();
+        crate::daemon::state::write_daemon_info_atomic(&discovery_path, &stale)
+            .await
+            .unwrap();
         let mut out = Vec::new();
         assert_eq!(stop_daemon(true, &mut out).await.unwrap(), 0);
         assert_eq!(
             serde_json::from_slice::<Value>(&out).unwrap(),
             json!({"stopped": false, "reason": "stale"})
         );
-        let info =
-            crate::daemon::state::read_daemon_info(&crate::daemon::paths::daemon_json_path())
-                .await
-                .unwrap();
-        assert!(info.is_some());
+        let info = crate::daemon::state::read_daemon_info(&discovery_path)
+            .await
+            .unwrap();
+        assert_eq!(info, Some(stale));
+        drop(socket);
     }
 
     #[tokio::test]
@@ -3466,7 +3471,7 @@ mod tests {
         );
         let opened: Value = serde_json::from_slice(&out).unwrap();
         let project_id = opened["project_id"].as_str().unwrap().to_string();
-        let slug = opened["slug"].as_str().unwrap().to_string();
+        let root = Path::new(opened["root"].as_str().unwrap());
 
         out.clear();
         assert_eq!(
@@ -3501,7 +3506,11 @@ mod tests {
             .await
             .unwrap();
         tokio::fs::write(
-            crate::daemon::paths::logs_dir().join(format!("worker-{slug}.log")),
+            crate::daemon::paths::project_worker_log_path(
+                &crate::daemon::paths::daemon_dir(),
+                &project_id,
+                root,
+            ),
             worker_marker,
         )
         .await

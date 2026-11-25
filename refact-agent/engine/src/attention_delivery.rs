@@ -47,15 +47,14 @@ pub async fn deliver_due(app: &AppState, now: DateTime<Utc>) -> usize {
         if questions.is_empty() {
             continue;
         }
-        if tx
-            .send(NotificationEvent::AskQuestions {
-                chat_id,
-                tool_call_id,
-                questions,
-                asked_at_ms: Some(asked_at_ms),
-            })
-            .is_ok()
-        {
+        let event = NotificationEvent::AskQuestions {
+            chat_id,
+            tool_call_id,
+            questions,
+            asked_at_ms: Some(asked_at_ms),
+        };
+        crate::event_bus::projections::publish_notification(&app.gcx, &event);
+        if tx.send(event).is_ok() {
             sent += 1;
         }
     }

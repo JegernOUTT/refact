@@ -12,10 +12,8 @@ pub async fn stats_writer_task(
         Box::pin(async move { crate::stats::get_stats_dir(gcx).await })
             as std::pin::Pin<Box<dyn std::future::Future<Output = std::path::PathBuf> + Send>>
     });
-    refact_stats::writer::stats_writer_task(stats_dir_fn, receiver).await;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+    refact_stats::writer::stats_writer_task(stats_dir_fn, receiver, || {
+        crate::event_bus::insight_topics::USAGE_CHANGED.bump();
+    })
+    .await;
 }

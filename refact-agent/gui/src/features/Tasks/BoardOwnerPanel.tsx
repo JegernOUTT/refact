@@ -1,12 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { Flex, Text } from "@radix-ui/themes";
 import { Button, Dialog } from "../../components/ui";
-import { useAppDispatch, useAppSelector } from "../../hooks";
+import { useAppSelector } from "../../hooks";
 import { selectConfig } from "../Config/configSlice";
 import {
   boardOwnerRequests,
   OwnerRecoveryError,
-  tasksApi,
   type BoardOwnerStatus,
   type OwnerRecoveryIdentity,
   type TaskBoard,
@@ -26,7 +25,13 @@ export function BoardOwnerPanel(props: OwnerPanelProps) {
   const listed = planners?.find(
     (row) => row.id === owner && row.task_role === "planner",
   );
-  const [open, setOpen] = useState(false);
+  const config = useAppSelector(selectConfig);
+  const [review, setReview] = useState<{
+    taskId: string;
+    config: typeof config;
+    status: Promise<BoardOwnerStatus>;
+  } | null>(null);
+  const open = review?.taskId === props.taskId && review.config === config;
   const [notice, setNotice] = useState("");
   return (
     <Flex
@@ -48,7 +53,20 @@ export function BoardOwnerPanel(props: OwnerPanelProps) {
       >
         Open owning planner
       </Button>
-      <Dialog open={open} onOpenChange={setOpen}>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          if (!next) {
+            setReview(null);
+            return;
+          }
+          setReview({
+            taskId: props.taskId,
+            config,
+            status: boardOwnerRequests(config, props.taskId).status(),
+          });
+        }}
+      >
         <Dialog.Trigger asChild>
           <Button variant="soft" size="sm" onClick={() => setNotice("")}>
             Review ownership
@@ -57,9 +75,10 @@ export function BoardOwnerPanel(props: OwnerPanelProps) {
         {open && (
           <OwnerReview
             {...props}
-            close={() => setOpen(false)}
+            initialStatus={review.status}
+            close={() => setReview(null)}
             onRecovered={(target) => {
-              setOpen(false);
+              setReview(null);
               setNotice(`Board owner changed to ${target}.`);
             }}
           />
@@ -80,15 +99,16 @@ function OwnerReview({
   planners,
   onOpenOwner,
   close,
+  initialStatus,
   onRecovered,
 }: OwnerPanelProps & {
   close: () => void;
+  initialStatus: Promise<BoardOwnerStatus>;
   onRecovered: (target: string) => void;
 }) {
   const config = useAppSelector(selectConfig);
-  const dispatch = useAppDispatch();
   const [status, setStatus] = useState<BoardOwnerStatus | null>(null);
-  const [attempt, refresh] = useState(0);
+  const [statusRequest, setStatusRequest] = useState(initialStatus);
   const [selected, select] = useState("");
   const [confirmation, setConfirmation] = useState<{
     identity: OwnerRecoveryIdentity;
@@ -98,20 +118,10 @@ function OwnerReview({
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
   const mounted = useRef(false);
-  const refreshBoard = () =>
-    dispatch(
-      tasksApi.util.invalidateTags([
-        { type: "Board", id: taskId },
-        { type: "TaskTrajectories", id: `${taskId}/planner` },
-        { type: "TaskTrajectories", id: `${taskId}/agents` },
-      ]),
-    );
-
   useEffect(() => {
     mounted.current = true;
     let current = true;
-    void boardOwnerRequests(config, taskId)
-      .status()
+    void statusRequest
       .then((result) => {
         if (current) setStatus(result);
       })
@@ -128,7 +138,7 @@ function OwnerReview({
       current = false;
       mounted.current = false;
     };
-  }, [taskId, config, attempt]);
+  }, [statusRequest]);
 
   const owner = status?.owner_chat_id;
   const candidates = (planners ?? []).filter(
@@ -147,8 +157,7 @@ function OwnerReview({
     select("");
     setStatus(null);
     setError("");
-    refreshBoard();
-    refresh((n) => n + 1);
+    setStatusRequest(boardOwnerRequests(config, taskId).status());
   }
 
   async function submit() {
@@ -169,7 +178,6 @@ function OwnerReview({
       if (confirmation) {
         setConfirmation(null);
         await requests.confirm(confirmation.identity, confirmation.token);
-        refreshBoard();
         if (mounted.current) onRecovered(confirmation.identity.target_chat_id);
       } else {
         const identity = {
@@ -181,7 +189,6 @@ function OwnerReview({
         if (mounted.current) setConfirmation({ identity, token });
       }
     } catch (e) {
-      refreshBoard();
       if (!mounted.current) return;
       setConfirmation(null);
       select("");

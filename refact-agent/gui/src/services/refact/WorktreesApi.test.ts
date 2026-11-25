@@ -1,16 +1,24 @@
+import { createElement } from "react";
 import { configureStore } from "@reduxjs/toolkit";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { describe, expect, test } from "vitest";
+import { http, HttpResponse } from "msw";
+import { server } from "../../utils/mockServer";
+import { screen } from "../../utils/test-utils";
+import {
+  installWorktreeBus,
+  inventorySnapshot,
+  renderOnWorktreeBus,
+} from "../../features/Worktrees/worktreeBusTestFixture";
+import { encodeVariant } from "./eventBus/variant";
 import type { EngineApiConfig } from "./apiUrl";
 import {
+  useGetWorktreeDiffQuery,
+  useGetWorktreeQuery,
+  useListWorktreesQuery,
   worktreesApi,
   type WorktreeDiffResponse,
   type WorktreeRecordView,
 } from "./worktrees";
-
-type FetchLike = (
-  input: RequestInfo | URL,
-  init?: RequestInit,
-) => Promise<Response>;
 
 type TestConfigState = EngineApiConfig & {
   apiKey: string | null;
@@ -81,52 +89,25 @@ function makeDiffResponse(id = "wt-1"): WorktreeDiffResponse {
   };
 }
 
-function jsonResponse(data: unknown): Response {
-  return new Response(JSON.stringify(data), {
-    headers: { "Content-Type": "application/json" },
-  });
+function captureWorktreePost(path: string, response: Record<string, unknown>) {
+  const requests: Request[] = [];
+  server.use(
+    http.post(`*/v1/worktrees${path}`, ({ request }) => {
+      requests.push(request);
+      return HttpResponse.json(response);
+    }),
+  );
+  return requests;
 }
-
-function firstRequest(fetchMock: ReturnType<typeof vi.fn<FetchLike>>): Request {
-  expect(fetchMock).toHaveBeenCalled();
-  const [input, init] = fetchMock.mock.calls[0];
-  return input instanceof Request ? input : new Request(input, init);
-}
-
-function firstRequestUrl(
-  fetchMock: ReturnType<typeof vi.fn<FetchLike>>,
-): string {
-  expect(fetchMock).toHaveBeenCalled();
-  const [input] = fetchMock.mock.calls[0];
-  return input instanceof Request ? input.url : String(input);
-}
-
-function relativeUrlPath(url: string): string {
-  return url.startsWith("http") ? new URL(url).pathname : url.split("?")[0];
-}
-
-function relativeUrlSearchParams(url: string): URLSearchParams {
-  if (url.startsWith("http")) return new URL(url).searchParams;
-  const queryString = url.split("?")[1] ?? "";
-  return new URLSearchParams(queryString);
-}
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-});
 
 describe("Worktrees RTK Query API", () => {
   test("createWorktree uses local IDE fallback auth and request body", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({
-        worktree: makeWorktreeRecord(),
-        branch_was_created: true,
-        dirty_source_warning: false,
-        warnings: [],
-      }),
-    );
+    const requests = captureWorktreePost("", {
+      worktree: makeWorktreeRecord(),
+      branch_was_created: true,
+      dirty_source_warning: false,
+      warnings: [],
+    });
     const store = createTestStore({
       host: "ide",
       lspPort: 8123,
@@ -141,9 +122,10 @@ describe("Worktrees RTK Query API", () => {
         kind: "chat",
       }),
     );
-    await request;
+    await request.unwrap();
 
-    const fetchRequest = firstRequest(fetchMock);
+    expect(requests).toHaveLength(1);
+    const [fetchRequest] = requests;
     expect(fetchRequest.url).toBe("http://127.0.0.1:8123/v1/worktrees");
     expect(fetchRequest.method).toBe("POST");
     expect(fetchRequest.headers.get("authorization")).toBe("Bearer test-token");
@@ -155,73 +137,93 @@ describe("Worktrees RTK Query API", () => {
     });
   });
 
-  test("listWorktrees uses relative URL in Vite dev web mode", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({
-        project_hash: "abc",
-        source_workspace_root: "/repo",
-        worktrees: [],
-      }),
-    );
-    const store = createTestStore({
-      host: "web",
-      dev: true,
-      lspPort: 8123,
-      lspUrl: "http://127.0.0.1:8123",
-      apiKey: null,
+  test("worktree reads use the relative event bus and exact scoped variants", async () => {
+    const root = "/repo with spaces";
+    const id = "wt-1";
+    const listVariant = encodeVariant("list", {
+      source_workspace_root: root,
+      include_branches: false,
+    });
+    const detailVariant = encodeVariant("detail", {
+      id,
+      source_workspace_root: root,
+    });
+    const diffVariant = encodeVariant("diff", {
+      id,
+      source_workspace_root: root,
+      max_patch_bytes: 4096,
+    });
+    const detail = makeWorktreeRecord(id);
+    detail.meta.source_workspace_root = root;
+    const diff = { ...makeDiffResponse(id), patch: "+first patch" };
+    const bus = installWorktreeBus(({ topic, scope }) => {
+      if (topic !== "workspace.worktrees") return undefined;
+      if (scope.variant === listVariant) {
+        return inventorySnapshot({
+          project_hash: "abc",
+          source_workspace_root: root,
+          source_current_branch: "current branch",
+          source_branches: [],
+          worktrees: [detail],
+        });
+      }
+      if (scope.variant === detailVariant) return detail;
+      if (scope.variant === diffVariant) return diff;
+      return undefined;
     });
 
-    const request = store.dispatch(
-      worktreesApi.endpoints.listWorktrees.initiate({
-        source_workspace_root: "/repo",
-      }),
-    );
-    await request;
-    request.unsubscribe();
-
-    const url = firstRequestUrl(fetchMock);
-    expect(relativeUrlPath(url)).toBe("/v1/worktrees");
-    expect(relativeUrlSearchParams(url).get("source_workspace_root")).toBe(
-      "/repo",
-    );
-  });
-
-  test("getWorktreeDiff encodes id and query parameters", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(jsonResponse(makeDiffResponse("wt/1")));
-    const store = createTestStore({
-      host: "ide",
-      lspPort: 8123,
-      apiKey: null,
-    });
-
-    const request = store.dispatch(
-      worktreesApi.endpoints.getWorktreeDiff.initiate({
-        id: "wt/1",
-        source_workspace_root: "/repo",
+    function Projections() {
+      const list = useListWorktreesQuery({
+        source_workspace_root: root,
+        include_branches: false,
+      });
+      const record = useGetWorktreeQuery({ id, source_workspace_root: root });
+      const patch = useGetWorktreeDiffQuery({
+        id,
+        source_workspace_root: root,
         max_patch_bytes: 4096,
-      }),
-    );
-    await request;
-    request.unsubscribe();
+      });
+      return createElement(
+        "div",
+        null,
+        createElement("p", null, list.data?.source_current_branch),
+        createElement("p", null, record.data?.meta.branch),
+        createElement("pre", null, patch.data?.patch),
+      );
+    }
+    renderOnWorktreeBus(createElement(Projections), {
+      preloadedState: {
+        config: {
+          host: "web",
+          dev: true,
+          lspPort: 8123,
+          lspUrl: "http://127.0.0.1:8123",
+          themeProps: {},
+        },
+      },
+    });
 
-    const fetchRequest = firstRequest(fetchMock);
-    const url = new URL(fetchRequest.url);
-    expect(fetchRequest.method).toBe("GET");
-    expect(url.pathname).toBe("/v1/worktrees/wt%2F1/diff");
-    expect(url.searchParams.get("source_workspace_root")).toBe("/repo");
-    expect(url.searchParams.get("max_patch_bytes")).toBe("4096");
+    expect(await screen.findByText("current branch")).toBeVisible();
+    expect(await screen.findByText("refact/wt-1")).toBeVisible();
+    expect(await screen.findByText("+first patch")).toBeVisible();
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.requests[0].url).toBe(
+      new URL("/v1/event-bus", window.location.href).href,
+    );
+    bus.push("workspace.worktrees", diffVariant, {
+      ...diff,
+      patch: "+updated patch",
+    });
+    expect(await screen.findByText("+updated patch")).toBeVisible();
+    expect(screen.queryByText("+first patch")).not.toBeInTheDocument();
   });
 
   test("mergeWorktree uses remote configured origin and preserves body", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({ id: "wt-remote", status: "merged", merged: true }),
-    );
+    const requests = captureWorktreePost("/wt-remote/merge", {
+      id: "wt-remote",
+      status: "merged",
+      merged: true,
+    });
     const store = createTestStore({
       host: "web",
       lspPort: 8123,
@@ -241,9 +243,10 @@ describe("Worktrees RTK Query API", () => {
         generate_commit_message: false,
       }),
     );
-    await request;
+    await request.unwrap();
 
-    const fetchRequest = firstRequest(fetchMock);
+    expect(requests).toHaveLength(1);
+    const [fetchRequest] = requests;
     const url = new URL(fetchRequest.url);
     expect(fetchRequest.url).toBe(
       "https://remote.example.com:9443/proxy/v1/worktrees/wt-remote/merge?source_workspace_root=%2Frepo",
@@ -262,9 +265,10 @@ describe("Worktrees RTK Query API", () => {
   });
 
   test("mergeWorktree uses relative URL in engine-served web mode", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "wt-1", merged: true }));
+    const requests = captureWorktreePost("/wt-1/merge", {
+      id: "wt-1",
+      merged: true,
+    });
     const store = createTestStore({
       host: "web",
       engineServed: true,
@@ -280,25 +284,21 @@ describe("Worktrees RTK Query API", () => {
         strategy: "merge",
       }),
     );
-    await request;
+    await request.unwrap();
 
-    const url = firstRequestUrl(fetchMock);
-    expect(relativeUrlPath(url)).toBe("/v1/worktrees/wt-1/merge");
-    expect(relativeUrlSearchParams(url).get("source_workspace_root")).toBe(
-      "/repo",
-    );
+    expect(requests).toHaveLength(1);
+    const url = new URL(requests[0].url);
+    expect(url.origin).toBe(window.location.origin);
+    expect(url.pathname).toBe("/v1/worktrees/wt-1/merge");
+    expect(url.searchParams.get("source_workspace_root")).toBe("/repo");
   });
 
   test("openWorktree sanitizes stale lspUrl before building URL", async () => {
-    const fetchMock = vi.fn<FetchLike>();
-    vi.stubGlobal("fetch", fetchMock);
-    fetchMock.mockResolvedValueOnce(
-      jsonResponse({
-        id: "wt-1",
-        path: "/repo-wt",
-        can_open_folder: true,
-      }),
-    );
+    const requests = captureWorktreePost("/wt-1/open", {
+      id: "wt-1",
+      path: "/repo-wt",
+      can_open_folder: true,
+    });
     const store = createTestStore({
       host: "web",
       lspPort: 8123,
@@ -313,9 +313,10 @@ describe("Worktrees RTK Query API", () => {
         source_workspace_root: "/repo",
       }),
     );
-    await request;
+    await request.unwrap();
 
-    const fetchRequest = firstRequest(fetchMock);
+    expect(requests).toHaveLength(1);
+    const [fetchRequest] = requests;
     expect(fetchRequest.url).toBe(
       "https://remote.example.com/root/v1/worktrees/wt-1/open?source_workspace_root=%2Frepo",
     );

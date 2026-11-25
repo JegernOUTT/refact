@@ -102,10 +102,6 @@
   background: transparent;
   border: none;
   border-radius: var(--rf-radius-ctl);
-  cursor: pointer;
-}
-
-.miniStatusButton:disabled {
   cursor: default;
 }
 
@@ -114,7 +110,7 @@
   outline-offset: calc(var(--rf-hairline) * -2);
 }
 
-.miniStatusButton:hover:not(:disabled),
+.miniStatusButton:hover,
 .miniStatusButton:focus-visible {
   background: var(--rf-surface-1);
 }

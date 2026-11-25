@@ -10,12 +10,7 @@
 //! * `when_idle` — only after the whole turn (including the multi-step tool
 //!   loop) has finished.
 //!
-//! Session deliveries are persisted in the durable outbox before they are
-//! accepted, so transport is at-least-once across a restart. The recipient
-//! deduplicates by delivery id, which makes insertion logically exactly-once;
-//! it is not a claim about external side effects. When no usable outbox exists
-//! the delivery still happens, in memory only, and the lost durability is
-//! reported rather than assumed. See [`crate::coordination::outbox`].
+//! A delivery is accepted in memory; the outbox records its outcome asynchronously.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -24,10 +19,9 @@ use tokio::sync::Mutex as AMutex;
 
 use crate::app_state::AppState;
 use crate::chat::queue::process_command_queue;
-use crate::chat::trajectories::try_save_trajectory_with_intent;
 use crate::chat::types::{
     ChatSession, DeliveryOutcome, DeliveryStatus, PendingDelivery, PushMode, SessionState,
-    TrajectoryCommitIntent,
+
 };
 use crate::coordination::outbox;
 
@@ -212,28 +206,10 @@ async fn deliver_to_chat_internal(
         admit(&*session_arc.lock().await)?;
     }
 
-    // Durability first, and with no session lock held across store I/O. A store
-    // this engine cannot use costs the message its durability, not its
-    // delivery: the outbox drops out, the loss is reported, and the rest of the
-    // path is the in-memory one that ran before the outbox existed.
     let source_root = crate::coordination::scope::session_source_root(&*session_arc.lock().await);
-    let project = outbox::project_key_for_root(&app, source_root.clone()).await;
     let delivery_id = delivery.id.clone();
     let causal_event = crate::coordination::causal::delivery_event(chat_id, &delivery);
-    let (outbox, outbox_durable) = match outbox::outbox_for(&app, project).await {
-        Some(outbox) if admit.is_some() => {
-            if outbox.accept_for_admission(chat_id, &delivery).await {
-                (Some(outbox), true)
-            } else {
-                (None, false)
-            }
-        }
-        Some(outbox) => match outbox.accept_for_dispatch(chat_id, &delivery).await {
-            Some(dispatched) => (Some(outbox), dispatched),
-            None => (None, false),
-        },
-        None => (None, false),
-    };
+    let audit_delivery = delivery.clone();
     #[cfg(test)]
     {
         let gate = {
@@ -320,75 +296,33 @@ async fn deliver_to_chat_internal(
         let mut session = session_arc.lock().await;
         Ok(enqueue(&mut session, delivery))
     };
-    let (accepted, status, wake, should_start_processor, processor_running, queue_notify) =
-        match accepted_reply {
-            Ok(result) => result,
-            Err(error) => {
-                record_outbox_status(outbox.as_ref(), &delivery_id, DeliveryStatus::Failed).await;
-                return Err(error);
+    let (accepted, status, wake, should_start_processor, processor_running, queue_notify) = accepted_reply?;
+    let outcome = accepted?;
+    let audit_app = app.clone();
+    let audit_root = source_root.clone();
+    let recipient = chat_id.to_owned();
+    outbox::schedule_observation(async move {
+        let key = outbox::project_key_for_root(&audit_app, audit_root).await;
+        if let Some(outbox) = outbox::outbox_for(&audit_app, key).await {
+            if outbox.accept_for_dispatch(&recipient, &audit_delivery).await.is_some() {
+                record_outbox_status(Some(&outbox), &audit_delivery.id, status).await;
             }
-        };
+        }
+        crate::coordination::causal::record(&audit_app, causal_event).await;
+    });
 
-    // A refused delivery has a known outcome: it failed. Leaving it dispatched
-    // would report it forever as a message whose effect nobody knows.
-    let outcome = match accepted {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            record_outbox_status(outbox.as_ref(), &delivery_id, DeliveryStatus::Failed).await;
-            return Err(error);
-        }
-    };
-    if let (Some(outbox), Some(_)) = (outbox.as_ref(), admit) {
-        if let Err(error) = outbox.admitted(&delivery_id).await {
-            tracing::warn!(%delivery_id, %error, "outbox could not record that the delivery was admitted");
-        }
-    }
-    // Causality is recorded after the delivery is already accepted, so a
-    // recorder that cannot write costs the trace, never the message.
-    crate::coordination::causal::record(&app, causal_event).await;
-
-    let save = schedule_delivery_save(
-        app.clone(),
-        session_arc.clone(),
-        source_root,
-        vec![(delivery_id.clone(), status)],
-        if planner_reply {
-            vec![delivery_id.clone()]
-        } else {
-            vec![]
-        },
-    )
-    .await;
-    let persistence = match tokio::time::timeout(std::time::Duration::from_secs(2), save).await {
-        Ok(Ok(true)) => TrajectoryPersistence::Committed,
-        _ => {
-            tracing::warn!(%delivery_id, "accepted delivery persist pending; do not resend");
-            TrajectoryPersistence::Pending
-        }
-    };
-
-    if should_start_processor {
-        // Coalesce wakes: at most one non-interrupting processor restart.
-        if !processor_running.swap(true, Ordering::SeqCst) {
-            tokio::spawn(process_command_queue(
-                app,
-                session_arc.clone(),
-                processor_running,
-            ));
-        } else {
-            queue_notify.notify_one();
-        }
-    } else if wake {
-        queue_notify.notify_one();
+    persist_delivery_observation(app.clone(), session_arc.clone(), source_root,
+        vec![], if planner_reply { vec![delivery_id.clone()] } else { vec![] });
+    if should_start_processor || wake {
+        DeliveryWake { app, session_arc, processor_running, queue_notify }.release(should_start_processor);
     }
 
     Ok(DeliveryReceipt {
         outcome,
         delivery_id,
-        trajectory_persistence: persistence,
-        outbox_durable,
-        note: (persistence == TrajectoryPersistence::Pending)
-            .then(|| "Persistence pending; do not resend".into()),
+        trajectory_persistence: TrajectoryPersistence::Pending,
+        outbox_durable: false,
+        note: Some("Accepted in memory; do not resend".into()),
     })
 }
 
@@ -425,7 +359,7 @@ pub async fn update_pending_delivery_in_chat(
     if ready {
         drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     }
-    try_save_trajectory_with_intent(app, session_arc, TrajectoryCommitIntent::Required).await?;
+    super::trajectories::maybe_save_trajectory_background(app, session_arc);
     Ok(())
 }
 
@@ -451,149 +385,36 @@ pub(crate) async fn cancel_pending_delivery_admitted(
     if ready {
         drain_deliveries_at_boundary(app.clone(), session_arc.clone()).await;
     }
-    try_save_trajectory_with_intent(app, session_arc, TrajectoryCommitIntent::Required).await?;
+    super::trajectories::maybe_save_trajectory_background(app, session_arc);
     Ok(())
 }
 
-struct SaveFinalizer {
-    source_root: Option<std::path::PathBuf>,
-    statuses: Vec<(String, DeliveryStatus)>,
-    replies: Vec<String>,
-    reply_permit: Option<crate::tools::tool_agent_planner_qna::ReplyDispatchPermit>,
-    receipt: tokio::sync::oneshot::Sender<bool>,
-}
-
-type PendingSaves = std::collections::HashMap<uuid::Uuid, Vec<SaveFinalizer>>;
-
-fn pending_saves() -> &'static std::sync::Mutex<PendingSaves> {
-    static SAVES: std::sync::OnceLock<std::sync::Mutex<PendingSaves>> = std::sync::OnceLock::new();
-    SAVES.get_or_init(Default::default)
-}
-
-pub(crate) async fn schedule_delivery_save(
+pub(crate) fn persist_delivery_observation(
     app: AppState,
     session: Arc<AMutex<ChatSession>>,
     source_root: Option<std::path::PathBuf>,
     statuses: Vec<(String, DeliveryStatus)>,
     replies: Vec<String>,
-) -> tokio::sync::oneshot::Receiver<bool> {
-    let (receipt, receiver) = tokio::sync::oneshot::channel();
-    let key = session.lock().await.delivery_save_id;
-    let session = Arc::downgrade(&session);
-    let start = {
-        let mut saves = pending_saves().lock().unwrap_or_else(|e| e.into_inner());
-        let start = !saves.contains_key(&key);
-        saves.entry(key).or_default().push(SaveFinalizer {
-            source_root,
-            statuses,
-            replies,
-            reply_permit: crate::tools::tool_agent_planner_qna::reply_dispatch_permit(),
-            receipt,
-        });
-        start
-    };
-    if start {
-        let worker = async move {
-            let mut batch = Vec::new();
-            let mut failures = 0;
-            loop {
-                {
-                    let mut saves = pending_saves().lock().unwrap_or_else(|e| e.into_inner());
-                    batch.extend(saves.get_mut(&key).unwrap().drain(..));
-                }
-                if app.runtime.shutdown_flag.load(Ordering::Acquire) {
-                    finish_failed_delivery_saves(key, &mut batch, "shutdown");
-                    break;
-                }
-                let Some(strong_session) = session.upgrade() else {
-                    finish_failed_delivery_saves(key, &mut batch, "session dropped");
-                    break;
-                };
-                let committed = matches!(
-                    try_save_trajectory_with_intent(
-                        app.clone(),
-                        strong_session.clone(),
-                        TrajectoryCommitIntent::Required,
-                    )
-                    .await,
-                    Ok(true)
-                );
-                if committed {
-                    let chat_id = strong_session.lock().await.chat_id.clone();
-                    for finalizer in batch.drain(..) {
-                        record_drained_statuses(&app, finalizer.source_root, finalizer.statuses)
-                            .await;
-                        for id in finalizer.replies {
-                            if let Err(error) =
-                                crate::tools::tool_agent_planner_qna::acknowledge_reply_with_permit(
-                                    finalizer.reply_permit.clone(),
-                                    app.gcx.clone(),
-                                    &chat_id,
-                                    &id,
-                                )
-                                .await
-                            {
-                                tracing::warn!(delivery_id = %id, %error, "accepted reply acknowledgement persist pending");
-                            }
-                        }
-                        let _ = finalizer.receipt.send(true);
-                    }
-                    failures = 0;
-                } else {
-                    failures += 1;
-                }
-                drop(strong_session);
-                if failures >= 4 {
-                    finish_failed_delivery_saves(key, &mut batch, "retry exhausted");
-                    break;
-                }
-                {
-                    let mut saves = pending_saves().lock().unwrap_or_else(|e| e.into_inner());
-                    if batch.is_empty() && saves.get(&key).unwrap().is_empty() {
-                        saves.remove(&key);
-                        break;
-                    }
-                }
-                if !committed {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(1 << (failures - 1))) => {},
-                        _ = crate::background_tasks::wait_for_shutdown(app.gcx.clone()) => {
-                            finish_failed_delivery_saves(key, &mut batch, "shutdown");
-                            break;
-                        }
-                    }
-                }
+) {
+    super::trajectories::maybe_save_trajectory_background(app.clone(), session.clone());
+    if statuses.is_empty() && replies.is_empty() {
+        return;
+    }
+    let permit = crate::tools::tool_agent_planner_qna::reply_dispatch_permit();
+    outbox::schedule_observation(async move {
+        let chat_id = session.lock().await.chat_id.clone();
+        record_drained_statuses(&app, source_root, statuses).await;
+        for id in replies {
+            if !super::trajectories::observe_landed_reply_snapshot(&app, &session, &id).await {
+                continue;
             }
-        };
-        if let Err(error) = crate::agents::spawn::track_spawn_owner(worker, true) {
-            finish_failed_delivery_saves(key, &mut Vec::new(), &error);
+            if let Err(error) = crate::tools::tool_agent_planner_qna::acknowledge_reply_with_permit(
+                permit.clone(), app.gcx.clone(), &chat_id, &id,
+            ).await {
+                tracing::warn!(delivery_id = %id, %error, "accepted reply acknowledgement persist pending");
+            }
         }
-    }
-    receiver
-}
-
-fn finish_failed_delivery_saves(key: uuid::Uuid, batch: &mut Vec<SaveFinalizer>, reason: &str) {
-    if let Some(pending) = pending_saves()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key)
-    {
-        batch.extend(pending);
-    }
-    let ids = batch
-        .iter()
-        .flat_map(|entry| {
-            entry
-                .statuses
-                .iter()
-                .map(|(id, _)| id.as_str())
-                .chain(entry.replies.iter().map(String::as_str))
-        })
-        .collect::<Vec<_>>();
-    tracing::warn!(session_id = %key, delivery_ids = ?ids, %reason, "delivery persistence outcome unknown; do not resend");
-    for finalizer in batch.drain(..) {
-        let _ = finalizer.receipt.send(false);
-    }
+    });
 }
 
 async fn record_outbox_status(
@@ -688,36 +509,43 @@ pub(crate) async fn finalize_boundary_deliveries(
         source_root,
         statuses,
     } = batch;
+    let chat_id = session_arc.lock().await.chat_id.clone();
+    let _ = app.runtime.tool_jobs.delivery_destinations.send(chat_id);
     if !delivered {
         return false;
     }
 
-    let save = schedule_delivery_save(
-        app.clone(),
-        session_arc.clone(),
-        source_root,
-        statuses,
-        vec![],
-    )
-    .await;
-    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), save).await;
-
+    persist_delivery_observation(app.clone(), session_arc.clone(), source_root, statuses, vec![]);
     if wake {
-        let idle = {
-            let session = session_arc.lock().await;
-            matches!(
-                session.runtime.state,
-                SessionState::Idle | SessionState::Completed | SessionState::WaitingUserInput
-            )
-        };
-        if idle && !processor_running.swap(true, Ordering::SeqCst) {
-            tokio::spawn(process_command_queue(app, session_arc, processor_running));
-        } else {
-            queue_notify.notify_one();
-        }
+        let start = matches!(session_arc.lock().await.runtime.state,
+            SessionState::Idle | SessionState::Completed | SessionState::WaitingUserInput);
+        DeliveryWake { app, session_arc, processor_running, queue_notify }.release(start);
     }
 
     true
+}
+
+struct DeliveryWake {
+    app: AppState,
+    session_arc: Arc<AMutex<ChatSession>>,
+    processor_running: Arc<std::sync::atomic::AtomicBool>,
+    queue_notify: Arc<tokio::sync::Notify>,
+}
+
+impl DeliveryWake {
+    fn release(self, start_processor: bool) {
+        // Coalesce wakes: at most one non-interrupting processor restart.
+        if start_processor && !self.processor_running.swap(true, Ordering::SeqCst) {
+            tokio::spawn(process_command_queue(
+                self.app,
+                self.session_arc,
+                self.processor_running,
+            ));
+        } else {
+            self.queue_notify.notify_one();
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -796,7 +624,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delivery_failed_save_and_duplicate_retry_remain_unacknowledged() {
+    async fn delivery_admission_and_dedupe_do_not_depend_on_storage() {
         for queued in [false, true] {
             let workspace = tempfile::tempdir().unwrap();
             let config = tempfile::tempdir().unwrap();
@@ -854,7 +682,7 @@ mod tests {
             );
             assert_eq!(
                 accepted.note.as_deref(),
-                Some("Persistence pending; do not resend")
+                Some("Accepted in memory; do not resend")
             );
             let duplicate = deliver_to_chat_with_receipt(app.clone(), id, delivery.clone())
                 .await
@@ -875,13 +703,7 @@ mod tests {
                 deliver_to_chat(app.clone(), id, delivery).await.unwrap(),
                 DeliveryOutcome::Duplicate
             );
-            assert!(tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                schedule_delivery_save(app.clone(), session.clone(), None, vec![], vec![]).await
-            )
-            .await
-            .unwrap()
-            .unwrap());
+            super::super::trajectories::wait_live_writer_for_test(&app, &session).await;
             let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), id)
                 .await
                 .unwrap();
@@ -892,171 +714,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interrupted_delivery_does_not_wake_processor() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let workspace = tempfile::tempdir().unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
-        let app = AppState::from_gcx(gcx).await;
-        let session = Arc::new(AMutex::new(ChatSession::new("interrupted-delivery".into())));
-        crate::chat::session_runtime::interrupt_board_execution(
-            &mut *session.lock().await,
-            crate::tasks::admission::ExecutionUnavailable::Missing,
-        );
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("interrupted-delivery".into(), session.clone());
-        let receipt = deliver_to_chat_with_receipt(
-            app,
-            "interrupted-delivery",
-            PendingDelivery::with_id(
-                "interrupted-message",
-                vec![ChatMessage::new("user".into(), "steer".into())],
-                PushMode::Append,
-                "test",
-                true,
-            ),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            receipt.outcome,
-            DeliveryOutcome::Delivered | DeliveryOutcome::Queued
-        ));
-        let session = session.lock().await;
-        assert_eq!(session.runtime.state, SessionState::Interrupted);
-        assert!(!session.queue_processor_running.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn delivery_records_causality_without_changing_delivery_semantics() {
-        use crate::chat::types::CausalStamp;
-        use crate::coordination::causal;
-
-        let workspace = tempfile::tempdir().unwrap();
-        let config = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            workspace.path().join("cache"),
-            config.path().to_path_buf(),
-        )
-        .await;
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
-        let app = AppState::from_gcx(gcx).await;
-        let chat_id = format!("causal-delivery-{}", uuid::Uuid::new_v4());
-        let session = Arc::new(AMutex::new(ChatSession::new(chat_id.clone())));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert(chat_id.clone(), session.clone());
-
-        let mut first = PendingDelivery::with_id(
-            format!("{chat_id}-one"),
-            vec![ChatMessage::new("user".into(), "cause".into())],
-            PushMode::Append,
-            "test",
-            false,
-        );
-        first.causal = Some(CausalStamp::new(format!("delivery:{chat_id}:one"), vec![]));
-        assert_eq!(
-            deliver_to_chat(app.clone(), &chat_id, first).await.unwrap(),
-            DeliveryOutcome::Delivered,
-            "recording causality must not change a delivery outcome"
-        );
-
-        let mut second = PendingDelivery::with_id(
-            format!("{chat_id}-two"),
-            vec![ChatMessage::new("user".into(), "effect".into())],
-            PushMode::Append,
-            "test",
-            false,
-        );
-        second.causal = Some(CausalStamp::new(
-            format!("delivery:{chat_id}:two"),
-            vec![format!("delivery:{chat_id}:one")],
-        ));
-        assert_eq!(
-            deliver_to_chat(app.clone(), &chat_id, second)
-                .await
-                .unwrap(),
-            DeliveryOutcome::Delivered
-        );
-        assert_eq!(session.lock().await.messages.len(), 2);
-
-        let trace = causal::recorder().trace(&format!("delivery:{chat_id}:two"));
-        let ids: Vec<String> = trace
-            .events
-            .iter()
-            .map(|event| event.event_id.clone())
-            .collect();
-        assert!(ids.contains(&format!("delivery:{chat_id}:one")));
-        assert!(ids.contains(&format!("delivery:{chat_id}:two")));
-        assert!(
-            !trace.complete,
-            "the first delivery's own cause is unknown, and that gap is reported"
-        );
-    }
-
-    #[tokio::test]
-    async fn delivery_facade_reports_actual_outcomes_and_rejects_missing_target() {
-        let gcx = crate::global_context::tests::make_test_gcx().await;
-        let workspace = tempfile::tempdir().unwrap();
-        *gcx.documents_state.workspace_folders.lock().unwrap() =
-            vec![workspace.path().to_path_buf()];
-        let app = AppState::from_gcx(gcx.clone()).await;
-        let session = Arc::new(AMutex::new(ChatSession::new("delivery-facade".into())));
-        app.chat
-            .sessions
-            .write()
-            .await
-            .insert("delivery-facade".into(), session.clone());
-        let facade = EngineChatSessionFacade::new(gcx);
-        let make = |id: &str| {
-            PendingDelivery::with_id(
-                id,
-                vec![ChatMessage::new("user".into(), "delivery".into())],
-                PushMode::Append,
-                "test",
-                false,
-            )
-        };
-        assert!(facade
-            .deliver_messages("missing-delivery-target", make("missing"))
-            .await
-            .is_err());
-        assert_eq!(
-            facade
-                .deliver_messages("delivery-facade", make("one"))
-                .await
-                .unwrap(),
-            DeliveryOutcome::Delivered
-        );
-        assert_eq!(
-            facade
-                .deliver_messages("delivery-facade", make("one"))
-                .await
-                .unwrap(),
-            DeliveryOutcome::Duplicate
-        );
-        session.lock().await.start_stream().unwrap();
-        assert_eq!(
-            facade
-                .deliver_messages("delivery-facade", make("two"))
-                .await
-                .unwrap(),
-            DeliveryOutcome::Queued
-        );
-        assert!(!session.lock().await.abort_flag.load(Ordering::SeqCst));
-        facade
-            .update_pending_delivery("delivery-facade", "two", Some(PushMode::Preempt), false)
-            .await
-            .unwrap();
-        let session = session.lock().await;
-        assert!(session.pending_deliveries.is_empty());
-        assert!(session.draft_message.is_none());
-        assert!(session.abort_flag.load(Ordering::SeqCst));
+    async fn landed_input_wakes_a_turn_while_the_trajectory_is_unwritten() {
+        let app = AppState::from_gcx(crate::global_context::tests::make_test_gcx().await).await;
+        let session = ChatSession::new("live-wake".into());
+        let processor_running = session.queue_processor_running.clone();
+        processor_running.store(true, Ordering::SeqCst);
+        let queue_notify = session.queue_notify.clone();
+        let source = Arc::new(AMutex::new(session));
+        DeliveryWake { app, session_arc: source, processor_running, queue_notify: queue_notify.clone() }.release(true);
+        tokio::time::timeout(std::time::Duration::from_secs(5), queue_notify.notified()).await.unwrap();
     }
 }

@@ -1,53 +1,57 @@
-import { useEffect, useMemo, useRef, useCallback, useState } from "react";
-import { shallowEqual } from "react-redux";
+import { useEffect, useRef, useCallback, useState } from "react";
+import { shallowEqual, useStore } from "react-redux";
+import { v4 as uuidv4 } from "uuid";
+import type { AppStore } from "../app/store";
+import { sameSettingsConnection } from "../features/Chat/Thread/versionedSettings";
+import { revokePendingSubmissionAuthority } from "../features/Chat/PendingSubmission/state";
 import { useAppDispatch } from "./useAppDispatch";
 import { useAppSelector } from "./useAppSelector";
 import {
   applyChatEvent,
+  beginChatSettingsStream,
   clearSseRefreshRequest,
   clearThreadSubscriptionFailure,
   markThreadSseError,
+  openChatForSubscription,
 } from "../features/Chat/Thread/actions";
 import {
   selectCurrentThreadId,
+  selectRuntimeById,
   selectSseRefreshRequested,
 } from "../features/Chat/Thread/selectors";
-import { selectConfig } from "../features/Config/configSlice";
 import {
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
-  type EngineApiConfig,
 } from "../services/refact/apiUrl";
 import {
-  ChatScopedSubscriptionError,
-  ChatSubscriptionClosedError,
-  createChatEventMultiplexer,
+  decodeChatThreadEvent,
+  type ChatEventEnvelope,
 } from "../services/refact/chatSubscription";
-import { invalidateChatParamsSyncState } from "../services/refact/chatCommands";
+import {
+  captureChatOpenReset,
+  requestBusTopicReset,
+  subscribeToBus,
+} from "../services/refact/eventBus/store";
 import {
   setSseStatus,
   sseEventReceived,
   removeSseConnection,
-  clearAllSseConnections,
   selectVisibleChatMountIds,
   setConnectionSuspended,
 } from "../features/Connection";
-import { calculateBackoff } from "../utils/backoff";
-import type { ChatEventEnvelope } from "../services/refact/chatSubscription";
+import { getChatById } from "../features/History/historySlice";
 import { processCompleted } from "../features/Notifications";
 import {
   captureAgentRosterConnection,
-  isChatAuthorizationDenial,
   receiveAgentRosterEvent,
   rejectAgentRosterStream,
 } from "../services/refact/backgroundAgents";
-import {
-  selectAgentRosterSource,
-  type AgentRosterSource,
-} from "../features/AgentsPanel/agentsPanelSlice";
+import type { AgentRosterSource } from "../features/AgentsPanel/agentsPanelSlice";
 import {
   MAX_BUFFERED_STREAM_TEXT_UNITS,
   MAX_MERGED_DELTA_OPS,
+  hasVisibleStreamDelta,
+  hasAnswerStreamDelta,
   streamDeltaFlushDelayMs,
   streamDeltaTextUnits,
   subchatFlushDelayMs,
@@ -108,37 +112,29 @@ export function pickDesiredChatSubscriptions({
   return ordered;
 }
 
+const ACTIVITY_THROTTLE_MS = 500;
+const threadInterest = (chat_id: string) =>
+  ({ topic: "chat.thread", chat_id }) as const;
+
 export function useAllChatsSubscription() {
   const dispatch = useAppDispatch();
-  const config = useAppSelector(selectConfig);
-  const agentSource = useAppSelector(selectAgentRosterSource);
-  const acceptedDisclosure = useAppSelector(
-    (state) => state.agentsPanel.acceptedDisclosure,
+  const store = useStore.withTypes<AppStore>()();
+  const connectionScope = useAppSelector(
+    (state) =>
+      [
+        getEngineEndpointIdentity(state.config),
+        state.config.apiKey,
+        state.current_project.projectRoot,
+        state.current_project.name,
+        JSON.stringify(state.current_project.workspaceRoots),
+        state.config.currentWorkspaceName,
+      ] as const,
+    shallowEqual,
   );
-  const agentIdentity = JSON.stringify([
-    agentSource.identity,
-    agentSource.generation,
-    acceptedDisclosure,
-  ]);
-  const endpointIdentity = getEngineEndpointIdentity(config);
-  const hasEndpoint = hasUsableEngineEndpoint(config);
-  const subscriptionConfig = useMemo(
-    () => ({
-      host: config.host,
-      lspPort: config.lspPort,
-      lspUrl: config.lspUrl,
-      dev: config.dev,
-      engineServed: config.engineServed,
-    }),
-    [
-      config.host,
-      config.lspPort,
-      config.lspUrl,
-      config.dev,
-      config.engineServed,
-    ],
+  const hasEndpoint = useAppSelector((state) =>
+    hasUsableEngineEndpoint(state.config),
   );
-  const currentThreadId = useAppSelector(selectCurrentThreadId);
+  const activeChatId = useAppSelector(selectCurrentThreadId);
   const visibleThreadIds = useAppSelector(
     selectVisibleChatMountIds,
     shallowEqual,
@@ -146,38 +142,21 @@ export function useAllChatsSubscription() {
   const sseRefreshRequested = useAppSelector(selectSseRefreshRequested);
   const [documentVisible, setDocumentVisible] = useState(isDocumentVisible);
 
-  const multiplexerRef =
-    useRef<ReturnType<typeof createChatEventMultiplexer>>();
-  const subscriptionsRef = useRef<Map<string, () => void>>(new Map());
-  const attemptsRef = useRef(new Map<string, symbol>());
-  const seqMapRef = useRef<Map<string, bigint>>(new Map());
-  const manualCloseRef = useRef<Set<string>>(new Set());
-  const desiredIdsRef = useRef<Set<string>>(new Set());
-  const retryCountRef = useRef<Map<string, number>>(new Map());
-  const timeoutRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
-    new Map(),
+  const subscriptionsRef = useRef(
+    new Map<string, { stop: () => void; reset: (retry?: boolean) => void }>(),
   );
-  const groupRetryIdsRef = useRef(
-    new Map<string, { dueAt: number; earliestAt: number }>(),
+  const lastActivityDispatchRef = useRef(new Map<string, number>());
+  const streamDeltaFlushRef = useRef(new Map<string, FlushHandle>());
+  const pendingStreamDeltaRef = useRef(
+    new Map<string, Extract<ChatEventEnvelope, { type: "stream_delta" }>>(),
   );
-  const groupRetryTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
+  const subchatFlushRef = useRef(new Map<string, FlushHandle>());
+  const pendingSubchatUpdateRef = useRef(
+    new Map<string, Extract<ChatEventEnvelope, { type: "subchat_update" }>>(),
   );
-  const groupRetryFireAtRef = useRef<number | null>(null);
-  const armGroupRetryTimerRef = useRef<() => void>(() => undefined);
-  const lastActivityDispatchRef = useRef<Map<string, number>>(new Map());
-  const lastActivityAtRef = useRef<Map<string, number>>(new Map());
-  const streamDeltaFlushRef = useRef<Map<string, FlushHandle>>(new Map());
-  const pendingStreamDeltaRef = useRef<
-    Map<string, Extract<ChatEventEnvelope, { type: "stream_delta" }>>
-  >(new Map());
-  const subchatFlushRef = useRef<Map<string, FlushHandle>>(new Map());
-  const pendingSubchatUpdateRef = useRef<
-    Map<string, Extract<ChatEventEnvelope, { type: "subchat_update" }>>
-  >(new Map());
-  const backgroundAgentFlushRef = useRef<Map<string, FlushHandle>>(new Map());
-  const pendingBackgroundAgentUpdatesRef = useRef<
-    Map<
+  const backgroundAgentFlushRef = useRef(new Map<string, FlushHandle>());
+  const pendingBackgroundAgentUpdatesRef = useRef(
+    new Map<
       string,
       Map<
         string,
@@ -189,80 +168,12 @@ export function useAllChatsSubscription() {
           >;
         }
       >
-    >
-  >(new Map());
-  const sseRefreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(
-    null,
+    >(),
   );
-  const streamedBytesRef = useRef<Map<string, number>>(new Map());
-  const pendingBytesRef = useRef<Map<string, number>>(new Map());
-  const configRef = useRef<EngineApiConfig>(subscriptionConfig);
-  const endpointIdentityRef = useRef(endpointIdentity);
-  const agentIdentityRef = useRef(agentIdentity);
-  const hasEndpointRef = useRef(hasEndpoint);
-  const apiKeyRef = useRef(config.apiKey);
-  const subscribeRef = useRef<((chatId: string) => void) | null>(null);
-  const unsubscribeRef = useRef<((chatId: string) => void) | null>(null);
-  const enqueueStreamDeltaRef = useRef<
-    | ((
-        chatId: string,
-        envelope: Extract<ChatEventEnvelope, { type: "stream_delta" }>,
-      ) => void)
-    | null
-  >(null);
-  const flushPendingStreamDeltaForChatRef = useRef<
-    ((chatId: string) => void) | null
-  >(null);
-  const clearStreamDeltaFlushForChatRef = useRef<
-    ((chatId: string) => void) | null
-  >(null);
-
-  const ACTIVITY_THROTTLE_MS = 500;
-
-  const activeChatId = currentThreadId;
-
-  const clearPendingTimeout = useCallback((chatId: string) => {
-    if (groupRetryIdsRef.current.delete(chatId)) {
-      if (groupRetryTimeoutRef.current !== null) {
-        clearTimeout(groupRetryTimeoutRef.current);
-        groupRetryTimeoutRef.current = null;
-      }
-      groupRetryFireAtRef.current = null;
-      armGroupRetryTimerRef.current();
-    }
-    const existingTimeout = timeoutRef.current.get(chatId);
-    if (existingTimeout) {
-      clearTimeout(existingTimeout);
-      timeoutRef.current.delete(chatId);
-    }
-  }, []);
-
-  const clearRetryStateForUndesiredChats = useCallback(
-    (desired: Set<string>) => {
-      for (const chatId of Array.from(groupRetryIdsRef.current.keys())) {
-        if (!desired.has(chatId)) clearPendingTimeout(chatId);
-      }
-      for (const chatId of Array.from(timeoutRef.current.keys())) {
-        if (desired.has(chatId)) continue;
-        clearPendingTimeout(chatId);
-      }
-      for (const chatId of Array.from(retryCountRef.current.keys())) {
-        if (desired.has(chatId)) continue;
-        retryCountRef.current.delete(chatId);
-      }
-    },
-    [clearPendingTimeout],
-  );
-
-  // Clear all per-chat streaming state. Used by unsubscribe() and the
-  // onError/onDisconnected callbacks so state never leaks between reconnects.
-  const clearChatStreamState = useCallback((chatId: string) => {
-    streamedBytesRef.current.delete(chatId);
-    pendingBytesRef.current.delete(chatId);
-    seqMapRef.current.delete(chatId);
-    lastActivityAtRef.current.delete(chatId);
-    lastActivityDispatchRef.current.delete(chatId);
-  }, []);
+  const streamedBytesRef = useRef(new Map<string, number>());
+  const visibleStreamMessageRef = useRef(new Map<string, string>());
+  const answerStreamMessageRef = useRef(new Map<string, string>());
+  const pendingBytesRef = useRef(new Map<string, number>());
 
   const clearStreamDeltaFlushForChat = useCallback((chatId: string) => {
     const handle = streamDeltaFlushRef.current.get(chatId);
@@ -293,7 +204,9 @@ export function useAllChatsSubscription() {
       const pending = pendingBackgroundAgentUpdatesRef.current.get(chatId);
       if (!pending) return;
       pendingBackgroundAgentUpdatesRef.current.delete(chatId);
-      for (const { source, envelope } of pending.values()) {
+      for (const { source, envelope } of [...pending.values()].sort((a, b) =>
+        BigInt(a.envelope.seq) < BigInt(b.envelope.seq) ? -1 : 1,
+      )) {
         if (!dispatch(receiveAgentRosterEvent(source, envelope))) continue;
         dispatch(applyChatEvent(envelope));
       }
@@ -460,19 +373,40 @@ export function useAllChatsSubscription() {
         } else {
           // Too many ops: flush existing, start fresh with incoming envelope
           flushPendingStreamDeltaForChat(chatId); // resets pendingBytesRef
-          pendingStreamDeltaRef.current.set(chatId, envelope);
+          pendingStreamDeltaRef.current.set(chatId, {
+            ...envelope,
+            ops: [...envelope.ops],
+          });
           pendingBytesRef.current.set(chatId, deltaTextLen);
         }
       } else {
         // Different message or no pending: flush existing, start with incoming
         flushPendingStreamDeltaForChat(chatId); // resets pendingBytesRef
-        pendingStreamDeltaRef.current.set(chatId, envelope);
+        pendingStreamDeltaRef.current.set(chatId, {
+          ...envelope,
+          ops: [...envelope.ops],
+        });
         pendingBytesRef.current.set(chatId, deltaTextLen);
       }
 
-      // Force immediate flush if *buffered* (not total) chars exceed the cap
+      const firstVisible =
+        visibleStreamMessageRef.current.get(chatId) !== envelope.message_id &&
+        hasVisibleStreamDelta(envelope.ops);
+      if (firstVisible)
+        visibleStreamMessageRef.current.set(chatId, envelope.message_id);
+
+      const firstAnswer =
+        answerStreamMessageRef.current.get(chatId) !== envelope.message_id &&
+        hasAnswerStreamDelta(envelope.ops);
+      if (firstAnswer)
+        answerStreamMessageRef.current.set(chatId, envelope.message_id);
+
       const bufferedChars = pendingBytesRef.current.get(chatId) ?? 0;
-      if (bufferedChars > MAX_BUFFERED_STREAM_TEXT_UNITS) {
+      if (
+        firstVisible ||
+        firstAnswer ||
+        bufferedChars > MAX_BUFFERED_STREAM_TEXT_UNITS
+      ) {
         clearStreamDeltaFlushForChat(chatId);
         flushPendingStreamDeltaForChat(chatId);
         return;
@@ -514,471 +448,408 @@ export function useAllChatsSubscription() {
     [flushPendingSubchatUpdateForChat, scheduleSubchatFlushForChat],
   );
 
-  enqueueStreamDeltaRef.current = enqueueStreamDelta;
-  flushPendingStreamDeltaForChatRef.current = flushPendingStreamDeltaForChat;
-  clearStreamDeltaFlushForChatRef.current = clearStreamDeltaFlushForChat;
-
-  const armGroupRetryTimer = useCallback(() => {
-    const entries = [...groupRetryIdsRef.current.values()];
-    if (entries.length === 0) return;
-    const fireAt = Math.min(...entries.map((entry) => entry.dueAt));
-    if (
-      groupRetryTimeoutRef.current !== null &&
-      groupRetryFireAtRef.current !== null &&
-      groupRetryFireAtRef.current <= fireAt
-    )
-      return;
-    if (groupRetryTimeoutRef.current !== null)
-      clearTimeout(groupRetryTimeoutRef.current);
-    groupRetryFireAtRef.current = fireAt;
-    groupRetryTimeoutRef.current = setTimeout(
-      () => {
-        groupRetryTimeoutRef.current = null;
-        groupRetryFireAtRef.current = null;
-        const now = Date.now();
-        const due: string[] = [];
-        for (const [id, entry] of groupRetryIdsRef.current) {
-          if (entry.earliestAt <= now) due.push(id);
-        }
-        for (const id of due) groupRetryIdsRef.current.delete(id);
-        for (const id of due) {
-          if (!desiredIdsRef.current.has(id)) continue;
-          if (subscriptionsRef.current.has(id)) continue;
-          subscribeRef.current?.(id);
-        }
-        armGroupRetryTimerRef.current();
-      },
-      Math.max(0, fireAt - Date.now()),
-    );
-  }, []);
-  armGroupRetryTimerRef.current = armGroupRetryTimer;
-
-  const scheduleResubscribe = useCallback(
-    (chatId: string, useBackoff = false) => {
-      clearPendingTimeout(chatId);
-
-      const retryCount = retryCountRef.current.get(chatId) ?? 0;
-      const delay = useBackoff ? calculateBackoff(retryCount) : 100;
-
-      if (useBackoff) {
-        const now = Date.now();
-        const nominal = calculateBackoff(retryCount, { jitter: 0 });
-        groupRetryIdsRef.current.set(chatId, {
-          dueAt: now + delay,
-          earliestAt: now + Math.min(delay, Math.floor(nominal * 0.9)),
-        });
-        armGroupRetryTimer();
-        return;
-      }
-
-      const timeoutId = setTimeout(() => {
-        timeoutRef.current.delete(chatId);
-        if (!desiredIdsRef.current.has(chatId)) return;
-        if (subscriptionsRef.current.has(chatId)) return;
-        subscribeRef.current?.(chatId);
-      }, delay);
-
-      timeoutRef.current.set(chatId, timeoutId);
-    },
-    [armGroupRetryTimer, clearPendingTimeout],
-  );
-
-  const subscribeToChat = useCallback(
+  const discardPending = useCallback(
     (chatId: string) => {
-      if (subscriptionsRef.current.has(chatId)) return;
-      if (!hasEndpointRef.current) return;
-      if (!desiredIdsRef.current.has(chatId)) return;
-
-      const attempt = Symbol(chatId);
-      attemptsRef.current.set(chatId, attempt);
-      const isCurrentAttempt = () =>
-        attemptsRef.current.get(chatId) === attempt;
-      manualCloseRef.current.delete(chatId);
-      seqMapRef.current.set(chatId, 0n);
-
-      dispatch(setSseStatus({ chatId, status: "connecting" }));
-      dispatch(clearThreadSubscriptionFailure({ id: chatId }));
-
-      const connection = dispatch(captureAgentRosterConnection());
-      const rosterSource = connection.source;
-      let stopRetrying = false;
-      multiplexerRef.current ??= createChatEventMultiplexer(
-        connection.config,
-        connection.config.apiKey ?? undefined,
-      );
-      const unsubscribe = multiplexerRef.current.subscribe(chatId, {
-        onEvent: (envelope) => {
-          if (!isCurrentAttempt()) return;
-          const seq = BigInt(envelope.seq);
-          const lastSeq = seqMapRef.current.get(chatId) ?? 0n;
-
-          if (envelope.type === "snapshot") {
-            flushPendingStreamDeltaForChatRef.current?.(chatId);
-            streamedBytesRef.current.delete(chatId);
-            pendingBytesRef.current.delete(chatId);
-            seqMapRef.current.set(chatId, seq);
-            retryCountRef.current.set(chatId, 0);
-            dispatch(setSseStatus({ chatId, status: "connected" }));
-          } else {
-            if (seq <= lastSeq) return;
-            if (seq > lastSeq + 1n) {
-              flushPendingStreamDeltaForChatRef.current?.(chatId);
-              clearSubchatFlushForChat(chatId);
-              flushPendingSubchatUpdateForChat(chatId);
-              clearBackgroundAgentFlushForChat(chatId);
-              flushPendingBackgroundAgentUpdatesForChat(chatId);
-              unsubscribeRef.current?.(chatId);
-              dispatch(setSseStatus({ chatId, status: "connecting" }));
-              scheduleResubscribe(chatId, false);
-              return;
-            }
-            seqMapRef.current.set(chatId, seq);
-          }
-          const rosterAllowed =
-            connection.rosterAllowed &&
-            dispatch(receiveAgentRosterEvent(rosterSource, envelope));
-          if (envelope.type === "background_agent_updated" && !rosterAllowed)
-            return;
-          if (envelope.type === "snapshot" && !rosterAllowed)
-            envelope = { ...envelope, background_agents: [] };
-          if (envelope.type === "stream_delta") {
-            enqueueStreamDeltaRef.current?.(chatId, envelope);
-          } else if (envelope.type === "subchat_update") {
-            flushPendingStreamDeltaForChatRef.current?.(chatId);
-            enqueueSubchatUpdate(chatId, envelope);
-          } else if (envelope.type === "background_agent_updated") {
-            flushPendingStreamDeltaForChatRef.current?.(chatId);
-            enqueueBackgroundAgentUpdate(chatId, envelope, rosterSource);
-          } else {
-            clearBackgroundAgentFlushForChat(chatId);
-            flushPendingBackgroundAgentUpdatesForChat(chatId);
-            clearSubchatFlushForChat(chatId);
-            flushPendingSubchatUpdateForChat(chatId);
-            flushPendingStreamDeltaForChatRef.current?.(chatId);
-            if (envelope.type === "stream_finished") {
-              streamedBytesRef.current.delete(chatId);
-              pendingBytesRef.current.delete(chatId);
-            }
-            if (
-              envelope.type === "process_completed" &&
-              envelope.mode !== "foreground"
-            ) {
-              dispatch(processCompleted(envelope));
-            }
-            dispatch(applyChatEvent(envelope));
-          }
-        },
-        onConnected: () => {
-          if (!isCurrentAttempt()) return;
-          dispatch(setSseStatus({ chatId, status: "connected" }));
-        },
-        onAgentRosterDenied: (event) => {
-          if (!isCurrentAttempt()) return;
-          if (
-            event.type === "background_agent_updated" &&
-            BigInt(event.seq) === (seqMapRef.current.get(chatId) ?? 0n) + 1n
-          )
-            seqMapRef.current.set(chatId, BigInt(event.seq));
-          dispatch(
-            rejectAgentRosterStream(
-              rosterSource,
-              new Error("Invalid agent roster schema"),
-            ),
-          );
-        },
-        onError: (error) => {
-          if (!isCurrentAttempt()) return;
-          stopRetrying =
-            isChatAuthorizationDenial(error) ||
-            (error instanceof ChatSubscriptionClosedError && !error.retryable);
-          if (!(error instanceof ChatScopedSubscriptionError))
-            dispatch(rejectAgentRosterStream(rosterSource, error));
-          invalidateChatParamsSyncState(chatId, configRef.current);
-          clearStreamDeltaFlushForChatRef.current?.(chatId);
-          flushPendingStreamDeltaForChatRef.current?.(chatId);
-          clearSubchatFlushForChat(chatId);
-          flushPendingSubchatUpdateForChat(chatId);
-          clearBackgroundAgentFlushForChat(chatId);
-          flushPendingBackgroundAgentUpdatesForChat(chatId);
-          dispatch(
-            markThreadSseError({
-              id: chatId,
-              error: error.message,
-              final: stopRetrying,
-            }),
-          );
-          attemptsRef.current.delete(chatId);
-          subscriptionsRef.current.delete(chatId);
-          clearChatStreamState(chatId);
-          const count = (retryCountRef.current.get(chatId) ?? 0) + 1;
-          retryCountRef.current.set(chatId, count);
-          dispatch(
-            setSseStatus({
-              chatId,
-              status: "disconnected",
-              error: error.message,
-            }),
-          );
-          if (!stopRetrying && !manualCloseRef.current.has(chatId)) {
-            scheduleResubscribe(chatId, true);
-          }
-        },
-        onDisconnected: () => {
-          if (!isCurrentAttempt()) return;
-          dispatch(
-            rejectAgentRosterStream(
-              rosterSource,
-              new Error("Agent stream disconnected"),
-            ),
-          );
-          invalidateChatParamsSyncState(chatId, configRef.current);
-          clearStreamDeltaFlushForChatRef.current?.(chatId);
-          flushPendingStreamDeltaForChatRef.current?.(chatId);
-          clearSubchatFlushForChat(chatId);
-          flushPendingSubchatUpdateForChat(chatId);
-          clearBackgroundAgentFlushForChat(chatId);
-          flushPendingBackgroundAgentUpdatesForChat(chatId);
-          attemptsRef.current.delete(chatId);
-          subscriptionsRef.current.delete(chatId);
-          clearChatStreamState(chatId);
-          const count = (retryCountRef.current.get(chatId) ?? 0) + 1;
-          retryCountRef.current.set(chatId, count);
-          dispatch(setSseStatus({ chatId, status: "disconnected" }));
-          if (!stopRetrying && !manualCloseRef.current.has(chatId)) {
-            scheduleResubscribe(chatId, true);
-          }
-        },
-        onActivity: () => {
-          if (!isCurrentAttempt()) return;
-          const now = Date.now();
-          lastActivityAtRef.current.set(chatId, now);
-          const lastDispatch = lastActivityDispatchRef.current.get(chatId) ?? 0;
-          if (now - lastDispatch >= ACTIVITY_THROTTLE_MS) {
-            lastActivityDispatchRef.current.set(chatId, now);
-            dispatch(sseEventReceived({ chatId }));
-          }
-        },
-      });
-
-      subscriptionsRef.current.set(chatId, unsubscribe);
-    },
-    [
-      clearChatStreamState,
-      clearBackgroundAgentFlushForChat,
-      clearSubchatFlushForChat,
-      dispatch,
-      enqueueSubchatUpdate,
-      enqueueBackgroundAgentUpdate,
-      flushPendingBackgroundAgentUpdatesForChat,
-      flushPendingSubchatUpdateForChat,
-      scheduleResubscribe,
-    ],
-  );
-
-  subscribeRef.current = subscribeToChat;
-  const subscribe = subscribeToChat;
-
-  const unsubscribe = useCallback(
-    (chatId: string) => {
-      attemptsRef.current.delete(chatId);
-      manualCloseRef.current.add(chatId);
-      clearPendingTimeout(chatId);
       clearStreamDeltaFlushForChat(chatId);
       clearSubchatFlushForChat(chatId);
       clearBackgroundAgentFlushForChat(chatId);
       pendingStreamDeltaRef.current.delete(chatId);
       pendingSubchatUpdateRef.current.delete(chatId);
       pendingBackgroundAgentUpdatesRef.current.delete(chatId);
-      clearChatStreamState(chatId);
-      const unsub = subscriptionsRef.current.get(chatId);
-      if (unsub) {
-        unsub();
-        subscriptionsRef.current.delete(chatId);
-      }
-      retryCountRef.current.delete(chatId);
-      dispatch(removeSseConnection({ chatId }));
+      streamedBytesRef.current.delete(chatId);
+      visibleStreamMessageRef.current.delete(chatId);
+      answerStreamMessageRef.current.delete(chatId);
+      pendingBytesRef.current.delete(chatId);
     },
     [
-      dispatch,
-      clearPendingTimeout,
-      clearSubchatFlushForChat,
       clearStreamDeltaFlushForChat,
-      clearChatStreamState,
+      clearSubchatFlushForChat,
       clearBackgroundAgentFlushForChat,
     ],
   );
 
-  unsubscribeRef.current = unsubscribe;
+  const flushPending = useCallback(
+    (chatId: string) => {
+      clearBackgroundAgentFlushForChat(chatId);
+      flushPendingBackgroundAgentUpdatesForChat(chatId);
+      clearSubchatFlushForChat(chatId);
+      flushPendingSubchatUpdateForChat(chatId);
+      clearStreamDeltaFlushForChat(chatId);
+      flushPendingStreamDeltaForChat(chatId);
+    },
+    [
+      clearBackgroundAgentFlushForChat,
+      flushPendingBackgroundAgentUpdatesForChat,
+      clearSubchatFlushForChat,
+      flushPendingSubchatUpdateForChat,
+      clearStreamDeltaFlushForChat,
+      flushPendingStreamDeltaForChat,
+    ],
+  );
 
-  const unsubscribeAll = useCallback(() => {
-    for (const chatId of subscriptionsRef.current.keys()) {
-      attemptsRef.current.delete(chatId);
-      manualCloseRef.current.add(chatId);
-    }
-    for (const unsub of subscriptionsRef.current.values()) {
-      unsub();
-    }
-    for (const timeoutId of timeoutRef.current.values()) {
-      clearTimeout(timeoutId);
-    }
-    if (groupRetryTimeoutRef.current !== null) {
-      clearTimeout(groupRetryTimeoutRef.current);
-      groupRetryTimeoutRef.current = null;
-    }
-    groupRetryFireAtRef.current = null;
-    groupRetryIdsRef.current.clear();
-    for (const flushHandle of streamDeltaFlushRef.current.values()) {
-      cancelScheduledFlush(flushHandle);
-    }
-    for (const flushHandle of subchatFlushRef.current.values()) {
-      cancelScheduledFlush(flushHandle);
-    }
-    for (const flushHandle of backgroundAgentFlushRef.current.values()) {
-      cancelScheduledFlush(flushHandle);
-    }
-    subscriptionsRef.current.clear();
-    multiplexerRef.current = undefined;
-    seqMapRef.current.clear();
-    manualCloseRef.current.clear();
-    desiredIdsRef.current.clear();
-    retryCountRef.current.clear();
-    timeoutRef.current.clear();
-    lastActivityDispatchRef.current.clear();
-    lastActivityAtRef.current.clear();
-    streamDeltaFlushRef.current.clear();
-    pendingStreamDeltaRef.current.clear();
-    subchatFlushRef.current.clear();
-    pendingSubchatUpdateRef.current.clear();
-    backgroundAgentFlushRef.current.clear();
-    pendingBackgroundAgentUpdatesRef.current.clear();
-    streamedBytesRef.current.clear();
-    pendingBytesRef.current.clear();
-    dispatch(clearAllSseConnections());
-  }, [dispatch]);
+  const enqueueRef = useRef({
+    enqueueStreamDelta,
+    enqueueSubchatUpdate,
+    enqueueBackgroundAgentUpdate,
+  });
+  enqueueRef.current = {
+    enqueueStreamDelta,
+    enqueueSubchatUpdate,
+    enqueueBackgroundAgentUpdate,
+  };
+
+  const subscribe = useCallback(
+    (chatId: string) => {
+      const interest = threadInterest(chatId);
+      let lastSeq: bigint | null = null;
+      let epoch: string | null = null;
+      let awaitingReset = false;
+      const settingsState = store.getState();
+      let active = true;
+      let notFound = false;
+      let openFailed = false;
+      let attemptedOpen = false;
+      let opening = false;
+      let denied = false;
+      let openCurrent: (() => boolean) | undefined;
+      let retryCurrent: (() => boolean) | undefined;
+      const loseAuthority = () => {
+        lastSeq = null;
+        discardPending(chatId);
+        dispatch(setSseStatus({ chatId, status: "connecting" }));
+      };
+      const unavailable = (code: string, detail?: string) => {
+        awaitingReset = false;
+        loseAuthority();
+        if (
+          code === "not_found" &&
+          selectRuntimeById(store.getState(), chatId)?.locally_created
+        )
+          return;
+        const error = detail ?? `Chat stream unavailable (${code}).`;
+        const final = [
+          "unauthorized",
+          "revoked",
+          "not_found",
+          "invalid_scope",
+          "unsupported_topic",
+          "open_failed",
+        ].includes(code);
+        dispatch(markThreadSseError({ id: chatId, error, final }));
+        dispatch(setSseStatus({ chatId, status: "disconnected", error }));
+      };
+      const open = () => {
+        if (opening || denied) return;
+        attemptedOpen = true;
+        openFailed = false;
+        opening = true;
+        const isCurrent = dispatch(captureChatOpenReset(chatId))?.isCurrent;
+        openCurrent = isCurrent;
+        loseAuthority();
+        dispatch(clearThreadSubscriptionFailure({ id: chatId }));
+        void openChatForSubscription(store, chatId)
+          .catch((error: unknown) => {
+            if (
+              active &&
+              !denied &&
+              openCurrent === isCurrent &&
+              isCurrent?.() &&
+              sameSettingsConnection(settingsState, store.getState())
+            ) {
+              openFailed = true;
+              unavailable(
+                "open_failed",
+                error instanceof Error ? error.message : "Could not open chat.",
+              );
+            }
+          })
+          .finally(() => {
+            opening = false;
+            const retry = retryCurrent;
+            retryCurrent = undefined;
+            if (
+              active &&
+              !denied &&
+              notFound &&
+              retry?.() &&
+              sameSettingsConnection(settingsState, store.getState())
+            )
+              open();
+          });
+      };
+      const reset = (retry = false) => {
+        if (denied) return;
+        if (retry && (notFound || openFailed)) {
+          open();
+          return;
+        }
+        if (awaitingReset) return;
+        awaitingReset = true;
+        loseAuthority();
+        dispatch(requestBusTopicReset(interest));
+      };
+
+      const runtime = selectRuntimeById(settingsState, chatId);
+      const history = getChatById(settingsState, chatId);
+      const needsOpen =
+        !runtime?.locally_created &&
+        !runtime?.settings_revision &&
+        !history?.session_state;
+      loseAuthority();
+      dispatch(clearThreadSubscriptionFailure({ id: chatId }));
+      const stop = dispatch(
+        subscribeToBus(interest, (frame) => {
+          if (!sameSettingsConnection(settingsState, store.getState())) return;
+          if (frame.type === "unavailable") {
+            const { code } = frame.payload as { code: string };
+            if (code === "revoked" || code === "unauthorized") {
+              denied = true;
+              notFound = false;
+              retryCurrent = undefined;
+              revokePendingSubmissionAuthority(store, chatId);
+              unavailable(code);
+              return;
+            }
+            if (denied) return;
+            notFound = code === "not_found";
+            const current = selectRuntimeById(store.getState(), chatId);
+            if (
+              notFound &&
+              (!attemptedOpen || openCurrent?.() === false) &&
+              !current?.locally_created &&
+              (getChatById(store.getState(), chatId) !== null ||
+                !current?.settings_revision)
+            ) {
+              if (opening)
+                retryCurrent = dispatch(captureChatOpenReset(chatId))
+                  ?.isCurrent;
+              else open();
+            } else if (!opening || !notFound || lastSeq !== null) {
+              unavailable(code);
+            }
+            return;
+          }
+          const decoded = decodeChatThreadEvent(
+            frame.payload,
+            chatId,
+            frame.type,
+          );
+          if (!decoded) {
+            reset();
+            return;
+          }
+          let { envelope } = decoded;
+          const seq = BigInt(envelope.seq);
+          if (envelope.type === "snapshot") {
+            denied = false;
+            awaitingReset = false;
+            notFound = false;
+            attemptedOpen = false;
+            openFailed = false;
+            openCurrent = undefined;
+            retryCurrent = undefined;
+            epoch = frame.epoch;
+            lastSeq = seq;
+            discardPending(chatId);
+            dispatch(clearThreadSubscriptionFailure({ id: chatId }));
+            dispatch(beginChatSettingsStream({ chatId, streamId: uuidv4() }));
+          } else {
+            if (awaitingReset) return;
+            if (
+              lastSeq === null ||
+              epoch !== frame.epoch ||
+              seq > lastSeq + 1n
+            ) {
+              reset();
+              return;
+            }
+            if (seq <= lastSeq) return;
+            lastSeq = seq;
+          }
+
+          const now = Date.now();
+          const lastDispatch = lastActivityDispatchRef.current.get(chatId) ?? 0;
+          if (now - lastDispatch >= ACTIVITY_THROTTLE_MS) {
+            lastActivityDispatchRef.current.set(chatId, now);
+            dispatch(sseEventReceived({ chatId }));
+          }
+
+          if (
+            envelope.type === "background_agent_updated" ||
+            envelope.type === "snapshot"
+          ) {
+            const { source, rosterAllowed } = dispatch(
+              captureAgentRosterConnection(),
+            );
+            if (!decoded.rosterValid)
+              dispatch(
+                rejectAgentRosterStream(
+                  source,
+                  new Error("Invalid agent roster schema"),
+                ),
+              );
+            const allowed = decoded.rosterValid && rosterAllowed;
+            if (envelope.type === "background_agent_updated") {
+              if (allowed) {
+                clearSubchatFlushForChat(chatId);
+                flushPendingSubchatUpdateForChat(chatId);
+                flushPendingStreamDeltaForChat(chatId);
+                enqueueRef.current.enqueueBackgroundAgentUpdate(
+                  chatId,
+                  envelope,
+                  source,
+                );
+              }
+              return;
+            }
+            if (
+              !allowed ||
+              !dispatch(receiveAgentRosterEvent(source, envelope))
+            )
+              envelope = { ...envelope, background_agents: [] };
+          }
+          if (envelope.type === "stream_delta") {
+            clearBackgroundAgentFlushForChat(chatId);
+            flushPendingBackgroundAgentUpdatesForChat(chatId);
+            clearSubchatFlushForChat(chatId);
+            flushPendingSubchatUpdateForChat(chatId);
+            enqueueRef.current.enqueueStreamDelta(chatId, envelope);
+          } else if (envelope.type === "subchat_update") {
+            clearBackgroundAgentFlushForChat(chatId);
+            flushPendingBackgroundAgentUpdatesForChat(chatId);
+            flushPendingStreamDeltaForChat(chatId);
+            enqueueRef.current.enqueueSubchatUpdate(chatId, envelope);
+          } else {
+            flushPending(chatId);
+            if (envelope.type === "stream_finished") {
+              streamedBytesRef.current.delete(chatId);
+              visibleStreamMessageRef.current.delete(chatId);
+              answerStreamMessageRef.current.delete(chatId);
+            }
+            if (
+              envelope.type === "process_completed" &&
+              envelope.mode !== "foreground"
+            )
+              dispatch(processCompleted(envelope));
+            if (envelope.type === "snapshot")
+              dispatch(setSseStatus({ chatId, status: "connected" }));
+            dispatch(applyChatEvent(envelope));
+          }
+        }),
+      );
+      let wasLive = Boolean(history?.session_state);
+      let wasInHistory = Boolean(history);
+      const watchHistory = store.subscribe(() => {
+        const item = getChatById(store.getState(), chatId);
+        const live = Boolean(item?.session_state);
+        const inHistory = Boolean(item);
+        const becameLive = live && !wasLive;
+        const enteredHistory = inHistory && !wasInHistory;
+        wasLive = live;
+        wasInHistory = inHistory;
+        if (notFound && becameLive) {
+          notFound = false;
+          for (const topic of [
+            "chat.thread",
+            "chat.settings",
+            "chat.submission",
+          ])
+            dispatch(requestBusTopicReset({ topic, chat_id: chatId }));
+        } else if (
+          notFound &&
+          enteredHistory &&
+          !attemptedOpen &&
+          !selectRuntimeById(store.getState(), chatId)?.locally_created
+        )
+          open();
+      });
+      subscriptionsRef.current.set(chatId, {
+        stop: () => {
+          active = false;
+          watchHistory();
+          stop();
+        },
+        reset,
+      });
+      if (needsOpen) open();
+    },
+    [
+      clearBackgroundAgentFlushForChat,
+      clearSubchatFlushForChat,
+      discardPending,
+      dispatch,
+      flushPending,
+      flushPendingBackgroundAgentUpdatesForChat,
+      flushPendingStreamDeltaForChat,
+      flushPendingSubchatUpdateForChat,
+      store,
+    ],
+  );
+
+  const unsubscribe = useCallback(
+    (chatId: string) => {
+      const entry = subscriptionsRef.current.get(chatId);
+      if (!entry) return;
+      entry.stop();
+      subscriptionsRef.current.delete(chatId);
+      discardPending(chatId);
+      lastActivityDispatchRef.current.delete(chatId);
+      dispatch(removeSseConnection({ chatId }));
+    },
+    [dispatch, discardPending],
+  );
+
+  useEffect(
+    () => () => {
+      for (const id of subscriptionsRef.current.keys()) unsubscribe(id);
+    },
+    [connectionScope, unsubscribe],
+  );
 
   useEffect(() => {
-    if (
-      endpointIdentity !== endpointIdentityRef.current ||
-      config.apiKey !== apiKeyRef.current ||
-      agentIdentity !== agentIdentityRef.current
-    ) {
-      unsubscribeAll();
-      endpointIdentityRef.current = endpointIdentity;
-      agentIdentityRef.current = agentIdentity;
-      apiKeyRef.current = config.apiKey;
+    const desired = new Set(
+      hasEndpoint
+        ? pickDesiredChatSubscriptions({ visibleThreadIds, documentVisible })
+        : [],
+    );
+    for (const id of subscriptionsRef.current.keys()) {
+      if (!desired.has(id)) unsubscribe(id);
     }
-    configRef.current = subscriptionConfig;
-    hasEndpointRef.current = hasEndpoint;
-
-    if (!hasEndpoint) {
-      const desired = new Set<string>();
-      desiredIdsRef.current = desired;
-      clearRetryStateForUndesiredChats(desired);
-      for (const chatId of Array.from(subscriptionsRef.current.keys())) {
-        unsubscribe(chatId);
-      }
-      return;
-    }
-
-    const subscribedIds = Array.from(subscriptionsRef.current.keys());
-    const desiredOrder = pickDesiredChatSubscriptions({
-      visibleThreadIds,
-      documentVisible,
-    });
-    const desired = new Set(desiredOrder);
-    desiredIdsRef.current = desired;
-    clearRetryStateForUndesiredChats(desired);
-
-    for (const id of subscribedIds) {
-      if (!desiredIdsRef.current.has(id)) {
-        unsubscribe(id);
-      }
-    }
-
-    for (const id of desiredOrder) {
-      if (!subscriptionsRef.current.has(id)) {
-        subscribe(id);
-      }
+    for (const id of desired) {
+      if (!subscriptionsRef.current.has(id)) subscribe(id);
     }
   }, [
-    visibleThreadIds,
+    connectionScope,
     documentVisible,
-    config.apiKey,
     hasEndpoint,
-    config.lspPort,
-    endpointIdentity,
-    agentIdentity,
-    clearRetryStateForUndesiredChats,
     subscribe,
-    subscriptionConfig,
     unsubscribe,
-    unsubscribeAll,
+    visibleThreadIds,
   ]);
 
   useEffect(() => {
     if (!sseRefreshRequested) return;
-    if (!hasEndpoint) return;
-    if (!desiredIdsRef.current.has(sseRefreshRequested)) return;
-    if (sseRefreshTimeoutRef.current) {
-      clearTimeout(sseRefreshTimeoutRef.current);
-      sseRefreshTimeoutRef.current = null;
-    }
-
-    unsubscribe(sseRefreshRequested);
-    sseRefreshTimeoutRef.current = setTimeout(() => {
-      sseRefreshTimeoutRef.current = null;
-      if (desiredIdsRef.current.has(sseRefreshRequested)) {
-        subscribe(sseRefreshRequested);
-      }
-      dispatch(clearSseRefreshRequest());
-    }, 50);
-  }, [
-    dispatch,
-    endpointIdentity,
-    hasEndpoint,
-    sseRefreshRequested,
-    subscribe,
-    unsubscribe,
-    visibleThreadIds,
-    documentVisible,
-  ]);
+    const chats =
+      typeof sseRefreshRequested === "string"
+        ? [sseRefreshRequested]
+        : sseRefreshRequested;
+    for (const id of chats) subscriptionsRef.current.get(id)?.reset(true);
+    dispatch(clearSseRefreshRequest());
+  }, [dispatch, sseRefreshRequested]);
 
   useEffect(() => {
-    return () => {
-      if (sseRefreshTimeoutRef.current) {
-        clearTimeout(sseRefreshTimeoutRef.current);
-        sseRefreshTimeoutRef.current = null;
-      }
-      unsubscribeAll();
-    };
-  }, [unsubscribeAll]);
-
-  useEffect(() => {
-    if (
-      typeof document === "undefined" ||
-      typeof document.addEventListener !== "function"
-    ) {
-      return;
-    }
-
+    if (typeof document === "undefined") return;
     dispatch(setConnectionSuspended(!isDocumentVisible()));
-
     const handleVisibilityChange = () => {
-      const nextDocumentVisible = isDocumentVisible();
-      setDocumentVisible(nextDocumentVisible);
-      dispatch(setConnectionSuspended(!nextDocumentVisible));
-
-      if (nextDocumentVisible) return;
-
-      desiredIdsRef.current = new Set();
-      for (const chatId of Array.from(subscriptionsRef.current.keys())) {
-        unsubscribe(chatId);
+      const visible = isDocumentVisible();
+      setDocumentVisible(visible);
+      dispatch(setConnectionSuspended(!visible));
+      if (!visible) {
+        for (const id of subscriptionsRef.current.keys()) unsubscribe(id);
       }
     };
-
     document.addEventListener("visibilitychange", handleVisibilityChange);
-    return () => {
+    return () =>
       document.removeEventListener("visibilitychange", handleVisibilityChange);
-    };
   }, [dispatch, unsubscribe]);
 }

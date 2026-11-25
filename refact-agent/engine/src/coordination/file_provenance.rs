@@ -280,9 +280,11 @@ pub async fn flush() {
             {
                 UNRECORDED.fetch_add(taken as u64, Ordering::Relaxed);
                 super::outbox::note_durability_unavailable(sink.store.path(), error.to_string());
+                crate::event_bus::work_topics::WORK_CHANGED.bump();
                 return;
             }
         }
+        crate::event_bus::work_topics::WORK_CHANGED.bump();
     }
 }
 
@@ -292,9 +294,13 @@ pub async fn retain(max_records: usize) -> Result<usize, StoreError> {
     let Some(sink) = sink() else {
         return Ok(0);
     };
-    sink.store
+    let removed = sink.store
         .prune_activity_observations(&sink.access, max_records)
-        .await
+        .await?;
+    if removed > 0 {
+        crate::event_bus::work_topics::WORK_CHANGED.bump();
+    }
+    Ok(removed)
 }
 
 /// Deletion control: forget provenance for one logical file, or for the whole
@@ -304,9 +310,13 @@ pub async fn forget(file_key: Option<&str>) -> Result<usize, StoreError> {
         return Ok(0);
     };
     flush().await;
-    sink.store
+    let removed = sink.store
         .delete_activity_observations(&sink.access, file_key)
-        .await
+        .await?;
+    if removed > 0 {
+        crate::event_bus::work_topics::WORK_CHANGED.bump();
+    }
+    Ok(removed)
 }
 
 /// Recorded observations of one logical file, or of the whole project when `file_key` is

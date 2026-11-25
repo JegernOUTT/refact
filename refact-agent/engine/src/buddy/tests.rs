@@ -337,6 +337,13 @@ async fn investigation_log_tail_reads_bounded_and_redacts() {
         settings.get_logs_max_tail_bytes = 256 * 1024;
     });
     let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let log_path = {
+        use std::os::unix::ffi::OsStrExt;
+        dir.path()
+            .join(std::ffi::OsStr::from_bytes(b"refact-\xff.log"))
+    };
+    #[cfg(not(unix))]
     let log_path = dir.path().join("refact.log");
     let mut content = String::from("old secret token=old-secret\n");
     content.push_str(&"x".repeat(300 * 1024));
@@ -346,7 +353,7 @@ async fn investigation_log_tail_reads_bounded_and_redacts() {
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let mut app = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     app.runtime.cmdline = Arc::new(crate::global_context::CommandLine {
-        logs_to_file: log_path.to_string_lossy().into_owned(),
+        logs_to_file: log_path,
         ..(*app.runtime.cmdline).clone()
     });
     let tail = read_recent_log_lines(&app, 5).await.unwrap();

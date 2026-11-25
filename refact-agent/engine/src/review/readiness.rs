@@ -8,9 +8,9 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
-use tokio::sync::Notify;
+use tokio::{sync::Notify, time::Instant};
 use crate::{
     app_state::AppState,
     chat::types::ChatSession,
@@ -124,11 +124,23 @@ struct Entry {
     registered: bool,
     receipt: Option<JobReceipt>,
     cancel: Option<Arc<AtomicBool>>,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
     identity: AdmissionIdentity,
     completed: Option<Result<Batch, String>>,
     lease: Option<ExecutionLease>,
     born: Instant,
 }
+impl Entry {
+    fn cancel(&self) {
+        if let Some(flag) = &self.cancel {
+            flag.store(true, Ordering::Release);
+        }
+        if let Some(token) = &self.cancellation {
+            token.cancel();
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<Key, Entry>,
@@ -183,7 +195,7 @@ impl State {
 #[derive(Default)]
 pub struct ReadinessRegistry {
     state: Mutex<State>,
-    changed: Notify,
+    changed: Arc<Notify>,
 }
 
 struct SubmissionGuard {
@@ -200,13 +212,12 @@ impl Drop for SubmissionGuard {
         self.abandoned.store(true, Ordering::Release);
         if let Some(registry) = self.registry.upgrade() {
             let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cancel) = state
+            if let Some(entry) = state
                 .entries
                 .get(&self.key)
                 .filter(|entry| Arc::ptr_eq(&entry.submission, &self.abandoned))
-                .and_then(|entry| entry.cancel.as_ref())
             {
-                cancel.store(true, Ordering::Release);
+                entry.cancel();
             }
             if state.entries.get(&self.key).is_some_and(|entry| {
                 Arc::ptr_eq(&entry.submission, &self.abandoned) && !entry.registered
@@ -224,9 +235,7 @@ impl ReadinessRegistry {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
             for entry in state.entries.values() {
-                if let Some(cancel) = &entry.cancel {
-                    cancel.store(true, Ordering::Release);
-                }
+                entry.cancel();
             }
             state.owners.clone()
         };
@@ -324,7 +333,9 @@ pub async fn prepare_readiness(
                     .clone();
                 let job_id = entry.receipt.as_ref().map(|receipt| receipt.job_id.clone());
                 if let Some(job_id) = job_id {
-                    state.readiness_result(&key, &job_id)?;
+                    let result = state.readiness_result(&key, &job_id);
+                    registry.changed.notify_waiters();
+                    result?;
                 }
                 return Err(error);
             }
@@ -386,7 +397,14 @@ pub async fn prepare_readiness(
     let Some(binding) = resolve_binding(app, chat_id).await? else {
         return Ok(None);
     };
-    let identity = AdmissionIdentity::capture(&*session.lock().await, turn_nonce)?;
+    let (identity, session_changed, stopped) = {
+        let session = session.lock().await;
+        (
+            AdmissionIdentity::capture(&session, turn_nonce)?,
+            session.state_changed.clone(),
+            session.execution_cancellation.clone(),
+        )
+    };
     let mut keys = vec![
         app.runtime.tool_jobs.chat_scope_key(chat_id),
         ScopeKey::Worktree {
@@ -449,6 +467,7 @@ pub async fn prepare_readiness(
                 registered: false,
                 receipt: None,
                 cancel: None,
+                cancellation: None,
                 identity,
                 completed: None,
                 lease: None,
@@ -504,7 +523,7 @@ pub async fn prepare_readiness(
             #[cfg(test)]
             tests::admission_hook("before_submit").await;
             let receipt = jobs
-                .submit_readiness(job_binding, move |cancel| {
+                .submit_readiness_with_token(job_binding, move |cancel, cancellation| {
                     {
                         let mut state = worker_registry
                             .state
@@ -516,10 +535,12 @@ pub async fn prepare_readiness(
                             .filter(|entry| Arc::ptr_eq(&entry.submission, &worker_abandoned))
                         {
                             entry.cancel = Some(cancel.clone());
+                            entry.cancellation = Some(cancellation.clone());
                             entry.identity.scope_cancel = Some(cancel.clone());
                         }
                         if state.closed || worker_abandoned.load(Ordering::Acquire) {
                             cancel.store(true, Ordering::Release);
+                            cancellation.cancel();
                         }
                     }
                     async move {
@@ -527,7 +548,7 @@ pub async fn prepare_readiness(
                             .runtime
                             .tool_jobs
                             .scopes
-                            .acquire_wait(&keys, cancel.clone())
+                            .acquire_wait(&keys, cancel.clone(), cancellation)
                             .await;
                         let result = match lease {
                             Ok(lease) => {
@@ -624,72 +645,84 @@ pub async fn prepare_readiness(
             let Some(registry) = weak.upgrade() else {
                 return;
             };
-            {
+            let retention = {
                 let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = state
+                state
                     .entries
                     .get_mut(&key)
                     .filter(|entry| Arc::ptr_eq(&entry.submission, &owner_token))
-                {
-                    entry.receipt = Some(receipt.clone());
-                }
-            }
+                    .map(|entry| {
+                        entry.receipt = Some(receipt.clone());
+                        (entry.born + RETENTION, entry.cancellation.clone())
+                    })
+            };
             #[cfg(test)]
             tests::admission_hook("before_reply").await;
             let _ = reply.send(Ok(receipt.clone()));
             // Ready batches cannot pin a writer forever: cancellation, changed human frontier,
             // or bounded retention discards them, but only after build_batch actually joined.
+            let registry_changed = registry.changed.clone();
             drop(registry);
             let completed_receipt = receipt.clone();
-            loop {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                let Some(registry) = weak.upgrade() else {
-                    break;
+            if let Some((deadline, cancellation)) = retention {
+                let cancelled = async {
+                    if let Some(cancellation) = &cancellation {
+                        cancellation.cancelled().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
                 };
-                let invalid = {
-                    let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some(entry) = state
-                        .entries
-                        .get(&key)
-                        .filter(|entry| Arc::ptr_eq(&entry.submission, &owner_token))
-                    else {
+                tokio::pin!(cancelled);
+                let expires = tokio::time::sleep_until(deadline);
+                tokio::pin!(expires);
+                let mut invalidating = false;
+                loop {
+                    let registry_wake = registry_changed.notified();
+                    let session_wake = session_changed.notified();
+                    tokio::pin!(registry_wake, session_wake);
+                    registry_wake.as_mut().enable();
+                    session_wake.as_mut().enable();
+                    let Some(registry) = weak.upgrade() else {
                         break;
                     };
-                    state.closed
-                        || abandoned.load(Ordering::Acquire)
-                        || entry.born.elapsed() >= RETENTION
-                        || entry
-                            .cancel
-                            .as_ref()
-                            .is_some_and(|c| c.load(Ordering::Acquire))
-                };
-                let human_changed = {
-                    let s = session.lock().await;
-                    let state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    state
-                        .entries
-                        .get(&key)
-                        .filter(|entry| Arc::ptr_eq(&entry.submission, &owner_token))
-                        .is_some_and(|entry| !entry.identity.matches(&s))
-                };
-                if invalid || human_changed {
-                    let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(entry) = state
-                        .entries
-                        .get_mut(&key)
-                        .filter(|entry| Arc::ptr_eq(&entry.submission, &owner_token))
                     {
-                        if let Some(cancel) = &entry.cancel {
-                            cancel.store(true, Ordering::Release);
-                        }
-                        if entry.completed.is_some() {
-                            let mut entry = state.entries.remove(&key).expect("present entry");
-                            if let Some(lease) = entry.lease.take() {
-                                lease.settle();
-                            }
-                            registry.changed.notify_waiters();
+                        let s = session.lock().await;
+                        let mut state = registry.state.lock().unwrap_or_else(|e| e.into_inner());
+                        let closed = state.closed;
+                        let Some(entry) = state
+                            .entries
+                            .get_mut(&key)
+                            .filter(|entry| Arc::ptr_eq(&entry.submission, &owner_token))
+                        else {
                             break;
+                        };
+                        if !invalidating {
+                            invalidating = closed
+                                || abandoned.load(Ordering::Acquire)
+                                || stopped.is_cancelled()
+                                || cancellation.as_ref().is_some_and(|token| token.is_cancelled())
+                                || Instant::now() >= deadline
+                                || !entry.identity.matches(&s);
                         }
+                        if invalidating {
+                            entry.cancel();
+                            if entry.completed.is_some() {
+                                let mut entry = state.entries.remove(&key).expect("present entry");
+                                if let Some(lease) = entry.lease.take() {
+                                    lease.settle();
+                                }
+                                registry.changed.notify_waiters();
+                                break;
+                            }
+                        }
+                    }
+                    drop(registry);
+                    tokio::select! {
+                        _ = &mut registry_wake => {},
+                        _ = &mut session_wake, if !invalidating => {},
+                        _ = stopped.cancelled(), if !invalidating => {},
+                        _ = &mut cancelled, if !invalidating => {},
+                        _ = &mut expires, if !invalidating => {},
                     }
                 }
             }
@@ -1090,6 +1123,36 @@ mod tests {
         app.runtime.tool_jobs.shutdown().await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_review_releases_its_lease_on_a_new_message_without_clock_advance() {
+        let (_temp, app) = drop_fixture().await;
+        let key: Key = ("drop-v14".into(), "frontier-change".into());
+        let receipt = prepare_readiness(&app, &key.0, &key.1).await.unwrap().unwrap();
+        wait_for_readiness(&app, &key.0, &receipt, &key.1).await.unwrap();
+        let registry = &app.runtime.review_readiness;
+        assert!(registry.state.lock().unwrap().entries[&key].lease.is_some());
+        let session = app.chat.sessions.read().await.get(&key.0).cloned().unwrap();
+        tokio::time::pause();
+        let before = Instant::now();
+        session.lock().await.add_message(crate::call_validation::ChatMessage::new(
+            "user".into(), "a newer request".into(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let changed = registry.changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if !registry.state.lock().unwrap().entries.contains_key(&key) {
+                    break;
+                }
+                changed.await;
+            }
+        }).await.unwrap();
+        assert_eq!(Instant::now(), before);
+        registry.shutdown().await.unwrap();
+        app.runtime.tool_jobs.shutdown().await;
+    }
+
     fn failed_entry(nonce: &str) -> Entry {
         Entry {
             submission: Arc::new(AtomicBool::new(false)),
@@ -1109,6 +1172,7 @@ mod tests {
                 cancel_url: String::new(),
             }),
             cancel: None,
+            cancellation: None,
             identity: AdmissionIdentity::capture(&ChatSession::new("failed".into()), nonce)
                 .unwrap(),
             completed: Some(Err("preflight denied".into())),
@@ -1294,6 +1358,7 @@ mod tests {
                 registered: true,
                 receipt: None,
                 cancel: Some(cancel.clone()),
+                cancellation: None,
                 identity: AdmissionIdentity::capture(&ChatSession::new("ready".into()), "nonce")
                     .unwrap(),
                 completed: Some(Err("discard ready batch".into())),

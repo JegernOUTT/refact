@@ -59,6 +59,7 @@ pub async fn handle_v1_lsp_initialize(
         let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
         if workspace_roots_changed(&folders, &workspace_dirs) {
             *folders = workspace_dirs;
+            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
             true
         } else {
             false
@@ -127,7 +128,7 @@ pub async fn handle_v1_set_active_document(
         "ACTIVE_DOC {:?}",
         crate::nicer_logs::last_n_chars(&path.to_string_lossy().to_string(), 30)
     );
-    *global_context.documents_state.active_file_path.lock().await = Some(path);
+    files_in_workspace::set_active_file_path(&global_context, path).await;
     Ok(Response::builder()
         .status(StatusCode::OK)
         .body(Body::from(json!({"success": true}).to_string()))
@@ -150,7 +151,11 @@ pub async fn handle_v1_lsp_add_folder(
     let cpath = crate::files_correction::canonical_path(file_path.to_string_lossy().into_owned());
     let changed = {
         let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        add_workspace_root_to_set(&mut folders, cpath)
+        let changed = add_workspace_root_to_set(&mut folders, cpath);
+        if changed {
+            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
+        }
+        changed
     };
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;
@@ -206,7 +211,11 @@ pub async fn handle_v1_lsp_remove_folder(
     let cpath = crate::files_correction::canonical_path(file_path.to_string_lossy().into_owned());
     let changed = {
         let mut folders = app.gcx.documents_state.workspace_folders.lock().unwrap();
-        remove_workspace_root_from_set(&mut folders, &cpath)
+        let changed = remove_workspace_root_from_set(&mut folders, &cpath);
+        if changed {
+            app.gcx.client_state_refresh.workspace_changed(&app.gcx);
+        }
+        changed
     };
     if changed {
         files_in_workspace::on_workspaces_init(global_context.clone()).await;

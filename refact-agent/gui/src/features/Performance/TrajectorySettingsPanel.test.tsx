@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import { afterEach, describe, expect, it } from "vitest";
 import { http, HttpResponse } from "msw";
 
 import type { TrajectorySettingsResponse } from "../../services/refact/performance";
@@ -11,6 +16,7 @@ const configState = {
     apiKey: null,
     host: "web" as const,
     lspPort: 8001,
+    lspUrl: "http://127.0.0.1:8001",
     themeProps: { appearance: "dark" as const },
   },
 };
@@ -229,16 +235,20 @@ function settingsResponseWithNewLimits(): TrajectorySettingsResponse {
 }
 
 function renderPanel() {
-  return render(<TrajectorySettingsPanel />, { preloadedState: configState });
+  const view = render(<TrajectorySettingsPanel />, {
+    preloadedState: configState,
+  });
+  view.store.dispatch(startEventBus());
+  stopBus = () => view.store.dispatch(stopEventBus());
+  return view;
 }
+
+let stopBus: (() => void) | undefined;
+afterEach(() => stopBus?.());
 
 describe("TrajectorySettingsPanel", () => {
   it("renders API-provided groups, values, and restart labels", async () => {
-    server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponse()),
-      ),
-    );
+    catalogEventBus({ "settings.trajectory": settingsResponse() });
 
     renderPanel();
 
@@ -254,10 +264,8 @@ describe("TrajectorySettingsPanel", () => {
 
   it("blocks save for invalid values and shows the advertised range", async () => {
     let saves = 0;
+    catalogEventBus({ "settings.trajectory": settingsResponse() });
     server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponse()),
-      ),
       http.post("*/v1/trajectory-settings", () => {
         saves += 1;
         return HttpResponse.json(settingsResponse());
@@ -280,10 +288,8 @@ describe("TrajectorySettingsPanel", () => {
 
   it("saves the edited complete config and shows backend field failures", async () => {
     let savedBody: unknown = null;
+    catalogEventBus({ "settings.trajectory": settingsResponse() });
     server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponse()),
-      ),
       http.post("*/v1/trajectory-settings", async ({ request }) => {
         savedBody = await request.json();
         return HttpResponse.json(
@@ -321,15 +327,15 @@ describe("TrajectorySettingsPanel", () => {
     let savedBody: unknown = null;
     const response = settingsResponse();
     const config = { ...response.config, some_future_engine_setting: 42 };
+    catalogEventBus({
+      "settings.trajectory": {
+        ...response,
+        config,
+        current: config,
+        defaults: { ...response.defaults, some_future_engine_setting: 42 },
+      },
+    });
     server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json({
-          ...response,
-          config,
-          current: config,
-          defaults: { ...response.defaults, some_future_engine_setting: 42 },
-        }),
-      ),
       http.post("*/v1/trajectory-settings", async ({ request }) => {
         savedBody = await request.json();
         return HttpResponse.json(response);
@@ -356,10 +362,10 @@ describe("TrajectorySettingsPanel", () => {
     let savedBody: unknown = null;
     const response = settingsResponse();
     const config = { ...response.config, some_future_engine_setting: 42 };
+    catalogEventBus({
+      "settings.trajectory": { ...response, config, current: config },
+    });
     server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json({ ...response, config, current: config }),
-      ),
       http.post("*/v1/trajectory-settings", async ({ request }) => {
         savedBody = await request.json();
         return HttpResponse.json(response);
@@ -388,11 +394,7 @@ describe("TrajectorySettingsPanel", () => {
   });
 
   it("resets the draft to API-provided defaults", async () => {
-    server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponse()),
-      ),
-    );
+    catalogEventBus({ "settings.trajectory": settingsResponse() });
     const { user } = renderPanel();
 
     const input = await screen.findByRole("spinbutton", {
@@ -406,11 +408,7 @@ describe("TrajectorySettingsPanel", () => {
   });
 
   it("renders the new limit groups with their fields", async () => {
-    server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponseWithNewLimits()),
-      ),
-    );
+    catalogEventBus({ "settings.trajectory": settingsResponseWithNewLimits() });
 
     renderPanel();
 
@@ -434,11 +432,7 @@ describe("TrajectorySettingsPanel", () => {
   });
 
   it("still routes the optimization warning to the Performance optimizations group", async () => {
-    server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json(settingsResponseWithNewLimits()),
-      ),
-    );
+    catalogEventBus({ "settings.trajectory": settingsResponseWithNewLimits() });
     const { user } = renderPanel();
 
     const toggle = await screen.findByRole("switch", {
@@ -458,26 +452,24 @@ describe("TrajectorySettingsPanel", () => {
   it("still renders unknown server fields under Additional settings", async () => {
     const response = settingsResponseWithNewLimits();
     const config = { ...response.config, some_future_engine_setting: 42 };
-    server.use(
-      http.get("*/v1/trajectory-settings", () =>
-        HttpResponse.json({
-          ...response,
-          config,
-          current: config,
-          defaults: { ...response.defaults, some_future_engine_setting: 42 },
-          fields: [
-            ...response.fields,
-            {
-              name: "some_future_engine_setting",
-              value_type: "integer",
-              minimum: 1,
-              maximum: 1000,
-              apply_mode: "live",
-            },
-          ],
-        }),
-      ),
-    );
+    catalogEventBus({
+      "settings.trajectory": {
+        ...response,
+        config,
+        current: config,
+        defaults: { ...response.defaults, some_future_engine_setting: 42 },
+        fields: [
+          ...response.fields,
+          {
+            name: "some_future_engine_setting",
+            value_type: "integer",
+            minimum: 1,
+            maximum: 1000,
+            apply_mode: "live",
+          },
+        ],
+      },
+    });
 
     renderPanel();
 

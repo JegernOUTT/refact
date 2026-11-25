@@ -89,11 +89,11 @@ function sideExists(
   return Boolean(side && data?.exists);
 }
 
-export function GitDiffViewer({ descriptor, surfaceKey }: GitDiffViewerProps) {
+export function GitDiffViewer({ descriptor }: GitDiffViewerProps) {
   const dispatch = useAppDispatch();
   const prefs = useAppSelector(selectGitDiffViewerPrefs);
   const { canOpen, openFile } = useOpenFileInApp();
-  const { left, right, refreshAll } = useGitDiffSides(descriptor, surfaceKey);
+  const { left, right, refreshAll } = useGitDiffSides(descriptor);
   const [controller, setController] = useState<DiffEditorsController | null>(
     null,
   );

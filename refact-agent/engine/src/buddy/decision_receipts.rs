@@ -72,6 +72,7 @@ pub fn reserve(session: &mut ChatSession, receipt: DecisionReceipt) -> Result<bo
     session
         .native_decision_receipts
         .push(serde_json::to_value(receipt).map_err(|e| e.to_string())?);
+    notify_changed(session);
     Ok(true)
 }
 
@@ -118,8 +119,26 @@ pub fn replace(session: &mut ChatSession, receipt: DecisionReceipt) {
     }) {
         if let Ok(value) = serde_json::to_value(receipt) {
             *slot = value;
+            notify_changed(session);
         }
     }
+}
+
+fn notify_changed(session: &ChatSession) {
+    if let Some(publisher) = session.work_catalog_publisher.upgrade() {
+        publisher.activity.native_inputs_changed();
+    }
+}
+
+pub(crate) fn recent_visible<'a>(
+    session: &'a ChatSession,
+    root: &'a str,
+    engine: &'a str,
+) -> impl Iterator<Item = DecisionReceipt> + 'a {
+    session.native_decision_receipts.iter().rev()
+        .filter_map(|raw| serde_json::from_value::<DecisionReceipt>(raw.clone()).ok())
+        .filter(move |receipt| receipt.project_root == root && receipt.chat_id == session.chat_id)
+        .map(move |receipt| visible(session, receipt, engine))
 }
 
 pub fn visible(
@@ -127,19 +146,7 @@ pub fn visible(
     mut receipt: DecisionReceipt,
     engine: &str,
 ) -> DecisionReceipt {
-    if receipt.version > session.trajectory_committed_version && receipt.followup != "not_requested"
-    {
-        receipt.followup = "unknown".into();
-    }
-    let decision_version = if receipt.decision_version == 0 {
-        receipt.version
-    } else {
-        receipt.decision_version
-    };
-    if decision_version > session.trajectory_committed_version {
-        receipt.status = "unknown".into();
-        receipt.reason = Some("Outcome has not been durably committed".into());
-    } else if receipt.status == "queued" && receipt.engine_identity != engine {
+    if receipt.status == "queued" && receipt.engine_identity != engine {
         receipt.status = "unknown".into();
         receipt.reason = Some(
             "Engine restarted before an authoritative outcome; never automatically replayed".into(),
@@ -171,13 +178,16 @@ pub fn visible(
     receipt
 }
 
-/// Rebase only receipts loaded from an authoritative snapshot. Live unsaved receipts must never
-/// pass through this path; their own version remains subject to commit acknowledgement.
+/// Rebase receipts loaded from a snapshot without restoring followup execution authority.
 pub fn restored(mut values: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
     for value in &mut values {
         if let Ok(mut receipt) = serde_json::from_value::<DecisionReceipt>(value.clone()) {
             receipt.version = 0;
             receipt.decision_version = 0;
+            if matches!(receipt.followup.as_str(), "pending" | "dispatching") {
+                receipt.followup = "unavailable".into();
+                receipt.reason = Some("The previous engine stopped before recording the follow-up outcome; no work was replayed".into());
+            }
             if let Ok(raw) = serde_json::to_value(receipt) {
                 *value = raw;
             }

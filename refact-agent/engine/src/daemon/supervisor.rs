@@ -5,6 +5,7 @@
 //! exercise readiness, graceful shutdown, and crash-loop handling without launching the full engine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +21,9 @@ use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::daemon::events::EventBus;
+use super::event_bus::{self, FeedStatus, WorkerFeed};
+use crate::event_bus::hub::Hub;
+use refact_runtime_api::event_bus::payload::WorkerState as Health;
 use crate::daemon::lock::{
     probe_workspace_lease, WorkspaceLeaseConflict, WORKSPACE_BUSY_EXIT_CODE, WORKSPACE_BUSY_MARKER,
 };
@@ -29,7 +33,6 @@ use crate::daemon::state::{now_ms, ProxyActivity};
 
 const READINESS_POLL: Duration = Duration::from_millis(250);
 const READINESS_TIMEOUT: Duration = Duration::from_secs(120);
-const LSP_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
 const KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const STOP_ALL_CONCURRENCY: usize = 8;
@@ -102,7 +105,6 @@ pub struct WorkerInfo {
 #[derive(Debug, Clone)]
 struct WorkerLaunchSpec {
     project_id: String,
-    slug: String,
     root: PathBuf,
     settings: ProjectSettings,
 }
@@ -111,7 +113,6 @@ impl From<&ProjectEntry> for WorkerLaunchSpec {
     fn from(entry: &ProjectEntry) -> Self {
         Self {
             project_id: entry.id.clone(),
-            slug: entry.slug.clone(),
             root: entry.root.clone(),
             settings: entry.settings.clone(),
         }
@@ -122,11 +123,15 @@ struct WorkerRecord {
     info: WorkerInfo,
     child: Option<Child>,
     instance_token: Option<String>,
+    broker_secret: Option<String>,
     generation: u64,
     wake_only: bool,
     crash_history: VecDeque<u64>,
     restart_not_before_ms: u64,
     monitor_task: Option<JoinHandle<()>>,
+    feed: Option<WorkerFeed>,
+    lsp_bound: bool,
+    exit_signal: ChildExitSignal,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -152,6 +157,8 @@ impl Default for ProxyRestartTracker {
 struct WorkerSlot {
     op_lock: Mutex<()>,
     record: Mutex<WorkerRecord>,
+    feed_guard: Arc<SyncMutex<()>>,
+    ready_changes: watch::Sender<u64>,
 }
 
 pub struct Supervisor {
@@ -164,6 +171,10 @@ pub struct Supervisor {
     wake_shutdown: std::sync::atomic::AtomicBool,
     installation_fence: Arc<tokio::sync::RwLock<()>>,
     events: EventBus,
+    bus_hub: Arc<Hub>,
+    bus_chats: event_bus::ManagedChats,
+    bus_updates: watch::Sender<u64>,
+    bus_client: reqwest::Client,
     daemon_dir: PathBuf,
     daemon_auth_token: Option<String>,
     daemon_port: RwLock<u16>,
@@ -224,6 +235,15 @@ impl Supervisor {
             wake_shutdown: std::sync::atomic::AtomicBool::new(false),
             installation_fence: Arc::new(tokio::sync::RwLock::new(())),
             events,
+            bus_hub: Arc::new(Hub::new()),
+            bus_chats: event_bus::ManagedChats::new(SyncRwLock::new(Default::default())),
+            bus_updates: watch::channel(0).0,
+            bus_client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .build()
+                .expect("failed to build supervisor event-bus client"),
             daemon_dir,
             daemon_auth_token,
             daemon_port: RwLock::new(daemon_port),
@@ -249,6 +269,127 @@ impl Supervisor {
                 .expect("failed to build daemon supervisor http client"),
             shutdown_tx,
         })
+    }
+
+    pub(super) fn daemon_bus(&self) -> event_bus::DaemonBus {
+        event_bus::DaemonBus::new(
+            self.bus_hub.clone(),
+            self.bus_chats.clone(),
+            self.bus_updates.clone(),
+        )
+    }
+
+    pub(super) async fn seed_offline_health(&self, project: &str) {
+        let workers = self.workers.read().await;
+        let key = refact_runtime_api::event_bus::TopicKey {
+            topic: refact_runtime_api::event_bus::Topic::WorkerHealth,
+            scope: refact_runtime_api::event_bus::Scope::project(project),
+        };
+        if let Some(slot) = workers.get(project) {
+            let _record = slot.record.lock().await;
+            if self
+                .bus_hub
+                .cursor(&crate::event_bus::hub::Partition::Project, &key)
+                .is_none()
+            {
+                event_bus::publish_health(&self.bus_hub, project, Health::Offline, None);
+            }
+        } else if self
+            .bus_hub
+            .cursor(&crate::event_bus::hub::Partition::Project, &key)
+            .is_none()
+        {
+            event_bus::publish_health(&self.bus_hub, project, Health::Offline, None);
+        }
+    }
+
+    pub(super) async fn bus_live(&self, project: &str) -> bool {
+        let Some(slot) = self.get_slot(project).await else {
+            return false;
+        };
+        let record = slot.record.lock().await;
+        record
+            .feed
+            .as_ref()
+            .is_some_and(|feed| *feed.status.borrow() == FeedStatus::Live)
+    }
+
+    pub(super) async fn mark_lsp_bound(&self, project: &str, pid: u32, nonce: &str) -> bool {
+        let Some(slot) = self.get_slot(project).await else {
+            return false;
+        };
+        let mut record = slot.record.lock().await;
+        if !matches!(
+            record.info.state,
+            WorkerState::Starting | WorkerState::Ready
+        ) || record.info.pid != Some(pid)
+            || !record
+                .instance_token
+                .as_ref()
+                .is_some_and(|expected| super::auth::token_matches(nonce, expected))
+        {
+            return false;
+        }
+        record.lsp_bound = true;
+        slot.notify_readiness();
+        true
+    }
+
+    fn start_feed(&self, slot: &WorkerSlot, record: &mut WorkerRecord, nonce: &str) {
+        record.exit_signal = ChildExitSignal::new(record.info.pid);
+        let _guard = slot.feed_guard.lock();
+        record.feed.take();
+        record.lsp_bound = false;
+        event_bus::publish_health(
+            &self.bus_hub,
+            &record.info.project_id,
+            Health::Starting,
+            Some(event_bus::worker_instance(nonce)),
+        );
+        record.feed = Some(WorkerFeed::start(
+            self.bus_hub.clone(),
+            slot.feed_guard.clone(),
+            self.bus_client.clone(),
+            record.info.project_id.clone(),
+            record.info.http_port,
+            nonce,
+            record.broker_secret.as_deref().unwrap_or_default(),
+            self.bus_chats.clone(),
+            self.bus_updates.clone(),
+        ));
+        slot.notify_readiness();
+        event_bus::signal_change(&self.bus_updates);
+    }
+
+    fn mark_feed_ready(&self, slot: &WorkerSlot, record: &WorkerRecord) {
+        let _guard = slot.feed_guard.lock();
+        if let Some(feed) = &record.feed {
+            feed.mark_ready();
+            if *feed.status.borrow() == FeedStatus::Live {
+                event_bus::publish_health(
+                    &self.bus_hub,
+                    &record.info.project_id,
+                    Health::Ready,
+                    record
+                        .instance_token
+                        .as_deref()
+                        .map(event_bus::worker_instance),
+                );
+            }
+        }
+        slot.notify_readiness();
+        event_bus::signal_change(&self.bus_updates);
+    }
+
+    fn stop_feed(&self, slot: &WorkerSlot, record: &mut WorkerRecord, health: Health) {
+        let _guard = slot.feed_guard.lock();
+        record.feed.take();
+        record.lsp_bound = false;
+        self.bus_chats.write().remove(&record.info.project_id);
+        event_bus::signal_change(&self.bus_updates);
+        event_bus::invalidate_worker(&self.bus_hub, &record.info.project_id);
+        event_bus::publish_health(&self.bus_hub, &record.info.project_id, health, None);
+        slot.notify_readiness();
     }
 
     pub fn request_shutdown(&self, reason: String) {
@@ -469,8 +610,15 @@ impl Supervisor {
             if !consume().await? {
                 return Ok(None);
             }
+            let broker_secret = event_bus::new_broker_secret();
             let child = self
-                .spawn_child_fenced(&spec, ports, &nonce, Some((fence, expires_at_ms)))
+                .spawn_child_fenced(
+                    &spec,
+                    ports,
+                    &nonce,
+                    &broker_secret,
+                    Some((fence, expires_at_ms)),
+                )
                 .await?;
             let pid = child.id();
             let mut record = slot.record.lock().await;
@@ -479,6 +627,7 @@ impl Supervisor {
             record.wake_only = true;
             record.child = Some(child);
             record.instance_token = Some(nonce.clone());
+            record.broker_secret = Some(broker_secret);
             record.info = WorkerInfo {
                 project_id: entry.id.clone(),
                 pid,
@@ -487,6 +636,7 @@ impl Supervisor {
                 state: WorkerState::Starting,
                 last_error: None,
             };
+            self.start_feed(&slot, &mut record, &nonce);
             (pid, record.generation)
         };
         match self
@@ -504,6 +654,7 @@ impl Supervisor {
                 let mut record = slot.record.lock().await;
                 if record.generation == generation {
                     record.info.state = WorkerState::Ready;
+                    self.mark_feed_ready(&slot, &record);
                     record.monitor_task = Some(self.monitor_handle(slot.clone(), spec, generation));
                 }
                 Ok(Some(record.info.clone()))
@@ -811,12 +962,8 @@ impl Supervisor {
         else {
             return;
         };
-        if let Some(info) = self.worker_info(&project_id).await {
-            if matches!(info.state, WorkerState::Ready)
-                && self.worker_answers_ping(info.http_port).await
-            {
-                return;
-            }
+        if self.bus_live(&project_id).await {
+            return;
         }
         let supervisor = self.clone();
         let mut restarts = self.proxy_restarts.lock().await;
@@ -834,14 +981,6 @@ impl Supervisor {
             }
             (project_id, generation)
         });
-    }
-
-    async fn worker_answers_ping(&self, http_port: u16) -> bool {
-        let url = format!("http://127.0.0.1:{http_port}/v1/ping");
-        matches!(
-            self.client.get(url).send().await,
-            Ok(response) if response.status().is_success()
-        )
     }
 
     pub async fn worker_count(&self) -> u64 {
@@ -1094,8 +1233,15 @@ impl Supervisor {
                 };
                 let ports = reservation.ports();
                 let nonce = uuid::Uuid::new_v4().to_string();
+                let broker_secret = event_bus::new_broker_secret();
                 let child = match self
-                    .spawn_child_fenced(&spec, ports, &nonce, Some((fence, u64::MAX)))
+                    .spawn_child_fenced(
+                        &spec,
+                        ports,
+                        &nonce,
+                        &broker_secret,
+                        Some((fence, u64::MAX)),
+                    )
                     .await
                 {
                     Ok(child) => child,
@@ -1112,6 +1258,7 @@ impl Supervisor {
                 record.wake_only = false;
                 record.child = Some(child);
                 record.instance_token = Some(nonce.clone());
+                record.broker_secret = Some(broker_secret);
                 record.info = WorkerInfo {
                     project_id: spec.project_id.clone(),
                     pid,
@@ -1120,6 +1267,7 @@ impl Supervisor {
                     state: WorkerState::Starting,
                     last_error: None,
                 };
+                self.start_feed(&slot, &mut record, &nonce);
                 (pid, record.generation, reservation, nonce)
             };
             let ports = reservation.ports();
@@ -1188,6 +1336,7 @@ impl Supervisor {
                             abort_task(&mut record.monitor_task);
                             record.monitor_task = Some(monitor);
                             record.info.state = WorkerState::Ready;
+                            self.mark_feed_ready(&slot, &record);
                             record.info.last_error = None;
                             record.info.clone()
                         } else {
@@ -1356,28 +1505,29 @@ impl Supervisor {
     }
 
     async fn wait_for_ready_state(&self, project_id: &str) -> Result<WorkerInfo, String> {
-        let deadline = Instant::now() + READINESS_TIMEOUT;
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
-        loop {
-            let info = self
-                .worker_info(project_id)
-                .await
-                .ok_or_else(|| "worker unavailable".to_string())?;
-            match &info.state {
-                WorkerState::Ready => return Ok(info),
-                WorkerState::Starting => {}
-                _ => return Err(worker_unavailable_reason(&info)),
-            }
-            if Instant::now() >= deadline {
-                return Err("worker readiness timed out".to_string());
-            }
-            tokio::select! {
-                _ = shutdown_requested(&mut shutdown_rx) => {
-                    return Err("worker startup cancelled by daemon shutdown".to_string());
+        let slot = self
+            .get_slot(project_id)
+            .await
+            .ok_or("worker unavailable")?;
+        let mut changes = slot.ready_changes.subscribe();
+        let mut shutdown = self.shutdown_tx.subscribe();
+        let wait = async {
+            loop {
+                let info = slot.record.lock().await.info.clone();
+                match &info.state {
+                    WorkerState::Ready => return Ok(info),
+                    WorkerState::Starting => {}
+                    _ => return Err(worker_unavailable_reason(&info)),
                 }
-                _ = tokio::time::sleep(READINESS_POLL) => {}
+                tokio::select! {
+                    _ = shutdown_requested(&mut shutdown) => return Err("worker startup cancelled by daemon shutdown".into()),
+                    _ = changes.changed() => {},
+                }
             }
-        }
+        };
+        tokio::time::timeout(READINESS_TIMEOUT, wait)
+            .await
+            .map_err(|_| "worker readiness timed out".to_string())?
     }
 
     async fn spawn_child_fenced(
@@ -1385,13 +1535,13 @@ impl Supervisor {
         spec: &WorkerLaunchSpec,
         ports: PortPair,
         nonce: &str,
+        broker_secret: &str,
         fence: Option<(u64, u64)>,
     ) -> Result<Child, String> {
-        let mut command = self.worker_command(spec, ports, nonce).await?;
-        let log_path = self
-            .daemon_dir
-            .join("logs")
-            .join(format!("worker-{}.log", spec.slug));
+        let log_path = self.worker_log_path(spec)?;
+        let mut command = self
+            .worker_command(spec, ports, nonce, broker_secret, &log_path)
+            .await?;
         let _ = std::fs::create_dir_all(log_path.parent().unwrap_or(&self.daemon_dir));
         if let Ok(stdout_log) = std::fs::OpenOptions::new()
             .create(true)
@@ -1428,11 +1578,26 @@ impl Supervisor {
             .map_err(|error| format!("failed to spawn worker command: {error}"))
     }
 
+    fn worker_log_path(&self, spec: &WorkerLaunchSpec) -> Result<PathBuf, String> {
+        if !spec.root.is_absolute() {
+            return Err("worker project root must be absolute".into());
+        }
+        let daemon_dir = std::path::absolute(&self.daemon_dir)
+            .map_err(|error| format!("failed to resolve worker log directory: {error}"))?;
+        Ok(super::paths::project_worker_log_path(
+            &daemon_dir,
+            &spec.project_id,
+            &spec.root,
+        ))
+    }
+
     async fn worker_command(
         &self,
         spec: &WorkerLaunchSpec,
         ports: PortPair,
         nonce: &str,
+        broker_secret: &str,
+        log_path: &Path,
     ) -> Result<tokio::process::Command, String> {
         let mut command = self.worker_command_base()?;
         command.args(worker_args(
@@ -1440,8 +1605,9 @@ impl Supervisor {
             ports,
             nonce,
             *self.daemon_port.read().await,
-            self.daemon_dir.clone(),
+            log_path,
         ));
+        command.env(event_bus::BROKER_SECRET_ENV, broker_secret);
         if let Some(token) = &self.daemon_auth_token {
             command.env("REFACT_DAEMON_TOKEN", token);
         }
@@ -1477,49 +1643,44 @@ impl Supervisor {
         slot: &Arc<WorkerSlot>,
         generation: u64,
         pid: Option<u32>,
-        http_port: u16,
-        lsp_port: u16,
-        nonce: &str,
+        _http_port: u16,
+        _lsp_port: u16,
+        _nonce: &str,
     ) -> Result<ReadinessOutcome, String> {
-        let deadline = Instant::now() + READINESS_TIMEOUT;
-        let url = format!("http://127.0.0.1:{http_port}/v1/ping");
+        let deadline = tokio::time::Instant::now() + READINESS_TIMEOUT;
         let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut changes = slot.ready_changes.subscribe();
+        let (mut feed, exit_signal) = {
+            let record = slot.record.lock().await;
+            let Some(feed) = &record.feed else {
+                return Ok(ReadinessOutcome::Superseded(record.info.clone()));
+            };
+            (feed.status.clone(), record.exit_signal.clone())
+        };
         loop {
             if self.wake_shutdown.load(std::sync::atomic::Ordering::SeqCst) {
                 return Ok(ReadinessOutcome::Shutdown);
             }
-            if let Some(info) = info_if_generation_changed(slot, generation).await {
-                return Ok(ReadinessOutcome::Superseded(info));
-            }
-            if let Some(exit_code) = take_exited_child(slot, generation).await? {
+            if let Some(exit_code) = take_exited_child(self, slot, generation).await? {
                 return Ok(ReadinessOutcome::Exited(exit_code));
             }
-            if let Some(info) = info_if_pid_changed(slot, generation, pid).await {
-                return Ok(ReadinessOutcome::Superseded(info));
-            }
-            if Instant::now() >= deadline {
-                return Ok(ReadinessOutcome::Timeout);
-            }
-            let response = tokio::select! {
-                _ = shutdown_requested(&mut shutdown_rx) => return Ok(ReadinessOutcome::Shutdown),
-                response = self.client.get(&url).send() => response,
-            };
-            if let Ok(response) = response {
-                if let Ok(body) = response.text().await {
-                    if !body.trim().is_empty() && body.trim() != nonce {
-                        return Ok(ReadinessOutcome::ForeignResponder);
-                    }
-                    if body.trim() == nonce
-                        && lsp_port_accepts(lsp_port).await
-                        && info_if_pid_changed(slot, generation, pid).await.is_none()
-                    {
-                        return Ok(ReadinessOutcome::Ready);
-                    }
+            {
+                let record = slot.record.lock().await;
+                if record.generation != generation || record.info.pid != pid {
+                    return Ok(ReadinessOutcome::Superseded(record.info.clone()));
+                }
+                match *feed.borrow() {
+                    FeedStatus::Live if record.lsp_bound => return Ok(ReadinessOutcome::Ready),
+                    FeedStatus::Foreign => return Ok(ReadinessOutcome::ForeignResponder),
+                    _ => {}
                 }
             }
             tokio::select! {
                 _ = shutdown_requested(&mut shutdown_rx) => return Ok(ReadinessOutcome::Shutdown),
-                _ = tokio::time::sleep(READINESS_POLL) => {}
+                _ = tokio::time::sleep_until(deadline) => return Ok(ReadinessOutcome::Timeout),
+                _ = changes.changed() => {},
+                _ = feed.changed() => {},
+                _ = exit_signal.wait() => {},
             }
         }
     }
@@ -1586,9 +1747,14 @@ impl Supervisor {
         spec: WorkerLaunchSpec,
         generation: u64,
     ) {
+        let mut changes = slot.ready_changes.subscribe();
+        let exit_signal = slot.record.lock().await.exit_signal.clone();
         loop {
-            tokio::time::sleep(READINESS_POLL).await;
-            let exit_code = match take_exited_child(&slot, generation).await {
+            tokio::select! {
+                _ = exit_signal.wait() => {},
+                _ = changes.changed() => if !self.generation_is_active(&slot, generation).await { return; },
+            }
+            let exit_code = match take_exited_child(&self, &slot, generation).await {
                 Ok(Some(exit_code)) => exit_code,
                 Ok(None) => {
                     if !self.generation_is_active(&slot, generation).await {
@@ -1772,6 +1938,12 @@ impl Supervisor {
             } else {
                 WorkerState::Stopped
             };
+            let health = if record.info.state == WorkerState::Stopping {
+                Health::Draining
+            } else {
+                Health::Offline
+            };
+            self.stop_feed(slot, &mut record, health);
             (record.generation, was_ready)
         };
         let (http_port, had_child) = {
@@ -1814,6 +1986,7 @@ impl Supervisor {
             record.info.pid = None;
             record.info.state = WorkerState::Stopped;
             record.info.last_error = None;
+            self.stop_feed(slot, &mut record, Health::Offline);
             record.info.clone()
         };
         if emit_event {
@@ -1831,18 +2004,19 @@ impl Supervisor {
         generation: u64,
         timeout: Duration,
     ) -> Result<GenerationExit, String> {
-        let deadline = Instant::now() + timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let exit_signal = slot.record.lock().await.exit_signal.clone();
         loop {
-            match poll_generation_child(slot, generation).await? {
+            match poll_generation_child(self, slot, generation).await? {
                 ChildPoll::Exited(_) => return Ok(GenerationExit::Exited),
                 ChildPoll::NoChild => return Ok(GenerationExit::NoChild),
                 ChildPoll::Superseded => return Ok(GenerationExit::Superseded),
                 ChildPoll::Running => {}
             }
-            if Instant::now() >= deadline {
-                return Ok(GenerationExit::Timeout);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => return Ok(GenerationExit::Timeout),
+                _ = exit_signal.wait() => {},
             }
-            tokio::time::sleep(READINESS_POLL).await;
         }
     }
 
@@ -1945,6 +2119,7 @@ impl Supervisor {
             },
             last_error: Some(reason),
         };
+        self.stop_feed(slot, &mut record, Health::Offline);
         record.info.clone()
     }
 
@@ -1970,14 +2145,22 @@ impl Supervisor {
             },
             last_error: Some(reason),
         };
+        self.stop_feed(slot, &mut record, Health::Offline);
         record.info.clone()
     }
 }
 
 impl WorkerSlot {
+    fn notify_readiness(&self) {
+        self.ready_changes
+            .send_modify(|value| *value = value.wrapping_add(1));
+    }
+
     fn new(project_id: String) -> Self {
         Self {
             op_lock: Mutex::new(()),
+            feed_guard: Arc::new(SyncMutex::new(())),
+            ready_changes: watch::channel(0).0,
             record: Mutex::new(WorkerRecord {
                 info: WorkerInfo {
                     project_id,
@@ -1989,11 +2172,15 @@ impl WorkerSlot {
                 },
                 child: None,
                 instance_token: None,
+                broker_secret: None,
                 generation: 0,
                 wake_only: false,
                 crash_history: VecDeque::new(),
                 restart_not_before_ms: 0,
                 monitor_task: None,
+                feed: None,
+                lsp_bound: false,
+                exit_signal: ChildExitSignal::default(),
             }),
         }
     }
@@ -2046,49 +2233,82 @@ fn worker_args(
     ports: PortPair,
     nonce: &str,
     daemon_port: u16,
-    daemon_dir: PathBuf,
-) -> Vec<String> {
+    log_path: &Path,
+) -> Vec<OsString> {
     let mut args = vec![
-        "--workspace-folder".to_string(),
-        spec.root.to_string_lossy().to_string(),
-        "--http-port".to_string(),
-        ports.http_port.to_string(),
-        "--http-host".to_string(),
-        "127.0.0.1".to_string(),
-        "--lsp-port".to_string(),
-        ports.lsp_port.to_string(),
-        "--ping-message".to_string(),
-        nonce.to_string(),
-        "--project-id".to_string(),
-        spec.project_id.clone(),
-        "--daemon-endpoint".to_string(),
-        format!("http://127.0.0.1:{daemon_port}"),
-        "--logs-to-file".to_string(),
-        daemon_dir
-            .join("logs")
-            .join(format!("worker-{}.log", spec.slug))
-            .to_string_lossy()
-            .to_string(),
+        "--workspace-folder".into(),
+        spec.root.to_string_lossy().into_owned().into(),
+        "--http-port".into(),
+        ports.http_port.to_string().into(),
+        "--http-host".into(),
+        "127.0.0.1".into(),
+        "--lsp-port".into(),
+        ports.lsp_port.to_string().into(),
+        "--ping-message".into(),
+        nonce.into(),
+        "--project-id".into(),
+        spec.project_id.clone().into(),
+        "--daemon-endpoint".into(),
+        format!("http://127.0.0.1:{daemon_port}").into(),
+        "--logs-to-file".into(),
+        log_path.as_os_str().to_owned(),
     ];
     if spec.settings.ast {
-        args.push("--ast".to_string());
-        args.push("--ast-max-files".to_string());
-        args.push(spec.settings.ast_max_files.to_string());
+        args.push("--ast".into());
+        args.push("--ast-max-files".into());
+        args.push(spec.settings.ast_max_files.to_string().into());
     }
     args
 }
 
+#[derive(Clone, Default)]
+struct ChildExitSignal {
+    #[cfg(target_os = "linux")]
+    pidfd: Option<Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>>,
+}
+
+impl ChildExitSignal {
+    fn new(_pid: Option<u32>) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = _pid {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0_u32) };
+            if fd >= 0 {
+                let fd = unsafe { OwnedFd::from_raw_fd(fd as _) };
+                if let Ok(pidfd) = tokio::io::unix::AsyncFd::new(fd) {
+                    return Self {
+                        pidfd: Some(Arc::new(pidfd)),
+                    };
+                }
+            }
+        }
+        Self::default()
+    }
+
+    async fn wait(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(pidfd) = &self.pidfd {
+            if pidfd.readable().await.is_ok() {
+                return;
+            }
+        }
+        tokio::time::sleep(READINESS_POLL).await;
+    }
+}
+
 async fn take_exited_child(
+    supervisor: &Supervisor,
     slot: &Arc<WorkerSlot>,
     generation: u64,
 ) -> Result<Option<Option<i32>>, String> {
-    match poll_generation_child(slot, generation).await? {
+    match poll_generation_child(supervisor, slot, generation).await? {
         ChildPoll::Exited(exit_code) => Ok(Some(exit_code)),
         ChildPoll::Running | ChildPoll::NoChild | ChildPoll::Superseded => Ok(None),
     }
 }
 
 async fn poll_generation_child(
+    supervisor: &Supervisor,
     slot: &Arc<WorkerSlot>,
     generation: u64,
 ) -> Result<ChildPoll, String> {
@@ -2105,6 +2325,7 @@ async fn poll_generation_child(
             record.child = None;
             record.instance_token = None;
             record.info.pid = None;
+            supervisor.stop_feed(slot, &mut record, Health::Offline);
             Ok(ChildPoll::Exited(code))
         }
         Ok(None) => Ok(ChildPoll::Running),
@@ -2115,23 +2336,6 @@ async fn poll_generation_child(
 async fn info_if_generation_changed(slot: &Arc<WorkerSlot>, generation: u64) -> Option<WorkerInfo> {
     let record = slot.record.lock().await;
     (record.generation != generation).then(|| record.info.clone())
-}
-
-async fn info_if_pid_changed(
-    slot: &Arc<WorkerSlot>,
-    generation: u64,
-    pid: Option<u32>,
-) -> Option<WorkerInfo> {
-    let record = slot.record.lock().await;
-    (record.generation == generation && record.info.pid != pid).then(|| record.info.clone())
-}
-
-async fn lsp_port_accepts(port: u16) -> bool {
-    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    matches!(
-        tokio::time::timeout(LSP_CONNECT_TIMEOUT, tokio::net::TcpStream::connect(address)).await,
-        Ok(Ok(_))
-    )
 }
 
 async fn shutdown_requested(shutdown_rx: &mut watch::Receiver<Option<String>>) {
@@ -2370,7 +2574,6 @@ mod tests {
     fn test_launch_spec(root: PathBuf) -> WorkerLaunchSpec {
         WorkerLaunchSpec {
             project_id: "project".to_string(),
-            slug: "project".to_string(),
             root,
             settings: ProjectSettings::default(),
         }
@@ -2394,7 +2597,7 @@ mod tests {
             },
             "nonce",
             8000,
-            PathBuf::from("daemon"),
+            Path::new("daemon/logs/test.log"),
         );
         assert!(args.iter().any(|arg| arg == "--ast"));
         assert!(args
@@ -2402,7 +2605,100 @@ mod tests {
             .any(|pair| pair == ["--ast-max-files", "17"]));
         assert!(!args
             .iter()
-            .any(|arg| arg.starts_with("--vecdb") || arg == "--wait-vecdb"));
+            .any(|arg| arg.as_encoded_bytes().starts_with(b"--vecdb") || arg == "--wait-vecdb"));
+    }
+
+    #[test]
+    fn worker_log_path_rejects_relative_project_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon_dir = dir.path().join("daemon");
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            daemon_dir,
+            0,
+        );
+        let spec = test_launch_spec(PathBuf::from("relative/project"));
+
+        assert_eq!(
+            supervisor.worker_log_path(&spec).unwrap_err(),
+            "worker project root must be absolute"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(daemon, runtime_settings)]
+    async fn worker_log_native_path_survives_command_dispatch_and_writing() {
+        use crate::cli_dispatch::{parse_from, RefactCliCommand};
+        use crate::http::routers::v1::bug_report::{read_redacted_lines, resolve_engine_log};
+        use std::ffi::OsStr;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+
+        let _worker_command = std::env::var("REFACT_DAEMON_WORKER_CMD").ok().map(|value| {
+            std::env::remove_var("REFACT_DAEMON_WORKER_CMD");
+            EnvGuard {
+                keys: vec![("REFACT_DAEMON_WORKER_CMD", Some(value))],
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let daemon_dir = dir.path().join(OsStr::from_bytes(b"daemon-\xff"));
+        let supervisor = Supervisor::new(
+            EventBus::new(dir.path().join("events.jsonl")),
+            daemon_dir.clone(),
+            0,
+        );
+        let spec = test_launch_spec(dir.path().join("project"));
+        let path = supervisor.worker_log_path(&spec).unwrap();
+        let logs_dir = daemon_dir.join("logs");
+        assert_eq!(path.parent(), Some(logs_dir.as_path()));
+        assert!(path.is_absolute());
+        assert!(path.to_str().is_none());
+
+        let command = supervisor
+            .worker_command(
+                &spec,
+                PortPair {
+                    http_port: 0,
+                    lsp_port: 0,
+                },
+                "nonce",
+                "broker-secret",
+                &path,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            command.as_std().get_current_dir(),
+            Some(spec.root.as_path())
+        );
+        let RefactCliCommand::Worker(cmdline) = parse_from(
+            [command.as_std().get_program()]
+                .into_iter()
+                .chain(command.as_std().get_args()),
+        )
+        .unwrap() else {
+            panic!("expected worker dispatch");
+        };
+        assert_eq!(cmdline.logs_to_file, path);
+
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        std::fs::write(&path, b"output before tracing\n").unwrap();
+        let (mut writer, guard) =
+            crate::daemon::non_blocking_bounded_log_writer(&cmdline.logs_to_file);
+        writer.write_all(b"tracing token=fixture-secret\n").unwrap();
+        drop(guard);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"output before tracing\ntracing token=fixture-secret\n"
+        );
+
+        let source = resolve_engine_log(&cmdline.logs_to_file, dir.path()).await;
+        assert_eq!(source.path, path);
+        let (exists, lines, error) = read_redacted_lines(&source, 2).await;
+        assert!(exists);
+        assert_eq!(error, None);
+        assert_eq!(lines, ["output before tracing", "tracing [REDACTED]"]);
     }
 
     #[test]
@@ -2462,6 +2758,7 @@ mod tests {
             crate::daemon::state::resolve_current_executable(),
         );
         let spec = test_launch_spec(dir.path().join("project"));
+        let log_path = supervisor.worker_log_path(&spec).unwrap();
         let command = supervisor
             .worker_command(
                 &spec,
@@ -2470,6 +2767,8 @@ mod tests {
                     lsp_port: 8112,
                 },
                 "nonce",
+                "broker-secret",
+                &log_path,
             )
             .await
             .unwrap();
@@ -2487,6 +2786,23 @@ mod tests {
 
         assert_eq!(token.as_deref(), Some("secret-token"));
         assert!(!args.iter().any(|arg| arg.contains("secret-token")));
+        assert_eq!(
+            args.windows(2)
+                .find(|pair| pair[0] == "--logs-to-file")
+                .map(|pair| Path::new(&pair[1])),
+            Some(log_path.as_path())
+        );
+        let env = |name: &str| {
+            command.as_std().get_envs().find_map(|(key, value)| {
+                (key == name).then(|| value.map(|value| value.to_string_lossy().to_string()))
+            })
+        };
+        assert_eq!(
+            env(event_bus::BROKER_SECRET_ENV),
+            Some(Some("broker-secret".into()))
+        );
+        assert_eq!(env("REFACT_EVENT_BUS_BROKER_TOKEN"), None);
+        assert!(!args.iter().any(|arg| arg.contains("broker-secret")));
     }
 
     #[cfg(unix)]
@@ -2812,6 +3128,7 @@ mod tests {
                     lsp_port: 2,
                 },
                 "stale",
+                "broker-secret",
                 Some((fence, u64::MAX)),
             )
             .await;

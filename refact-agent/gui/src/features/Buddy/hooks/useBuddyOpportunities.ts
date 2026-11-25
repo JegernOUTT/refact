@@ -1,25 +1,32 @@
 import { useAppSelector } from "../../../hooks";
-import { useGetOpportunitiesQuery } from "../../../services/refact/buddy";
-import { selectUnreadOpportunities, selectOpportunities } from "../buddySlice";
 import {
-  buddyOperatorIdentity,
-  useGetBuddyOperatorStatusQuery,
-} from "../../../services/refact/buddyOperator";
+  selectUnreadOpportunities,
+  selectOpportunities,
+  selectBuddyStateProjection,
+} from "../buddySlice";
+import { useBuddyOperatorStatus } from "../bus/operatorStatus";
+import { useBuddyStateLoad } from "../bus/useBuddyStateBridge";
+import type { BuddyOpportunity } from "../types";
+
+const noOpportunities: BuddyOpportunity[] = [];
 
 export function useBuddyOpportunities() {
-  const identity = useAppSelector(buddyOperatorIdentity);
-  const authority = useGetBuddyOperatorStatusQuery(identity);
+  const operator = useBuddyOperatorStatus();
+  const authority = useAppSelector(
+    (state) => selectBuddyStateProjection(state)?.body.opportunities.authority,
+  );
   const compatibility =
-    !authority.error && authority.currentData?.mode === "disabled";
-  const { isLoading } = useGetOpportunitiesQuery(undefined, {
-    skip: !compatibility,
-    refetchOnMountOrArgChange: true,
-  });
+    !operator.error &&
+    operator.currentData?.mode === "disabled" &&
+    authority === "legacy";
+  const { isLoading } = useBuddyStateLoad();
   const opportunities = useAppSelector(selectOpportunities);
   const unread = useAppSelector(selectUnreadOpportunities);
   return {
-    opportunities: compatibility ? opportunities : [],
-    unread: compatibility ? unread : [],
-    isLoading: authority.isFetching || isLoading,
+    opportunities: compatibility ? opportunities : noOpportunities,
+    unread: compatibility ? unread : noOpportunities,
+    isLoading:
+      operator.isFetching ||
+      (operator.currentData?.mode === "disabled" && isLoading),
   };
 }

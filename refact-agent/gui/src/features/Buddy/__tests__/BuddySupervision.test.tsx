@@ -1,3 +1,5 @@
+import { act } from "react-dom/test-utils";
+import type { ReactElement } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { resetBuddyPersistentState } from "../ui";
@@ -5,9 +7,16 @@ import { http, HttpResponse } from "msw";
 import { fireEvent, render, screen, waitFor } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
 import { BuddySupervision } from "../BuddySupervision";
+import {
+  buddyBusConfig,
+  installBuddyBus,
+  startBuddyBus,
+  stopBuddyBuses,
+  supervisionFrame,
+} from "./buddyBusFixture";
 
 const config = {
-  config: { host: "vscode" as const, lspPort: 8001, themeProps: {} },
+  config: buddyBusConfig,
 };
 const project = { project_id: "p", canonical_root: "/fixture" };
 const worker = { worker_id: "w", engine_instance_id: "e", epoch: 1 };
@@ -31,7 +40,16 @@ const context = {
 
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
-afterEach(() => resetBuddyPersistentState());
+afterEach(() => {
+  stopBuddyBuses();
+  resetBuddyPersistentState();
+});
+function mount(ui: ReactElement, frames = [supervisionFrame(context)]) {
+  const bus = installBuddyBus(frames);
+  const { store } = render(ui, { preloadedState: config });
+  act(() => startBuddyBus(store));
+  return bus;
+}
 
 /** The status capability is native-provided: no controls are inferred locally. */
 describe("BuddySupervision native controls", () => {
@@ -52,32 +70,30 @@ describe("BuddySupervision native controls", () => {
       pause_requested: false,
       control_history: [],
     };
+    const status = {
+      project,
+      worker,
+      link,
+      native_goal: { status: "paused" },
+      native_worker: { status: "running" },
+      native_worker_goal: { status: "paused" },
+      coverage: "native only",
+      host_wake_supported: false,
+      daemon_wake_supported: false,
+      allowed_operations: ["steer_worker"],
+      steering_notes: [{ note_id: "N1", text: "Keep scope bounded" }],
+      native_pause: {
+        requested: false,
+        quiescent: false,
+        running_tool: null,
+        running_tool_cancelable: false,
+        queued_native_notes: 0,
+      },
+    };
+    const frame = supervisionFrame(context, [
+      { mandate_id: "mandate", status },
+    ]);
     server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
-      http.get("*/v1/buddy/supervision/mandates/mandate/status", () =>
-        HttpResponse.json({
-          project,
-          worker,
-          link,
-          native_goal: { status: "paused" },
-          native_worker: { status: "running" },
-          native_worker_goal: { status: "paused" },
-          coverage: "native only",
-          host_wake_supported: false,
-          daemon_wake_supported: false,
-          allowed_operations: ["steer_worker"],
-          steering_notes: [{ note_id: "N1", text: "Keep scope bounded" }],
-          native_pause: {
-            requested: false,
-            quiescent: false,
-            running_tool: null,
-            running_tool_cancelable: false,
-            queued_native_notes: 0,
-          },
-        }),
-      ),
       http.post(
         "*/v1/buddy/supervision/mandates/mandate/message",
         async ({ request }) => {
@@ -88,7 +104,7 @@ describe("BuddySupervision native controls", () => {
         },
       ),
     );
-    render(<BuddySupervision />, { preloadedState: config });
+    const bus = mount(<BuddySupervision />, [frame]);
     fireEvent.click(
       await screen.findByRole("button", { name: /work on its own/ }),
     );
@@ -114,7 +130,11 @@ describe("BuddySupervision native controls", () => {
       "Request unconfirmed",
     );
     expect(screen.getByRole("button", { name: "Send note" })).toBeDisabled();
+    const beforeRefresh = bus.controls.length;
     fireEvent.click(screen.getByRole("button", { name: "Refresh status" }));
+    await waitFor(() =>
+      expect(bus.controls.length).toBeGreaterThan(beforeRefresh),
+    );
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Send note" })).toBeEnabled(),
     );
@@ -132,12 +152,7 @@ describe("BuddySupervision native controls", () => {
     ]);
   });
   it("resets mandate confirmation after form edits and defaults engineering to apply_patch", async () => {
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />);
     fireEvent.click(
       await screen.findByRole("button", { name: /work on its own/ }),
     );

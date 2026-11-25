@@ -34,6 +34,64 @@ export type GoalBudgetCommand = {
   no_progress_turns?: number;
 };
 
+export type OrdinarySettingsPatch = {
+  model?: string;
+  mode?: string;
+  tool_use?: string;
+  parallel_tool_calls?: boolean | null;
+  context_tokens_cap?: number | null;
+  auto_compression_cap?: number | null;
+  include_project_info?: boolean;
+  auto_enrichment_enabled?: boolean | null;
+  code_mode_enabled?: boolean | null;
+  auto_compact_enabled?: boolean | null;
+  boost_reasoning?: boolean | null;
+  reasoning_effort?: string | null;
+  thinking_budget?: number | null;
+  temperature?: number | null;
+  frequency_penalty?: number | null;
+  max_tokens?: number | null;
+};
+
+export type SettingsMutation = {
+  expected_revision: string;
+  mutation_id: string;
+  patch: OrdinarySettingsPatch;
+};
+
+export type SendSettings =
+  | { revision: string; pending_patch?: never }
+  | { revision?: never; pending_patch: SettingsMutation };
+
+type UserMessageFields = {
+  app_context_ids?: string[];
+  content: MessageContent;
+  attachments?: unknown[];
+  context_files?: unknown[];
+  suppress_auto_enrichment?: boolean;
+  client_message_id?: string;
+};
+
+export type SettingsMutationResult = {
+  mutation_id: string;
+  status: "applied" | "replayed";
+  result_revision: string;
+  current_revision: string;
+};
+
+export type VersionedSendResult = {
+  status: "queued" | "duplicate";
+  disposition?: string;
+  client_request_id: string;
+  settings_revision: string;
+  settings?: SettingsMutationResult;
+};
+
+export type VersionedSendCommand = {
+  type: "user_message_versioned";
+  settings: SendSettings;
+} & UserMessageFields;
+
 export type ChatCommandBase =
   | {
       type: "python_approval_decision";
@@ -54,12 +112,7 @@ export type ChatCommandBase =
       model?: string;
     }
   | { type: "recovery_retry_now"; run_id: string; expected_revision: number }
-  | {
-      type: "user_message";
-      app_context_ids?: string[];
-      content: MessageContent;
-      attachments?: unknown[];
-    }
+  | { type: "set_params_versioned"; mutation: SettingsMutation }
   | {
       type: "retry_from_index";
       index: number;
@@ -288,16 +341,44 @@ export class ChatCommandHttpError extends Error {
   }
 }
 
-async function sendRawChatCommand(
+export class ChatSettingsConflictError extends ChatCommandHttpError {
+  constructor(body: string) {
+    super(
+      409,
+      "Chat settings changed. Review the current settings before sending again.",
+      body,
+    );
+    this.name = "ChatSettingsConflictError";
+  }
+}
+
+function isSettingsConflict(body: string): boolean {
+  try {
+    const payload: unknown = JSON.parse(body);
+    return (
+      !!payload &&
+      typeof payload === "object" &&
+      (("status" in payload && payload.status === "settings_conflict") ||
+        ("code" in payload && payload.code === "settings_conflict"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function postChatCommand(
   chatId: string,
   connection: PortOrConnection,
   apiKey: string | undefined,
-  command: ChatCommandBase,
+  command:
+    | ChatCommandBase
+    | VersionedSendCommand
+    | { type: "open_chat"; seed?: OrdinarySettingsPatch },
   priority?: boolean,
   clientRequestId = uuidv4(),
   signal?: AbortSignal,
-): Promise<string> {
-  const commandWithId: ChatCommand = {
+): Promise<Response> {
+  const commandWithId = {
     ...command,
     client_request_id: clientRequestId,
     priority,
@@ -320,13 +401,248 @@ async function sendRawChatCommand(
 
   if (!response.ok) {
     const text = await response.text();
+    if (response.status === 409 && isSettingsConflict(text)) {
+      throw new ChatSettingsConflictError(text);
+    }
     throw new ChatCommandHttpError(
       response.status,
       `Failed to send command: ${response.status} ${response.statusText} - ${text}`,
       text,
     );
   }
-  return commandWithId.client_request_id;
+  return response;
+}
+
+async function sendRawChatCommand(
+  chatId: string,
+  connection: PortOrConnection,
+  apiKey: string | undefined,
+  command: ChatCommandBase,
+  priority?: boolean,
+  clientRequestId = uuidv4(),
+  signal?: AbortSignal,
+): Promise<string> {
+  await postChatCommand(
+    chatId,
+    connection,
+    apiKey,
+    command,
+    priority,
+    clientRequestId,
+    signal,
+  );
+  return clientRequestId;
+}
+
+export function isAdmissionWindow(value: unknown): value is string {
+  return (
+    typeof value === "string" && /^[0-9a-f]{32}\.[0-9a-f]{32}$/.test(value)
+  );
+}
+
+export function isSettingsRevision(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isSettingsMutationResult(
+  value: unknown,
+  id: string,
+): value is SettingsMutationResult {
+  return (
+    !!value &&
+    typeof value === "object" &&
+    "mutation_id" in value &&
+    value.mutation_id === id &&
+    "status" in value &&
+    (value.status === "applied" || value.status === "replayed") &&
+    "result_revision" in value &&
+    isSettingsRevision(value.result_revision) &&
+    "current_revision" in value &&
+    isSettingsRevision(value.current_revision)
+  );
+}
+
+async function readVersionedReceipt(
+  response: Response,
+): Promise<Record<string, unknown>> {
+  try {
+    const payload: unknown = await response.json();
+    if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+      return payload as Record<string, unknown>;
+    }
+  } catch {
+    // A successful HTTP status is not a confirmed outcome without its receipt.
+  }
+  throw new Error("The engine did not confirm the command outcome.");
+}
+
+export async function openChatSession(
+  chatId: string,
+  connection: PortOrConnection,
+  apiKey?: string,
+  seed?: OrdinarySettingsPatch,
+  signal?: AbortSignal,
+): Promise<{
+  status: "created" | "existing";
+  revision: string;
+  admissionWindow: string;
+}> {
+  const id = uuidv4();
+  const response = await postChatCommand(
+    chatId,
+    connection,
+    apiKey,
+    { type: "open_chat", seed },
+    undefined,
+    id,
+    signal,
+  );
+  const payload = await readVersionedReceipt(response);
+  if (
+    response.status !== 200 ||
+    payload.client_request_id !== id ||
+    (payload.status !== "created" && payload.status !== "existing") ||
+    !isSettingsRevision(payload.settings_revision) ||
+    typeof payload.incarnation !== "string" ||
+    !/^[0-9a-f]{32}$/.test(payload.incarnation) ||
+    !payload.settings_revision.startsWith(`${payload.incarnation}.`) ||
+    !isAdmissionWindow(payload.admission_window)
+  )
+    throw new Error("The engine did not confirm the open chat revision.");
+  return {
+    status: payload.status,
+    revision: payload.settings_revision,
+    admissionWindow: payload.admission_window,
+  };
+}
+
+export async function updateVersionedChatSettings(
+  chatId: string,
+  mutation: SettingsMutation,
+  connection: PortOrConnection,
+  apiKey?: string,
+): Promise<SettingsMutationResult> {
+  const response = await postChatCommand(chatId, connection, apiKey, {
+    type: "set_params_versioned",
+    mutation,
+  });
+  const payload = await readVersionedReceipt(response);
+  if (
+    !isSettingsMutationResult(payload.settings, mutation.mutation_id) ||
+    payload.status !== payload.settings.status
+  ) {
+    throw new Error(
+      "The engine did not confirm the settings mutation outcome.",
+    );
+  }
+  return payload.settings;
+}
+
+export async function sendVersionedUserMessage(
+  chatId: string,
+  content: MessageContent,
+  connection: PortOrConnection,
+  settings: SendSettings,
+  options: {
+    apiKey?: string;
+    priority?: boolean;
+    contextFiles?: unknown[];
+    suppressAutoEnrichment?: boolean;
+    appContextIds?: string[];
+    clientMessageId: string;
+    requestId: string;
+    attachments?: unknown[];
+    signal?: AbortSignal;
+  },
+): Promise<VersionedSendResult> {
+  const response = await postChatCommand(
+    chatId,
+    connection,
+    options.apiKey,
+    {
+      type: "user_message_versioned",
+      ...userMessageFields(
+        content,
+        options.contextFiles,
+        options.suppressAutoEnrichment,
+        options.appContextIds,
+        options.clientMessageId,
+      ),
+      ...(options.attachments?.length
+        ? { attachments: options.attachments }
+        : {}),
+      settings,
+    },
+    options.priority ?? false,
+    options.requestId,
+    options.signal,
+  );
+  const payload = await readVersionedReceipt(response);
+  const info = payload.settings;
+  const revision = payload.settings_revision;
+  if (
+    payload.client_request_id === options.requestId &&
+    isSettingsRevision(revision) &&
+    (settings.pending_patch !== undefined || revision === settings.revision)
+  ) {
+    if (
+      response.status === 200 &&
+      payload.status === "duplicate" &&
+      info === undefined
+    ) {
+      return {
+        status: "duplicate",
+        disposition:
+          typeof payload.disposition === "string"
+            ? payload.disposition
+            : undefined,
+        client_request_id: options.requestId,
+        settings_revision: revision,
+      };
+    }
+    if (response.status === 202 && payload.status === "queued") {
+      if (settings.pending_patch) {
+        if (
+          isSettingsMutationResult(info, settings.pending_patch.mutation_id) &&
+          info.result_revision === revision &&
+          info.current_revision === revision
+        ) {
+          return {
+            status: "queued",
+            client_request_id: options.requestId,
+            settings_revision: revision,
+            settings: info,
+          };
+        }
+      } else if (info === undefined) {
+        return {
+          status: "queued",
+          client_request_id: options.requestId,
+          settings_revision: revision,
+        };
+      }
+    }
+  }
+  throw new Error(
+    "The engine did not confirm that the message was queued with the requested settings.",
+  );
+}
+
+export async function applyValidatedChatSettings(
+  chatId: string,
+  patch: Record<string, unknown>,
+  connection: PortOrConnection,
+  apiKey?: string,
+): Promise<string | undefined> {
+  const response = await postChatCommand(chatId, connection, apiKey, {
+    type: "set_params",
+    patch,
+  });
+  const payload = await readVersionedReceipt(response);
+  return payload.status === "applied" &&
+    isSettingsRevision(payload.settings_revision)
+    ? payload.settings_revision
+    : undefined;
 }
 
 async function sendChangedChatParams(
@@ -410,31 +726,19 @@ export async function sendChatCommand(
   );
 }
 
-export async function sendUserMessage(
-  chatId: string,
+function userMessageFields(
   content: MessageContent,
-  connection: PortOrConnection,
-  apiKey?: string,
-  priority?: boolean,
   contextFiles?: unknown[],
   suppressAutoEnrichment?: boolean,
   appContextIds?: string[],
-): Promise<void> {
-  const cmd: Record<string, unknown> = { type: "user_message", content };
-  if (appContextIds?.length) cmd.app_context_ids = appContextIds;
-  if (contextFiles && contextFiles.length > 0) {
-    cmd.context_files = contextFiles;
-  }
-  if (suppressAutoEnrichment) {
-    cmd.suppress_auto_enrichment = true;
-  }
-  await sendChatCommand(
-    chatId,
-    connection,
-    apiKey,
-    cmd as ChatCommandBase,
-    priority,
-  );
+  clientMessageId?: string,
+): UserMessageFields {
+  const fields: UserMessageFields = { content };
+  if (appContextIds?.length) fields.app_context_ids = appContextIds;
+  if (contextFiles?.length) fields.context_files = contextFiles;
+  if (suppressAutoEnrichment) fields.suppress_auto_enrichment = true;
+  if (clientMessageId !== undefined) fields.client_message_id = clientMessageId;
+  return fields;
 }
 
 export async function retryFromIndex(

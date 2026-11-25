@@ -1,4 +1,4 @@
-schema_version: 27
+schema_version: 28
 id: setup_subagents
 title: Setup Subagents
 description: Guided setup for project-specific subagents
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 

@@ -513,7 +513,6 @@ impl RuntimeVerifierActor {
 
     async fn wait_completed(&mut self, app: &AppState) -> Result<(), String> {
         let mut events = self.session.lock().await.event_tx.subscribe();
-        let mut shutdown_check = tokio::time::interval(Duration::from_secs(1));
         let wait = async {
             loop {
                 self.ensure_current(app, true).await?;
@@ -530,11 +529,8 @@ impl RuntimeVerifierActor {
                             return Err("finished session events closed".to_string());
                         }
                     }
-                    _ = shutdown_check.tick() => {
-                        if verifiers_shutting_down(&app.gcx) {
-                            return Err("verifier shutdown".to_string());
-                        }
-                    }
+                    _ = app.gcx.shutdown.cancelled() => return Err("verifier shutdown".to_string()),
+                    _ = app.gcx.card_verifier_shutdown.cancelled() => return Err("verifier shutdown".to_string()),
                 }
             }
             self.ensure_current(app, false).await
@@ -1109,7 +1105,9 @@ fn untrack_verifier(gcx: &Arc<GlobalContext>, id: u64) {
 }
 
 fn verifiers_shutting_down(gcx: &GlobalContext) -> bool {
-    gcx.card_verifiers_shutting_down.load(Ordering::SeqCst)
+    gcx.card_verifier_shutdown.is_cancelled()
+        || gcx.shutdown.is_cancelled()
+        || gcx.card_verifiers_shutting_down.load(Ordering::SeqCst)
         || gcx.shutdown_flag.load(Ordering::SeqCst)
 }
 
@@ -1207,8 +1205,8 @@ async fn schedule_card_verifier(gcx: Arc<GlobalContext>, request: VerifyCardRequ
 }
 
 pub async fn shutdown_card_verifiers(gcx: Arc<GlobalContext>) {
-    gcx.card_verifiers_shutting_down
-        .store(true, Ordering::SeqCst);
+    gcx.card_verifiers_shutting_down.store(true, Ordering::SeqCst);
+    gcx.card_verifier_shutdown.cancel();
     let shutdown = async {
         {
             let mut tasks = gcx.card_verifier_tasks.lock().await;
@@ -2302,6 +2300,7 @@ async fn run_verifier_review(
         parent_tool_call_id: None,
         parent_subchat_tx: None,
         abort_flag: None,
+        abort_token: None,
         soft_abort: false,
         activity_stamp: None,
         background_agent_id: None,
@@ -2513,10 +2512,15 @@ pub(crate) mod tests {
                 Arc::new(tokio::sync::Mutex::new(child)),
             );
         }
-        let (defaults_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         {
-            let mut state = gcx.caps_state.write().await;
-            let mut caps = state.caps.as_deref().cloned().unwrap_or_default();
+            let mut caps = gcx
+                .caps_state
+                .read()
+                .await
+                .caps
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
             caps.chat_models.entry(model.into()).or_insert_with(|| {
                 Arc::new(crate::caps::ChatModelRecord {
                     base: crate::caps::BaseModelRecord {
@@ -2526,12 +2530,12 @@ pub(crate) mod tests {
                     ..Default::default()
                 })
             });
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(defaults_root);
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+            )
+            .await;
         }
         Arc::new(tokio::sync::Mutex::new(
             AtCommandsContext::new_from_app(
@@ -4046,13 +4050,22 @@ pub(crate) mod tests {
         assert!(!report.passed);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn verifier_admission_observes_shutdown_events() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        assert!(!verifiers_shutting_down(&gcx));
+        gcx.card_verifier_shutdown.cancel();
+        assert!(verifiers_shutting_down(&gcx));
+    }
+
     #[tokio::test]
     async fn verifier_is_not_scheduled_after_shutdown_starts() {
         let mut card = card("");
         card.id = "T-stopped".to_string();
         let expected_state = ExpectedCardState::from_card(0, &card);
         let gcx = crate::global_context::tests::make_test_gcx().await;
-        gcx.shutdown_flag.store(true, Ordering::SeqCst);
+        gcx.request_shutdown();
+        assert!(gcx.shutdown.is_cancelled());
 
         schedule_card_verifier_after_finish(
             gcx.clone(),

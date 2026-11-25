@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { GitBranch, RefreshCw } from "lucide-react";
 import {
   Badge,
@@ -8,10 +8,7 @@ import {
   IconButton,
   LoadingState,
 } from "../../../components/ui";
-import {
-  causalApi,
-  useGetCausalTraceQuery,
-} from "../../../services/refact/causal";
+import { useGetCausalTraceQuery } from "../../../services/refact/causal";
 import {
   causeIds,
   hasUnknownCause,
@@ -22,11 +19,9 @@ import {
   type ReplayReport,
 } from "../../../services/refact/causalTypes";
 import { humanizeIdentifier } from "../../../utils/displayNames";
-import { isExpiredCursor, panelErrorDescription } from "../panelError";
-import { useAppDispatch } from "../../../hooks";
+import { panelErrorDescription } from "../panelError";
 import { usePanelScope } from "../usePanelScope";
 import styles from "./CausalTracePanel.module.css";
-import { useCausalStream } from "./useCausalStream";
 
 function describeDivergence(divergence: ReplayDivergence): string {
   if (divergence.kind === "cause_not_yet_admitted")
@@ -185,73 +180,19 @@ function CausalTraceContents({
   chatId?: string;
   onNavigate?: (id: string) => void;
 }) {
-  const dispatch = useAppDispatch();
   const [draft, setDraft] = useState("");
   const [root, setRoot] = useState("");
   const [cursor, setCursor] = useState<string>();
-  const {
-    currentData: page,
-    isFetching,
-    error,
-    refetch,
-    fulfilledTimeStamp,
-  } = useGetCausalTraceQuery(
+  const first = useGetCausalTraceQuery({ endpoint, root, chatId });
+  const later = useGetCausalTraceQuery(
     { endpoint, root, chatId, cursor },
-    { skip: root === "", refetchOnMountOrArgChange: true },
+    { skip: !cursor },
   );
-  const {
-    error: streamError,
-    retry: retryStream,
-    reconnecting,
-    blocked,
-  } = useCausalStream(
-    { endpoint, root, chatId },
-    root !== "" && cursor === undefined && page !== undefined && !error,
-    fulfilledTimeStamp,
-  );
-  useEffect(
-    () => () => {
-      dispatch(
-        causalApi.util.getRunningQueryThunk("getCausalTrace", {
-          endpoint,
-          root,
-          chatId,
-          cursor,
-        }),
-      )?.abort();
-    },
-    [dispatch, endpoint, root, chatId, cursor],
-  );
-  useEffect(() => {
-    if (!error) return;
-    dispatch(
-      causalApi.util.updateQueryData(
-        "getCausalTrace",
-        { endpoint, root, chatId, cursor },
-        (draft) => {
-          draft.events = [];
-          draft.gaps = [];
-          draft.total = 0;
-          draft.returned = 0;
-          draft.gap_count = 0;
-          draft.complete = false;
-          draft.replay.findings = [];
-          draft.replay.finding_count = 0;
-          draft.replay.steps = 0;
-          delete draft.next_cursor;
-        },
-      ),
-    );
-  }, [error, dispatch, endpoint, root, chatId, cursor]);
+  const { data: page, isFetching, isLoading, error } = cursor ? later : first;
   const refresh = () => {
-    retryStream();
     setCursor(undefined);
-    if (cursor === undefined && root !== "") void refetch();
+    first.refetch();
   };
-  useEffect(() => {
-    if (cursor && isExpiredCursor(error)) setCursor(undefined);
-  }, [cursor, error]);
-  const stale = streamError && !blocked && page !== undefined && !error;
   return (
     <section className={styles.panel} aria-label="Causal trace">
       <header className={styles.heading}>
@@ -287,17 +228,9 @@ function CausalTraceContents({
           Trace
         </Button>
       </form>
-      {isFetching && page && !error && !blocked && !streamError && (
+      {isFetching && page && (
         <p role="status">
           Refreshing snapshot. Previously loaded data may be stale.
-        </p>
-      )}
-      {stale && (
-        <p role="status">
-          Updates interrupted. Showing a stale snapshot.
-          {reconnecting
-            ? " Reconnecting for a fresh snapshot."
-            : " Automatic retries stopped. Refresh to try again."}
         </p>
       )}
       {root === "" ? (
@@ -307,12 +240,10 @@ function CausalTraceContents({
           description="Enter a recorded event id to reconstruct what caused it."
           variant="compact"
         />
-      ) : error !== undefined || blocked || (streamError !== null && !page) ? (
+      ) : error !== undefined || (!isLoading && !page) ? (
         <ErrorState
           title="Trace unavailable"
-          description={panelErrorDescription(
-            blocked ? streamError : error ?? streamError,
-          )}
+          description={panelErrorDescription(error)}
           retry={<Button onClick={refresh}>Refresh</Button>}
         />
       ) : !page ? (

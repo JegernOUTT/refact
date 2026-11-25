@@ -14,6 +14,7 @@ use serde_json::json;
 use crate::daemon::projects::ProjectEntry;
 use crate::daemon::state::DaemonState;
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
+use crate::http::routers::v1::client_state::INDEXING_REFRESH_PATH;
 
 pub const PROXY_BODY_LIMIT: usize = 15 * 1024 * 1024;
 #[cfg(not(test))]
@@ -117,7 +118,12 @@ pub async fn proxy_v1(
     AxumPath(path): AxumPath<ProxyV1Path>,
     request: Request<Body>,
 ) -> Response<Body> {
-    let worker_path = worker_v1_path(&path.project_id, request.uri());
+    let Some(worker_path) = worker_v1_path(request.uri()) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid project proxy path"}),
+        );
+    };
     proxy_to_worker(state, path.project_id, worker_path, request).await
 }
 
@@ -127,6 +133,22 @@ async fn proxy_to_worker(
     worker_path: String,
     request: Request<Body>,
 ) -> Response<Body> {
+    if worker_path.starts_with("/v1/event-bus")
+        || (worker_path.contains(['.', '%', '\\'])
+            && reqwest::Url::parse(&target_url(1, &worker_path, None))
+                .is_ok_and(|url| url.path().starts_with("/v1/event-bus")))
+    {
+        return json_response(StatusCode::NOT_FOUND, json!({"error": "not found"}));
+    }
+    if request.method() == axum::http::Method::POST
+        && normalized_voice_stream_command(&worker_path)
+        && !crate::http::routers::v1::work::protected_origin_allowed(request.headers())
+    {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            json!({"error": "Voice command origin is not allowed"}),
+        );
+    }
     let recovery = board_owner_recovery_endpoint(&worker_path);
     if recovery && !super::server::buddy_user_authorized(&state, request.headers()) {
         let mut response = json_response(
@@ -163,24 +185,54 @@ async fn proxy_to_worker(
         }
     };
 
-    state.update_proxy_activity(&project_id).await;
-    let use_stream_client = is_sse_request(request.headers(), &worker_path);
+    let cached_indexing_refresh = is_indexing_refresh_path(&worker_path);
+    if cached_indexing_refresh && request.method() != axum::http::Method::POST {
+        let mut response = json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
+            json!({"error": "indexing status refresh requires POST"}),
+        );
+        response
+            .headers_mut()
+            .insert(axum::http::header::ALLOW, HeaderValue::from_static("POST"));
+        return response;
+    }
+    if cached_indexing_refresh && !request.body().is_end_stream() {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "indexing status refresh requires an empty body"}),
+        );
+    }
+    if !cached_indexing_refresh {
+        state.update_proxy_activity(&project_id).await;
+    }
+    let use_stream_client =
+        !cached_indexing_refresh && is_sse_request(request.headers(), &worker_path);
     let guard = if use_stream_client {
         state.increment_live_proxy_stream(&project_id).await;
         Some(ProxyStreamGuard::new(state.clone(), project_id.clone()))
     } else {
         None
     };
-    let worker = match ready_worker(&state, &entry).await {
-        Ok(worker) => worker,
-        Err(response) => return response,
+    let worker = if cached_indexing_refresh {
+        match state.supervisor.worker_info(&entry.id).await {
+            Some(worker) if matches!(worker.state, WorkerState::Ready) => worker,
+            _ => return indexing_worker_unavailable(),
+        }
+    } else {
+        match ready_worker(&state, &entry).await {
+            Ok(worker) => worker,
+            Err(response) => return response,
+        }
     };
 
     let (parts, body) = request.into_parts();
-    let body_limit = proxy_body_limit(&parts.method, &worker_path);
-    let body = match limited_body_bytes(body, body_limit).await {
-        Ok(body) => body,
-        Err(response) => return response,
+    let body = if cached_indexing_refresh {
+        hyper::body::Bytes::new()
+    } else {
+        match limited_body_bytes(body, proxy_body_limit(&parts.method, &worker_path)).await {
+            Ok(body) => body,
+            Err(response) => return response,
+        }
     };
 
     let client = if use_stream_client {
@@ -220,10 +272,25 @@ async fn proxy_to_worker(
     } else {
         None
     };
+    let request = if cached_indexing_refresh {
+        request.timeout(Duration::from_secs(3))
+    } else {
+        request
+    };
     let response = send_worker_request(request, use_stream_client).await;
 
     match response {
-        Ok(response) => worker_response(state, entry, worker.pid, response, guard).await,
+        Ok(response) => {
+            worker_response(
+                state,
+                entry,
+                worker.pid,
+                response,
+                guard,
+                !cached_indexing_refresh,
+            )
+            .await
+        }
         Err(ProxySendError::StreamHeaderTimeout) => json_response(
             StatusCode::GATEWAY_TIMEOUT,
             json!({"error": "worker stream response headers timed out"}),
@@ -232,6 +299,7 @@ async fn proxy_to_worker(
             StatusCode::GATEWAY_TIMEOUT,
             json!({"error": "worker request timed out"}),
         ),
+        Err(ProxySendError::Request(_)) if cached_indexing_refresh => indexing_worker_unavailable(),
         Err(ProxySendError::Request(error)) => {
             worker_unreachable(
                 state,
@@ -242,6 +310,25 @@ async fn proxy_to_worker(
             .await
         }
     }
+}
+
+fn is_indexing_refresh_path(path: &str) -> bool {
+    path == INDEXING_REFRESH_PATH
+        || (path.contains(['.', '\\', '%'])
+            && reqwest::Url::parse(&target_url(1, path, None))
+                .is_ok_and(|url| url.path() == INDEXING_REFRESH_PATH))
+}
+
+fn indexing_worker_unavailable() -> Response<Body> {
+    let mut response = json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"error": "indexing status cache unavailable"}),
+    );
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    response
 }
 
 fn worker_request(
@@ -294,6 +381,20 @@ fn board_owner_recovery_endpoint(path: &str) -> bool {
         })
 }
 
+fn voice_stream_command(path: &str) -> bool {
+    path.strip_prefix("/v1/voice/stream/")
+        .and_then(|path| path.split_once('/'))
+        .is_some_and(|(session, action)| !session.is_empty() && matches!(action, "start" | "chunk"))
+}
+
+fn normalized_voice_stream_command(path: &str) -> bool {
+    if path.contains(['.', '%', '\\']) {
+        return reqwest::Url::parse(&target_url(1, path, None))
+            .is_ok_and(|url| voice_stream_command(url.path()));
+    }
+    voice_stream_command(path)
+}
+
 fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
     if [
         "/v1/apps",
@@ -309,6 +410,26 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
     }) {
         return true;
     }
+    if let Some((_, suffix)) = path.strip_prefix("/v1/chats/")
+        .and_then(|tail| tail.split_once("/tool-jobs/")) {
+        if let Some((job, action)) = suffix.split_once('/') {
+            if !job.is_empty() && matches!((method.as_str(), action), ("GET" | "HEAD", "result") | ("POST", "cancel")) {
+                return true;
+            }
+        }
+    }
+    if method == reqwest::Method::POST && path.strip_prefix("/v1/providers/")
+        .and_then(|tail| tail.split_once('/')).is_some_and(|(provider, action)| !provider.is_empty()
+            && matches!(action, "oauth/start" | "oauth/exchange" | "oauth/logout")) {
+        return true;
+    }
+    if matches!(method.as_str(), "GET" | "HEAD") {
+        if let Some((task, rest)) = path.strip_prefix("/v1/task/").and_then(|tail| tail.split_once('/')) {
+            if !task.is_empty() && (matches!(rest, "memories" | "memories/facets") || rest.strip_prefix("documents/").is_some_and(|tail| {
+                !tail.is_empty() && (!tail.contains('/') || tail.strip_suffix("/history").is_some_and(|slug| !slug.is_empty() && !slug.contains('/')))
+            })) { return true; }
+        }
+    }
     match method.as_str() {
         "GET" | "HEAD" => {
             matches!(
@@ -318,14 +439,34 @@ fn requires_worker_authorization(method: &reqwest::Method, path: &str) -> bool {
                     | "/v1/work/wait-graph"
                     | "/v1/work/causal"
                     | "/v1/work/causal/subscribe"
+                    | "/v1/client-state/subscribe"
                     | "/v1/attention"
                     | "/v1/metrics"
-                    | "/v1/hooks"
             ) || path
                 .strip_prefix("/v1/work/")
                 .is_some_and(|id| !id.is_empty() && !id.contains('/') && id != "provenance")
         }
         "DELETE" => path == "/v1/work/provenance",
+        "POST" => {
+            matches!(
+                path,
+                INDEXING_REFRESH_PATH
+                    | "/v1/providers/quotas/refresh"
+                    | "/v1/browser-settings"
+                    | "/v1/browser-settings/reveal-launch"
+                    | "/v1/catalog/caps/refresh"
+                    | "/v1/integration-get"
+                    | "/v1/mcp/server/detail"
+                    | "/v1/mcp-server-reconnect"
+                    | "/v1/integrations-mcp-logs"
+                    | "/v1/mcp/interactions/detail"
+                    | "/v1/mcp/interactions/respond"
+                    | "/v1/mcp/oauth/start"
+                    | "/v1/mcp/oauth/exchange"
+                    | "/v1/mcp/oauth/logout"
+                    | "/v1/mcp/oauth/cancel"
+            ) || voice_stream_command(path)
+        }
         _ => false,
     }
 }
@@ -465,6 +606,7 @@ async fn worker_response(
     worker_pid: Option<u32>,
     response: reqwest::Response,
     guard: Option<ProxyStreamGuard>,
+    recover_worker_on_failure: bool,
 ) -> Response<Body> {
     let status =
         StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -488,19 +630,21 @@ async fn worker_response(
                     if stream_refreshes_activity {
                         stream_state.refresh_proxy_activity(&stream_entry.id).await;
                     }
-                    let _ = stream_state.events.emit(
-                        "proxy_worker_unreachable",
-                        Some(stream_entry.id.clone()),
-                        json!({"error": message}),
-                    ).await;
-                    stream_state
-                        .supervisor
-                        .notify_proxy_unreachable(
-                            stream_entry.clone(),
-                            stream_state.is_shutting_down(),
-                            worker_pid,
-                        )
-                        .await;
+                    if recover_worker_on_failure {
+                        let _ = stream_state.events.emit(
+                            "proxy_worker_unreachable",
+                            Some(stream_entry.id.clone()),
+                            json!({"error": message}),
+                        ).await;
+                        stream_state
+                            .supervisor
+                            .notify_proxy_unreachable(
+                                stream_entry.clone(),
+                                stream_state.is_shutting_down(),
+                                worker_pid,
+                            )
+                            .await;
+                    }
                     yield Err(io::Error::new(io::ErrorKind::Other, message));
                     break;
                 }
@@ -540,14 +684,9 @@ async fn worker_unreachable(
     )
 }
 
-fn worker_v1_path(project_id: &str, uri: &Uri) -> String {
-    let prefix = format!("/p/{project_id}/v1");
-    let suffix = uri.path().strip_prefix(&prefix).unwrap_or_default();
-    if suffix.is_empty() {
-        "/v1".to_string()
-    } else {
-        format!("/v1{suffix}")
-    }
+fn worker_v1_path(uri: &Uri) -> Option<String> {
+    let (_, tail) = uri.path().strip_prefix("/p/")?.split_once('/')?;
+    (tail == "v1" || tail.starts_with("v1/")).then(|| format!("/{tail}"))
 }
 
 fn target_url(port: u16, path: &str, query: Option<&str>) -> String {
@@ -582,9 +721,7 @@ fn is_sse_request(headers: &HeaderMap, path: &str) -> bool {
 
 fn path_is_streaming(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
-    path.ends_with("/subscribe")
-        || path.ends_with("/chats/subscribe-many")
-        || path.contains("/voice/stream/")
+    path.ends_with("/subscribe") || path.ends_with("/chats/subscribe-many")
 }
 
 fn request_headers(headers: &HeaderMap, project_id: &str) -> reqwest::header::HeaderMap {
@@ -877,6 +1014,14 @@ mod tests {
             COOKIE,
             HeaderValue::from_static("refact_daemon_auth=secret; theme=dark"),
         );
+        headers.insert(
+            axum::http::header::ORIGIN,
+            HeaderValue::from_static("http://browser.invalid"),
+        );
+        headers.insert(
+            axum::http::header::HOST,
+            HeaderValue::from_static("browser.invalid"),
+        );
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         for token in [Some("worker-token"), None] {
@@ -887,11 +1032,50 @@ mod tests {
                 (Method::GET, "/v1/work/wait-graph", true),
                 (Method::GET, "/v1/work/causal", true),
                 (Method::GET, "/v1/work/causal/subscribe", true),
+                (Method::GET, "/v1/client-state/subscribe", true),
+                (Method::POST, INDEXING_REFRESH_PATH, true),
+                (Method::POST, "/v1/browser-settings", true),
+                (Method::POST, "/v1/browser-settings/reveal-launch", true),
+                (Method::POST, "/v1/catalog/caps/refresh", true),
+                (Method::POST, "/v1/mcp/server/detail", true),
+                (Method::GET, "/v1/chats/chat/tool-jobs/job/result", true),
+                (Method::POST, "/v1/chats/chat/tool-jobs/job/cancel", true),
+                (Method::GET, "/v1/chats/chat/tool-jobs/job", false),
+                (Method::GET, INDEXING_REFRESH_PATH, false),
+                (
+                    Method::POST,
+                    "/v1/client-state/indexing/refresh-extra",
+                    false,
+                ),
                 (Method::DELETE, "/v1/work/provenance", true),
                 (Method::GET, "/v1/attention", true),
                 (Method::GET, "/v1/metrics", true),
-                (Method::GET, "/v1/hooks", true),
-                (Method::HEAD, "/v1/hooks", true),
+                (Method::GET, "/v1/hooks", false),
+                (Method::HEAD, "/v1/hooks", false),
+                (Method::POST, "/v1/voice/stream/session-a/start", true),
+                (Method::POST, "/v1/voice/stream/session-a/chunk", true),
+                (
+                    Method::POST,
+                    "/v1/voice/stream/tmp/%2e%2e/session-a/chunk",
+                    true,
+                ),
+                (Method::GET, "/v1/voice/stream/session-a/start", false),
+                (Method::PUT, "/v1/voice/stream/session-a/chunk", false),
+                (Method::POST, "/v1/voice/stream/session-a/start/", false),
+                (
+                    Method::POST,
+                    "/v1/voice/stream/session-a/chunk-extra",
+                    false,
+                ),
+                (
+                    Method::POST,
+                    "/v1/voice/stream/session-a/extra/start",
+                    false,
+                ),
+                (Method::POST, "/v1/voice/stream//chunk", false),
+                (Method::POST, "/v1/voice/stream/session-a/subscribe", false),
+                (Method::POST, "/v1/voice/transcribe", false),
+                (Method::POST, "/v1/voice/download", false),
                 (Method::GET, "/v1/scheduler/automation", true),
                 (Method::GET, "/v1/scheduler/automation/job-1", true),
                 (Method::POST, "/v1/scheduler/automation", true),
@@ -925,7 +1109,7 @@ mod tests {
                     .unwrap();
                 *incoming.headers_mut() = headers.clone();
                 let (parts, _) = incoming.into_parts();
-                let worker_path = worker_v1_path("project", &parts.uri);
+                let worker_path = worker_v1_path(&parts.uri).unwrap();
                 let outgoing = worker_request(
                     &client,
                     "project",
@@ -943,6 +1127,9 @@ mod tests {
                 let normalized_path = match path {
                     "/v1/work/." => "/v1/work/",
                     "/v1/work/%2e%2e" => "/v1/",
+                    "/v1/voice/stream/tmp/%2e%2e/session-a/chunk" => {
+                        "/v1/voice/stream/session-a/chunk"
+                    }
                     _ => path,
                 };
                 assert_eq!(
@@ -959,6 +1146,11 @@ mod tests {
                     "{method} {path}"
                 );
                 assert_eq!(outgoing.headers().get(PROJECT_HEADER).unwrap(), "project");
+                assert_eq!(outgoing.headers()[reqwest::header::HOST], "browser.invalid");
+                assert_eq!(
+                    outgoing.headers()[reqwest::header::ORIGIN],
+                    "http://browser.invalid"
+                );
                 assert_eq!(
                     outgoing.headers().get(reqwest::header::COOKIE).unwrap(),
                     "theme=dark"
@@ -972,7 +1164,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut incoming = Request::builder()
             .method(Method::POST)
-            .uri("/p/project/v1/browser/project/frame")
+            .uri("/p/project/v1/browser/project/start")
             .header(axum::http::header::ORIGIN, "http://devbox.lan:8488")
             .header(axum::http::header::AUTHORIZATION, "Bearer client-token")
             .header(COOKIE, "refact_daemon_auth=secret; theme=dark")
@@ -983,7 +1175,7 @@ mod tests {
             "192.0.2.5:4321".parse::<std::net::SocketAddr>().unwrap(),
         ));
         let (parts, _) = incoming.into_parts();
-        let worker_path = worker_v1_path("project", &parts.uri);
+        let worker_path = worker_v1_path(&parts.uri).unwrap();
         for token in [Some("worker-token"), None] {
             let outgoing = worker_request(
                 &client,
@@ -999,7 +1191,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 outgoing.url().as_str(),
-                "http://127.0.0.1:1234/v1/browser/project/frame"
+                "http://127.0.0.1:1234/v1/browser/project/start"
             );
             let headers = outgoing.headers();
             assert_eq!(headers[reqwest::header::ORIGIN], "http://devbox.lan:8488");
@@ -1023,7 +1215,7 @@ mod tests {
         );
         let request = Request::builder()
             .method(Method::POST)
-            .uri("/p/unknown-project/v1/browser/project/status")
+            .uri("/p/unknown-project/v1/browser/project/start")
             .header(axum::http::header::ORIGIN, "http://devbox.lan:8488")
             .body(Body::empty())
             .unwrap();
@@ -1039,6 +1231,157 @@ mod tests {
         let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["error"], "project not found");
+    }
+
+    #[tokio::test]
+    async fn daemon_voice_commands_reject_unauthorized_peer_and_foreign_origin_before_worker_start()
+    {
+        use axum::extract::ConnectInfo;
+        use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
+        use std::net::SocketAddr;
+
+        let dir = tempdir().unwrap();
+        let project_root = dir.path().join("voice-project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let token = "voice-daemon-test-token";
+        let mut config = DaemonConfig::default();
+        config.auth.enabled = true;
+        let state = DaemonState::new_with_daemon_dir(
+            config,
+            EventBus::new(dir.path().join("events.jsonl")),
+            Some(token.into()),
+            dir.path().join("daemon"),
+            8488,
+        );
+        let entry = state
+            .projects
+            .write()
+            .await
+            .open(project_root)
+            .await
+            .unwrap();
+        let router = crate::daemon::server::make_router(state.clone(), 8488);
+        let peer: SocketAddr = "192.0.2.5:4321".parse().unwrap();
+
+        for (suffix, body) in [
+            ("start", "{}"),
+            ("chunk", r#"{"audio_data":"AAA=","is_final":true}"#),
+        ] {
+            for (auth, origin, expected) in [
+                (None, "https://daemon.example", StatusCode::UNAUTHORIZED),
+                (
+                    Some(token),
+                    "https://foreign.example",
+                    StatusCode::FORBIDDEN,
+                ),
+            ] {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/p/{}/v1/voice/stream/session-a/{suffix}",
+                        entry.id
+                    ))
+                    .header(HOST, "daemon.example")
+                    .header(ORIGIN, origin)
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(auth) = auth {
+                    builder = builder.header(AUTHORIZATION, format!("Bearer {auth}"));
+                }
+                let mut request = builder.body(Body::from(body)).unwrap();
+                request.extensions_mut().insert(ConnectInfo(peer));
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), expected, "{suffix}");
+                assert!(state.supervisor.worker_info(&entry.id).await.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn classifies_normalized_indexing_refresh_for_cache_only_dispatch() {
+        assert!(is_indexing_refresh_path(INDEXING_REFRESH_PATH));
+        assert!(is_indexing_refresh_path(
+            "/v1/indexing/other/%2e%2e/refresh"
+        ));
+        assert!(!is_indexing_refresh_path(
+            "/v1/client-state/indexing/refresh-extra"
+        ));
+    }
+
+    #[tokio::test]
+    async fn indexing_refresh_does_not_start_a_dormant_worker() {
+        let (_dir, state, entry) = proxy_harness().await;
+        assert!(state.supervisor.worker_info(&entry.id).await.is_none());
+        for method in [Method::GET, Method::HEAD, Method::POST] {
+            let request = Request::builder()
+                .method(method.clone())
+                .uri(format!("/p/{}{INDEXING_REFRESH_PATH}", entry.id))
+                .header(axum::http::header::ACCEPT, "text/event-stream")
+                .body(Body::empty())
+                .unwrap();
+            let response = proxy_v1(
+                State((state.clone(), 8488)),
+                AxumPath(ProxyV1Path {
+                    project_id: entry.id.clone(),
+                }),
+                request,
+            )
+            .await;
+            if method == Method::POST {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    response.headers()[axum::http::header::CACHE_CONTROL],
+                    "private, no-store"
+                );
+            } else {
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+                assert_eq!(response.headers()[axum::http::header::ALLOW], "POST");
+            }
+            assert!(state.supervisor.worker_info(&entry.id).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn indexing_refresh_preserves_the_suffix_with_an_encoded_project_segment() {
+        use axum::{routing::any, Router};
+        use tower::ServiceExt;
+
+        let (_dir, state, entry) = proxy_harness().await;
+        let project = &entry.id;
+        let encoded_project = format!("%{:02X}{}", project.as_bytes()[0], &project[1..]);
+        let router = Router::new()
+            .route("/p/:project_id/v1/*path", any(proxy_v1))
+            .with_state((state.clone(), 8488));
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/p/{encoded_project}{INDEXING_REFRESH_PATH}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.supervisor.worker_info(project).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn indexing_refresh_rejects_an_open_upload_without_waiting_for_eof() {
+        use futures::FutureExt;
+
+        let (_dir, state, entry) = proxy_harness().await;
+        let (_still_open, body) = Body::channel();
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/p/{}{INDEXING_REFRESH_PATH}", entry.id))
+            .body(body)
+            .unwrap();
+        let response = proxy_v1(
+            State((state, 8488)),
+            AxumPath(ProxyV1Path {
+                project_id: entry.id,
+            }),
+            request,
+        )
+        .now_or_never()
+        .expect("refresh must reject uploads without waiting");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
@@ -1066,19 +1409,14 @@ mod tests {
 
         assert!(is_sse_request(&headers, "/v1/sidebar/subscribe"));
         assert!(is_sse_request(&headers, "/v1/tasks/subscribe"));
-        assert!(is_sse_request(
-            &headers,
-            "/v1/browser/project/frames/subscribe"
-        ));
-        assert!(!is_sse_request(&headers, "/v1/browser/project/frame"));
+        assert!(is_sse_request(&headers, "/v1/synthetic/stream/subscribe"));
+        assert!(!is_sse_request(&headers, "/v1/browser/project/start"));
         assert!(is_sse_request(
             &headers,
             "/v1/sidebar/subscribe?after_seq=3"
         ));
-        assert!(is_sse_request(
-            &headers,
-            "/v1/voice/stream/abc123/subscribe"
-        ));
+        assert!(!is_sse_request(&headers, "/v1/voice/stream/abc123/chunk"));
+        assert!(!is_sse_request(&headers, "/v1/voice/stream/abc123/start"));
         assert!(is_sse_request(
             &headers,
             "/v1/chats/subscribe-many?chat_ids=%5B%22chat%22%5D"
@@ -1104,6 +1442,19 @@ mod tests {
         };
         std::env::set_var("FAKE_WORKER_DELAY_READY", "0.5");
         let (_dir, state, entry) = proxy_harness().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        state.supervisor.set_daemon_port(port).await;
+        let router = crate::daemon::server::make_router(state.clone(), port);
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            hyper::Server::from_tcp(listener.into_std().unwrap())
+                .unwrap()
+                .serve(
+                    router
+                        .clone()
+                        .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                ),
+        ));
         let start = tokio::spawn({
             let state = state.clone();
             let entry = entry.clone();
@@ -1112,7 +1463,7 @@ mod tests {
         wait_for_starting(&state, &entry.id).await;
 
         let started = Instant::now();
-        let response = crate::daemon::server::make_router(state.clone(), 8488)
+        let response = router
             .oneshot(
                 Request::builder()
                     .uri(format!("/p/{}/v1/echo", entry.id))
@@ -1121,14 +1472,18 @@ mod tests {
             )
             .await
             .unwrap();
+        let elapsed = started.elapsed();
+        let status = response.status();
+        let body = hyper::body::to_bytes(response.into_body()).await;
+        let worker = start.await;
+        state.supervisor.stop_all().await;
 
-        assert_eq!(response.status(), StatusCode::OK);
-        assert!(started.elapsed() >= Duration::from_millis(200));
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
+        let body = body.unwrap();
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        assert!(elapsed >= Duration::from_millis(200));
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["path"], "/v1/echo");
-        assert_eq!(start.await.unwrap().unwrap().state, WorkerState::Ready);
-        state.supervisor.stop_all().await;
+        assert_eq!(worker.unwrap().unwrap().state, WorkerState::Ready);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

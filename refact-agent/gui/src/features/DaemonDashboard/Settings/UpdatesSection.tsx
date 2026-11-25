@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { FetchBaseQueryError } from "@reduxjs/toolkit/query";
-import { Download, RefreshCw, RotateCw } from "lucide-react";
+import { Download, RefreshCw } from "lucide-react";
 
 import {
   Badge,
@@ -10,17 +10,13 @@ import {
   Surface,
 } from "../../../components/ui";
 import {
-  useGetDaemonInfoQuery,
   useGetDaemonUpdateStatusQuery,
   useInstallDaemonUpdateMutation,
-  useLazyCheckDaemonUpdateQuery,
-  useRestartDaemonMutation,
+  useDaemonUpdateOffer,
 } from "../../../services/refact/daemon";
+import { useAppSelector } from "../../../hooks";
 import { SettingsGroup } from "../../Settings/SettingsSection";
 import styles from "./SettingsPage.module.css";
-
-const UPDATE_POLLING_INTERVAL_MS = 500;
-const RECONNECT_TIMEOUT_MS = 30_000;
 
 function errorMessage(error: unknown, fallback: string): string {
   const queryError = error as FetchBaseQueryError | undefined;
@@ -35,104 +31,64 @@ function errorMessage(error: unknown, fallback: string): string {
 }
 
 export function UpdatesSection() {
-  const [checkUpdates, checkState] = useLazyCheckDaemonUpdateQuery();
+  const {
+    instance: connectedInstance,
+    offer,
+    error: checkError,
+    isChecking,
+    check,
+  } = useDaemonUpdateOffer();
   const [installUpdate, installState] = useInstallDaemonUpdateMutation();
-  const [restartDaemon, restartState] = useRestartDaemonMutation();
-  const [pollUpdates, setPollUpdates] = useState(false);
-  const [reconnecting, setReconnecting] = useState(false);
-  const [restartBaseline, setRestartBaseline] = useState<number | null>(null);
-  const [reconnectError, setReconnectError] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const statusQuery = useGetDaemonUpdateStatusQuery(undefined, {
-    pollingInterval: pollUpdates ? UPDATE_POLLING_INTERVAL_MS : 0,
-  });
-  const infoQuery = useGetDaemonInfoQuery(undefined, {
-    pollingInterval: reconnecting ? UPDATE_POLLING_INTERVAL_MS : 0,
-  });
-
-  const updateStatus = statusQuery.data;
+  const [installInstance, setInstallInstance] = useState<string | null>(null);
+  const currentInstall =
+    connectedInstance !== undefined &&
+    installState.originalArgs?.instance === connectedInstance;
+  const { data: updateStatus, isError } = useGetDaemonUpdateStatusQuery();
+  const busStatus = useAppSelector((state) => state.eventBus.status);
+  const instance = useAppSelector(
+    (state) => state.eventBus.identity?.instance_id,
+  );
   const activePhase =
     updateStatus?.phase === "checking" || updateStatus?.phase === "downloading";
-  const installed = updateStatus?.phase === "restarting";
+  const restarting = updateStatus?.phase === "restarting";
+  const reconnected =
+    installInstance !== null &&
+    !!instance &&
+    installInstance !== instance &&
+    busStatus === "connected";
 
-  useEffect(() => {
-    if (activePhase) setPollUpdates(true);
-    if (updateStatus?.phase === "failed" || installed) setPollUpdates(false);
-  }, [activePhase, installed, updateStatus?.phase]);
-
-  useEffect(() => {
-    if (!reconnecting) return;
-    const nextStartedAt = infoQuery.data?.status.started_at_ms;
-    if (
-      infoQuery.isSuccess &&
-      typeof nextStartedAt === "number" &&
-      (restartBaseline === null || nextStartedAt !== restartBaseline)
-    ) {
-      setReconnecting(false);
-      setReconnectError(null);
-    }
-  }, [
-    infoQuery.data?.status.started_at_ms,
-    infoQuery.isSuccess,
-    reconnecting,
-    restartBaseline,
-  ]);
-
-  useEffect(() => {
-    if (!reconnecting) return;
-    const timeout = window.setTimeout(() => {
-      setReconnecting(false);
-      setReconnectError(
-        "The daemon did not reconnect. Check the daemon and try again.",
-      );
-    }, RECONNECT_TIMEOUT_MS);
-    return () => window.clearTimeout(timeout);
-  }, [reconnecting]);
-
-  async function check() {
-    setActionError(null);
-    try {
-      await checkUpdates({ refresh: true }).unwrap();
-    } catch (error) {
-      setActionError(errorMessage(error, "Could not check for updates."));
-    }
+  function checkUpdates() {
+    installState.reset();
+    setInstallInstance(null);
+    check();
   }
 
   async function install() {
-    setActionError(null);
-    try {
-      await installUpdate(
-        checkState.data?.latest_version
-          ? { version: checkState.data.latest_version }
-          : {},
-      ).unwrap();
-      setPollUpdates(true);
-      void statusQuery.refetch();
-    } catch (error) {
-      setActionError(errorMessage(error, "Could not install the update."));
-    }
-  }
-
-  async function restart() {
-    setActionError(null);
-    setReconnectError(null);
-    setRestartBaseline(infoQuery.data?.status.started_at_ms ?? null);
-    setReconnecting(true);
-    try {
-      await restartDaemon(undefined).unwrap();
-    } catch {
-      void infoQuery.refetch();
+    if (
+      !connectedInstance ||
+      !offer?.update_available ||
+      activePhase ||
+      restarting
+    )
+      return;
+    setInstallInstance(connectedInstance);
+    const result = await installUpdate({
+      instance: connectedInstance,
+      version: offer.latest_version ?? undefined,
+    });
+    if (result.error) {
+      setInstallInstance((pending) =>
+        pending === connectedInstance ? null : pending,
+      );
     }
   }
 
   const phaseTone =
     updateStatus?.phase === "failed"
       ? "danger"
-      : activePhase || reconnecting
+      : activePhase || restarting
         ? "accent"
-        : installed
-          ? "success"
-          : "muted";
+        : "muted";
 
   return (
     <SettingsGroup title="Updates">
@@ -143,8 +99,9 @@ export function UpdatesSection() {
           control={
             <Button
               leftIcon={RefreshCw}
-              loading={checkState.isFetching}
-              onClick={() => void check()}
+              loading={isChecking}
+              disabled={!connectedInstance}
+              onClick={checkUpdates}
               size="sm"
               variant="soft"
             >
@@ -152,19 +109,20 @@ export function UpdatesSection() {
             </Button>
           }
         />
-        {checkState.data ? (
+        {offer && !reconnected ? (
           <SettingItem
             title={
-              checkState.data.update_available
-                ? `Version ${checkState.data.latest_version ?? "available"}`
+              offer.update_available
+                ? `Version ${offer.latest_version ?? "available"}`
                 : "Daemon is up to date"
             }
-            description={`Current version: ${checkState.data.current_version}`}
+            description={`Current version: ${offer.current_version}`}
             control={
-              checkState.data.update_available ? (
+              offer.update_available ? (
                 <Button
                   leftIcon={Download}
-                  loading={installState.isLoading}
+                  loading={currentInstall && installState.isLoading}
+                  disabled={activePhase || restarting}
                   onClick={() => void install()}
                   size="sm"
                   variant="primary"
@@ -182,45 +140,43 @@ export function UpdatesSection() {
         {updateStatus && updateStatus.phase !== "idle" ? (
           <div aria-live="polite" className={styles.updateProgress}>
             <Badge tone={phaseTone} variant="soft">
-              {installed ? "installed" : updateStatus.phase}
+              {updateStatus.phase}
             </Badge>
             <span>
               {updateStatus.detail ??
                 (activePhase
                   ? "Update in progress…"
-                  : "Update status changed.")}
+                  : restarting
+                    ? "The daemon is restarting after the update."
+                    : "Update status changed.")}
             </span>
           </div>
         ) : null}
-        {installed ? (
-          <SettingItem
-            title="Restart to finish"
-            description="Restart the daemon, then wait for this dashboard to reconnect."
-            control={
-              <Button
-                leftIcon={RotateCw}
-                loading={restartState.isLoading || reconnecting}
-                onClick={() => void restart()}
-                size="sm"
-                variant="primary"
-              >
-                Restart daemon
-              </Button>
-            }
-          />
-        ) : null}
-        {reconnecting ? (
+        {installInstance !== null &&
+        !reconnected &&
+        busStatus === "reconnecting" ? (
           <p aria-live="polite" className={styles.notice}>
             Reconnecting to the daemon…
           </p>
         ) : null}
-        {!reconnecting && restartBaseline !== null && !reconnectError ? (
+        {reconnected ? (
           <p aria-live="polite" className={styles.successNotice}>
             Daemon reconnected.
           </p>
         ) : null}
-        {actionError ? <FieldError>{actionError}</FieldError> : null}
-        {reconnectError ? <FieldError>{reconnectError}</FieldError> : null}
+        {isError ? (
+          <FieldError>Live update status is unavailable.</FieldError>
+        ) : null}
+        {checkError ? (
+          <FieldError>
+            {errorMessage(checkError, "Could not check for updates.")}
+          </FieldError>
+        ) : null}
+        {currentInstall && installState.error ? (
+          <FieldError>
+            {errorMessage(installState.error, "Could not install the update.")}
+          </FieldError>
+        ) : null}
       </Surface>
     </SettingsGroup>
   );

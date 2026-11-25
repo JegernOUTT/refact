@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 
 import type { RootState } from "../../app/store";
@@ -18,19 +19,7 @@ export const skillsSettingsApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["SkillsSettings"],
   endpoints: (builder) => ({
-    getSkillsSettings: builder.query<SkillsSettingsResponse, undefined>({
-      queryFn: async (_arg, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/skills/settings"),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as SkillsSettingsResponse };
-      },
-      providesTags: ["SkillsSettings"],
-    }),
     saveSkillsSettings: builder.mutation<
       SkillsSettingsResponse,
       SkillsSettingsResponse
@@ -45,11 +34,17 @@ export const skillsSettingsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as SkillsSettingsResponse };
       },
-      invalidatesTags: ["SkillsSettings"],
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
-export const { useGetSkillsSettingsQuery, useSaveSkillsSettingsMutation } =
-  skillsSettingsApi;
+export const { useSaveSkillsSettingsMutation } = skillsSettingsApi;
+
+export function useGetSkillsSettingsQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<SkillsSettingsResponse>(
+    options?.skip ? undefined : { topic: "settings.skills" },
+  );
+}

@@ -120,7 +120,7 @@ describe("terminalSlice", () => {
     );
   });
 
-  test("reattach merges live processes and does not reopen finished sessions", () => {
+  test("reattach evicts removed rows and does not reopen finished sessions", () => {
     let state = reducer(
       undefined,
       sessionsReattached({
@@ -149,7 +149,6 @@ describe("terminalSlice", () => {
 
     expect(state.sessionsByChat["chat-a"]).toEqual([
       session("kept", "starting"),
-      session("stale"),
     ]);
     expect(state.activeProcessIdByChat["chat-a"]).toBe("kept");
     expect(state.sessionsByChat["chat-b"]).toEqual([session("other")]);
@@ -161,11 +160,8 @@ describe("terminalSlice", () => {
         sessions: [session("kept", "exited"), session("replacement")],
       }),
     );
-    expect(state.sessionsByChat["chat-a"]).toEqual([
-      session("replacement"),
-      session("stale"),
-    ]);
-    expect(state.activeProcessIdByChat["chat-a"]).toBe("stale");
+    expect(state.sessionsByChat["chat-a"]).toEqual([session("replacement")]);
+    expect(state.activeProcessIdByChat["chat-a"]).toBe("replacement");
 
     state = reducer(
       state,
@@ -179,6 +175,21 @@ describe("terminalSlice", () => {
     );
     expect(state.sessionsByChat["chat-a"]).toEqual([]);
     expect(state.activeProcessIdByChat["chat-a"]).toBeNull();
+  });
+
+  test("ignores a delayed spawn when the first list already showed it finished", () => {
+    const chatId = "chat-a";
+    const state = reducer(
+      undefined,
+      sessionsReattached({ chatId, sessions: [session("fast", "exited")] }),
+    );
+    const afterSpawn = reducer(
+      state,
+      sessionAdded({ chatId, session: session("fast") }),
+    );
+    expect(selectTerminalSessions({ terminal: afterSpawn }, chatId)).toEqual(
+      [],
+    );
   });
 
   test("selects the nearest tab after a session closes", () => {

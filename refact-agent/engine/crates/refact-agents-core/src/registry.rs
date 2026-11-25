@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{watch, Mutex, Notify, RwLock};
 use uuid::Uuid;
 use refact_chat_api::{
     AskQuestion, DeliveryOutcome, DeliveryStatus, DeliveryStatusRecord, PendingDelivery, PushMode,
@@ -183,6 +183,7 @@ pub struct PauseStatus {
 #[derive(Clone)]
 pub struct AgentRuntime {
     pub abort_flag: Arc<AtomicBool>,
+    abort_token: tokio_util::sync::CancellationToken,
     pub interrupt_notify: Arc<Notify>,
     pub notify: Arc<Notify>,
     pub inbox: Arc<Mutex<VecDeque<InboxMessage>>>,
@@ -225,6 +226,7 @@ struct RunnerDeliveryState {
 
 pub struct BackgroundAgentRegistry {
     revision: Arc<AtomicU64>,
+    revisions: watch::Sender<()>,
     records: RevisionRwLock<AgentRecords>,
     runtime: RevisionRwLock<HashMap<String, AgentRuntime>>,
     storage_root: PathBuf,
@@ -242,13 +244,15 @@ pub struct BackgroundAgentRegistry {
 struct RevisionRwLock<T> {
     lock: RwLock<T>,
     revision: Arc<AtomicU64>,
+    revisions: watch::Sender<()>,
 }
 
 impl<T> RevisionRwLock<T> {
-    fn new(value: T, revision: Arc<AtomicU64>) -> Self {
+    fn new(value: T, revision: Arc<AtomicU64>, revisions: watch::Sender<()>) -> Self {
         Self {
             lock: RwLock::new(value),
             revision,
+            revisions,
         }
     }
 
@@ -264,6 +268,7 @@ impl<T> RevisionRwLock<T> {
         RevisionWriteGuard {
             guard: self.lock.write().await,
             revision: &self.revision,
+            revisions: &self.revisions,
             dirty: false,
         }
     }
@@ -272,6 +277,7 @@ impl<T> RevisionRwLock<T> {
 struct RevisionWriteGuard<'a, T> {
     guard: tokio::sync::RwLockWriteGuard<'a, T>,
     revision: &'a AtomicU64,
+    revisions: &'a watch::Sender<()>,
     dirty: bool,
 }
 
@@ -294,6 +300,7 @@ impl<T> Drop for RevisionWriteGuard<'_, T> {
     fn drop(&mut self) {
         if self.dirty {
             self.revision.fetch_add(1, Ordering::Release);
+            self.revisions.send_replace(());
         }
     }
 }
@@ -387,10 +394,12 @@ impl BackgroundAgentRegistry {
             indexed.insert(agent_id, record);
         }
         let revision = Arc::new(AtomicU64::new(0));
+        let (revisions, _) = watch::channel(());
         Ok(Arc::new(Self {
-            records: RevisionRwLock::new(indexed, revision.clone()),
-            runtime: RevisionRwLock::new(HashMap::new(), revision.clone()),
+            records: RevisionRwLock::new(indexed, revision.clone(), revisions.clone()),
+            runtime: RevisionRwLock::new(HashMap::new(), revision.clone(), revisions.clone()),
             revision,
+            revisions,
             storage_root,
             write_state: Mutex::new(RegistryWriteState::default()),
             storage_write: Mutex::new(()),
@@ -405,6 +414,10 @@ impl BackgroundAgentRegistry {
     /// Mutable access can conservatively invalidate even if validation fails.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
+    }
+
+    pub fn subscribe_revisions(&self) -> watch::Receiver<()> {
+        self.revisions.subscribe()
     }
 
     pub fn quarantine_report(&self) -> Option<&storage::QuarantineReport> {
@@ -556,6 +569,7 @@ impl BackgroundAgentRegistry {
                 agent_id.clone(),
                 AgentRuntime {
                     abort_flag: abort_flag.clone(),
+                    abort_token: tokio_util::sync::CancellationToken::new(),
                     interrupt_notify: Arc::new(Notify::new()),
                     notify: notify.clone(),
                     inbox,
@@ -573,7 +587,9 @@ impl BackgroundAgentRegistry {
                 .get(&agent_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.abort_flag, &abort_flag))
             {
-                runtime.remove(&agent_id);
+                if let Some(run) = runtime.remove(&agent_id) {
+                    run.abort_token.cancel();
+                }
             }
             if let Some(record) = records.get_mut(&agent_id) {
                 if record.run_generation == 1 && !record.status.is_terminal() {
@@ -838,6 +854,7 @@ impl BackgroundAgentRegistry {
         }
         abort.store(true, Ordering::Release);
         if let Some(run) = runtime.remove(&queued.agent_id) {
+            run.abort_token.cancel();
             run.notify.notify_waiters();
         }
         let mut restored = previous.clone();
@@ -1095,6 +1112,7 @@ impl BackgroundAgentRegistry {
                 agent_id.to_string(),
                 AgentRuntime {
                     abort_flag: abort_flag.clone(),
+                    abort_token: tokio_util::sync::CancellationToken::new(),
                     notify: notify.clone(),
                     interrupt_notify: Arc::new(Notify::new()),
                     inbox: Arc::new(Mutex::new(VecDeque::new())),
@@ -1113,7 +1131,9 @@ impl BackgroundAgentRegistry {
                 .get(agent_id)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.abort_flag, &abort_flag))
             {
-                runtime.remove(agent_id);
+                if let Some(run) = runtime.remove(agent_id) {
+                    run.abort_token.cancel();
+                }
             }
             // A cancellation or a newer claim wins over this failed disk write.
             if records
@@ -1551,6 +1571,7 @@ impl BackgroundAgentRegistry {
             records.insert(agent_id.to_string(), updated.clone());
             if let Some(runtime) = runtime.get(agent_id) {
                 runtime.abort_flag.store(true, Ordering::SeqCst);
+                runtime.abort_token.cancel();
                 runtime.pause.wake_for_abort();
                 runtime.notify.notify_waiters();
                 runtime.interrupt_notify.notify_waiters();
@@ -2028,6 +2049,7 @@ impl BackgroundAgentRegistry {
                 }
                 if let Some(runtime) = runtime.get(&record.agent_id) {
                     runtime.abort_flag.store(true, Ordering::SeqCst);
+                    runtime.abort_token.cancel();
                     runtime.pause.wake_for_abort();
                     runtime.notify.notify_waiters();
                     runtime.interrupt_notify.notify_waiters();
@@ -2100,6 +2122,19 @@ impl BackgroundAgentRegistry {
             .await
             .get(agent_id)
             .map(|runtime| runtime.abort_flag.clone())
+    }
+
+    pub async fn abort_token_for(
+        &self,
+        agent_id: &str,
+        flag: &Arc<AtomicBool>,
+    ) -> Option<tokio_util::sync::CancellationToken> {
+        self.runtime
+            .read()
+            .await
+            .get(agent_id)
+            .filter(|runtime| Arc::ptr_eq(&runtime.abort_flag, flag))
+            .map(|runtime| runtime.abort_token.clone())
     }
 
     pub async fn set_completion_push(&self, agent_id: &str, push: PushMode) -> Result<(), String> {
@@ -2861,6 +2896,7 @@ impl BackgroundAgentRegistry {
         if let Some(runtime) = self.runtime.write().await.remove(agent_id) {
             if runtime.pause.is_requested() {
                 runtime.abort_flag.store(true, Ordering::SeqCst);
+                runtime.abort_token.cancel();
                 runtime.pause.wake_for_abort();
             }
         }

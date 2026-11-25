@@ -7,14 +7,10 @@ import {
   setAutoEnrichmentEnabled,
   useThreadId,
 } from "../features/Chat/Thread";
-import { updateChatParams } from "../services/refact/chatCommands";
-import { selectConfig, selectApiKey } from "../features/Config/configSlice";
 
 export function useFirstSendAutoFlip() {
   const dispatch = useAppDispatch();
   const chatId = useThreadId();
-  const config = useAppSelector(selectConfig);
-  const apiKey = useAppSelector(selectApiKey);
   const messages = useAppSelector((state) => selectMessagesById(state, chatId));
   const autoEnabled = useAppSelector((state) =>
     selectAutoEnrichmentEnabledById(state, chatId),
@@ -36,14 +32,8 @@ export function useFirstSendAutoFlip() {
       chatId
     ) {
       dispatch(setAutoEnrichmentEnabled({ chatId, value: false }));
-      void updateChatParams(
-        chatId,
-        { auto_enrichment_enabled: false },
-        config,
-        apiKey ?? undefined,
-      ).catch(() => undefined);
     }
 
     prevUserCountRef.current = userCount;
-  }, [messages, autoEnabled, userTouched, chatId, config, apiKey, dispatch]);
+  }, [messages, autoEnabled, userTouched, chatId, dispatch]);
 }

@@ -6,7 +6,7 @@ The engine is designed for local-first/BYOK usage: provider credentials and proj
 
 ## What the engine provides
 
-- **HTTP API** on localhost for chat commands, SSE subscriptions, caps, tools, integrations, knowledge, tasks, trajectories, checkpoints, and voice endpoints.
+- **HTTP API** on localhost for chat commands, SSE subscriptions, caps, tools, integrations, knowledge, tasks, trajectories, and voice endpoints.
 - **LSP transport** over stdio or TCP for IDE integrations.
 - **Chat and agent runtime** with streaming deltas, tool calls, pause/confirmation handling, subagents, and trajectory persistence.
 - **Code intelligence** with workspace file tracking, CodeGraph symbol/reference indexes, lexical knowledge search, and code lens.
@@ -64,7 +64,7 @@ Useful flags:
 - `--logs-stderr` sends logs to stderr; otherwise logs are stored under `~/.cache/refact/logs/`.
 - `--only-create-yaml-configs` creates default YAML configuration files and exits.
 
-CodeGraph opens during startup and stores its SQLite database under `~/.cache/refact/codegraph/`; inspect readiness with `/v1/codegraph-status` or the embedded CodeGraph fields in `/v1/rag-status`. CodeGraph-specific CLI switches should not be documented unless they exist in `src/global_context.rs`.
+CodeGraph opens during startup and stores its SQLite database under `~/.cache/refact/codegraph/`. For readiness, use the `indexing` section of `/v1/client-state/subscribe`: the stream delivers an initial snapshot and subsequent updates. Explicit refresh republishes the last known status; it does not start indexing. The legacy status routes remain available for compatibility and should not be polled.
 
 Run `cargo run -- --help` for the full option list.
 
@@ -103,7 +103,7 @@ The engine uses these local locations by default:
 | --- | --- |
 | `~/.config/refact/` | User configuration, provider YAML files, privacy settings, global customization |
 | `~/.config/refact/providers.d/*.yaml` | BYOK/local provider configs loaded by the provider registry |
-| `~/.cache/refact/` | Logs, caches, shadow repositories, integration state |
+| `~/.cache/refact/` | Logs, caches, worktrees, integration state |
 | `.refact/` in a workspace | Project trajectories, knowledge, tasks, integrations, and customization overrides |
 
 Provider setup is normally handled from the GUI, but the engine ultimately loads YAML files from `providers.d`. Current provider families include OpenAI-compatible APIs, Anthropic, OpenRouter, Ollama, LM Studio, vLLM, Groq, DeepSeek, Doubao, xAI, Google Gemini, Qwen, Kimi, Zhipu, MiniMax, GitHub Copilot, Claude Code, and custom endpoints. Available models are derived from provider config and provider/runtime catalogs instead of a fixed hard-coded model list.
@@ -148,13 +148,13 @@ Selected HTTP endpoints under `/v1`:
 | `/chats/{id}/commands` | Queue chat commands such as user messages, aborts, retries, and tool decisions |
 | `/chats/subscribe` | SSE stream for chat snapshots, deltas, queue changes, and runtime updates |
 | `/tools` and `/tools-check-if-confirmation-needed` | Tool metadata and confirmation checks |
-| `/ast-status`, `/ast-file-symbols` | Legacy compatibility routes backed by CodeGraph status and file definitions |
-| `/rag-status` | Indexing status; includes `codegraph`, `codegraph_alive`, `codegraph_error`, and inactive legacy compatibility fields |
-| `/codegraph-status`, `/codegraph-search` | CodeGraph counts/queue/error state and hybrid code search |
+| `/client-state/subscribe` | SSE for cached client state, including initial indexing status and ordered updates |
+| `/client-state/indexing/refresh` | Rate-limited POST to republish cached indexing status without rescanning |
+| `/ast-status`, `/rag-status`, `/codegraph-status` | Legacy status reads; use the SSE feed for ongoing updates |
+| `/ast-file-symbols`, `/codegraph-search` | File definitions and hybrid code search |
 | `/integrations`, `/integration-get`, `/integration-save` | Integration configuration |
 | `/knowledge/*`, `/knowledge-graph` | Memory and knowledge graph operations |
 | `/tasks/*` | Task board operations |
-| `/checkpoints-preview`, `/checkpoints-restore` | Workspace rollback preview and restore |
 | `/`, `/index.html`, `/favicon.ico`, `/dist/chat/*` | Embedded chat GUI assets served by the HTTP server |
 
 Chat clients use the commands API plus `/v1/chats/subscribe` SSE events rather than the legacy one-shot chat endpoint.

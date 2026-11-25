@@ -272,12 +272,15 @@ async fn prepare_verify_card(root: &Path, cache: &Path, endpoint: &str) -> AppSt
         .insert(model_id.to_string(), Arc::new(model));
     caps.defaults.chat_light_model = model_id.to_string();
     {
-        let mut state = app.model.caps.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &app.gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let policy_path = crate::tools::shell_gate::policy_path(root);
     tokio::fs::create_dir_all(policy_path.parent().unwrap())

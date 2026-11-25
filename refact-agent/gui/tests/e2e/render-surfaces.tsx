@@ -12,6 +12,7 @@ import {
   makeChatThread,
 } from "../../src/__stories__/chatStoryState";
 import { STUB_CAPS_RESPONSE } from "../../src/__fixtures__/caps";
+import { makeClientStateFixture } from "../../src/__fixtures__/msw";
 import { ChatForm } from "../../src/components/ChatForm/ChatForm";
 import { RecoveryCard } from "../../src/components/ChatContent/RecoveryCard";
 import { TaskProgressWidget } from "../../src/components/TaskProgressWidget";
@@ -192,22 +193,22 @@ window.fetch = async (input, init) => {
     commands.push(body ? JSON.parse(body) : null);
     return json({ ok: true });
   }
-  if (path === "/v1/caps")
-    return json({
-      ...STUB_CAPS_RESPONSE,
-      chat_default_model: model,
-      chat_models: {
-        [model]: {
-          ...STUB_CAPS_RESPONSE.chat_models["gpt-4o"],
-          name: model,
-          id: model,
-          n_ctx: 872000,
-          supports_multimodality: true,
-          supports_tools: true,
-          supports_agent: true,
-        },
+  const caps = {
+    ...STUB_CAPS_RESPONSE,
+    chat_default_model: model,
+    chat_models: {
+      [model]: {
+        ...STUB_CAPS_RESPONSE.chat_models["gpt-4o"],
+        name: model,
+        id: model,
+        n_ctx: 872000,
+        supports_multimodality: true,
+        supports_tools: true,
+        supports_agent: true,
       },
-    });
+    },
+  };
+  if (path === "/v1/caps") return json(caps);
   if (path === "/v1/providers")
     return json({
       providers: [
@@ -237,8 +238,8 @@ window.fetch = async (input, init) => {
         facts: [],
       },
     });
-  if (path === "/v1/chat-modes")
-    return json({
+  if (path === "/v1/client-state/subscribe")
+    return makeClientStateFixture(caps, {
       modes: [
         {
           id: "agent",
@@ -247,7 +248,6 @@ window.fetch = async (input, init) => {
           tools_count: 86,
           thread_defaults: {
             include_project_info: true,
-            checkpoints_enabled: true,
             auto_approve_editing_tools: false,
             auto_approve_dangerous_commands: false,
           },
@@ -260,15 +260,13 @@ window.fetch = async (input, init) => {
           tools_count: 0,
           thread_defaults: {
             include_project_info: true,
-            checkpoints_enabled: false,
             auto_approve_editing_tools: false,
             auto_approve_dangerous_commands: false,
           },
           ui: { order: 2, tags: [] },
         },
       ],
-      errors: [],
-    });
+    }).response;
   if (path === "/v1/worktrees")
     return json({
       project_hash: "render-surfaces",
@@ -292,14 +290,6 @@ window.fetch = async (input, init) => {
           tags: [],
         },
       ],
-    });
-  if (path === "/v1/voice/status")
-    return json({
-      enabled: false,
-      model_loaded: false,
-      model_name: "",
-      is_downloading: false,
-      download_progress: 0,
     });
   if (path === "/v1/at-command-completion")
     return json({ completions: [], replace: [0, 0], is_cmd_executable: false });

@@ -772,13 +772,20 @@ impl QuestionRegistry {
         Ok(settled)
     }
 
+    pub fn change_notifier(&self) -> Arc<Notify> {
+        self.notify.clone()
+    }
+
     pub fn expire(&self, now: DateTime<Utc>) {
-        {
+        let changed = {
             let mut entries = self.guard();
-            Self::expire_locked(&mut entries, now);
+            let changed = Self::expire_locked(&mut entries, now);
             self.prune_locked(&mut entries);
+            changed
+        };
+        if changed {
+            self.notify.notify_waiters();
         }
-        self.notify.notify_waiters();
     }
 
     pub fn settlement(&self, id: &str, now: DateTime<Utc>) -> Option<QuestionSettlement> {
@@ -934,7 +941,8 @@ impl QuestionRegistry {
     /// The single deadline path. A low-stakes question with an explicit safe
     /// default settles as `Defaulted` and records the default it used;
     /// everything else — every approval, every escalation — simply expires.
-    fn expire_locked(entries: &mut QuestionEntries, now: DateTime<Utc>) {
+    fn expire_locked(entries: &mut QuestionEntries, now: DateTime<Utc>) -> bool {
+        let mut changed = false;
         let QuestionEntries {
             contracts,
             reserved,
@@ -946,6 +954,7 @@ impl QuestionRegistry {
             {
                 continue;
             }
+            changed = true;
             match entry.defaultable().map(str::to_string) {
                 Some(default) => {
                     entry.state = QuestionState::Defaulted;
@@ -955,6 +964,7 @@ impl QuestionRegistry {
                 None => entry.state = QuestionState::Expired,
             }
         }
+        changed
     }
 
     fn prune_locked(&self, entries: &mut QuestionEntries) {

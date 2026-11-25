@@ -36,9 +36,7 @@ function setDismissed(projectRoot: string | null | undefined) {
 
 export const SetupBanner: React.FC = () => {
   const dispatch = useAppDispatch();
-  const { data, isError } = useGetSetupStatusQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
+  const { data, isError } = useGetSetupStatusQuery();
 
   const [localDismissed, setLocalDismissed] = useState(false);
 

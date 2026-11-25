@@ -96,7 +96,6 @@ pub(crate) async fn repo_fixture() -> RepoFixture {
     let source = dunce::canonicalize(source).expect("canonical source");
     let gcx = crate::global_context::tests::make_test_gcx_with_dirs(cache.clone(), config).await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-    let (project_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
     {
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
@@ -111,13 +110,15 @@ pub(crate) async fn repo_fixture() -> RepoFixture {
                 ..Default::default()
             }),
         );
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = AppState::from_gcx(gcx).await;
     let parent_worktree = WorktreeMeta {
@@ -1804,7 +1805,6 @@ async fn crash_fixture_app(root: &Path) -> (AppState, PathBuf) {
     )
     .await;
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![source.clone()];
-    let (project_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
     {
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
@@ -1819,13 +1819,15 @@ async fn crash_fixture_app(root: &Path) -> (AppState, PathBuf) {
                 ..Default::default()
             }),
         );
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = AppState::from_gcx(gcx).await;
     let mut parent = crate::chat::types::ChatSession::new("crash-parent".into());
@@ -2330,9 +2332,7 @@ async fn cold_restart_resumes_authoritative_child_without_replaying_unknown_effe
                         session.replace_messages(messages);
                         session.goal_record_progress_with_cost(23, true, 7);
                     }
-                    crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                        .await
-                        .unwrap();
+                    crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
                     app.agents
                         .update_progress(
                             config.background_agent_id.as_ref().unwrap(),
@@ -2412,17 +2412,16 @@ async fn cold_restart_resumes_authoritative_child_without_replaying_unknown_effe
     )
     .await;
     *new_gcx.documents_state.workspace_folders.lock().unwrap() = vec![fixture.source.clone()];
-    let caps = fixture.app.gcx.caps_state.read().await.caps.clone();
-    let (root, _) = crate::caps::project_model_defaults_state(new_gcx.clone()).await;
-    {
-        let mut state = new_gcx.caps_state.write().await;
-        state.caps = caps;
-        state.loaded_project_root = Some(root);
-        state.last_attempted_ts = std::time::SystemTime::now()
+    let caps = fixture.app.gcx.caps_state.read().await.caps.clone().unwrap();
+    crate::global_context::tests::install_stamped_caps(
+        &new_gcx,
+        caps,
+        std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs();
-    }
+            .as_secs(),
+    )
+    .await;
     let restarted = AppState::from_gcx(new_gcx).await;
     let mut parent = crate::chat::types::ChatSession::new(parent_id.into());
     parent.work_project_root = Some(fixture.source.clone());
@@ -2804,6 +2803,9 @@ async fn queued_resume_revalidates_scope_policy_history_and_pause_without_dispat
                 fixture.app.gcx.privacy_policy_load.write().unwrap().policy = Arc::new(policy);
             }
             "disk" => {
+                crate::chat::trajectories::wait_live_writer_for_test(&fixture.app, &session).await;
+                let removed = fixture.app.chat.sessions.write().await.remove(&child).unwrap();
+                assert!(Arc::ptr_eq(&removed, &session));
                 let mut trajectory = load_trajectory_for_chat(fixture.app.gcx.clone(), &child)
                     .await
                     .unwrap();

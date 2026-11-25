@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use refact_review_core::*;
 use crate::{
     at_commands::at_commands::AtCommandsContext,
-    chat::types::{ChatSession, SessionState, ChatEvent, TrajectoryCommitIntent},
+    chat::types::{ChatSession, SessionState, ChatEvent},
     worktrees::{service::WorktreeService, scope::ExecutionScope, types::WorktreeMeta},
 };
 use crate::chat::worktree_lifecycle::{
@@ -402,14 +402,6 @@ pub(crate) async fn publish_binding_checked(
         }
         recovered
     };
-    if recovered {
-        crate::chat::trajectories::try_save_trajectory_with_intent(
-            app.clone(),
-            session,
-            TrajectoryCommitIntent::Required,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -557,12 +549,7 @@ pub async fn set_context(
                     s.increment_version();
                     s.touch();
                 }
-                crate::chat::trajectories::try_save_trajectory_with_intent(
-                    app.clone(),
-                    session.clone(),
-                    TrajectoryCommitIntent::Required,
-                )
-                .await?;
+
                 let imported_material_id = review
                     .materials
                     .iter()
@@ -911,7 +898,7 @@ pub async fn set_context(
         s.increment_version();
         s.touch();
     }
-    crate::chat::trajectories::try_save_trajectory_with_intent(app, session, TrajectoryCommitIntent::Required).await.map_err(|e| format!("Review activated but trajectory publication failed; binding verification must fail closed on reload: {e}"))?;
+
     Ok(ContextReceipt {
         review,
         candidate_id: candidate.id,

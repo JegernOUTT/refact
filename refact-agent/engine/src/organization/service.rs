@@ -163,6 +163,22 @@ pub async fn clear_store(
     clear(app, caller, &records)?;
     Ok(records)
 }
+fn is_project_root_session(
+    session: &crate::chat::types::ChatSession,
+    id: &str,
+    project: &str,
+) -> bool {
+    crate::coordination::scope::session_source_root(session)
+        .is_some_and(|source| crate::coordination::roots::project_identity(&source) == project)
+        && session.thread.parent_id.is_none()
+        && session
+            .thread
+            .root_chat_id
+            .as_deref()
+            .is_none_or(|root| root == id)
+        && session.thread.task_meta.is_none()
+}
+
 async fn authorize(
     app: &AppState,
     caller: &WorkCaller,
@@ -178,18 +194,11 @@ async fn authorize(
         };
         if let Some(live) = live {
             let session = live.try_lock().map_err(|_| Error::denied())?;
-            let source = crate::coordination::scope::session_source_root(&session)
-                .ok_or_else(Error::denied)?;
-            if crate::coordination::roots::project_identity(&source)
-                != crate::coordination::roots::project_identity(&caller.source_root)
-                || session.thread.parent_id.is_some()
-                || session
-                    .thread
-                    .root_chat_id
-                    .as_ref()
-                    .is_some_and(|id| id != &item.id)
-                || session.thread.task_meta.is_some()
-            {
+            if !is_project_root_session(
+                &session,
+                &item.id,
+                &crate::coordination::roots::project_identity(&caller.source_root),
+            ) {
                 return Err(Error::denied());
             }
             let (provenance, complete) = session
@@ -252,6 +261,87 @@ pub async fn items(
     })
     .await
 }
+#[derive(serde::Serialize)]
+pub(crate) struct ProjectItemsResponse {
+    revision: u64,
+    assignments: Vec<Assignment>,
+    truncated: bool,
+}
+
+pub(crate) async fn project_items(
+    app: &AppState,
+    caller: &WorkCaller,
+) -> Result<ProjectItemsResponse, Error> {
+    use std::collections::BTreeSet;
+
+    const MAX_ITEMS: usize = 8192;
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    if caller.model.is_some() {
+        return Err(Error::denied());
+    }
+    let caller = project_caller(app, caller).await?;
+    clear_store(app, &caller).await?;
+    let mut items = BTreeSet::new();
+    let mut paths = Vec::new();
+    let mut truncated = false;
+    let sessions = app.chat.sessions.read().await.clone();
+    let project = crate::coordination::roots::project_identity(&caller.source_root);
+    for (id, session) in &sessions {
+        let session = session.lock().await;
+        if session.closed || !is_project_root_session(&session, id, &project) {
+            continue;
+        }
+        if items.len() == MAX_ITEMS {
+            truncated = true;
+            break;
+        }
+        items.insert(Item {
+            kind: ItemKind::Chat,
+            id: id.clone(),
+        });
+    }
+    if !truncated {
+        for source in super::sources::catalog(app, &caller).await? {
+            if source.item.kind == ItemKind::Chat && sessions.contains_key(&source.item.id) {
+                continue;
+            }
+            if items.len() == MAX_ITEMS {
+                truncated = true;
+                break;
+            }
+            paths.push(source.path);
+            items.insert(source.item);
+        }
+    }
+    crate::privacy::records::declared_file_records(&app.gcx, paths).map_err(|_| Error::denied())?;
+    blocking(move || {
+        let store = Store::open(&caller.source_root)?;
+        let tx = store.conn.unchecked_transaction()?;
+        let revision = store::revision(&tx)?;
+        let mut assignments = Vec::new();
+        let mut bytes = 0usize;
+        let mut statement = tx.prepare("SELECT body FROM assignments WHERE item=?1")?;
+        for item in items {
+            let assignment = store::read_assignment(&mut statement, &item)?;
+            if assignment.item != item {
+                return Err(Error::denied());
+            }
+            bytes = bytes.saturating_add(serde_json::to_vec(&assignment)?.len() + 1);
+            if bytes > MAX_BYTES {
+                truncated = true;
+                break;
+            }
+            assignments.push(assignment);
+        }
+        Ok(ProjectItemsResponse {
+            revision,
+            assignments,
+            truncated,
+        })
+    })
+    .await
+}
+
 pub async fn apply(
     app: &AppState,
     caller: &WorkCaller,

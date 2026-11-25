@@ -8,7 +8,6 @@ const variants = [
   "cancelled",
   "succeeded",
   "privacy",
-  "cooldown",
   "goal-held",
   "queued",
   "request",
@@ -130,14 +129,6 @@ for (const theme of ["dark", "light"]) {
           await expect(panel.getByRole("alert")).toContainText(
             "error sending request for url",
           );
-        if (scenario === "cooldown") {
-          await expect(panel.getByRole("status")).toContainText(
-            "Provider cooldown",
-          );
-          await expect(
-            panel.getByRole("button", { name: "Retry now", exact: true }),
-          ).toBeDisabled();
-        }
         if (scenario === "goal-held") {
           await expect(
             panel.getByRole("button", { name: "Resume goal", exact: true }),

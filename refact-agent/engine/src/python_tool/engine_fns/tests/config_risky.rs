@@ -1540,13 +1540,16 @@ async fn caps_with(app: &AppState, models: &[&str]) {
         );
     }
     caps.defaults.chat_default_model = models[0].into();
-    let mut state = app.gcx.caps_state.write().await;
-    state.caps = Some(Arc::new(caps));
-    state.last_attempted_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
+    crate::global_context::tests::install_stamped_caps(
+        &app.gcx,
+        Arc::new(caps),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600,
+    )
+    .await;
 }
 
 #[tokio::test]

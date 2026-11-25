@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::caps::caps::{BaseModelRecord, MODEL_BASE_PROVIDER_HEADER};
 use crate::global_context::GlobalContext;
 use crate::providers::config_store;
 use crate::providers::traits::ProviderTrait;
@@ -10,7 +11,10 @@ pub use refact_providers::oauth_refresh::{
     mark_invalid_refresh_token,
 };
 
-const REFRESH_CHECK_INTERVAL_SECS: u64 = 60;
+pub(crate) const OAUTH_AUTH_EPOCH_HEADER: &str = "x-refact-internal-oauth-auth-epoch";
+const OAUTH_CAPS_REVISION_HEADER: &str = "x-refact-internal-oauth-caps-revision";
+
+const REFRESH_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
 const REFRESH_BEFORE_EXPIRY_MS: i64 = 5 * 60 * 1000;
 
 lazy_static::lazy_static! {
@@ -65,22 +69,72 @@ struct OAuthRefreshCandidate<T> {
     oauth_tokens: T,
 }
 
+fn next_oauth_refresh_delay(expiries: impl Iterator<Item = i64>, now_ms: i64, after_attempt: bool) -> Option<std::time::Duration> {
+    expiries.map(|expires_at| {
+        let until_refresh = if expires_at == 0 { 0 } else { expires_at.saturating_sub(REFRESH_BEFORE_EXPIRY_MS).saturating_sub(now_ms) };
+        if until_refresh <= 0 && after_attempt {
+            REFRESH_RETRY_DELAY
+        } else {
+            std::time::Duration::from_millis(until_refresh.max(0) as u64)
+        }
+    }).min()
+}
+
+fn refreshable_expiry(instance_id: &str, provider: &dyn ProviderTrait) -> Option<i64> {
+    let any = provider.as_any();
+    let (refresh, expires) = if let Some(claude) = any.downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>() {
+        if !claude.supports_oauth() { return None; }
+        let tokens = claude.active_oauth_tokens();
+        (&tokens.refresh_token, tokens.expires_at)
+    } else if let Some(codex) = any.downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>() {
+        (&codex.oauth_tokens.refresh_token, codex.oauth_tokens.expires_at)
+    } else if let Some(xai) = any.downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>() {
+        (&xai.oauth_tokens.refresh_token, xai.oauth_tokens.expires_at)
+    } else if let Some(google) = any.downcast_ref::<crate::providers::google_antigravity::GoogleAntigravityProvider>() {
+        (&google.oauth_tokens.refresh_token, google.oauth_tokens.expires_at)
+    } else {
+        return None;
+    };
+    (!refresh.is_empty() && !is_invalid_refresh_token(instance_id, refresh)).then_some(expires)
+}
+
 pub async fn oauth_token_refresh_background_task(gcx: Arc<GlobalContext>) {
-    refresh_expiring_oauth_tokens(&gcx).await;
+    let mut changes = gcx.providers.read().await.subscribe_changes();
+    let mut after_attempt = false;
     loop {
-        let shutdown_flag = gcx.shutdown_flag.clone();
+        let delay = {
+            let registry = gcx.providers.read().await;
+            if changes.has_changed().unwrap_or(false) {
+                changes.borrow_and_update();
+                after_attempt = false;
+            }
+            next_oauth_refresh_delay(
+                registry.iter().filter_map(|(id, provider)| refreshable_expiry(id, provider)),
+                chrono::Utc::now().timestamp_millis(),
+                after_attempt,
+            )
+        };
         tokio::select! {
-            _ = tokio::time::sleep(std::time::Duration::from_secs(REFRESH_CHECK_INTERVAL_SECS)) => {}
+            biased;
+            _ = gcx.shutdown.cancelled() => return,
+            changed = changes.changed() => {
+                if changed.is_err() { return; }
+                after_attempt = false;
+            }
             _ = async {
-                while !shutdown_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                match delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending().await,
                 }
             } => {
-                tracing::info!("OAuth token refresh: shutdown detected, stopping");
-                return;
+                tokio::select! {
+                    biased;
+                    _ = gcx.shutdown.cancelled() => return,
+                    _ = refresh_expiring_oauth_tokens(&gcx) => {},
+                }
+                after_attempt = true;
             }
         }
-        refresh_expiring_oauth_tokens(&gcx).await;
     }
 }
 
@@ -95,6 +149,737 @@ pub(crate) async fn refresh_expiring_oauth_tokens(gcx: &Arc<GlobalContext>) {
 pub(crate) async fn refresh_expiring_claude_code_tokens(gcx: &Arc<GlobalContext>) {
     let http_client = gcx.http_client.clone();
     try_refresh_claude_code_instances(gcx, &http_client).await;
+}
+
+pub(crate) fn model_oauth_auth_epoch(model: &crate::caps::caps::BaseModelRecord) -> Option<u64> {
+    model
+        .extra_headers
+        .get(OAUTH_AUTH_EPOCH_HEADER)?
+        .parse()
+        .ok()
+}
+
+pub(crate) struct RefreshReceipt {
+    pub(crate) provider_id: String,
+    pub(crate) auth_epoch: u64,
+    pub(crate) instance_revision: u64,
+    pub(crate) model: BaseModelRecord,
+    expires_at: i64,
+    structural_revision: u64,
+    base: String,
+}
+
+impl RefreshReceipt {
+    #[cfg(test)]
+    pub(crate) async fn fixture(gcx: &GlobalContext, model: BaseModelRecord) -> Self {
+        let (provider_id, _) = model
+            .id
+            .split_once('/')
+            .expect("fixture model has provider prefix");
+        let registry = gcx.providers.read().await;
+        let base = registry
+            .get(provider_id)
+            .expect("fixture provider registered")
+            .base_provider_name()
+            .to_owned();
+        Self {
+            auth_epoch: registry.auth_epoch(provider_id).unwrap(),
+            instance_revision: registry.instance_revisions()[provider_id],
+            structural_revision: registry.instance_caps_revision(provider_id).unwrap(),
+            provider_id: provider_id.to_owned(),
+            model,
+            expires_at: i64::MAX,
+            base,
+        }
+    }
+
+    pub(crate) async fn ensure_current(&self, gcx: &GlobalContext) -> Result<(), String> {
+        let registry = gcx.providers.read().await;
+        if registry.auth_epoch(&self.provider_id) != Some(self.auth_epoch)
+            || registry.instance_revisions().get(&self.provider_id) != Some(&self.instance_revision)
+            || registry.instance_caps_revision(&self.provider_id) != Some(self.structural_revision)
+            || !registry
+                .get(&self.provider_id)
+                .is_some_and(|p| p.base_provider_name() == self.base)
+        {
+            return Err(self.unavailable());
+        }
+        Ok(())
+    }
+
+    fn unavailable(&self) -> String {
+        format!(
+            "OAuth credentials for provider '{}' changed or are unavailable",
+            self.provider_id
+        )
+    }
+
+    fn usable(&self) -> bool {
+        let bearer = if matches!(self.base.as_str(), "openai_codex" | "xai_oauth") {
+            &self.model.api_key
+        } else {
+            &self.model.auth_token
+        };
+        !bearer.is_empty() && self.expires_at > chrono::Utc::now().timestamp_millis()
+    }
+}
+
+pub(crate) async fn resolve_live_oauth_model(
+    gcx: &GlobalContext,
+    model: &BaseModelRecord,
+) -> Result<Option<BaseModelRecord>, String> {
+    let receipt = resolve_oauth_model(gcx, model).await?;
+    if let Some(receipt) = &receipt {
+        let empty = if matches!(receipt.base.as_str(), "openai_codex" | "xai_oauth") {
+            receipt.model.api_key.is_empty()
+        } else {
+            receipt.model.auth_token.is_empty()
+        };
+        if empty {
+            return Err(receipt.unavailable());
+        }
+    }
+    Ok(receipt.map(|receipt| receipt.model))
+}
+
+async fn resolve_oauth_model(
+    gcx: &GlobalContext,
+    model: &BaseModelRecord,
+) -> Result<Option<RefreshReceipt>, String> {
+    use crate::providers::claude_code::CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER;
+    use refact_core::claude_backend::{
+        ClaudeAuthType, ClaudeBackend, ClaudeTransportConfig, CLAUDE_TRANSPORT_HEADER,
+    };
+
+    if !model.extra_headers.contains_key(OAUTH_AUTH_EPOCH_HEADER) {
+        return Ok(None);
+    }
+    let Some((id, _)) = model.id.split_once('/') else {
+        return Ok(None);
+    };
+    let base = model
+        .extra_headers
+        .get(MODEL_BASE_PROVIDER_HEADER)
+        .map(String::as_str)
+        .unwrap_or(id);
+    let mut console_transport = None;
+    if base == "claude_code"
+        && !model
+            .extra_headers
+            .contains_key(CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER)
+    {
+        console_transport = model
+            .extra_headers
+            .get(CLAUDE_TRANSPORT_HEADER)
+            .map(|raw| {
+                serde_json::from_str::<ClaudeTransportConfig>(raw)
+                    .map_err(|_| "Invalid internal Claude transport configuration".to_owned())
+            })
+            .transpose()?
+            .filter(|config| {
+                config.backend == ClaudeBackend::Anthropic
+                    && config.auth_type == ClaudeAuthType::Oauth
+            });
+        if console_transport.is_none() {
+            return Ok(None);
+        }
+    }
+    if !matches!(
+        base,
+        "openai_codex" | "xai_oauth" | "google_antigravity" | "claude_code"
+    ) {
+        return Ok(None);
+    }
+
+    let missing = || format!("OAuth credentials for provider '{id}' changed or are unavailable");
+    let registry = gcx.providers.read().await;
+    let auth_epoch = model_oauth_auth_epoch(model).ok_or_else(missing)?;
+    if registry.auth_epoch(id) != Some(auth_epoch) {
+        return Err(missing());
+    }
+    let instance_revision = *registry.instance_revisions().get(id).ok_or_else(missing)?;
+    let structural_revision = registry.instance_caps_revision(id).ok_or_else(missing)?;
+    if model
+        .extra_headers
+        .get(OAUTH_CAPS_REVISION_HEADER)
+        .is_some_and(|pinned| pinned.parse::<u64>().ok() != Some(structural_revision))
+    {
+        return Err(missing());
+    }
+    let provider = registry
+        .get(id)
+        .filter(|provider| provider.base_provider_name() == base)
+        .ok_or_else(missing)?;
+    let mut result = model.clone();
+    result.extra_headers.insert(
+        OAUTH_CAPS_REVISION_HEADER.to_owned(),
+        structural_revision.to_string(),
+    );
+    let (token, expires_at) = match base {
+        "openai_codex" => {
+            let provider = provider
+                .as_any()
+                .downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
+                .ok_or_else(missing)?;
+            (
+                &provider.oauth_tokens.access_token,
+                provider.oauth_tokens.expires_at,
+            )
+        }
+        "xai_oauth" => {
+            let provider = provider
+                .as_any()
+                .downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>()
+                .ok_or_else(missing)?;
+            (
+                &provider.oauth_tokens.access_token,
+                provider.oauth_tokens.expires_at,
+            )
+        }
+        "google_antigravity" => {
+            let provider = provider
+                .as_any()
+                .downcast_ref::<crate::providers::google_antigravity::GoogleAntigravityProvider>()
+                .ok_or_else(missing)?;
+            (
+                &provider.oauth_tokens.access_token,
+                provider.oauth_tokens.expires_at,
+            )
+        }
+        "claude_code" => {
+            let provider = provider
+                .as_any()
+                .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
+                .ok_or_else(missing)?;
+            if !provider.supports_oauth()
+                || console_transport.is_some() != provider.is_console_oauth()
+                || provider
+                    .active_oauth_tokens()
+                    .oauth_mode
+                    .as_ref()
+                    .is_some_and(|mode| Some(mode) != provider.oauth_mode().as_ref())
+            {
+                return Err(missing());
+            }
+            let tokens = provider.active_oauth_tokens();
+            if let Some(mut config) = console_transport {
+                config.auth_token = Some(tokens.access_token.clone());
+                result.extra_headers.insert(
+                    CLAUDE_TRANSPORT_HEADER.to_owned(),
+                    serde_json::to_string(&config)
+                        .map_err(|_| "Invalid internal Claude transport configuration")?,
+                );
+            } else {
+                result.extra_headers.insert(
+                    CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER.to_owned(),
+                    tokens.expires_at.to_string(),
+                );
+            }
+            (&tokens.access_token, tokens.expires_at)
+        }
+        _ => unreachable!(),
+    };
+    if matches!(base, "openai_codex" | "xai_oauth") {
+        result.api_key = token.clone();
+    } else {
+        result.auth_token = token.clone();
+    }
+    Ok(Some(RefreshReceipt {
+        provider_id: id.to_owned(),
+        auth_epoch,
+        instance_revision,
+        model: result,
+        expires_at,
+        structural_revision,
+        base: base.to_owned(),
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct RefreshStamp {
+    epoch: u64,
+    structural_revision: Option<u64>,
+}
+
+impl RefreshStamp {
+    fn matches(self, registry: &crate::providers::ProviderRegistry, id: &str) -> bool {
+        registry.auth_epoch(id) == Some(self.epoch)
+            && self
+                .structural_revision
+                .is_none_or(|revision| registry.instance_caps_revision(id) == Some(revision))
+    }
+}
+
+impl RefreshReceipt {
+    fn stamp(&self) -> RefreshStamp {
+        RefreshStamp {
+            epoch: self.auth_epoch,
+            structural_revision: Some(self.structural_revision),
+        }
+    }
+}
+
+async fn current_refresh_stamp(gcx: &GlobalContext, id: &str, stamp: Option<RefreshStamp>) -> bool {
+    let Some(stamp) = stamp else {
+        return true;
+    };
+    let registry = gcx.providers.read().await;
+    stamp.matches(&registry, id)
+}
+
+fn refresh_allowed(id: &str, token: &str, status: Option<reqwest::StatusCode>) -> bool {
+    !token.is_empty()
+        && !is_invalid_refresh_token(id, token)
+        && status.is_none_or(|status| {
+            matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            )
+        })
+}
+
+pub(crate) async fn prepare_oauth_dispatch_receipt(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+) -> Result<Option<RefreshReceipt>, String> {
+    let Some(receipt) = resolve_oauth_model(gcx, model).await? else {
+        return Ok(None);
+    };
+    if receipt.usable() {
+        return Ok(Some(receipt));
+    }
+    let unavailable = receipt.unavailable();
+    refresh_oauth_for_dispatch(gcx, receipt, model, None)
+        .await?
+        .map(Some)
+        .ok_or(unavailable)
+}
+
+pub(crate) async fn refresh_oauth_model_for_retry(
+    gcx: &Arc<GlobalContext>,
+    model: &BaseModelRecord,
+    status: reqwest::StatusCode,
+) -> Result<Option<RefreshReceipt>, String> {
+    if !matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Ok(None);
+    }
+    let Some(receipt) = resolve_oauth_model(gcx, model).await? else {
+        return Ok(None);
+    };
+    refresh_oauth_for_dispatch(gcx, receipt, model, Some(status)).await
+}
+
+async fn refresh_oauth_for_dispatch(
+    gcx: &Arc<GlobalContext>,
+    receipt: RefreshReceipt,
+    rejected: &BaseModelRecord,
+    status: Option<reqwest::StatusCode>,
+) -> Result<Option<RefreshReceipt>, String> {
+    use refact_core::claude_backend::{ClaudeTransportConfig, CLAUDE_TRANSPORT_HEADER};
+    let id = &receipt.provider_id;
+    let stamp = Some(receipt.stamp());
+    let client = &gcx.http_client;
+    let rejected_bearer = if matches!(receipt.base.as_str(), "openai_codex" | "xai_oauth") {
+        rejected.api_key.clone()
+    } else if receipt.base == "claude_code" && rejected.auth_token.is_empty() {
+        rejected
+            .extra_headers
+            .get(CLAUDE_TRANSPORT_HEADER)
+            .and_then(|raw| serde_json::from_str::<ClaudeTransportConfig>(raw).ok())
+            .and_then(|config| config.auth_token)
+            .unwrap_or_default()
+    } else {
+        rejected.auth_token.clone()
+    };
+    let refreshed = match receipt.base.as_str() {
+        "openai_codex" => {
+            refresh_codex_with_stamp(gcx, client, id, status, &rejected_bearer, stamp, || async {
+                Ok(())
+            })
+            .await?
+            .is_some()
+        }
+        "claude_code" => {
+            refresh_claude_with_stamp(gcx, client, id, &rejected_bearer, None, status, stamp)
+                .await?
+                .is_some()
+        }
+        "xai_oauth" | "google_antigravity"
+            if status.is_some_and(|s| s != reqwest::StatusCode::UNAUTHORIZED) =>
+        {
+            false
+        }
+        "xai_oauth" => refresh_xai_for_dispatch(gcx, &receipt, status, &rejected_bearer).await?,
+        "google_antigravity" => {
+            refresh_antigravity_for_dispatch(gcx, &receipt, status, &rejected_bearer).await?
+        }
+        _ => unreachable!(),
+    };
+    if !refreshed {
+        return Ok(None);
+    }
+    let renewed = resolve_oauth_model(gcx, &receipt.model)
+        .await?
+        .ok_or_else(|| receipt.unavailable())?;
+    if !renewed.usable() || renewed.structural_revision != receipt.structural_revision {
+        return Err(renewed.unavailable());
+    }
+    Ok(Some(renewed))
+}
+
+async fn dispatch_tokens<T>(
+    gcx: &GlobalContext,
+    receipt: &RefreshReceipt,
+    get: impl FnOnce(&dyn ProviderTrait) -> Option<T>,
+) -> Result<T, String> {
+    let registry = gcx.providers.read().await;
+    if !receipt.stamp().matches(&registry, &receipt.provider_id) {
+        return Err(receipt.unavailable());
+    }
+    registry
+        .get(&receipt.provider_id)
+        .and_then(get)
+        .ok_or_else(|| receipt.unavailable())
+}
+
+async fn refresh_xai_for_dispatch(
+    gcx: &Arc<GlobalContext>,
+    receipt: &RefreshReceipt,
+    status: Option<reqwest::StatusCode>,
+    rejected: &str,
+) -> Result<bool, String> {
+    use crate::providers::xai_oauth::XAIOAuthProvider;
+    let _guard = XAIOAuthProvider::lock_refresh_guard().await?;
+    let id = &receipt.provider_id;
+    let tokens = dispatch_tokens(gcx, receipt, |p| {
+        p.as_any()
+            .downcast_ref::<XAIOAuthProvider>()
+            .map(|p| p.oauth_tokens.clone())
+    })
+    .await?;
+    if tokens.has_valid_access_token() && (status.is_none() || tokens.access_token != rejected) {
+        return Ok(true);
+    }
+    if !refresh_allowed(id, &tokens.refresh_token, status) {
+        return Ok(false);
+    }
+    let refreshed = refresh_xai_access_token(&gcx.http_client, &tokens.refresh_token).await;
+    let (access, refresh, expires) = match &refreshed {
+        Ok(t) => (
+            t.access_token.as_str(),
+            t.refresh_token.as_str(),
+            t.expires_at,
+        ),
+        Err(error) if is_permanent_refresh_error(error) => ("", "", 0),
+        Err(error) => return Err(error.clone()),
+    };
+    if !save_xai_refreshed_tokens_checked(
+        gcx,
+        &gcx.config_dir,
+        id,
+        &tokens,
+        access,
+        refresh,
+        expires,
+        Some(receipt.stamp()),
+    )
+    .await?
+    {
+        return Err(receipt.unavailable());
+    }
+    if refreshed.is_err() {
+        mark_invalid_refresh_token(id, &tokens.refresh_token);
+    }
+    refreshed.map(|_| true)
+}
+
+async fn refresh_antigravity_for_dispatch(
+    gcx: &Arc<GlobalContext>,
+    receipt: &RefreshReceipt,
+    status: Option<reqwest::StatusCode>,
+    rejected: &str,
+) -> Result<bool, String> {
+    use crate::providers::google_antigravity::GoogleAntigravityProvider;
+    let _guard = GoogleAntigravityProvider::lock_refresh_guard().await?;
+    let id = &receipt.provider_id;
+    let tokens = dispatch_tokens(gcx, receipt, |p| {
+        p.as_any()
+            .downcast_ref::<GoogleAntigravityProvider>()
+            .map(|p| p.oauth_tokens.clone())
+    })
+    .await?;
+    if !tokens.access_token.is_empty()
+        && tokens.expires_at > chrono::Utc::now().timestamp_millis()
+        && (status.is_none() || tokens.access_token != rejected)
+    {
+        return Ok(true);
+    }
+    if !refresh_allowed(id, &tokens.refresh_token, status) {
+        return Ok(false);
+    }
+    let refreshed = refresh_antigravity_access_token(&gcx.http_client, &tokens.refresh_token).await;
+    let (access, refresh, expires, project) = match &refreshed {
+        Ok(t) => (
+            t.access_token.as_str(),
+            t.refresh_token.as_str(),
+            t.expires_at,
+            if t.project_id.is_empty() {
+                tokens.project_id.as_str()
+            } else {
+                t.project_id.as_str()
+            },
+        ),
+        Err(error) if is_permanent_refresh_error(error) => ("", "", 0, tokens.project_id.as_str()),
+        Err(error) => return Err(error.clone()),
+    };
+    if !save_google_antigravity_refreshed_tokens_checked(
+        gcx,
+        &gcx.config_dir,
+        id,
+        &tokens,
+        access,
+        refresh,
+        expires,
+        project,
+        Some(receipt.stamp()),
+    )
+    .await?
+    {
+        return Err(receipt.unavailable());
+    }
+    if refreshed.is_err() {
+        mark_invalid_refresh_token(id, &tokens.refresh_token);
+    }
+    refreshed.map(|_| true)
+}
+
+#[cfg(test)]
+tokio::task_local! { static OAUTH_REFRESH_TEST_URL: String; }
+
+#[cfg(test)]
+pub(crate) async fn with_oauth_refresh_url_for_test<T>(
+    url: String,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    let parsed = reqwest::Url::parse(&url).expect("valid test OAuth refresh URL");
+    assert!(parsed
+        .host_str()
+        .is_some_and(|host| host == "127.0.0.1" || host == "[::1]"));
+    OAUTH_REFRESH_TEST_URL.scope(url, future).await
+}
+
+#[cfg(test)]
+async fn test_access_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Option<Result<(serde_json::Value, String, String, i64), String>> {
+    let url = OAUTH_REFRESH_TEST_URL.try_with(Clone::clone).ok()?;
+    Some(
+        async {
+            let response = client
+                .post(url)
+                .form(&[
+                    ("grant_type", "refresh_token"),
+                    ("refresh_token", refresh_token),
+                ])
+                .send()
+                .await
+                .map_err(|error| error.to_string())?;
+            let status = response.status();
+            if !status.is_success() {
+                return Err(format!(
+                    "Token refresh failed ({status}): {}",
+                    response.text().await.unwrap_or_default()
+                ));
+            }
+            let body: serde_json::Value =
+                response.json().await.map_err(|error| error.to_string())?;
+            let access = body
+                .get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("Missing access_token")?
+                .to_owned();
+            let refresh = body
+                .get("refresh_token")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(refresh_token)
+                .to_owned();
+            let expires = chrono::Utc::now().timestamp_millis().saturating_add(
+                body.get("expires_in")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(3600)
+                    .saturating_mul(1000),
+            );
+            Ok((body, access, refresh, expires))
+        }
+        .await,
+    )
+}
+
+async fn refresh_codex_access_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<crate::providers::openai_codex_oauth::OAuthTokens, String> {
+    use crate::providers::openai_codex_oauth as oauth;
+    #[cfg(test)]
+    if let Some(tokens) = test_access_token(client, refresh_token).await {
+        return tokens.map(
+            |(body, access_token, refresh_token, expires_at)| oauth::OAuthTokens {
+                access_token,
+                refresh_token,
+                expires_at,
+                chatgpt_account_id: body
+                    .get("chatgpt_account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+        );
+    }
+    oauth::refresh_access_token(client, refresh_token).await
+}
+
+async fn refresh_claude_access_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+    mode: &crate::providers::claude_code_oauth::OAuthMode,
+) -> Result<crate::providers::claude_code_oauth::OAuthTokens, String> {
+    use crate::providers::claude_code_oauth as oauth;
+    #[cfg(test)]
+    if let Some(tokens) = test_access_token(client, refresh_token).await {
+        return tokens.map(
+            |(body, access_token, refresh_token, expires_at)| oauth::OAuthTokens {
+                access_token,
+                refresh_token,
+                expires_at,
+                oauth_mode: Some(mode.clone()),
+                workspace_id: body
+                    .pointer("/organization/uuid")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            },
+        );
+    }
+    oauth::refresh_access_token_for_mode(client, refresh_token, mode).await
+}
+
+async fn refresh_xai_access_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<crate::providers::xai_oauth_flow::OAuthTokens, String> {
+    use crate::providers::xai_oauth_flow as oauth;
+    #[cfg(test)]
+    if let Some(tokens) = test_access_token(client, refresh_token).await {
+        return tokens.map(
+            |(_, access_token, refresh_token, expires_at)| oauth::OAuthTokens {
+                access_token,
+                refresh_token,
+                expires_at,
+            },
+        );
+    }
+    oauth::refresh_access_token(client, refresh_token).await
+}
+
+async fn refresh_antigravity_access_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<crate::providers::google_antigravity_oauth::OAuthTokens, String> {
+    use crate::providers::google_antigravity_oauth as oauth;
+    #[cfg(test)]
+    if let Some(tokens) = test_access_token(client, refresh_token).await {
+        return tokens.map(
+            |(body, access_token, refresh_token, expires_at)| oauth::OAuthTokens {
+                access_token,
+                refresh_token,
+                expires_at,
+                project_id: body
+                    .get("project_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            },
+        );
+    }
+    oauth::refresh_access_token(client, refresh_token).await
+}
+
+async fn commit_oauth_refresh(
+    gcx: &Arc<GlobalContext>,
+    config_dir: &Path,
+    provider_name: &str,
+    expected_stamp: Option<RefreshStamp>,
+    same_identity: bool,
+    restored_visibility: bool,
+    matches_expected: impl Fn(&crate::providers::ProviderRegistry) -> bool,
+    update: impl FnOnce(serde_yaml::Value) -> Result<Option<serde_yaml::Value>, String>,
+    apply: impl FnOnce(&mut crate::providers::ProviderRegistry) -> bool,
+) -> Result<bool, String> {
+    let file_guard =
+        config_store::lock_provider_config_observation(config_dir, provider_name).await?;
+    let (epoch, revision, transaction) = {
+        let mut registry = gcx.providers.write().await;
+        if expected_stamp.is_some_and(|stamp| !stamp.matches(&registry, provider_name))
+            || !matches_expected(&registry)
+        {
+            return Ok(false);
+        }
+        let Some(&revision) = registry.instance_revisions().get(provider_name) else {
+            return Ok(false);
+        };
+        (
+            registry.auth_epoch(provider_name),
+            revision,
+            registry.begin_oauth_file_transaction(provider_name),
+        )
+    };
+    let update = config_store::update_provider_oauth_config_if(
+        config_dir,
+        provider_name,
+        &file_guard,
+        update,
+    )
+    .await;
+    let (previous, written) = match update {
+        Ok(Some(revisions)) => revisions,
+        other => {
+            drop(transaction);
+            drop(file_guard);
+            gcx.client_state_refresh.provider_files_changed();
+            return other.map(|_| false);
+        }
+    };
+    let (published, invalidate) = {
+        let mut registry = gcx.providers.write().await;
+        if registry.auth_epoch(provider_name) != epoch
+            || registry.instance_revisions().get(provider_name) != Some(&revision)
+            || !matches_expected(&registry)
+            || !apply(&mut registry)
+        {
+            (false, false)
+        } else {
+            let acknowledged =
+                registry.acknowledge_oauth_rotation(provider_name, previous, written);
+            if !same_identity {
+                registry.advance_auth_epoch(provider_name);
+            }
+            (true, !same_identity || !acknowledged)
+        }
+    };
+    drop(transaction);
+    drop(file_guard);
+    if !published || invalidate {
+        gcx.client_state_refresh.provider_files_changed();
+    }
+    if invalidate {
+        super::http::invalidate_caps(gcx.clone()).await;
+    } else if published && restored_visibility {
+        crate::global_context::refresh_restored_oauth_caps(gcx.clone(), provider_name.to_owned());
+    }
+    Ok(published)
 }
 
 fn proactive_refresh_can_reuse_newer_expiry(
@@ -257,6 +1042,51 @@ pub async fn force_refresh_claude_code_for_retry(
     rejected_expires_at: Option<i64>,
     rejected_status: Option<reqwest::StatusCode>,
 ) -> Result<Option<crate::providers::claude_code::ClaudeCodeProvider>, String> {
+    force_refresh_claude_code_for_retry_checked(
+        gcx,
+        http_client,
+        provider_name,
+        rejected_access_token,
+        rejected_expires_at,
+        rejected_status,
+        None,
+    )
+    .await
+}
+
+pub(crate) async fn force_refresh_claude_code_for_retry_checked(
+    gcx: &Arc<GlobalContext>,
+    http_client: &reqwest::Client,
+    provider_name: &str,
+    rejected_access_token: &str,
+    rejected_expires_at: Option<i64>,
+    rejected_status: Option<reqwest::StatusCode>,
+    expected_auth_epoch: Option<u64>,
+) -> Result<Option<crate::providers::claude_code::ClaudeCodeProvider>, String> {
+    refresh_claude_with_stamp(
+        gcx,
+        http_client,
+        provider_name,
+        rejected_access_token,
+        rejected_expires_at,
+        rejected_status,
+        expected_auth_epoch.map(|epoch| RefreshStamp {
+            epoch,
+            structural_revision: None,
+        }),
+    )
+    .await
+}
+
+async fn refresh_claude_with_stamp(
+    gcx: &Arc<GlobalContext>,
+    http_client: &reqwest::Client,
+    provider_name: &str,
+    rejected_access_token: &str,
+    rejected_expires_at: Option<i64>,
+    rejected_status: Option<reqwest::StatusCode>,
+    expected_stamp: Option<RefreshStamp>,
+) -> Result<Option<crate::providers::claude_code::ClaudeCodeProvider>, String> {
     let refresh_guard =
         crate::providers::claude_code::ClaudeCodeProvider::lock_refresh_guard().await?;
     let config_dir = gcx.config_dir.clone();
@@ -264,6 +1094,9 @@ pub async fn force_refresh_claude_code_for_retry(
         config_store::lock_provider_oauth_file(&config_dir, provider_name).await?;
     let (mut provider, config_dir) = {
         let registry = gcx.providers.read().await;
+        if expected_stamp.is_some_and(|stamp| !stamp.matches(&registry, provider_name)) {
+            return Err("Claude Code credential identity changed; retry the request".into());
+        }
         let provider = registry
             .get(provider_name)
             .and_then(|provider| {
@@ -281,10 +1114,14 @@ pub async fn force_refresh_claude_code_for_retry(
         return Ok(None);
     }
     sync_claude_code_tokens_from_disk(gcx, &config_dir, provider_name, &mut provider).await?;
+    if !current_refresh_stamp(gcx, provider_name, expected_stamp).await {
+        return Err("Claude Code credential identity changed; retry the request".into());
+    }
 
-    if provider
-        .access_token_changed_since_rejection(rejected_access_token)
-        .is_some()
+    if !provider.active_oauth_tokens().is_expired()
+        && provider
+            .access_token_changed_since_rejection(rejected_access_token)
+            .is_some()
     {
         return Ok(Some(provider));
     }
@@ -313,62 +1150,76 @@ pub async fn force_refresh_claude_code_for_retry(
         }
     }
 
+    if is_invalid_refresh_token(provider_name, &provider.active_oauth_tokens().refresh_token) {
+        return Ok(None);
+    }
     let mode = provider.oauth_mode().ok_or("Claude login mode changed")?;
     let previous_tokens = provider.active_oauth_tokens().clone();
-    let mut refreshed_tokens =
-        match crate::providers::claude_code_oauth::refresh_access_token_for_mode(
-            http_client,
-            &previous_tokens.refresh_token,
-            &mode,
-        )
-        .await
-        {
-            Ok(tokens) => tokens,
-            Err(error) if is_permanent_refresh_error(&error) => {
-                let cleared = save_claude_code_refreshed_tokens(
-                    gcx,
-                    &config_dir,
-                    provider_name,
-                    &previous_tokens,
-                    &mode,
-                    &crate::providers::claude_code_oauth::OAuthTokens::default(),
-                )
-                .await?;
-                if !cleared {
-                    return Ok(current_claude_code_provider(gcx, provider_name).await);
+    let mut refreshed_tokens = match refresh_claude_access_token(
+        http_client,
+        &previous_tokens.refresh_token,
+        &mode,
+    )
+    .await
+    {
+        Ok(tokens) => tokens,
+        Err(error) if is_permanent_refresh_error(&error) => {
+            let cleared = save_claude_code_refreshed_tokens_checked(
+                gcx,
+                &config_dir,
+                provider_name,
+                &previous_tokens,
+                &mode,
+                &crate::providers::claude_code_oauth::OAuthTokens::default(),
+                expected_stamp,
+            )
+            .await?;
+            if !cleared {
+                if expected_stamp.is_some() {
+                    return Err("Claude Code credential identity changed; retry the request".into());
                 }
-                mark_invalid_refresh_token(provider_name, &previous_tokens.refresh_token);
-                drop(oauth_file_guard);
-                drop(refresh_guard);
-                invalidate_caps(gcx).await;
-                return Err(format!(
+                return Ok(current_claude_code_provider(gcx, provider_name).await);
+            }
+            mark_invalid_refresh_token(provider_name, &previous_tokens.refresh_token);
+            drop(oauth_file_guard);
+            drop(refresh_guard);
+            return Err(format!(
                 "Claude Code OAuth refresh token is invalid. Please log in again in Claude Code provider settings: {}",
                 error
             ));
-            }
-            Err(error) => return Err(format!("Claude Code OAuth refresh failed: {}", error)),
-        };
+        }
+        Err(error) => return Err(format!("Claude Code OAuth refresh failed: {}", error)),
+    };
 
     if refreshed_tokens.workspace_id.is_none() {
         refreshed_tokens.workspace_id = previous_tokens.workspace_id.clone();
     }
-    if !save_claude_code_refreshed_tokens(
+    if !save_claude_code_refreshed_tokens_checked(
         gcx,
         &config_dir,
         provider_name,
         &previous_tokens,
         &mode,
         &refreshed_tokens,
+        expected_stamp,
     )
     .await?
     {
+        if expected_stamp.is_some() {
+            return Err("Claude Code credential identity changed; retry the request".into());
+        }
         return Ok(current_claude_code_provider(gcx, provider_name).await);
     }
 
+    if (!current_refresh_stamp(gcx, provider_name, expected_stamp).await)
+        || (rejected_status.is_some()
+            && refreshed_tokens.workspace_id != previous_tokens.workspace_id)
+    {
+        return Err("Claude Code workspace changed during OAuth refresh; retry the request".into());
+    }
     provider.set_active_oauth_tokens(refreshed_tokens);
     drop(oauth_file_guard);
     drop(refresh_guard);
-    invalidate_caps(gcx).await;
     Ok(Some(provider))
 }
 
@@ -378,46 +1229,101 @@ async fn sync_claude_code_tokens_from_disk(
     provider_name: &str,
     provider: &mut crate::providers::claude_code::ClaudeCodeProvider,
 ) -> Result<(), String> {
-    let path = config_store::provider_config_path(config_dir, provider_name);
-    let content = match tokio::fs::read_to_string(&path).await {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(format!(
-                "Failed to read Claude Code provider config: {error}"
-            ))
-        }
+    let file_guard =
+        config_store::lock_provider_config_observation(config_dir, provider_name).await?;
+    let (epoch, revision) = {
+        let registry = gcx.providers.read().await;
+        let revision = registry.instance_revisions().get(provider_name).copied();
+        (registry.auth_epoch(provider_name), revision)
     };
-    let yaml: serde_yaml::Value = serde_yaml::from_str(&content)
-        .map_err(|error| format!("Claude Code provider config is invalid YAML: {error}"))?;
+    let Some((yaml, observed)) =
+        config_store::read_provider_config_observation(config_dir, provider_name, &file_guard)
+            .await?
+    else {
+        return Ok(());
+    };
     let identity = crate::providers::identity::provider_identity_from_yaml(provider_name, &yaml)?;
     if identity.base_provider != "claude_code" {
+        gcx.client_state_refresh.provider_files_changed();
         return Err("Provider identity changed; OAuth refresh cancelled".into());
     }
     let mut disk_provider = crate::providers::claude_code::ClaudeCodeProvider::default();
     disk_provider.provider_settings_apply(yaml.clone())?;
-    if disk_provider.oauth_mode() != provider.oauth_mode() {
-        return Err("Claude login mode changed; OAuth refresh cancelled".into());
+    if disk_provider.oauth_mode() != provider.oauth_mode()
+        || disk_provider.transport.base_url != provider.transport.base_url
+        || disk_provider.transport.oauth_workspace_id != provider.transport.oauth_workspace_id
+    {
+        gcx.client_state_refresh.provider_files_changed();
+        return Err("Claude login identity changed; OAuth refresh cancelled".into());
     }
     let disk_tokens = disk_provider.active_oauth_tokens().clone();
     if &disk_tokens == provider.active_oauth_tokens() {
         return Ok(());
     }
 
-    provider.set_active_oauth_tokens(disk_tokens.clone());
-    let mut registry = gcx.providers.write().await;
-    if let Some(current) = registry.get_mut(provider_name).and_then(|current| {
-        current
-            .as_any_mut()
-            .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
-    }) {
-        if !current.supports_oauth() {
-            return Ok(());
-        }
-        if current.oauth_mode() == provider.oauth_mode() {
-            current.set_active_oauth_tokens(disk_tokens);
-        }
+    let previous = provider.active_oauth_tokens();
+    let mode = provider.oauth_mode().ok_or("Claude login mode changed")?;
+    if disk_tokens
+        .oauth_mode
+        .as_ref()
+        .is_some_and(|saved| saved != &mode)
+    {
+        return Err("Saved OAuth token mode does not match this backend; log in again".into());
     }
+    let same_account = refact_providers::same_claude_oauth_identity(provider, &disk_provider);
+    let restored_visibility = previous.is_expired() && !disk_tokens.is_expired();
+    let lost_visibility = !previous.is_expired() && disk_tokens.is_expired();
+    let display_name = identity
+        .display_name
+        .as_deref()
+        .unwrap_or_else(|| disk_provider.display_name());
+    let same_settings =
+        refact_providers::same_claude_settings_except_active_oauth(provider, &disk_provider);
+    let invalidate = {
+        let mut registry = gcx.providers.write().await;
+        let unchanged = registry.auth_epoch(provider_name) == epoch
+            && registry.instance_revisions().get(provider_name).copied() == revision;
+        let current = registry.get(provider_name);
+        let metadata_matches =
+            current.is_some_and(|current| display_name == current.display_name());
+        let tokens_match = current
+            .and_then(|current| {
+                current
+                    .as_any()
+                    .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
+            })
+            .is_some_and(|current| {
+                current.oauth_mode().as_ref() == Some(&mode)
+                    && claude_tokens_match(current.active_oauth_tokens(), previous, &mode)
+            });
+        if !unchanged || !tokens_match {
+            return Err("Claude Code provider changed during OAuth refresh".into());
+        }
+        let current = registry
+            .get_mut_for_oauth_rotation(provider_name)
+            .and_then(|current| {
+                current
+                    .as_any_mut()
+                    .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
+            })
+            .ok_or("Claude Code provider changed during OAuth refresh")?;
+        current.set_active_oauth_tokens(disk_tokens.clone());
+        if same_settings && metadata_matches {
+            registry.record_disk_digest(provider_name, observed);
+        }
+        if !same_account {
+            registry.advance_auth_epoch(provider_name);
+        }
+        !same_account || !same_settings || !metadata_matches || lost_visibility
+    };
+    drop(file_guard);
+    if invalidate {
+        super::http::invalidate_caps(gcx.clone()).await;
+        gcx.client_state_refresh.provider_files_changed();
+    } else if restored_visibility {
+        crate::global_context::refresh_restored_oauth_caps(gcx.clone(), provider_name.to_owned());
+    }
+    provider.set_active_oauth_tokens(disk_tokens);
     Ok(())
 }
 
@@ -455,13 +1361,6 @@ pub(crate) async fn refresh_claude_code_instance_if_needed(
     .map(|_| ())
 }
 
-async fn invalidate_caps(gcx: &Arc<GlobalContext>) {
-    let mut caps = gcx.caps_state.write().await;
-    caps.caps = None;
-    caps.last_attempted_ts = 0;
-    gcx.tool_catalog_generations.advance_capabilities();
-}
-
 async fn current_claude_code_provider(
     gcx: &Arc<GlobalContext>,
     provider_name: &str,
@@ -490,6 +1389,7 @@ fn claude_tokens_match(
     current == expected
 }
 
+#[cfg(test)]
 async fn save_claude_code_refreshed_tokens(
     gcx: &Arc<GlobalContext>,
     config_dir: &std::path::Path,
@@ -498,85 +1398,247 @@ async fn save_claude_code_refreshed_tokens(
     mode: &crate::providers::claude_code_oauth::OAuthMode,
     refreshed_tokens: &crate::providers::claude_code_oauth::OAuthTokens,
 ) -> Result<bool, String> {
+    save_claude_code_refreshed_tokens_checked(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_tokens,
+        mode,
+        refreshed_tokens,
+        None,
+    )
+    .await
+}
+
+async fn save_claude_code_refreshed_tokens_checked(
+    gcx: &Arc<GlobalContext>,
+    config_dir: &std::path::Path,
+    provider_name: &str,
+    expected_tokens: &crate::providers::claude_code_oauth::OAuthTokens,
+    mode: &crate::providers::claude_code_oauth::OAuthMode,
+    refreshed_tokens: &crate::providers::claude_code_oauth::OAuthTokens,
+    expected_stamp: Option<RefreshStamp>,
+) -> Result<bool, String> {
     let field = if *mode == crate::providers::claude_code_oauth::OAuthMode::Console {
         "console_oauth_tokens"
     } else {
         "oauth_tokens"
     };
-    let registry_matches = {
+    commit_oauth_refresh(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_stamp,
+        !expected_tokens.access_token.is_empty()
+            && !refreshed_tokens.access_token.is_empty()
+            && expected_tokens.workspace_id == refreshed_tokens.workspace_id,
+        expected_tokens.is_expired()
+            && (!refreshed_tokens.access_token.is_empty() && !refreshed_tokens.is_expired()),
+        |registry| {
+            registry
+                .get(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any()
+                        .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
+                })
+                .is_some_and(|provider| {
+                    provider.oauth_mode().as_ref() == Some(mode)
+                        && claude_tokens_match(
+                            provider.active_oauth_tokens(),
+                            expected_tokens,
+                            mode,
+                        )
+                })
+        },
+        |value| {
+            let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
+                "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
+            })?;
+            let identity = crate::providers::identity::provider_identity_from_yaml(
+                provider_name,
+                &serde_yaml::Value::Mapping(yaml_map.clone()),
+            )?;
+            if identity.base_provider != "claude_code" {
+                return Ok(None);
+            }
+            let mut disk_provider = crate::providers::claude_code::ClaudeCodeProvider::default();
+            disk_provider.provider_settings_apply(serde_yaml::Value::Mapping(yaml_map.clone()))?;
+            if disk_provider.oauth_mode().as_ref() != Some(mode) {
+                return Ok(None);
+            }
+            let current_tokens = disk_provider.active_oauth_tokens().clone();
+            if !claude_tokens_match(&current_tokens, expected_tokens, mode) {
+                return Ok(None);
+            }
+
+            yaml_map.insert(
+                serde_yaml::Value::String(field.to_string()),
+                serde_yaml::to_value(refreshed_tokens)
+                    .map_err(|error| format!("Failed to serialize OAuth tokens: {}", error))?,
+            );
+            Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
+        },
+        |registry| {
+            registry
+                .get_mut_for_oauth_rotation(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any_mut()
+                        .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
+                })
+                .filter(|provider| {
+                    provider.oauth_mode().as_ref() == Some(mode)
+                        && claude_tokens_match(
+                            provider.active_oauth_tokens(),
+                            expected_tokens,
+                            mode,
+                        )
+                })
+                .map(|provider| {
+                    provider.set_active_oauth_tokens(refreshed_tokens.clone());
+                })
+                .is_some()
+        },
+    )
+    .await
+}
+
+pub(crate) async fn refresh_codex_for_dispatch<Fut>(
+    gcx: &Arc<GlobalContext>,
+    http_client: &reqwest::Client,
+    provider_name: &str,
+    status: Option<reqwest::StatusCode>,
+    rejected_access_token: &str,
+    expected_auth_epoch: Option<u64>,
+    verify: impl FnOnce() -> Fut,
+) -> Result<Option<String>, String>
+where
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    refresh_codex_with_stamp(
+        gcx,
+        http_client,
+        provider_name,
+        status,
+        rejected_access_token,
+        expected_auth_epoch.map(|epoch| RefreshStamp {
+            epoch,
+            structural_revision: None,
+        }),
+        verify,
+    )
+    .await
+}
+
+async fn refresh_codex_with_stamp<Fut>(
+    gcx: &Arc<GlobalContext>,
+    http_client: &reqwest::Client,
+    provider_name: &str,
+    status: Option<reqwest::StatusCode>,
+    rejected_access_token: &str,
+    expected_stamp: Option<RefreshStamp>,
+    verify: impl FnOnce() -> Fut,
+) -> Result<Option<String>, String>
+where
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    use crate::providers::openai_codex::OpenAICodexProvider;
+
+    let _guard = OpenAICodexProvider::lock_refresh_guard().await?;
+    let tokens = {
         let registry = gcx.providers.read().await;
+        if expected_stamp.is_some_and(|stamp| !stamp.matches(&registry, provider_name)) {
+            return Err("OpenAI Codex credential identity changed; retry the request".into());
+        }
         registry
             .get(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any()
-                    .downcast_ref::<crate::providers::claude_code::ClaudeCodeProvider>()
-            })
-            .is_some_and(|provider| {
-                provider.oauth_mode().as_ref() == Some(mode)
-                    && claude_tokens_match(provider.active_oauth_tokens(), expected_tokens, mode)
-            })
+            .and_then(|provider| provider.as_any().downcast_ref::<OpenAICodexProvider>())
+            .map(|provider| provider.oauth_tokens.clone())
     };
-    if !registry_matches {
-        return Ok(false);
+    let Some(tokens) = tokens else {
+        if let Some(message) =
+            OpenAICodexProvider::codex_cli_unmanaged_refresh_message(rejected_access_token)
+        {
+            return Err(message);
+        }
+        return Ok(None);
+    };
+    if !tokens.access_token.is_empty()
+        && !tokens.is_expired()
+        && (status.is_none() || tokens.access_token != rejected_access_token)
+    {
+        verify().await?;
+        return Ok(Some(tokens.access_token));
+    }
+    if tokens.refresh_token.is_empty() {
+        if let Some(message) =
+            OpenAICodexProvider::codex_cli_unmanaged_refresh_message(rejected_access_token)
+        {
+            return Err(message);
+        }
+    }
+    if !refresh_allowed(provider_name, &tokens.refresh_token, status) {
+        return Ok(None);
     }
 
-    let updated = config_store::update_provider_config_if(config_dir, provider_name, |existing| {
-        let Some(value) = existing else {
-            return Ok(None);
-        };
-        let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
-            "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
-        })?;
-        let identity = crate::providers::identity::provider_identity_from_yaml(
-            provider_name,
-            &serde_yaml::Value::Mapping(yaml_map.clone()),
-        )?;
-        if identity.base_provider != "claude_code" {
-            return Ok(None);
-        }
-        let mut disk_provider = crate::providers::claude_code::ClaudeCodeProvider::default();
-        disk_provider.provider_settings_apply(serde_yaml::Value::Mapping(yaml_map.clone()))?;
-        if disk_provider.oauth_mode().as_ref() != Some(mode) {
-            return Ok(None);
-        }
-        let current_tokens = disk_provider.active_oauth_tokens().clone();
-        if !claude_tokens_match(&current_tokens, expected_tokens, mode) {
-            return Ok(None);
-        }
-
-        yaml_map.insert(
-            serde_yaml::Value::String(field.to_string()),
-            serde_yaml::to_value(refreshed_tokens)
-                .map_err(|error| format!("Failed to serialize OAuth tokens: {}", error))?,
-        );
-        Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
-    })
-    .await?;
-    if updated.is_none() {
-        return Ok(false);
+    verify().await?;
+    if !current_refresh_stamp(gcx, provider_name, expected_stamp).await {
+        return Err("OpenAI Codex credential identity changed; retry the request".into());
     }
-
-    let changed = {
-        let mut registry = gcx.providers.write().await;
-        registry
-            .get_mut(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any_mut()
-                    .downcast_mut::<crate::providers::claude_code::ClaudeCodeProvider>()
-            })
-            .filter(|provider| {
-                provider.oauth_mode().as_ref() == Some(mode)
-                    && claude_tokens_match(provider.active_oauth_tokens(), expected_tokens, mode)
-            })
-            .map(|provider| {
-                provider.set_active_oauth_tokens(refreshed_tokens.clone());
-            })
-            .is_some()
+    let config_dir = &gcx.config_dir;
+    let refreshed = match refresh_codex_access_token(http_client, &tokens.refresh_token).await {
+        Ok(refreshed) => refreshed,
+        Err(error) if is_permanent_refresh_error(&error) => {
+            if save_refreshed_tokens_checked(
+                gcx,
+                config_dir,
+                provider_name,
+                &tokens,
+                "",
+                "",
+                0,
+                &tokens.chatgpt_account_id,
+                expected_stamp,
+            )
+            .await?
+            {
+                mark_invalid_refresh_token(provider_name, &tokens.refresh_token);
+            }
+            return Err(format!("OpenAI Codex OAuth refresh token is invalid. Please log in again in OpenAI Codex provider settings: {error}"));
+        }
+        Err(error) => {
+            return Err(format!(
+            "OpenAI Codex OAuth refresh failed after backend rejected the access token: {error}"
+        ))
+        }
     };
-
-    Ok(changed)
+    let account_id = if refreshed.chatgpt_account_id.is_empty() {
+        &tokens.chatgpt_account_id
+    } else {
+        &refreshed.chatgpt_account_id
+    };
+    if !save_refreshed_tokens_checked(
+        gcx,
+        config_dir,
+        provider_name,
+        &tokens,
+        &refreshed.access_token,
+        &refreshed.refresh_token,
+        refreshed.expires_at,
+        account_id,
+        expected_stamp,
+    )
+    .await?
+    {
+        return Err("OpenAI Codex authentication changed during refresh; retry the request".into());
+    }
+    if (!current_refresh_stamp(gcx, provider_name, expected_stamp).await)
+        || account_id != &tokens.chatgpt_account_id
+    {
+        return Err("OpenAI Codex account changed during refresh; retry the request".into());
+    }
+    Ok((!refreshed.access_token.is_empty()).then_some(refreshed.access_token))
 }
 
 async fn try_refresh_openai_codex_instances(
@@ -686,6 +1748,11 @@ async fn try_refresh_openai_codex(
                 &new_tokens.access_token,
                 &new_tokens.refresh_token,
                 new_tokens.expires_at,
+                if new_tokens.chatgpt_account_id.is_empty() {
+                    &oauth_tokens.chatgpt_account_id
+                } else {
+                    &new_tokens.chatgpt_account_id
+                },
             )
             .await
             {
@@ -736,6 +1803,7 @@ async fn try_refresh_openai_codex(
                     "",
                     "",
                     0,
+                    &oauth_tokens.chatgpt_account_id,
                 )
                 .await
                 {
@@ -1237,96 +2305,115 @@ async fn save_google_antigravity_refreshed_tokens(
     expires_at: i64,
     project_id: &str,
 ) -> Result<bool, String> {
-    let registry_matches = {
-        let registry = gcx.providers.read().await;
-        registry
-            .get(provider_name)
-            .and_then(|provider| {
-                provider.as_any().downcast_ref::<
-                    crate::providers::google_antigravity::GoogleAntigravityProvider,
-                >()
-            })
-            .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
-    };
-    if !registry_matches {
-        return Ok(false);
-    }
+    save_google_antigravity_refreshed_tokens_checked(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_tokens,
+        access_token,
+        refresh_token,
+        expires_at,
+        project_id,
+        None,
+    )
+    .await
+}
 
-    let updated = config_store::update_provider_config_if(config_dir, provider_name, |existing| {
-        let Some(value) = existing else {
-            return Ok(None);
-        };
-        let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
-            "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
-        })?;
+async fn save_google_antigravity_refreshed_tokens_checked(
+    gcx: &Arc<GlobalContext>,
+    config_dir: &std::path::Path,
+    provider_name: &str,
+    expected_tokens: &crate::providers::google_antigravity_oauth::OAuthTokens,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: i64,
+    project_id: &str,
+    expected_stamp: Option<RefreshStamp>,
+) -> Result<bool, String> {
+    commit_oauth_refresh(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_stamp,
+        !expected_tokens.access_token.is_empty()
+            && !access_token.is_empty()
+            && expected_tokens.project_id == project_id,
+        expected_tokens.expires_at <= chrono::Utc::now().timestamp_millis()
+            && !access_token.is_empty()
+            && expires_at > chrono::Utc::now().timestamp_millis(),
+        |registry| {
+            registry
+                .get(provider_name)
+                .and_then(|provider| {
+                    provider.as_any().downcast_ref::<
+                        crate::providers::google_antigravity::GoogleAntigravityProvider,
+                    >()
+                })
+                .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
+        },
+        |value| {
+            let identity =
+                crate::providers::identity::provider_identity_from_yaml(provider_name, &value)?;
+            if identity.base_provider != "google_antigravity" {
+                return Ok(None);
+            }
+            let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
+                "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
+            })?;
 
-        let mut tokens_map = yaml_map
-            .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
-            .and_then(|v| v.as_mapping())
-            .cloned()
-            .unwrap_or_default();
-        let current_tokens: crate::providers::google_antigravity_oauth::OAuthTokens =
-            serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
-                .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
-        if &current_tokens != expected_tokens {
-            return Ok(None);
-        }
+            let mut tokens_map = yaml_map
+                .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
+                .and_then(|v| v.as_mapping())
+                .cloned()
+                .unwrap_or_default();
+            let current_tokens: crate::providers::google_antigravity_oauth::OAuthTokens =
+                serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
+                    .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
+            if &current_tokens != expected_tokens {
+                return Ok(None);
+            }
 
-        tokens_map.insert(
-            serde_yaml::Value::String("access_token".to_string()),
-            serde_yaml::Value::String(access_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("refresh_token".to_string()),
-            serde_yaml::Value::String(refresh_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("expires_at".to_string()),
-            serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("project_id".to_string()),
-            serde_yaml::Value::String(project_id.to_string()),
-        );
+            tokens_map.insert(
+                serde_yaml::Value::String("access_token".to_string()),
+                serde_yaml::Value::String(access_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("refresh_token".to_string()),
+                serde_yaml::Value::String(refresh_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("expires_at".to_string()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("project_id".to_string()),
+                serde_yaml::Value::String(project_id.to_string()),
+            );
 
-        yaml_map.insert(
-            serde_yaml::Value::String("oauth_tokens".to_string()),
-            serde_yaml::Value::Mapping(tokens_map),
-        );
+            yaml_map.insert(
+                serde_yaml::Value::String("oauth_tokens".to_string()),
+                serde_yaml::Value::Mapping(tokens_map),
+            );
 
-        Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
-    })
-    .await?;
-    if updated.is_none() {
-        return Ok(false);
-    }
-
-    let changed = {
-        let mut registry = gcx.providers.write().await;
-        registry
-            .get_mut(provider_name)
-            .and_then(|provider| {
-                provider.as_any_mut().downcast_mut::<
-                    crate::providers::google_antigravity::GoogleAntigravityProvider,
-                >()
-            })
-            .filter(|provider| &provider.oauth_tokens == expected_tokens)
-            .map(|provider| {
-                provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
-                provider.oauth_tokens.project_id = project_id.to_string();
-            })
-            .is_some()
-    };
-
-    if changed {
-        let caps_state = gcx.caps_state.clone();
-        let mut caps_state = caps_state.write().await;
-        caps_state.caps = None;
-        caps_state.last_attempted_ts = 0;
-        gcx.tool_catalog_generations.advance_capabilities();
-    }
-
-    Ok(changed)
+            Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
+        },
+        |registry| {
+            registry
+                .get_mut_for_oauth_rotation(provider_name)
+                .and_then(|provider| {
+                    provider.as_any_mut().downcast_mut::<
+                        crate::providers::google_antigravity::GoogleAntigravityProvider,
+                    >()
+                })
+                .filter(|provider| &provider.oauth_tokens == expected_tokens)
+                .map(|provider| {
+                    provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
+                    provider.oauth_tokens.project_id = project_id.to_string();
+                })
+                .is_some()
+        },
+    )
+    .await
 }
 
 async fn save_xai_refreshed_tokens(
@@ -1338,91 +2425,104 @@ async fn save_xai_refreshed_tokens(
     refresh_token: &str,
     expires_at: i64,
 ) -> Result<bool, String> {
-    let registry_matches = {
-        let registry = gcx.providers.read().await;
-        registry
-            .get(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any()
-                    .downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>()
-            })
-            .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
-    };
-    if !registry_matches {
-        return Ok(false);
-    }
+    save_xai_refreshed_tokens_checked(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_tokens,
+        access_token,
+        refresh_token,
+        expires_at,
+        None,
+    )
+    .await
+}
 
-    let updated = config_store::update_provider_config_if(config_dir, provider_name, |existing| {
-        let Some(value) = existing else {
-            return Ok(None);
-        };
-        let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
-            "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
-        })?;
+async fn save_xai_refreshed_tokens_checked(
+    gcx: &Arc<GlobalContext>,
+    config_dir: &std::path::Path,
+    provider_name: &str,
+    expected_tokens: &crate::providers::xai_oauth_flow::OAuthTokens,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: i64,
+    expected_stamp: Option<RefreshStamp>,
+) -> Result<bool, String> {
+    commit_oauth_refresh(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_stamp,
+        !expected_tokens.access_token.is_empty() && !access_token.is_empty(),
+        false,
+        |registry| {
+            registry
+                .get(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any()
+                        .downcast_ref::<crate::providers::xai_oauth::XAIOAuthProvider>()
+                })
+                .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
+        },
+        |value| {
+            let identity =
+                crate::providers::identity::provider_identity_from_yaml(provider_name, &value)?;
+            if identity.base_provider != "xai_oauth" {
+                return Ok(None);
+            }
+            let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
+                "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
+            })?;
 
-        let mut tokens_map = yaml_map
-            .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
-            .and_then(|v| v.as_mapping())
-            .cloned()
-            .unwrap_or_default();
-        let current_tokens: crate::providers::xai_oauth_flow::OAuthTokens =
-            serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
-                .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
-        if &current_tokens != expected_tokens {
-            return Ok(None);
-        }
+            let mut tokens_map = yaml_map
+                .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
+                .and_then(|v| v.as_mapping())
+                .cloned()
+                .unwrap_or_default();
+            let current_tokens: crate::providers::xai_oauth_flow::OAuthTokens =
+                serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
+                    .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
+            if &current_tokens != expected_tokens {
+                return Ok(None);
+            }
 
-        tokens_map.insert(
-            serde_yaml::Value::String("access_token".to_string()),
-            serde_yaml::Value::String(access_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("refresh_token".to_string()),
-            serde_yaml::Value::String(refresh_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("expires_at".to_string()),
-            serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
-        );
+            tokens_map.insert(
+                serde_yaml::Value::String("access_token".to_string()),
+                serde_yaml::Value::String(access_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("refresh_token".to_string()),
+                serde_yaml::Value::String(refresh_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("expires_at".to_string()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
+            );
 
-        yaml_map.insert(
-            serde_yaml::Value::String("oauth_tokens".to_string()),
-            serde_yaml::Value::Mapping(tokens_map),
-        );
+            yaml_map.insert(
+                serde_yaml::Value::String("oauth_tokens".to_string()),
+                serde_yaml::Value::Mapping(tokens_map),
+            );
 
-        Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
-    })
-    .await?;
-    if updated.is_none() {
-        return Ok(false);
-    }
-
-    let changed = {
-        let mut registry = gcx.providers.write().await;
-        registry
-            .get_mut(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any_mut()
-                    .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
-            })
-            .filter(|provider| &provider.oauth_tokens == expected_tokens)
-            .map(|provider| {
-                provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
-            })
-            .is_some()
-    };
-
-    if changed {
-        let caps_state = gcx.caps_state.clone();
-        let mut caps_state = caps_state.write().await;
-        caps_state.caps = None;
-        caps_state.last_attempted_ts = 0;
-        gcx.tool_catalog_generations.advance_capabilities();
-    }
-
-    Ok(changed)
+            Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
+        },
+        |registry| {
+            registry
+                .get_mut_for_oauth_rotation(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any_mut()
+                        .downcast_mut::<crate::providers::xai_oauth::XAIOAuthProvider>()
+                })
+                .filter(|provider| &provider.oauth_tokens == expected_tokens)
+                .map(|provider| {
+                    provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
+                })
+                .is_some()
+        },
+    )
+    .await
 }
 
 fn needs_refresh(expires_at: i64) -> bool {
@@ -1430,7 +2530,7 @@ fn needs_refresh(expires_at: i64) -> bool {
         return true;
     }
     let now_ms = chrono::Utc::now().timestamp_millis();
-    now_ms >= expires_at - REFRESH_BEFORE_EXPIRY_MS
+    now_ms >= expires_at.saturating_sub(REFRESH_BEFORE_EXPIRY_MS)
 }
 
 pub(crate) async fn save_refreshed_tokens(
@@ -1441,96 +2541,539 @@ pub(crate) async fn save_refreshed_tokens(
     access_token: &str,
     refresh_token: &str,
     expires_at: i64,
+    account_id: &str,
 ) -> Result<bool, String> {
-    let registry_matches = {
-        let registry = gcx.providers.read().await;
-        registry
-            .get(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any()
-                    .downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
-            })
-            .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
-    };
-    if !registry_matches {
-        return Ok(false);
-    }
+    save_refreshed_tokens_checked(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_tokens,
+        access_token,
+        refresh_token,
+        expires_at,
+        account_id,
+        None,
+    )
+    .await
+}
 
-    let updated = config_store::update_provider_config_if(config_dir, provider_name, |existing| {
-        let Some(value) = existing else {
-            return Ok(None);
-        };
-        let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
-            "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
-        })?;
+async fn save_refreshed_tokens_checked(
+    gcx: &Arc<GlobalContext>,
+    config_dir: &std::path::Path,
+    provider_name: &str,
+    expected_tokens: &crate::providers::openai_codex_oauth::OAuthTokens,
+    access_token: &str,
+    refresh_token: &str,
+    expires_at: i64,
+    account_id: &str,
+    expected_stamp: Option<RefreshStamp>,
+) -> Result<bool, String> {
+    commit_oauth_refresh(
+        gcx,
+        config_dir,
+        provider_name,
+        expected_stamp,
+        !expected_tokens.access_token.is_empty()
+            && !access_token.is_empty()
+            && expected_tokens.chatgpt_account_id == account_id,
+        expected_tokens.is_expired() && expires_at > chrono::Utc::now().timestamp_millis(),
+        |registry| {
+            registry
+                .get(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any()
+                        .downcast_ref::<crate::providers::openai_codex::OpenAICodexProvider>()
+                })
+                .is_some_and(|provider| &provider.oauth_tokens == expected_tokens)
+        },
+        |value| {
+            let identity =
+                crate::providers::identity::provider_identity_from_yaml(provider_name, &value)?;
+            if identity.base_provider != "openai_codex" {
+                return Ok(None);
+            }
+            let mut yaml_map = value.as_mapping().cloned().ok_or_else(|| {
+                "Config file root is not a YAML mapping. Cannot safely patch.".to_string()
+            })?;
 
-        let mut tokens_map = yaml_map
-            .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
-            .and_then(|v| v.as_mapping())
-            .cloned()
-            .unwrap_or_default();
-        let current_tokens: crate::providers::openai_codex_oauth::OAuthTokens =
-            serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
-                .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
-        if &current_tokens != expected_tokens {
-            return Ok(None);
-        }
+            let mut tokens_map = yaml_map
+                .get(&serde_yaml::Value::String("oauth_tokens".to_string()))
+                .and_then(|v| v.as_mapping())
+                .cloned()
+                .unwrap_or_default();
+            let current_tokens: crate::providers::openai_codex_oauth::OAuthTokens =
+                serde_yaml::from_value(serde_yaml::Value::Mapping(tokens_map.clone()))
+                    .map_err(|error| format!("Failed to parse existing OAuth tokens: {}", error))?;
+            if &current_tokens != expected_tokens {
+                return Ok(None);
+            }
 
-        tokens_map.insert(
-            serde_yaml::Value::String("access_token".to_string()),
-            serde_yaml::Value::String(access_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("refresh_token".to_string()),
-            serde_yaml::Value::String(refresh_token.to_string()),
-        );
-        tokens_map.insert(
-            serde_yaml::Value::String("expires_at".to_string()),
-            serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
-        );
+            tokens_map.insert(
+                serde_yaml::Value::String("access_token".to_string()),
+                serde_yaml::Value::String(access_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("refresh_token".to_string()),
+                serde_yaml::Value::String(refresh_token.to_string()),
+            );
+            tokens_map.insert(
+                serde_yaml::Value::String("expires_at".to_string()),
+                serde_yaml::Value::Number(serde_yaml::Number::from(expires_at)),
+            );
 
-        yaml_map.insert(
-            serde_yaml::Value::String("oauth_tokens".to_string()),
-            serde_yaml::Value::Mapping(tokens_map),
-        );
+            tokens_map.insert(
+                serde_yaml::Value::String("chatgpt_account_id".to_string()),
+                serde_yaml::Value::String(account_id.to_string()),
+            );
 
-        Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
-    })
-    .await?;
-    if updated.is_none() {
-        return Ok(false);
-    }
+            yaml_map.insert(
+                serde_yaml::Value::String("oauth_tokens".to_string()),
+                serde_yaml::Value::Mapping(tokens_map),
+            );
 
-    let changed = {
-        let mut registry = gcx.providers.write().await;
-        registry
-            .get_mut(provider_name)
-            .and_then(|provider| {
-                provider
-                    .as_any_mut()
-                    .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
-            })
-            .filter(|provider| &provider.oauth_tokens == expected_tokens)
-            .map(|provider| {
-                provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
-            })
-            .is_some()
-    };
-
-    if changed {
-        let caps_state = gcx.caps_state.clone();
-        let mut caps_state = caps_state.write().await;
-        caps_state.caps = None;
-        caps_state.last_attempted_ts = 0;
-        gcx.tool_catalog_generations.advance_capabilities();
-    }
-
-    Ok(changed)
+            Ok(Some(serde_yaml::Value::Mapping(yaml_map)))
+        },
+        |registry| {
+            registry
+                .get_mut_for_oauth_rotation(provider_name)
+                .and_then(|provider| {
+                    provider
+                        .as_any_mut()
+                        .downcast_mut::<crate::providers::openai_codex::OpenAICodexProvider>()
+                })
+                .filter(|provider| &provider.oauth_tokens == expected_tokens)
+                .map(|provider| {
+                    provider.apply_oauth_refresh_tokens(access_token, refresh_token, expires_at);
+                    provider.oauth_tokens.chatgpt_account_id = account_id.to_string();
+                })
+                .is_some()
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oauth_refresh_deadline_uses_earliest_eligible_expiry() {
+        use super::*;
+        use std::time::Duration;
+        let now = 1_000_000;
+        let future = now + REFRESH_BEFORE_EXPIRY_MS + 7_000;
+        assert_eq!(next_oauth_refresh_delay(std::iter::empty(), now, false), None);
+        assert_eq!(next_oauth_refresh_delay([future + 4_000, future].into_iter(), now, false), Some(Duration::from_secs(7)));
+        assert_eq!(next_oauth_refresh_delay([0, future].into_iter(), now, false), Some(Duration::ZERO));
+        assert_eq!(next_oauth_refresh_delay([0, future].into_iter(), now, true), Some(Duration::from_secs(7)));
+        assert_eq!(next_oauth_refresh_delay([0].into_iter(), now, true), Some(REFRESH_RETRY_DELAY));
+    }
+
+    #[tokio::test]
+    async fn xai_and_antigravity_each_refresh_once_after_401() {
+        use super::*;
+        use axum::{
+            extract::State,
+            http::{HeaderMap, StatusCode},
+            routing::post,
+            Json, Router,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .route("/send", post(|State((attempts, _)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>, headers: HeaderMap| async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                if headers.get("authorization").and_then(|header| header.to_str().ok()) == Some("Bearer rotated-access") {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                }
+            }))
+            .route("/refresh", post(|State((_, refreshes)): State<(Arc<AtomicUsize>, Arc<AtomicUsize>)>| async move {
+                refreshes.fetch_add(1, Ordering::SeqCst);
+                Json(serde_json::json!({"access_token": "rotated-access", "refresh_token": "rotated-refresh", "expires_in": 3600}))
+            }))
+            .with_state((attempts.clone(), refreshes.clone()));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(router.into_make_service()),
+        );
+        for (index, base) in ["xai_oauth", "google_antigravity"].into_iter().enumerate() {
+            let yaml = serde_yaml::from_str(&format!("enabled: true\noauth_tokens:\n  access_token: rejected-access\n  refresh_token: initial-refresh\n  expires_at: {}\n  project_id: same-project\n", i64::MAX)).unwrap();
+            config_store::write_provider_config(&gcx.config_dir, base, yaml)
+                .await
+                .unwrap();
+            let config = tokio::fs::read_to_string(config_store::provider_config_path(
+                &gcx.config_dir,
+                base,
+            ))
+            .await
+            .unwrap();
+            let epoch = {
+                let mut registry = gcx.providers.write().await;
+                let rev = registry.revision();
+                let instances = registry.instance_revisions().clone();
+                let observed = refact_providers::local_provider_config(
+                    BTreeMap::from([(format!("{base}.yaml"), Ok(config))]),
+                    &[],
+                );
+                assert_eq!(
+                    registry.reconcile_disk(observed, rev, &instances),
+                    Some(true)
+                );
+                registry.auth_epoch(base).unwrap()
+            };
+            let input = BaseModelRecord {
+                id: format!("{base}/model"),
+                extra_headers: [(OAUTH_AUTH_EPOCH_HEADER.into(), epoch.to_string())].into(),
+                ..Default::default()
+            };
+            let request = prepare_oauth_dispatch_receipt(&gcx, &input)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(refreshes.load(Ordering::SeqCst), index);
+            let bearer = |model: &BaseModelRecord| {
+                if base == "xai_oauth" {
+                    model.api_key.clone()
+                } else {
+                    model.auth_token.clone()
+                }
+            };
+            let status = gcx
+                .http_client
+                .post(format!("{url}/send"))
+                .bearer_auth(bearer(&request.model))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+            let renewed = with_oauth_refresh_url_for_test(
+                format!("{url}/refresh"),
+                refresh_oauth_model_for_retry(&gcx, &request.model, status),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            renewed.ensure_current(&gcx).await.unwrap();
+            assert_eq!(renewed.auth_epoch, epoch);
+            let status = gcx
+                .http_client
+                .post(format!("{url}/send"))
+                .bearer_auth(bearer(&renewed.model))
+                .send()
+                .await
+                .unwrap()
+                .status();
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(attempts.load(Ordering::SeqCst), (index + 1) * 2);
+            assert_eq!(refreshes.load(Ordering::SeqCst), index + 1);
+
+            gcx.providers
+                .write()
+                .await
+                .get_mut(base)
+                .unwrap()
+                .set_model_enabled("model", false);
+            assert!(renewed.ensure_current(&gcx).await.is_err());
+            assert!(refresh_oauth_model_for_retry(
+                &gcx,
+                &renewed.model,
+                reqwest::StatusCode::UNAUTHORIZED
+            )
+            .await
+            .is_err());
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unrelated_oauth_resolution_continues_during_file_transaction() {
+        use super::*;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        config_store::write_provider_config(
+            &gcx.config_dir,
+            "openai_codex",
+            serde_yaml::from_str("{}").unwrap(),
+        )
+        .await
+        .unwrap();
+        let model = {
+            let mut registry = gcx.providers.write().await;
+            registry.add(Box::new(
+                crate::providers::openai_codex::OpenAICodexProvider::default(),
+            ));
+            let mut other = crate::providers::xai_oauth::XAIOAuthProvider::default();
+            other.oauth_tokens.access_token = "unrelated-bearer".into();
+            other.oauth_tokens.expires_at = i64::MAX;
+            registry.add(Box::new(other));
+            BaseModelRecord {
+                id: "xai_oauth/grok".into(),
+                extra_headers: [(
+                    OAUTH_AUTH_EPOCH_HEADER.into(),
+                    registry.auth_epoch("xai_oauth").unwrap().to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            }
+        };
+        let (entered, reached) = tokio::sync::oneshot::channel();
+        let (finish, release) = std::sync::mpsc::channel();
+        let worker = tokio::spawn({
+            let gcx = gcx.clone();
+            async move {
+                commit_oauth_refresh(
+                    &gcx,
+                    &gcx.config_dir,
+                    "openai_codex",
+                    None,
+                    true,
+                    false,
+                    |registry| registry.has_instance("openai_codex"),
+                    move |value| {
+                        entered.send(()).unwrap();
+                        tokio::task::block_in_place(|| {
+                            release.recv_timeout(std::time::Duration::from_secs(5))
+                        })
+                        .unwrap();
+                        Ok(Some(value))
+                    },
+                    |_| panic!("concurrently replaced credentials must not publish"),
+                )
+                .await
+            }
+        });
+        reached.await.unwrap();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            prepare_oauth_dispatch_receipt(&gcx, &model),
+        )
+        .await;
+        let write =
+            tokio::time::timeout(std::time::Duration::from_secs(1), gcx.providers.write()).await;
+        if let Ok(mut registry) = write {
+            registry.remove("openai_codex");
+        }
+        finish.send(()).unwrap();
+        assert_eq!(
+            read.expect("unrelated resolve was blocked on disk")
+                .unwrap()
+                .unwrap()
+                .model
+                .api_key,
+            "unrelated-bearer"
+        );
+        assert!(!worker.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn claude_disk_rotation_preserves_caps_only_for_same_account() {
+        use super::*;
+        use std::collections::BTreeMap;
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let id = "claude_code";
+        let yaml = |access, refresh, workspace| {
+            format!("enabled: true\noauth_tokens:\n  access_token: {access}\n  refresh_token: {refresh}\n  expires_at: {}\n  workspace_id: {workspace}\n", i64::MAX)
+        };
+        let initial = yaml("initial", "old-refresh", "workspace-a");
+        let (epoch, caps_revision) = {
+            let mut registry = gcx.providers.write().await;
+            let observed = refact_providers::local_provider_config(
+                BTreeMap::from([("claude_code.yaml".into(), Ok(initial))]),
+                &[],
+            );
+            assert_eq!(
+                registry.reconcile_disk(observed, 0, &Default::default()),
+                Some(true)
+            );
+            (registry.auth_epoch(id).unwrap(), registry.caps_revision())
+        };
+        let caps = Arc::new(crate::caps::CodeAssistantCaps::default());
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            caps.clone(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_secs(),
+        )
+        .await;
+        let generation = gcx.client_state_refresh.caps_generation();
+
+        let rotated = yaml("rotated", "rotated-refresh", "workspace-a");
+        config_store::write_provider_config(
+            &gcx.config_dir,
+            id,
+            serde_yaml::from_str(&rotated).unwrap(),
+        )
+        .await
+        .unwrap();
+        let refreshed = force_refresh_claude_code_for_retry_checked(
+            &gcx,
+            &gcx.http_client,
+            id,
+            "initial",
+            None,
+            Some(reqwest::StatusCode::UNAUTHORIZED),
+            Some(epoch),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(refreshed.active_oauth_tokens().access_token, "rotated");
+        assert_eq!(gcx.client_state_refresh.caps_generation(), generation);
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps
+        ));
+        {
+            let mut registry = gcx.providers.write().await;
+            assert_eq!(registry.auth_epoch(id), Some(epoch));
+            assert_eq!(registry.caps_revision(), caps_revision);
+            let rev = registry.revision();
+            let expected = registry.instance_revisions().clone();
+            let on_disk =
+                std::fs::read_to_string(config_store::provider_config_path(&gcx.config_dir, id))
+                    .unwrap();
+            let observed = refact_providers::local_provider_config(
+                BTreeMap::from([("claude_code.yaml".into(), Ok(on_disk))]),
+                &[id.into()],
+            );
+            assert_eq!(
+                registry.reconcile_disk(observed, rev, &expected),
+                Some(false)
+            );
+        }
+        let other = yaml("other", "other-refresh", "workspace-b");
+        config_store::write_provider_config(
+            &gcx.config_dir,
+            id,
+            serde_yaml::from_str(&other).unwrap(),
+        )
+        .await
+        .unwrap();
+        let error = force_refresh_claude_code_for_retry_checked(
+            &gcx,
+            &gcx.http_client,
+            id,
+            "rotated",
+            None,
+            Some(reqwest::StatusCode::UNAUTHORIZED),
+            Some(epoch),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("identity changed"));
+        assert_ne!(gcx.providers.read().await.auth_epoch(id), Some(epoch));
+        assert!(gcx.caps_state.read().await.caps.is_none());
+    }
+
+    #[tokio::test]
+    async fn persisted_oauth_rotation_preserves_caps_and_revoke_fences_stale_models() {
+        use super::*;
+        use crate::caps::caps::{BaseModelRecord, MODEL_BASE_PROVIDER_HEADER};
+        use std::collections::BTreeMap;
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let config = gcx.config_dir.join("providers.d");
+        tokio::fs::create_dir_all(&config).await.unwrap();
+        let config_path = config.join("xai-work.yaml");
+        let original = "base_provider: xai_oauth\noauth_tokens:\n  access_token: old\n  refresh_token: old-refresh\n  expires_at: 1\n";
+        tokio::fs::write(&config_path, original).await.unwrap();
+        let expected = crate::providers::xai_oauth_flow::OAuthTokens {
+            access_token: "old".into(),
+            refresh_token: "old-refresh".into(),
+            expires_at: 1,
+        };
+        let epoch = {
+            let mut registry = gcx.providers.write().await;
+            let revision = registry.revision();
+            let revisions = registry.instance_revisions().clone();
+            let observed = refact_providers::local_provider_config(
+                BTreeMap::from([("xai-work.yaml".into(), Ok(original.to_owned()))]),
+                &[],
+            );
+            assert_eq!(
+                registry.reconcile_disk(observed, revision, &revisions),
+                Some(true)
+            );
+            registry.auth_epoch("xai-work").unwrap()
+        };
+        let caps = Arc::new(crate::caps::CodeAssistantCaps::default());
+        {
+            crate::global_context::tests::install_stamped_caps(&gcx, caps.clone(), 100).await;
+        }
+        let generation = gcx.client_state_refresh.caps_generation();
+        let caps_revision = gcx.providers.read().await.caps_revision();
+        let model = BaseModelRecord {
+            id: "xai-work/grok".into(),
+            api_key: "old".into(),
+            extra_headers: [
+                (MODEL_BASE_PROVIDER_HEADER.to_owned(), "xai_oauth".into()),
+                (OAUTH_AUTH_EPOCH_HEADER.to_owned(), epoch.to_string()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert!(save_xai_refreshed_tokens(
+            &gcx,
+            &gcx.config_dir,
+            "xai-work",
+            &expected,
+            "new",
+            "new-refresh",
+            i64::MAX
+        )
+        .await
+        .unwrap());
+        assert_eq!(gcx.client_state_refresh.caps_generation(), generation);
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps
+        ));
+        assert_eq!(gcx.providers.read().await.caps_revision(), caps_revision);
+        {
+            let mut registry = gcx.providers.write().await;
+            let revision = registry.revision();
+            let revisions = registry.instance_revisions().clone();
+            let observed = refact_providers::local_provider_config(
+                BTreeMap::from([(
+                    "xai-work.yaml".into(),
+                    tokio::fs::read_to_string(&config_path).await,
+                )]),
+                &[],
+            );
+            assert_eq!(
+                registry.reconcile_disk(observed, revision, &revisions),
+                Some(false)
+            );
+        }
+        let fresh = resolve_live_oauth_model(&gcx, &model)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.api_key, "new");
+        assert_eq!(model.api_key, "old");
+        let current = crate::providers::xai_oauth_flow::OAuthTokens {
+            access_token: "new".into(),
+            refresh_token: "new-refresh".into(),
+            expires_at: i64::MAX,
+        };
+        assert!(
+            save_xai_refreshed_tokens(&gcx, &gcx.config_dir, "xai-work", &current, "", "", 0)
+                .await
+                .unwrap()
+        );
+        assert_ne!(gcx.client_state_refresh.caps_generation(), generation);
+        assert!(gcx.caps_state.read().await.caps.is_none());
+        assert!(resolve_live_oauth_model(&gcx, &model).await.is_err());
+    }
+
     #[tokio::test]
     async fn native_backend_ignores_stale_subscription_tokens() {
         let gcx = crate::global_context::tests::make_test_gcx().await;
@@ -1939,6 +3482,7 @@ mod tests {
             "new",
             "new-refresh",
             i64::MAX,
+            "",
         )
         .await
         .unwrap();
@@ -1998,6 +3542,7 @@ mod tests {
             "stale-access",
             "stale-refresh",
             i64::MAX,
+            "",
         )
         .await
         .unwrap();
@@ -2034,6 +3579,7 @@ mod tests {
             "stale-access",
             "stale-refresh",
             i64::MAX,
+            "",
         )
         .await
         .unwrap();

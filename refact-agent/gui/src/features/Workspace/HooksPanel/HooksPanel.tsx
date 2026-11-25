@@ -1,28 +1,18 @@
-import { useEffect } from "react";
-import { RefreshCw, Webhook } from "lucide-react";
+import { Webhook } from "lucide-react";
 import {
   Badge,
-  Button,
   EmptyState,
   ErrorState,
-  IconButton,
   LoadingState,
 } from "../../../components/ui";
 import {
-  hookSurfaceApi,
-  useGetHookSurfaceQuery,
-} from "../../../services/refact/hookSurface";
-import {
-  decidingRun,
   isDenial,
+  useHookSurface,
   type HookActivity,
   type HookRegistration,
   type HookSurface,
-} from "../../../services/refact/hookSurfaceTypes";
+} from "../../../services/refact/hookSurface";
 import { humanizeIdentifier } from "../../../utils/displayNames";
-import { panelErrorDescription } from "../panelError";
-import { useAppDispatch } from "../../../hooks";
-import { usePanelScope } from "../usePanelScope";
 import styles from "./HooksPanel.module.css";
 
 function verdictLabel(activity: HookActivity): string {
@@ -36,20 +26,15 @@ function RegistrationItem({ entry }: { entry: HookRegistration }) {
   return (
     <li className={styles.item}>
       <div className={styles.heading}>
-        <strong className={styles.command}>{entry.command}</strong>
+        <strong className={styles.command}>{entry.event}</strong>
         <Badge tone={entry.runs ? "muted" : "warning"}>
           {entry.runs ? "Runs" : "Never executed"}
         </Badge>
       </div>
       <span className={styles.muted}>
-        {entry.event} · {humanizeIdentifier(entry.kind)} ·{" "}
-        {humanizeIdentifier(entry.trust)}
+        {humanizeIdentifier(entry.kind)} · {humanizeIdentifier(entry.trust)}
       </span>
-      <span className={styles.muted}>{entry.source}</span>
-      {entry.matcher !== undefined && (
-        <span className={styles.muted}>Matches {entry.matcher}</span>
-      )}
-      {entry.blocked_reason !== undefined && (
+      {entry.blocked_reason !== null && (
         <p className={styles.warning} role="status">
           {entry.blocked_reason}
         </p>
@@ -59,7 +44,7 @@ function RegistrationItem({ entry }: { entry: HookRegistration }) {
 }
 
 function ActivityItem({ activity }: { activity: HookActivity }) {
-  const decided = decidingRun(activity);
+  const decided = activity.runs.find((run) => run.decided);
   return (
     <li className={styles.item}>
       <div className={styles.heading}>
@@ -68,37 +53,35 @@ function ActivityItem({ activity }: { activity: HookActivity }) {
           {verdictLabel(activity)}
         </Badge>
       </div>
-      {activity.tool !== undefined && (
-        <span className={styles.muted}>Tool: {activity.tool}</span>
-      )}
       {decided ? (
         <p className={styles.warning} aria-label="Deciding hook">
-          {decided.command} decided this: {humanizeIdentifier(decided.outcome)}.
-          Deny outranks every other answer.
+          {humanizeIdentifier(decided.trust)} hook decided this:{" "}
+          {humanizeIdentifier(decided.outcome)}. Deny outranks every other
+          answer.
         </p>
       ) : (
         activity.verdict === "allow" && (
           <p className={styles.muted}>No hook objected.</p>
         )
       )}
-      {activity.reason !== undefined && (
-        <p className={styles.warning}>{activity.reason}</p>
-      )}
       {activity.runs.length > 0 && (
         <ul
           className={styles.runs}
           aria-label={`Hooks that ran for ${activity.event}`}
         >
-          {activity.runs.map((run) => (
+          {activity.runs.map((run, index) => (
             <li
               className={styles.command}
-              key={`${run.command}:${run.outcome}`}
+              key={`${run.trust}:${run.outcome}:${index}`}
             >
-              {run.command} returned {humanizeIdentifier(run.outcome)}
+              {humanizeIdentifier(run.trust)} hook returned{" "}
+              {humanizeIdentifier(run.outcome)}
               {run.decided ? " (decided)" : ""}
-              {run.detail !== undefined ? `: ${run.detail}` : ""}
             </li>
           ))}
+          {activity.run_count > activity.runs.length && (
+            <li>{activity.run_count - activity.runs.length} more hooks ran.</li>
+          )}
         </ul>
       )}
     </li>
@@ -119,8 +102,9 @@ function SurfaceSummary({ surface }: { surface: HookSurface }) {
       )}
       {surface.denials > 0 && (
         <p role="status" aria-label="Recent denials" className={styles.warning}>
-          {surface.denials} recent event{surface.denials === 1 ? "" : "s"} were
-          denied or refused.
+          {surface.denials} recent{" "}
+          {surface.denials === 1 ? "event was" : "events were"} denied or
+          refused.
         </p>
       )}
     </>
@@ -128,70 +112,30 @@ function SurfaceSummary({ surface }: { surface: HookSurface }) {
 }
 
 export function HooksPanel() {
-  const endpoint = usePanelScope();
-  return <HooksContents key={endpoint} endpoint={endpoint} />;
-}
-
-function HooksContents({ endpoint }: { endpoint: string }) {
-  const dispatch = useAppDispatch();
-  const {
-    currentData: surface,
-    isFetching,
-    error,
-    refetch,
-  } = useGetHookSurfaceQuery({ endpoint });
-  useEffect(
-    () => () => {
-      dispatch(
-        hookSurfaceApi.util.getRunningQueryThunk("getHookSurface", {
-          endpoint,
-        }),
-      )?.abort();
-    },
-    [dispatch, endpoint],
-  );
-  useEffect(() => {
-    if (!error) return;
-    dispatch(
-      hookSurfaceApi.util.updateQueryData(
-        "getHookSurface",
-        { endpoint },
-        (draft) => {
-          draft.registrations = [];
-          draft.recent = [];
-          draft.registered = 0;
-          draft.runnable = 0;
-          draft.blocked = 0;
-          draft.denials = 0;
-        },
-      ),
-    );
-  }, [error, dispatch, endpoint]);
+  const { surface, isLoading, error } = useHookSurface();
   return (
     <section className={styles.panel} aria-label="Hooks">
       <header className={styles.heading}>
         <h2>Hooks</h2>
-        <IconButton
-          aria-label="Refresh hooks"
-          icon={RefreshCw}
-          variant="ghost"
-          size="sm"
-          onClick={() => void refetch()}
-          disabled={isFetching}
-        />
       </header>
       <p className={styles.muted}>
-        Which hooks are registered, which are trusted, and what the ones that
-        ran returned. Read-only.
+        Hook registrations, trust, and recent outcomes for this project.
+        Commands and output are not shown.
       </p>
-      {error ? (
+      {isLoading ? (
+        <LoadingState label="Loading hooks" />
+      ) : !surface ? (
         <ErrorState
           title="Hooks unavailable"
-          description={panelErrorDescription(error)}
-          retry={<Button onClick={() => void refetch()}>Refresh</Button>}
+          description={
+            error?.status === "CUSTOM_ERROR"
+              ? "The engine sent an unreadable snapshot. Check that GUI and engine versions match."
+              : error?.status === 401 ||
+                  (error && "code" in error && error.code === "unauthorized")
+                ? "Authentication is required for this project. Check your connection credentials."
+                : "No hook snapshot is available for this project. Check the engine connection."
+          }
         />
-      ) : !surface || isFetching ? (
-        <LoadingState label="Loading hooks" />
       ) : (
         <>
           <SurfaceSummary surface={surface} />
@@ -205,9 +149,9 @@ function HooksContents({ endpoint }: { endpoint: string }) {
               />
             ) : (
               <ul className={styles.list} aria-label="Registered hooks">
-                {surface.registrations.map((entry) => (
+                {surface.registrations.map((entry, index) => (
                   <RegistrationItem
-                    key={`${entry.event}:${entry.command}:${entry.source}`}
+                    key={`${entry.event}:${entry.trust}:${index}`}
                     entry={entry}
                   />
                 ))}
@@ -222,7 +166,7 @@ function HooksContents({ endpoint }: { endpoint: string }) {
               </div>
               {surface.recent.length === 0 ? (
                 <p className={styles.muted}>
-                  No hook has fired since this engine started.
+                  No recent hooks recorded for this project.
                 </p>
               ) : (
                 <ul className={styles.list}>

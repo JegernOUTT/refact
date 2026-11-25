@@ -3,6 +3,7 @@ import type {
   BuddySnapshot,
   BuddyState,
   BuddyActivityEntry,
+  SpeechDecisionRecord,
   BuddySuggestion,
   BuddySettings,
   BuddyConversationEntry,
@@ -12,9 +13,15 @@ import type {
   BuddyOpportunity,
   OpportunityStatus,
   BuddyPulse,
-  BuddyDraft,
+  BuddyDraftMetadata,
   BuddyStorageMetadata,
 } from "./types";
+import type { BuddyStateBody } from "./bus/statePayload";
+import type { BuddySnapshotEnvelope } from "./bus/envelope";
+
+type BuddyStateProjection = BuddySnapshotEnvelope<
+  Omit<BuddyStateBody, "snapshot">
+>;
 
 const HOME_NOTIFICATION_SNOOZE_MS = 10 * 60 * 1000;
 const BUDDY_SEEN_STORAGE_KEY = "refact.buddy.seenNotifications.v1";
@@ -564,7 +571,7 @@ function normalizeBuddySnapshot(snapshot: BuddySnapshot): BuddySnapshot {
     active_speech: snapshot.active_speech ?? null,
     pulse: snapshot.pulse ?? defaultBuddyPulse(),
     opportunities,
-    active_drafts: snapshot.active_drafts ?? [],
+    active_drafts: snapshot.active_drafts?.map(buddyDraftMetadata) ?? [],
   };
 }
 
@@ -579,7 +586,9 @@ export interface BuddySliceState {
   activeSpeech: BuddySpeechItem | null;
   opportunities: BuddyOpportunity[];
   pulse: BuddyPulse | null;
-  activeDrafts: BuddyDraft[];
+  activeDrafts: BuddyDraftMetadata[];
+  stateProjection: BuddyStateProjection | null;
+  stateError: string | null;
   homeSnoozedUntil: number | null;
   seenNotificationIds: Record<string, number>;
   chatBubbleSnoozedUntil: number | null;
@@ -604,6 +613,8 @@ function initialState(): BuddySliceState {
     opportunities: [],
     pulse: null,
     activeDrafts: [],
+    stateProjection: null,
+    stateError: null,
     homeSnoozedUntil: null,
     seenNotificationIds: pruneSeenNotificationIds(loadSeenNotificationIds()),
     chatBubbleSnoozedUntil: initialChatBubblePolicy.snoozedUntil,
@@ -667,6 +678,44 @@ function syncSnapshotDrafts(state: BuddySliceState) {
   }
 }
 
+function buddyDraftMetadata({
+  id,
+  kind,
+  title,
+  created_at,
+  expires_at,
+}: BuddyDraftMetadata): BuddyDraftMetadata {
+  return { id, kind, title, created_at, expires_at };
+}
+
+function applyBuddySnapshot(state: BuddySliceState, raw: BuddySnapshot): void {
+  const snapshot = normalizeBuddySnapshot(raw);
+  state.snapshot = snapshot;
+  applyPendingSettingsRequests(state);
+  state.loaded = true;
+  state.recentDiagnostics = snapshot.recent_diagnostics ?? [];
+  state.activeSpeech = snapshot.active_speech ?? null;
+  state.runtimeQueue = snapshot.runtime_queue ?? [];
+  state.nowPlaying = snapshot.now_playing ?? null;
+  state.opportunities = snapshot.state.opportunities;
+  state.pulse = snapshot.pulse ?? defaultBuddyPulse();
+  state.activeDrafts = snapshot.active_drafts ?? [];
+}
+
+function clearBuddySnapshot(state: BuddySliceState): void {
+  state.loaded = true;
+  state.snapshot = null;
+  state.conversations = [];
+  state.recentDiagnostics = [];
+  state.runtimeQueue = [];
+  state.nowPlaying = null;
+  state.activeSpeech = null;
+  state.opportunities = [];
+  state.pulse = null;
+  state.activeDrafts = [];
+  state.stateProjection = null;
+}
+
 const selectUnreadOpportunitiesFromSlice = createSelector(
   [(state: BuddySliceState) => state.opportunities],
   (opportunities) =>
@@ -684,35 +733,50 @@ export const buddySlice = createSlice({
       state.verdictReaction = { kind: action.payload, at: Date.now() };
     },
     setBuddySnapshot: (state, action: PayloadAction<BuddySnapshot>) => {
-      const raw = action.payload;
-      const snapshot = normalizeBuddySnapshot(raw);
-      state.snapshot = snapshot;
-      applyPendingSettingsRequests(state);
-      state.loaded = true;
-      state.recentDiagnostics = snapshot.recent_diagnostics ?? [];
-      state.activeSpeech = snapshot.active_speech ?? null;
-      state.runtimeQueue = snapshot.runtime_queue ?? [];
-      state.nowPlaying = snapshot.now_playing ?? null;
-      state.opportunities = snapshot.state.opportunities;
-      state.pulse = snapshot.pulse ?? defaultBuddyPulse();
-      state.activeDrafts = snapshot.active_drafts ?? [];
+      applyBuddySnapshot(state, action.payload);
     },
-    /** Called when SSE snapshot reports buddy as disabled/not-ready (no state). */
+    setBuddyStateProjection: (
+      state,
+      action: PayloadAction<BuddySnapshotEnvelope<BuddyStateBody>>,
+    ) => {
+      const { body, ...envelope } = action.payload;
+      const { snapshot, ...projection } = body;
+      if (projection.service === "uninitialized") clearBuddySnapshot(state);
+      else {
+        applyBuddySnapshot(state, {
+          ...snapshot,
+          enabled: projection.enabled && snapshot.enabled,
+          opportunities: projection.opportunities.opportunities,
+        });
+        state.conversations = projection.conversations.entries;
+      }
+      state.stateProjection = { ...envelope, body: projection };
+      state.stateError = null;
+    },
+    setBuddyStateRevision: (state, action: PayloadAction<number>) => {
+      if (state.stateProjection)
+        state.stateProjection.revision = action.payload;
+    },
+    setBuddyStateError: (state, action: PayloadAction<string>) => {
+      clearBuddySnapshot(state);
+      state.stateError = action.payload;
+    },
     setBuddyUnavailable: (state) => {
-      state.loaded = true;
-      state.snapshot = null;
-      state.recentDiagnostics = [];
-      state.runtimeQueue = [];
-      state.nowPlaying = null;
-      state.activeSpeech = null;
-      state.opportunities = [];
-      state.pulse = null;
-      state.activeDrafts = [];
+      clearBuddySnapshot(state);
+      state.stateError = null;
     },
     updateBuddyState: (state, action: PayloadAction<BuddyState>) => {
       state.loaded = true;
       const buddyState = normalizeBuddyState(action.payload);
-      state.opportunities = buddyState.opportunities;
+      if (
+        state.stateProjection?.body.opportunities.authority !== "work_items"
+      ) {
+        state.opportunities = buddyState.opportunities;
+      }
+      if (state.stateProjection) {
+        state.stateProjection.body.speech_decisions =
+          buddyState.speech_decisions ?? [];
+      }
       if (state.snapshot) {
         state.snapshot.state = buddyState;
       } else {
@@ -762,6 +826,8 @@ export const buddySlice = createSlice({
       state.opportunities = [];
       state.pulse = null;
       state.activeDrafts = [];
+      state.stateProjection = null;
+      state.stateError = null;
       state.pendingSettingsRequests = [];
       state.chatBubbleImpressions = [];
       persistChatBubblePolicy(
@@ -850,6 +916,15 @@ export const buddySlice = createSlice({
         action.payload.rollbackPatch,
       );
       applyPendingSettingsRequests(state);
+    },
+    setBuddySpeechDecisions: (
+      state,
+      action: PayloadAction<SpeechDecisionRecord[]>,
+    ) => {
+      if (state.stateProjection)
+        state.stateProjection.body.speech_decisions = action.payload;
+      if (state.snapshot)
+        state.snapshot.state.speech_decisions = action.payload;
     },
     setBuddyConversations: (
       state,
@@ -980,8 +1055,8 @@ export const buddySlice = createSlice({
       state.pulse = action.payload;
       syncSnapshotPulse(state);
     },
-    addDraft: (state, action: PayloadAction<BuddyDraft>) => {
-      const draft = action.payload;
+    addDraft: (state, action: PayloadAction<BuddyDraftMetadata>) => {
+      const draft = buddyDraftMetadata(action.payload);
       const idx = state.activeDrafts.findIndex((d) => d.id === draft.id);
       if (idx >= 0) {
         state.activeDrafts[idx] = draft;
@@ -1074,6 +1149,8 @@ export const buddySlice = createSlice({
   },
   selectors: {
     selectBuddySnapshot: (state) => state.snapshot,
+    selectBuddyStateProjection: (state) => state.stateProjection,
+    selectBuddyStateError: (state) => state.stateError,
     selectBuddyLoaded: (state) => state.loaded,
     selectBuddyState: (state) => state.snapshot?.state ?? null,
     selectBuddySettings: (state) => state.snapshot?.settings ?? null,
@@ -1110,6 +1187,9 @@ export const buddySlice = createSlice({
 export const {
   setBuddySnapshot,
   setBuddyUnavailable,
+  setBuddyStateProjection,
+  setBuddyStateRevision,
+  setBuddyStateError,
   updateBuddyState,
   addBuddyActivity,
   addBuddySuggestion,
@@ -1120,6 +1200,7 @@ export const {
   beginBuddySettingsRequest,
   finishBuddySettingsRequest,
   failBuddySettingsRequest,
+  setBuddySpeechDecisions,
   setBuddyConversations,
   addBuddyDiagnostic,
   enqueueRuntimeEvent,
@@ -1149,6 +1230,8 @@ export const {
 export const {
   selectBuddySnapshot,
   selectBuddyLoaded,
+  selectBuddyStateProjection,
+  selectBuddyStateError,
   selectBuddyState,
   selectBuddySettings,
   selectBuddyStorage,

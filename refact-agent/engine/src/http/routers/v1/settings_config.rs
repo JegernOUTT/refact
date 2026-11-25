@@ -303,6 +303,7 @@ fn indexing_response(
     })
 }
 
+#[cfg(test)]
 pub async fn handle_v1_indexing_settings_get(
     State(app): State<AppState>,
     Query(query): Query<SettingsScopeQuery>,
@@ -316,11 +317,35 @@ pub(crate) async fn indexing_settings_load(
     app: &AppState,
     scope: &str,
 ) -> Result<Json<IndexingSettingsResponse>, ScratchError> {
-    let (path, _, project_available) = indexing_path(app, scope).await?;
+    let (path, _, _) = indexing_path(app, scope).await?;
     if scope == "global" {
         ensure_default_global(&path, app).await?;
     }
-    let config = load_indexing_config(&path, scope == "project").await?;
+    indexing_settings_projection(app, scope).await
+}
+
+pub(crate) async fn indexing_settings_projection(
+    app: &AppState,
+    scope: &str,
+) -> Result<Json<IndexingSettingsResponse>, ScratchError> {
+    let (path, _, project_available) = indexing_path(app, scope).await?;
+    let config = if scope == "global"
+        && app.gcx.cmdline.indexing_yaml.trim().is_empty()
+        && !tokio::fs::try_exists(&path)
+            .await
+            .map_err(|_| server_error("cannot inspect indexing configuration"))?
+    {
+        let defaults = serde_yaml::from_str::<IndexingSettings>(include_str!(
+            "../../../yaml_configs/default_indexing.yaml"
+        ))
+        .map_err(|_| server_error("invalid built-in indexing configuration"))?;
+        IndexingSettingsConfig {
+            blocklist: defaults.blocklist,
+            additional_indexing_dirs: defaults.additional_indexing_dirs,
+        }
+    } else {
+        load_indexing_config(&path, scope == "project").await?
+    };
     Ok(indexing_response(scope, &path, config, project_available))
 }
 
@@ -339,6 +364,7 @@ pub(crate) async fn indexing_settings_save(
     let yaml = serde_yaml::to_string(&persisted)
         .map_err(|e| server_error(format!("cannot serialize indexing settings: {}", e)))?;
     atomic_write(&path, &yaml).await?;
+    crate::event_bus::metadata::changed(&app.gcx);
 
     crate::files_blocklist::reload_indexing_everywhere_now(app.gcx.clone()).await;
     crate::files_in_workspace::enqueue_all_files_from_workspace_folders(app.gcx.clone(), false)
@@ -385,7 +411,9 @@ pub(crate) async fn save_skills_auto_trigger(app: &AppState, value: &str) -> Res
             .map_err(|e| e.to_string())?;
     let path = skills_path(app).await.map_err(|e| e.message)?;
     let yaml = serde_yaml::to_string(&settings).map_err(|e| e.to_string())?;
-    atomic_write(&path, &yaml).await.map_err(|e| e.message)
+    atomic_write(&path, &yaml).await.map_err(|e| e.message)?;
+    crate::event_bus::metadata::changed(&app.gcx);
+    Ok(())
 }
 
 async fn skills_path(app: &AppState) -> Result<PathBuf, ScratchError> {
@@ -408,11 +436,16 @@ async fn load_skills(path: &Path) -> Result<SkillsSettings, ScratchError> {
     }
 }
 
+#[cfg(test)]
 pub async fn handle_v1_skills_settings_get(
     State(app): State<AppState>,
 ) -> Result<Json<SkillsSettings>, ScratchError> {
-    let path = skills_path(&app).await?;
-    Ok(Json(load_skills(&path).await?))
+    Ok(Json(skills_projection(&app).await?))
+}
+
+pub(crate) async fn skills_projection(app: &AppState) -> Result<SkillsSettings, ScratchError> {
+    let path = skills_path(app).await?;
+    load_skills(&path).await
 }
 
 pub async fn handle_v1_skills_settings_post(
@@ -429,6 +462,7 @@ pub async fn handle_v1_skills_settings_post(
     let yaml = serde_yaml::to_string(&settings)
         .map_err(|e| server_error(format!("cannot serialize skills settings: {}", e)))?;
     atomic_write(&path, &yaml).await?;
+    crate::event_bus::metadata::changed(&app.gcx);
     Ok(Json(settings))
 }
 
@@ -524,7 +558,6 @@ pub(crate) fn trajectory_settings_fields() -> Vec<TrajectorySettingField> {
         live_usize("auto_enrichment_total_token_cap", 64, 32_000),
         live_usize("auto_enrichment_card_token_cap", 32, 16_000),
         live_usize("auto_enrichment_knowledge_top_n", 1, 20),
-        restart_bool("trajectory_writer_enabled"),
         restart_bool("trajectory_index_coordinator_enabled"),
         live_bool("trajectory_watcher_self_write_enabled"),
         restart_bool("tool_catalog_snapshots_enabled"),
@@ -596,14 +629,21 @@ fn trajectory_settings_response(
     })
 }
 
+#[cfg(test)]
 pub async fn handle_v1_trajectory_settings_get(
     State(app): State<AppState>,
 ) -> Result<Json<TrajectorySettingsResponse>, ScratchError> {
+    Ok(Json(trajectory_projection(&app).await?))
+}
+
+pub(crate) async fn trajectory_projection(
+    app: &AppState,
+) -> Result<TrajectorySettingsResponse, ScratchError> {
     let path = crate::runtime_settings::settings_path(&app.paths.config_dir);
     let config = crate::runtime_settings::load_from_path(&path)
         .await
         .map_err(|error| server_error(error.to_string()))?;
-    Ok(trajectory_settings_response(path, config))
+    Ok(trajectory_settings_response(path, config).0)
 }
 
 pub async fn handle_v1_trajectory_settings_post(
@@ -678,6 +718,7 @@ pub(crate) async fn persist_trajectory_settings(
     buddy_trajectory_parse(yaml.as_bytes()).map_err(bad_request)?;
     atomic_write(&path, &yaml).await?;
     crate::runtime_settings::install_live(settings);
+    crate::event_bus::metadata::changed(&app.gcx);
     Ok(path)
 }
 
@@ -694,7 +735,7 @@ pub struct CoordinationSettingsResponse {
     inherited: Vec<String>,
 }
 
-async fn coordination_response(
+pub(crate) async fn coordination_response(
     app: &AppState,
     scope: &str,
 ) -> Result<Json<CoordinationSettingsResponse>, ScratchError> {
@@ -747,13 +788,6 @@ async fn coordination_response(
     }))
 }
 
-pub async fn handle_v1_coordination_settings_get(
-    State(app): State<AppState>,
-    Query(query): Query<SettingsScopeQuery>,
-) -> Result<Json<CoordinationSettingsResponse>, ScratchError> {
-    coordination_response(&app, requested_scope(&query)?).await
-}
-
 pub async fn handle_v1_coordination_settings_post(
     State(app): State<AppState>,
     Query(query): Query<SettingsScopeQuery>,
@@ -797,6 +831,7 @@ pub async fn handle_v1_coordination_settings_post(
         atomic_write(&global_path, &yaml).await?;
         crate::runtime_settings::install_live(&global_settings);
     }
+    crate::event_bus::metadata::changed(&app.gcx);
     coordination_response(&app, scope).await
 }
 
@@ -1056,7 +1091,6 @@ mod tests {
         updated.event_channel_capacity = initial_capacity + 100;
         updated.auto_enrichment_total_token_cap = 800;
         updated.auto_enrichment_card_token_cap = 400;
-        updated.trajectory_writer_enabled = false;
         updated.trajectory_index_coordinator_enabled = false;
         updated.trajectory_watcher_self_write_enabled = false;
         updated.tool_catalog_snapshots_enabled = false;
@@ -1076,13 +1110,11 @@ mod tests {
             crate::runtime_settings::current().auto_enrichment_total_token_cap,
             800
         );
-        assert!(crate::runtime_settings::current().trajectory_writer_enabled);
         assert!(crate::runtime_settings::current().trajectory_index_coordinator_enabled);
         assert!(!crate::runtime_settings::current().trajectory_watcher_self_write_enabled);
         assert!(crate::runtime_settings::current().tool_catalog_snapshots_enabled);
 
         let mut mixed = updated.clone();
-        mixed.trajectory_writer_enabled = true;
         mixed.trajectory_index_coordinator_enabled = false;
         mixed.trajectory_watcher_self_write_enabled = true;
         mixed.tool_catalog_snapshots_enabled = false;
@@ -1093,7 +1125,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mixed_saved.0.config, mixed);
-        assert!(crate::runtime_settings::current().trajectory_writer_enabled);
         assert!(crate::runtime_settings::current().trajectory_index_coordinator_enabled);
         assert!(crate::runtime_settings::current().trajectory_watcher_self_write_enabled);
         assert!(crate::runtime_settings::current().tool_catalog_snapshots_enabled);

@@ -192,17 +192,18 @@
         "npm ci exact plugin lock",
         "GUI test-subject build; local file dependency",
         "pretest compile and lint",
-        "exact package.json test script validated; pretest compile/lint then four named Node script subprocesses; witnesses certify suite execution not individual test counts"
+        "exact package.json test script validated; pretest compile/lint then five named Node script subprocesses; witnesses certify suite execution not individual test counts"
       ],
       "features": [],
       "secrets": [],
       "kind": "test",
-      "positive_evidence": "(?m)^CI_SUITE_COMPLETED (?:sidebar|refactDaemon|launchRustHealth|hostRelease)\\.test\\.js$",
+      "positive_evidence": "(?m)^CI_SUITE_COMPLETED (?:sidebar|refactDaemon|launchRustHealth|hostRelease|clientState)\\.test\\.js$",
       "required_evidence": [
         "(?m)^CI_SUITE_COMPLETED sidebar\\.test\\.js$",
         "(?m)^CI_SUITE_COMPLETED refactDaemon\\.test\\.js$",
         "(?m)^CI_SUITE_COMPLETED launchRustHealth\\.test\\.js$",
-        "(?m)^CI_SUITE_COMPLETED hostRelease\\.test\\.js$"
+        "(?m)^CI_SUITE_COMPLETED hostRelease\\.test\\.js$",
+        "(?m)^CI_SUITE_COMPLETED clientState\\.test\\.js$"
       ]
     },
     {

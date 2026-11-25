@@ -1,6 +1,7 @@
 import React, { useMemo } from "react";
 import { BarChart3, MessageCircle, MessageCircleOff } from "lucide-react";
-import { useGetSpeechDecisionsQuery } from "../../services/refact/buddy";
+import { useAppSelector } from "../../hooks";
+import { selectBuddyStateProjection } from "./buddySlice";
 import { formatCompactNumber } from "./buddyUtils";
 import {
   BuddyEmptyState,
@@ -29,9 +30,9 @@ function hasActivity(row: BuddyWorkflowSummary): boolean {
 }
 
 export const BuddySpeechDecisions: React.FC<{ name: string }> = ({ name }) => {
-  const { data } = useGetSpeechDecisionsQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
+  const data = useAppSelector(
+    (state) => selectBuddyStateProjection(state)?.body.speech_decisions,
+  );
   const decisions = useMemo(
     () => [...(data ?? [])].reverse().slice(0, SPEECH_LIMIT),
     [data],

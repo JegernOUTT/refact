@@ -1,6 +1,14 @@
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it } from "vitest";
-import { setupListeners } from "@reduxjs/toolkit/query";
+import { act } from "react-dom/test-utils";
+import { useBuddyOperatorInvalidation } from "./bus/useBuddyOperatorInvalidation";
+import {
+  buddyBusConfig,
+  installBuddyBus,
+  operatorFrame,
+  startBuddyBus,
+  stopBuddyBuses,
+} from "./__tests__/buddyBusFixture";
 import { fireEvent, render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { setUpStore } from "../../app/store";
@@ -151,25 +159,29 @@ const envelope = <T,>(data: T, envelopeProject = project) => ({
 const actionButton = { name: action.label };
 const emptyState = /No actions are available for this report revision/;
 
-function renderActions() {
-  const store = setUpStore(config);
+function OperatorProbe() {
+  useBuddyOperatorInvalidation(true);
+  return null;
+}
+
+function renderActions(bus = false) {
+  const store = setUpStore(bus ? { config: buddyBusConfig } : config);
   const identity = buddyOperatorIdentity(store.getState());
   return render(
-    <BuddyDeskActions
-      item={item}
-      artifact={artifact}
-      endpointIdentity={identity}
-    />,
+    <>
+      {bus && <OperatorProbe />}
+      <BuddyDeskActions
+        item={item}
+        artifact={artifact}
+        endpointIdentity={identity}
+      />
+    </>,
     { store },
   );
 }
 
 describe("BuddyDeskActions", () => {
-  let stopListeners: (() => void) | undefined;
-  afterEach(() => {
-    stopListeners?.();
-    stopListeners = undefined;
-  });
+  afterEach(stopBuddyBuses);
 
   it("renders a registered action bound to this project root, artifact and revision", async () => {
     server.use(
@@ -275,11 +287,53 @@ describe("BuddyDeskActions", () => {
         );
       }),
     );
-    const { store } = renderActions();
-    stopListeners = setupListeners(store.dispatch);
+    const status = {
+      schema_version: 1,
+      mode: "enabled",
+      project,
+      worker: { worker_id: "w", engine_instance_id: "e", epoch: 1 },
+      features: {
+        storage: true,
+        actions: true,
+        supervision: false,
+        editorial: false,
+        improvement: false,
+      },
+    };
+    const bus = installBuddyBus([operatorFrame(status, { change_seq: 1 })]);
+    const { store } = renderActions(true);
+    act(() => startBuddyBus(store));
+    await waitFor(() =>
+      expect(
+        Object.values(store.getState().eventBus.byKey).some(
+          (entry) => entry?.frame?.topic === "buddy.operator",
+        ),
+      ).toBe(true),
+    );
     expect(await screen.findByRole("button", actionButton)).toBeTruthy();
     await waitFor(() => expect(requests).toBe(1));
-    fireEvent(window, new Event("online"));
+    bus.close();
+    await waitFor(() => expect(bus.requests).toHaveLength(2));
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) => control.connection_id === "connection-2",
+        ),
+      ).toBe(true),
+    );
+    act(() =>
+      bus.push({
+        ...operatorFrame(
+          status,
+          {
+            change_seq: 2,
+            recent_changes: [{ work_id: item.id, change_seq: 2 }],
+          },
+          2,
+        ),
+        epoch: "epoch-reconnected",
+      }),
+    );
     await waitFor(() => expect(requests).toBe(2));
     expect(await screen.findByText(refetched.description)).toBeTruthy();
     expect(screen.queryByText(action.description)).toBeNull();

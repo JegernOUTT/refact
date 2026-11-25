@@ -37,6 +37,37 @@ fn runs_without_apply_lock(name: &str) -> bool {
 /// How long a stored run message is awaited before an approved shutdown is dropped.
 const SHUTDOWN_STORE_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
+async fn wait_for_run_result(app: &crate::app_state::AppState, chat_id: &str, run_id: &str) -> bool {
+    use refact_chat_api::{ChatEvent, EventEnvelope};
+    use tokio::sync::broadcast::error::RecvError;
+
+    let matches = |message: &crate::call_validation::ChatMessage| {
+        message.role == "tool"
+            && message.extra.get("python").and_then(|p| p.get("run_id")).and_then(Value::as_str) == Some(run_id)
+    };
+    let Some(session) = app.chat.sessions.read().await.get(chat_id).cloned() else {
+        return false;
+    };
+    let mut events = {
+        let session = session.lock().await;
+        if session.messages.iter().any(matches) { return true; }
+        session.event_tx.subscribe()
+    };
+    loop {
+        match events.recv().await {
+            Ok(json) => match serde_json::from_str::<EventEnvelope>(&json) {
+                Ok(EventEnvelope { event: ChatEvent::MessageAdded { message, .. } | ChatEvent::MessageUpdated { message, .. }, .. })
+                    if matches(&message) => return true,
+                _ => {}
+            },
+            Err(RecvError::Lagged(_)) => {
+                if session.lock().await.messages.iter().any(matches) { return true; }
+            }
+            Err(RecvError::Closed) => return false,
+        }
+    }
+}
+
 /// Per-run `engine()` state: the applied changes and a shutdown asked for by `system.shutdown`.
 #[derive(Default)]
 pub struct EngineRunState {
@@ -93,26 +124,13 @@ impl EngineRunState {
         }
         let (app, chat_id, run_id) = (app.clone(), chat_id.to_string(), run_id.to_string());
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now() + SHUTDOWN_STORE_WAIT;
-            loop {
-                let stored = match app.chat.sessions.read().await.get(&chat_id).cloned() {
-                    Some(session) => session.lock().await.messages.iter().any(|m| {
-                        m.extra
-                            .get("python")
-                            .and_then(|p| p.get("run_id"))
-                            .and_then(Value::as_str)
-                            == Some(run_id.as_str())
-                    }),
-                    None => false,
-                };
-                if stored {
-                    break;
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    tracing::error!(%chat_id, %run_id, "python engine shutdown dropped: the run's result was not stored within {} s", SHUTDOWN_STORE_WAIT.as_secs());
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            if tokio::time::timeout(SHUTDOWN_STORE_WAIT, wait_for_run_result(&app, &chat_id, &run_id))
+                .await
+                .ok()
+                != Some(true)
+            {
+                tracing::error!(%chat_id, %run_id, "python engine shutdown dropped: the run's result was not stored within {} s", SHUTDOWN_STORE_WAIT.as_secs());
+                return;
             }
             let sent = app
                 .gcx
@@ -1295,6 +1313,29 @@ pub(crate) fn change_summary(preview: &Preview) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn exact_tool_result_install_wakes_without_advancing_clock() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let session = std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::types::ChatSession::new("python-install".into())));
+        app.chat.sessions.write().await.insert("python-install".into(), session.clone());
+        let wait = wait_for_run_result(&app, "python-install", "wanted");
+        tokio::pin!(wait);
+        let started = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut wait).is_pending());
+        for run_id in ["other", "wanted"] {
+            let mut message = crate::call_validation::ChatMessage::default();
+            message.role = "tool".into();
+            message.extra.insert("python".into(), json!({"run_id": run_id}));
+            session.lock().await.add_message(message);
+            if run_id != "wanted" {
+                assert!(futures::poll!(&mut wait).is_pending());
+            }
+        }
+        assert!(wait.await);
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
 
     fn envelope(data: Value) -> Value {
         json!({"ok":true,"data":data,"text":"t","files":[],"diffs":[],"images":[],"images_dropped":0,"error":null,"truncated":false})

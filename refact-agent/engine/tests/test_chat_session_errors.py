@@ -5,17 +5,21 @@ pytestmark = pytest.mark.asyncio
 
 
 async def test_invalid_model_error(chat):
-    await chat.configure("localstub/nonexistent-model-xyz")
-    await chat.command("user_message", content="Hello")
-    error = await chat.next("runtime_updated", lambda e: e["state"] == "error")
-    assert error.get("error"), error
+    before = await chat.snapshot()
+    body, request_id = await chat.command(
+        "set_params_versioned", expected=409, patch={"model": "localstub/nonexistent-model-xyz"},
+    )
+    assert body["code"] == "settings_conflict" and body["reason"] == "model_unavailable"
+    ack = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
+    assert ack["accepted"] is False
     snapshot = await chat.snapshot()
-    assert snapshot["runtime"]["state"] == "error"
+    assert snapshot["thread"]["model"] == before["thread"]["model"]
+    assert snapshot["settings_revision"] == before["settings_revision"] == body["current_revision"]
     assert not any(m["role"] == "assistant" for m in snapshot["messages"])
 
 
 async def test_ack_correlation_invalid_content(chat):
-    body, request_id = await chat.command("user_message", expected=400, content=[{"type": "invalid_type", "data": "test"}])
+    body, request_id = await chat.command("user_message_versioned", expected=400, content=[{"type": "invalid_type", "data": "test"}])
     assert body["status"] == "invalid_content"
     ack = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
     assert ack["accepted"] is False
@@ -23,14 +27,14 @@ async def test_ack_correlation_invalid_content(chat):
 
 
 async def test_ack_correlation_duplicate(chat):
-    _, request_id = await chat.command("set_params", expected=200, patch={"model": MODEL})
+    _, request_id = await chat.command("set_params_versioned", expected=200, patch={"model": MODEL})
     first = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
     assert first["accepted"] is True
-    body, _ = await chat.command("set_params", expected=200, request_id=request_id, patch={"model": MODEL})
-    assert body["status"] == "duplicate"
+    body, _ = await chat.command("set_params_versioned", expected=200, request_id=request_id, patch={"model": MODEL})
+    assert body["status"] == "replayed"
     duplicate = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
     assert duplicate["accepted"] is True
-    assert duplicate["result"]["duplicate"] is True
+    assert duplicate["result"]["status"] == "replayed"
 
 
 async def test_uncapped_command_burst_drains(chat):

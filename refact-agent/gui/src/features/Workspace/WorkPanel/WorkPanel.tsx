@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { Activity, RefreshCw } from "lucide-react";
 import {
   Badge,
@@ -8,17 +8,15 @@ import {
   IconButton,
   LoadingState,
 } from "../../../components/ui";
-import { workApi, useGetWorkQuery } from "../../../services/refact/work";
+import { useGetWorkQuery } from "../../../services/refact/work";
 import { humanizeIdentifier } from "../../../utils/displayNames";
 import {
   withheldRowCount,
   type WorkRow,
 } from "../../../services/refact/workTypes";
-import { isExpiredCursor, panelErrorDescription } from "../panelError";
-import { useAppDispatch } from "../../../hooks";
+import { panelErrorDescription } from "../panelError";
 import { usePanelScope } from "../usePanelScope";
 import styles from "./WorkPanel.module.css";
-import { useWorkStream } from "./useWorkStream";
 
 function WorkItem({
   row,
@@ -181,58 +179,14 @@ function WorkPanelContents({
   endpoint: string;
   onNavigate?: (id: string) => void;
 }) {
-  const dispatch = useAppDispatch();
   const [cursor, setCursor] = useState<string>();
-  const {
-    currentData: page,
-    isFetching,
-    error,
-    refetch,
-    fulfilledTimeStamp,
-  } = useGetWorkQuery(
-    { endpoint, cursor },
-    { refetchOnMountOrArgChange: true },
-  );
-  const {
-    error: streamError,
-    retry: retryStream,
-    reconnecting,
-    blocked,
-  } = useWorkStream(
-    { endpoint },
-    cursor === undefined && page !== undefined && !error,
-    fulfilledTimeStamp,
-  );
-  useEffect(
-    () => () => {
-      dispatch(
-        workApi.util.getRunningQueryThunk("getWork", { endpoint, cursor }),
-      )?.abort();
-    },
-    [dispatch, endpoint, cursor],
-  );
-  useEffect(() => {
-    if (!error) return;
-    dispatch(
-      workApi.util.updateQueryData("getWork", { endpoint, cursor }, (draft) => {
-        draft.rows = [];
-        draft.roots = [];
-        draft.total = 0;
-        draft.returned = 0;
-        delete draft.withheld_rows;
-        delete draft.next_cursor;
-      }),
-    );
-  }, [error, dispatch, endpoint, cursor]);
+  const first = useGetWorkQuery({ endpoint });
+  const later = useGetWorkQuery({ endpoint, cursor }, { skip: !cursor });
+  const { data: page, isFetching, isLoading, error } = cursor ? later : first;
   const refresh = () => {
-    retryStream();
     setCursor(undefined);
-    if (cursor === undefined) void refetch();
+    first.refetch();
   };
-  useEffect(() => {
-    if (cursor && isExpiredCursor(error)) setCursor(undefined);
-  }, [cursor, error]);
-  const stale = streamError && !blocked && page !== undefined && !error;
   return (
     <section className={styles.panel} aria-label="Project work">
       <header className={styles.heading}>
@@ -250,25 +204,15 @@ function WorkPanelContents({
         Chats and board agents in this engine. Discovery does not grant control
         authority.
       </p>
-      {isFetching && page && !error && !blocked && !streamError && (
+      {isFetching && page && (
         <p role="status">
           Refreshing snapshot. Previously loaded data may be stale.
         </p>
       )}
-      {stale && (
-        <p role="status">
-          Updates interrupted. Showing a stale snapshot.
-          {reconnecting
-            ? " Reconnecting for a fresh snapshot."
-            : " Automatic retries stopped. Refresh to try again."}
-        </p>
-      )}
-      {error !== undefined || blocked || (streamError !== null && !page) ? (
+      {error !== undefined || (!isLoading && !page) ? (
         <ErrorState
           title="Work unavailable"
-          description={panelErrorDescription(
-            blocked ? streamError : error ?? streamError,
-          )}
+          description={panelErrorDescription(error)}
           retry={<Button onClick={refresh}>Refresh</Button>}
         />
       ) : !page ? (

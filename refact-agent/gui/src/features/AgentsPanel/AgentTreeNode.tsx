@@ -38,6 +38,7 @@ import { stripAgentKindPrefix } from "../../utils/displayNames";
 import { backgroundAgentErrorText } from "../../services/refact/backgroundAgentErrors";
 import {
   isCurrentAgentRosterSource,
+  selectAgentRoster,
   type AgentRosterSource,
 } from "./agentsPanelSlice";
 import styles from "./AgentsPanel.module.css";
@@ -119,8 +120,7 @@ export function AgentTreeNode({
     return (
       mounted.current &&
       isCurrentAgentRosterSource(state, source) &&
-      state.agentsPanel.authorized &&
-      !state.agentsPanel.failure
+      selectAgentRoster(state, chatId) !== undefined
     );
   };
   const copyToClipboard = useCopyToClipboard();

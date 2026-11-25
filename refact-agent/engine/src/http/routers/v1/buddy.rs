@@ -5,13 +5,12 @@ use axum::response::Result;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::buddy::diagnostics::{unavailable_model_id, DiagnosticContext};
 use crate::buddy::events::BuddyEvent;
 use crate::buddy::pulse_inject::build_buddy_pulse_payload;
 use crate::buddy::settings::{
     AutonomyLevel, BuddySettings, HumorLevel, ObserverToggles, MAX_PALETTE_INDEX,
 };
-use crate::buddy::types::{BuddyActivity, BuddyCareAction, BuddyConversationEntry, BuddySuggestion};
+use crate::buddy::types::{BuddyCareAction, BuddySuggestion};
 use crate::buddy::user_activity::time_of_day_pattern;
 use refact_buddy_core::user_action::UserAction;
 use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
@@ -71,73 +70,6 @@ pub async fn handle_v1_buddy_pulse_preview(
     Ok(axum::Json(serde_json::json!({
         "payload": build_buddy_pulse_payload(app).await
     })))
-}
-
-pub async fn handle_v1_buddy_snapshot(
-    State(app): State<AppState>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let buddy_arc = app.buddy.buddy.clone();
-    let snapshot = {
-        let lock = buddy_arc.lock().await;
-        lock.as_ref().map(|service| service.snapshot())
-    };
-    match snapshot {
-        Some(snapshot) => Ok(axum::Json(serde_json::to_value(snapshot).map_err(|e| {
-            ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
-        })?)),
-        None => {
-            let mut payload = serde_json::json!({
-                "enabled": false,
-                "state": crate::buddy::state::default_buddy_state(),
-                "settings": crate::buddy::settings::BuddySettings::default(),
-                "recent_diagnostics": [],
-                "runtime_queue": [],
-                "now_playing": null,
-                "active_speech": null
-            });
-            if let Some(project_root) = crate::files_correction::get_project_dirs(app.gcx.clone())
-                .await
-                .into_iter()
-                .next()
-            {
-                attach_storage_metadata(&mut payload, &project_root);
-            }
-            Ok(axum::Json(payload))
-        }
-    }
-}
-
-pub async fn handle_v1_buddy_settings_get(
-    State(app): State<AppState>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let buddy_arc = app.buddy.buddy.clone();
-    let service_settings = {
-        let lock = buddy_arc.lock().await;
-        lock.as_ref()
-            .map(|service| (service.project_root.clone(), service.settings.clone()))
-    };
-    match service_settings {
-        Some((project_root, settings)) => {
-            let mut payload = serde_json::to_value(settings)
-                .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            attach_storage_metadata(&mut payload, &project_root);
-            Ok(axum::Json(payload))
-        }
-        None => {
-            let mut payload =
-                serde_json::to_value(crate::buddy::settings::BuddySettings::default()).map_err(
-                    |e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                )?;
-            if let Some(project_root) = crate::files_correction::get_project_dirs(app.gcx.clone())
-                .await
-                .into_iter()
-                .next()
-            {
-                attach_storage_metadata(&mut payload, &project_root);
-            }
-            Ok(axum::Json(payload))
-        }
-    }
 }
 
 fn deserialize_optional_field<'de, D, T>(
@@ -507,71 +439,6 @@ async fn refresh_completed_quest_with_voice(
     crate::buddy::actor::buddy_apply(app.clone(), completed.mutation).await;
 }
 
-#[derive(Debug, Deserialize)]
-pub struct BriefingQuery {
-    pub date: Option<String>,
-}
-
-pub async fn handle_v1_buddy_briefing(
-    State(app): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<BriefingQuery>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let (project_root, operator_state) = {
-        let buddy_arc = app.buddy.buddy.clone();
-        let lock = buddy_arc.lock().await;
-        let svc = lock.as_ref().ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "buddy not initialized".to_string(),
-            )
-        })?;
-        (
-            svc.project_root.clone(),
-            svc.operator_features
-                .storage
-                .then(|| (svc.presentation_state(), svc.pulse.clone())),
-        )
-    };
-    if let Some((state, pulse)) = operator_state {
-        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-        if query.date.as_ref().is_some_and(|date| date != &today) {
-            return Err(ScratchError::new(StatusCode::CONFLICT, "Historical briefing files are compatibility evidence; use Work report history for authoritative revisions".into()));
-        }
-        let runtime = crate::buddy::operator_runtime::runtime(
-            &app,
-            crate::buddy::operator_runtime::OperatorCapability::Storage,
-        )
-        .await
-        .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
-        let briefing =
-            crate::buddy::briefing::assemble_operator_briefing(&runtime, &state, &pulse, today)
-                .await
-                .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
-        return Ok(axum::Json(
-            serde_json::json!({"briefing": briefing, "authority":"work_items"}),
-        ));
-    }
-    let briefing =
-        crate::buddy::briefing::load_briefing(&project_root, query.date.as_deref()).await;
-    Ok(axum::Json(serde_json::json!({ "briefing": briefing })))
-}
-
-pub async fn handle_v1_buddy_speech_decisions(
-    State(app): State<AppState>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let buddy_arc = app.buddy.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    let svc = lock.as_ref().ok_or_else(|| {
-        ScratchError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "buddy not initialized".to_string(),
-        )
-    })?;
-    Ok(axum::Json(
-        serde_json::json!({ "decisions": svc.state.speech_decisions }),
-    ))
-}
-
 pub async fn handle_v1_buddy_care(
     State(app): State<AppState>,
     axum::Json(req): axum::Json<BuddyCareRequest>,
@@ -772,99 +639,6 @@ pub async fn handle_v1_buddy_quest_accept(
     })))
 }
 
-pub async fn handle_v1_buddy_activities(
-    State(app): State<AppState>,
-    Query(query): Query<super::buddy_opportunities::HistoryQuery>,
-) -> Result<(axum::http::HeaderMap, axum::Json<Vec<BuddyActivity>>), ScratchError> {
-    let buddy_arc = app.buddy.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    if lock
-        .as_ref()
-        .is_some_and(|svc| svc.operator_features.storage)
-    {
-        drop(lock);
-        let runtime = crate::buddy::operator_runtime::runtime(
-            &app,
-            crate::buddy::operator_runtime::OperatorCapability::Storage,
-        )
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
-        let (activities, next_after) = runtime
-            .with_store(move |store| {
-                crate::buddy::legacy_work::activity_history_page(
-                    store,
-                    query.after,
-                    query.limit.unwrap_or(50).clamp(1, 200),
-                )
-            })
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        // Preserve the array body consumed by existing clients. Pagination is
-        // opt-in via query parameters and the next cursor response header.
-        let mut headers = axum::http::HeaderMap::new();
-        if let Some(cursor) = next_after {
-            headers.insert(
-                "x-next-after",
-                cursor.to_string().parse().map_err(|_| {
-                    ScratchError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "invalid history cursor".into(),
-                    )
-                })?,
-            );
-        }
-        return Ok((headers, axum::Json(activities)));
-    }
-    let activities = lock
-        .as_ref()
-        .map(|s| s.state.recent_activities.clone())
-        .unwrap_or_default();
-    Ok((axum::http::HeaderMap::new(), axum::Json(activities)))
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ConversationsListQuery {
-    pub kind: Option<String>,
-}
-
-#[derive(Debug, serde::Serialize)]
-pub struct ConversationsListResponse {
-    pub entries: Vec<BuddyConversationEntry>,
-    pub diagnostics: crate::buddy::conversation_ledger::LedgerDiagnostics,
-}
-
-pub async fn handle_v1_buddy_conversations_list(
-    State(app): State<AppState>,
-    axum::extract::Query(query): axum::extract::Query<ConversationsListQuery>,
-) -> Result<axum::Json<ConversationsListResponse>, ScratchError> {
-    let project_root = crate::files_correction::get_project_dirs(app.gcx.clone())
-        .await
-        .into_iter()
-        .next()
-        .ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "no project root".to_string(),
-            )
-        })?;
-
-    let kind_filter = query.kind.map(|k| {
-        k.split(',')
-            .map(|s| s.trim().to_string())
-            .collect::<Vec<_>>()
-    });
-    let (entries, diagnostics) =
-        crate::buddy::conversation_ledger::list_all_buddy_conversations_with_diagnostics(
-            &project_root,
-            kind_filter,
-        )
-        .await;
-    Ok(axum::Json(ConversationsListResponse {
-        entries,
-        diagnostics,
-    }))
-}
-
 pub async fn handle_v1_buddy_conversations_create(
     State(app): State<AppState>,
     body_bytes: axum::body::Bytes,
@@ -891,6 +665,7 @@ pub async fn handle_v1_buddy_conversations_create(
 
     let model = crate::buddy::actor::resolve_buddy_chat_model(app.clone()).await;
     let snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -906,8 +681,7 @@ pub async fn handle_v1_buddy_conversations_create(
         tool_use: "agent".to_string(),
         messages: vec![],
         created_at: created_at.clone(),
-        boost_reasoning: false,
-        checkpoints_enabled: false,
+        boost_reasoning: Some(false),
         context_tokens_cap: None,
         auto_compression_cap: None,
         auto_compression_cap_pending: true,
@@ -955,6 +729,7 @@ pub async fn handle_v1_buddy_conversations_create(
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
+    let _ = app.buddy.buddy_events_tx.send(BuddyEvent::ConversationsChanged);
     let meta = BuddyConversationMeta {
         chat_id,
         title,
@@ -1064,6 +839,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         _ => "Setup",
     };
     let snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -1079,8 +855,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
         tool_use: "agent".to_string(),
         messages: vec![],
         created_at: created_at.clone(),
-        boost_reasoning: false,
-        checkpoints_enabled: true,
+        boost_reasoning: Some(false),
         context_tokens_cap: None,
         auto_compression_cap: None,
         auto_compression_cap_pending: true,
@@ -1145,6 +920,7 @@ pub async fn handle_v1_buddy_conversations_create_setup(
     crate::buddy::storage::atomic_write_json(&path, &conv)
         .await
         .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let _ = app.buddy.buddy_events_tx.send(BuddyEvent::ConversationsChanged);
 
     Ok(axum::Json(serde_json::json!({
         "chat_id": chat_id,
@@ -1261,31 +1037,6 @@ pub async fn handle_v1_buddy_diagnostics_collect(
         );
     }
     Ok(axum::Json(payload))
-}
-
-pub async fn handle_v1_buddy_diagnostics_list(
-    State(app): State<AppState>,
-) -> Result<axum::Json<Vec<DiagnosticContext>>, ScratchError> {
-    let project_root = crate::buddy::actor::buddy_project_root(app.clone())
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
-    let mut diags = crate::buddy::storage::load_recent_diagnostics(&project_root, 100)
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let available_models = app.model.caps.read().await.caps.as_ref().map(|caps| {
-        caps.chat_models
-            .keys()
-            .cloned()
-            .collect::<std::collections::HashSet<_>>()
-    });
-    if let Some(available_models) = available_models {
-        diags.retain(|ctx| {
-            unavailable_model_id(&ctx.error_message)
-                .map(|model_id| !available_models.contains(&model_id))
-                .unwrap_or(true)
-        });
-    }
-    Ok(axum::Json(diags))
 }
 
 #[derive(Debug, Deserialize)]

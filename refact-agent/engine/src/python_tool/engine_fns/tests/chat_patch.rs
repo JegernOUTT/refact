@@ -78,7 +78,10 @@ async fn approve_call(
     decide(app, &request.request_id, Decision::AllowOnce)
         .await
         .unwrap();
-    (request, result(&finish(task).await))
+    let message = finish(task).await;
+    let path = std::path::Path::new(message.extra["python"]["run_dir"].as_str().unwrap()).join("result.json");
+    crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+    (request, result(&message))
 }
 
 /// Runs a call that must be refused before any card; returns the Python error.

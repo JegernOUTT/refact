@@ -47,8 +47,11 @@ export function useAttachedImages() {
   const textFiles = useAppSelector((state) =>
     selectThreadTextFilesById(state, chatId),
   );
-  const { isMultimodalitySupportedForCurrentModel, data: capsData } =
-    useCapsForToolUse();
+  const {
+    isMultimodalitySupportedForCurrentModel,
+    currentModelDiscoveryPending,
+    data: capsData,
+  } = useCapsForToolUse();
   const dispatch = useAppDispatch();
 
   const removeImage = useCallback(
@@ -185,10 +188,19 @@ export function useAttachedImages() {
     // attached images on every caps refetch (audit N-40).
     if (!capsData) return;
     multimodalityBlockedRef.current = !isMultimodalitySupportedForCurrentModel;
-    if (!isMultimodalitySupportedForCurrentModel) {
+    if (
+      !isMultimodalitySupportedForCurrentModel &&
+      !currentModelDiscoveryPending
+    ) {
       dispatch(resetThreadImages({ id: chatId }));
     }
-  }, [capsData, isMultimodalitySupportedForCurrentModel, dispatch, chatId]);
+  }, [
+    capsData,
+    isMultimodalitySupportedForCurrentModel,
+    currentModelDiscoveryPending,
+    dispatch,
+    chatId,
+  ]);
 
   return {
     images,

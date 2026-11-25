@@ -1,17 +1,68 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
+import type { act as DomAct } from "react-dom/test-utils";
+import { act as rtlAct, cleanup } from "@testing-library/react";
+import type { AppStore } from "../app/store";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import { providersApi } from "../services/refact";
 import { render, screen, waitFor } from "../utils/test-utils";
 import { server } from "../utils/mockServer";
 import { ProviderOAuth } from "../features/Providers/ProviderForm/ProviderOAuth";
 
 const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
 
+const act = rtlAct as typeof DomAct;
+const ATTEMPT_ID = "00000000-0000-4000-8000-000000000017";
+const NEXT_ATTEMPT_ID = "00000000-0000-4000-8000-000000000018";
+const stores: AppStore[] = [];
+
+afterEach(async () => {
+  cleanup();
+  for (const store of stores.splice(0)) {
+    await Promise.all(
+      store.dispatch(providersApi.util.getRunningMutationsThunk()),
+    );
+    store.dispatch(stopEventBus());
+  }
+  vi.useRealTimers();
+});
+
+function startBus(store: AppStore) {
+  stores.push(store);
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+}
+
+type OAuthBus = ReturnType<typeof catalogEventBus>;
+function waitForAttempt(bus: OAuthBus, attempt = ATTEMPT_ID) {
+  return waitFor(() =>
+    expect(bus.controls.at(-1)?.replace).toContainEqual({
+      topic: "provider.oauth-attempt",
+      scope: {
+        kind: "project",
+        project_id: "project-fixture",
+        resource_id: attempt,
+      },
+    }),
+  );
+}
+
+async function pushPhase(bus: OAuthBus, phase: "completed" | "failed") {
+  await act(async () => {
+    await Promise.resolve();
+    bus.update("provider.oauth-attempt", { phase });
+  });
+}
+
 const PRELOADED_STATE = {
   config: {
     apiKey: "test",
     lspPort: 8001,
     themeProps: {},
-    host: "vscode" as const,
+    host: "web" as const,
+    lspUrl: "http://127.0.0.1:8001",
   },
 };
 
@@ -51,16 +102,27 @@ describe("ProviderOAuth", () => {
   });
 
   test("renders GitHub Copilot device flow fields after OAuth start", async () => {
+    const bus = catalogEventBus();
+    const exchange = vi.fn(() =>
+      HttpResponse.json({ success: false, auth_status: "Waiting" }),
+    );
+    server.use(
+      http.post("*/v1/providers/github_copilot/oauth/exchange", exchange),
+      http.post("*/v1/providers/github_copilot/oauth/logout", () =>
+        HttpResponse.json({ success: true }),
+      ),
+    );
     mockProviderOauthStart("github_copilot", {
       session_id: "github-session",
+      attempt_id: ATTEMPT_ID,
       authorize_url: "https://github.com/login/device",
       user_code: "ABCD-EFGH",
       instructions: "Enter code: ABCD-EFGH",
-      poll_interval: 60,
       mode: "device",
     });
 
-    const { user } = renderProviderOAuth("github_copilot");
+    const { user, store } = renderProviderOAuth("github_copilot");
+    startBus(store);
 
     await user.click(screen.getByRole("button", { name: "Login" }));
 
@@ -74,9 +136,21 @@ describe("ProviderOAuth", () => {
     expect(
       screen.getByRole("button", { name: "Open verification page" }),
     ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
-    expect(screen.getByText(/Checking every 60 seconds/i)).toBeInTheDocument();
+    expect(
+      screen.getByText("Waiting for device authorization"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
+    await waitForAttempt(bus);
+    await pushPhase(bus, "failed");
+    expect(
+      await screen.findByText("Device authorization ended"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
+    expect(exchange).not.toHaveBeenCalled();
+    expect(bus.opens).toHaveLength(1);
   });
 
   test("renders Claude Code auto-callback flow after OAuth start", async () => {
@@ -152,14 +226,13 @@ function mockNativeFlow(
   exchangeResponses: object[],
   startBody: object = {
     session_id: "native-1",
+    attempt_id: ATTEMPT_ID,
     authorize_url: "",
     mode: "native",
     instructions: "Finish signing in on the engine host.",
-    poll_interval: 1,
   },
 ): Recorded {
   const recorded: Recorded = { starts: [], exchanges: [], logouts: [] };
-  let index = 0;
   server.use(
     http.post(
       "*/v1/providers/:name/oauth/start",
@@ -168,7 +241,15 @@ function mockNativeFlow(
           provider: String(params.name),
           body: await request.json(),
         });
-        return HttpResponse.json(startBody);
+        return HttpResponse.json(
+          recorded.starts.length === 1
+            ? startBody
+            : {
+                ...startBody,
+                session_id: "native-2",
+                attempt_id: NEXT_ATTEMPT_ID,
+              },
+        );
       },
     ),
     http.post(
@@ -178,10 +259,10 @@ function mockNativeFlow(
           provider: String(params.name),
           body: await request.json(),
         });
-        const response =
-          exchangeResponses[Math.min(index, exchangeResponses.length - 1)];
-        index++;
-        return HttpResponse.json(response);
+        const response = exchangeResponses.at(recorded.exchanges.length - 1);
+        return response
+          ? HttpResponse.json(response)
+          : new HttpResponse(null, { status: 500 });
       },
     ),
     http.post(
@@ -266,57 +347,60 @@ describe("ProviderOAuth Claude Code sign-in paths", () => {
   });
 
   test.each(["bedrock", "vertex", "foundry"])(
-    "polls native %s login to completion without opening an empty URL",
+    "receives pushed native %s completion without opening an empty URL",
     async (backend) => {
+      const bus = catalogEventBus();
       const recorded = mockNativeFlow([
         {
           success: false,
           status: "pending",
           auth_status: "Waiting for sign-in",
           output: "Open https://device.example/verify and enter WXYZ-1234",
-          poll_interval: 1,
-        },
-        {
-          success: true,
-          status: "completed",
-          auth_status: "CLI sign-in finished",
         },
       ]);
-      const { user } = renderNative({ backend });
+      const { user, store } = renderNative({ backend });
+      startBus(store);
       await user.click(screen.getByRole("button", { name: "Login" }));
 
       expect(
         await screen.findByText("Finish signing in on the engine host."),
       ).toBeInTheDocument();
+      await waitForAttempt(bus);
       expect(openSpy).not.toHaveBeenCalled();
+      expect(recorded.exchanges).toEqual([]);
+      expect(screen.queryByText(/WXYZ-1234/)).not.toBeInTheDocument();
+      await user.click(
+        screen.getByRole("button", { name: "Load sign-in instructions" }),
+      );
       expect(
         await screen.findByText(
           "Open https://device.example/verify and enter WXYZ-1234",
-          {},
-          { timeout: 3000 },
         ),
       ).toBeInTheDocument();
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Waiting for the sign-in command to finish",
+      );
+      await pushPhase(bus, "completed");
       expect(
-        await screen.findByText(
-          /sign-in finished on the engine host/,
-          {},
-          { timeout: 3000 },
-        ),
+        await screen.findByText(/sign-in finished on the engine host/),
       ).toBeInTheDocument();
       expect(screen.queryByText(/verified/i)).toBeNull();
       expect(screen.queryByText("Connected")).toBeNull();
-      expect(recorded.starts[0].body).toEqual({ mode: "max" });
-      expect(recorded.exchanges[0].body).toEqual({
-        session_id: "native-1",
-        code: "",
-      });
+      expect(recorded.starts).toEqual([
+        { provider: "claude_code", body: { mode: "max" } },
+      ]);
+      expect(recorded.exchanges).toEqual([
+        { provider: "claude_code", body: { session_id: "native-1", code: "" } },
+      ]);
       expect(recorded.logouts).toHaveLength(0);
       expect(openSpy).not.toHaveBeenCalled();
+      expect(bus.opens).toHaveLength(1);
     },
   );
 
-  test("shows terminal native failure output and allows retry", async () => {
-    mockNativeFlow([
+  test("shows explicit terminal native failure output and allows retry", async () => {
+    const bus = catalogEventBus();
+    const recorded = mockNativeFlow([
       {
         success: false,
         status: "failed",
@@ -324,38 +408,52 @@ describe("ProviderOAuth Claude Code sign-in paths", () => {
         output: "Token has expired",
       },
     ]);
-    const { user } = renderNative({ backend: "bedrock" });
+    const { user, store } = renderNative({ backend: "bedrock" });
+    startBus(store);
     await user.click(screen.getByRole("button", { name: "Login" }));
+    await waitForAttempt(bus);
+    await pushPhase(bus, "failed");
     expect(
-      await screen.findByText(
-        "aws sso login exited with an error",
-        {},
-        { timeout: 3000 },
-      ),
-    ).toHaveAttribute("role", "alert");
-    expect(screen.getByText("Token has expired")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
+      await screen.findByRole("button", { name: "Try again" }),
+    ).toBeEnabled();
+    expect(screen.queryByText("Token has expired")).not.toBeInTheDocument();
+    expect(recorded.exchanges).toEqual([]);
+    await user.click(
+      screen.getByRole("button", { name: "Load sign-in instructions" }),
+    );
+    expect(await screen.findByText("Token has expired")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "aws sso login exited with an error",
+    );
+    expect(recorded.exchanges).toHaveLength(1);
+    expect(bus.opens).toHaveLength(1);
   });
 
   test("replaces a bare native failure status with actionable guidance", async () => {
-    mockNativeFlow([
-      {
-        success: false,
-        status: "failed",
-        auth_status: "error",
-      },
+    const bus = catalogEventBus();
+    const recorded = mockNativeFlow([
+      { success: false, status: "failed", auth_status: "error" },
     ]);
-    const { user } = renderNative({ backend: "bedrock" });
+    const { user, store } = renderNative({ backend: "bedrock" });
+    startBus(store);
     await user.click(screen.getByRole("button", { name: "Login" }));
-    expect(
-      await screen.findByRole("alert", {}, { timeout: 3000 }),
-    ).toHaveTextContent(
+    await waitForAttempt(bus);
+    await pushPhase(bus, "failed");
+    const alert = await screen.findByRole("alert");
+    await user.click(
+      screen.getByRole("button", { name: "Load sign-in instructions" }),
+    );
+    await waitFor(() => expect(recorded.exchanges).toHaveLength(1));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled(),
+    );
+    expect(alert).toHaveTextContent(
       "AWS SSO sign-in failed on the engine host. Check the AWS profile and SSO configuration, then try again. SSO login is not required when using existing AWS credentials or a Bedrock API key.",
     );
     expect(
       screen.queryByText("error", { exact: true }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Try again" })).toBeEnabled();
+    expect(bus.opens).toHaveLength(1);
   });
 
   test("surfaces a missing CLI error from start", async () => {
@@ -375,49 +473,41 @@ describe("ProviderOAuth Claude Code sign-in paths", () => {
     expect(openSpy).not.toHaveBeenCalled();
   });
 
-  test("cancel stops polling and cancels only that session", async () => {
-    const recorded = mockNativeFlow([
-      {
-        success: false,
-        status: "pending",
-        auth_status: "Waiting",
-        poll_interval: 1,
-      },
-    ]);
-    const { user } = renderNative({
+  test("cancel unsubscribes and cancels only that session", async () => {
+    const bus = catalogEventBus();
+    const recorded = mockNativeFlow([]);
+    const { user, store } = renderNative({
       providerName: "claude_code_work",
       backend: "foundry",
     });
+    startBus(store);
     await user.click(screen.getByRole("button", { name: "Login" }));
     await screen.findByText("Finish signing in on the engine host.");
+    await waitForAttempt(bus);
     await user.click(screen.getByRole("button", { name: "Cancel" }));
 
     await waitFor(() => {
       expect(recorded.logouts).toEqual([
         { provider: "claude_code_work", body: { session_id: "native-1" } },
       ]);
+      expect(bus.controls.at(-1)?.replace).toEqual([]);
     });
     expect(screen.getByText("Login with Microsoft Azure")).toBeInTheDocument();
-    const exchangesAfterCancel = recorded.exchanges.length;
-    await new Promise((resolve) => setTimeout(resolve, 1300));
-    expect(recorded.exchanges.length).toBe(exchangesAfterCancel);
+    expect(recorded.exchanges).toEqual([]);
+    expect(bus.opens).toHaveLength(1);
   });
 
   test("changing backend or instance cancels the stale native session", async () => {
-    const recorded = mockNativeFlow([
-      {
-        success: false,
-        status: "pending",
-        auth_status: "Waiting",
-        poll_interval: 1,
-      },
-    ]);
-    const { user, rerender } = renderNative({
+    const bus = catalogEventBus();
+    const recorded = mockNativeFlow([]);
+    const { user, rerender, store } = renderNative({
       providerName: "claude_a",
       backend: "bedrock",
     });
+    startBus(store);
     await user.click(screen.getByRole("button", { name: "Login" }));
     await screen.findByText("Finish signing in on the engine host.");
+    await waitForAttempt(bus);
 
     rerender(
       <ProviderOAuth
@@ -437,10 +527,12 @@ describe("ProviderOAuth Claude Code sign-in paths", () => {
       expect(recorded.logouts).toEqual([
         { provider: "claude_a", body: { session_id: "native-1" } },
       ]);
+      expect(bus.controls.at(-1)?.replace).toEqual([]);
     });
 
     await user.click(screen.getByRole("button", { name: "Login" }));
     await screen.findByText("Finish signing in on the engine host.");
+    await waitForAttempt(bus, NEXT_ATTEMPT_ID);
     rerender(
       <ProviderOAuth
         providerName="claude_b"
@@ -452,13 +544,15 @@ describe("ProviderOAuth Claude Code sign-in paths", () => {
       />,
     );
     await waitFor(() => {
-      expect(recorded.logouts).toHaveLength(2);
+      expect(recorded.logouts).toEqual([
+        { provider: "claude_a", body: { session_id: "native-1" } },
+        { provider: "claude_a", body: { session_id: "native-2" } },
+      ]);
+      expect(bus.controls.at(-1)?.replace).toEqual([]);
     });
-    expect(recorded.logouts[1].provider).toBe("claude_a");
-    expect(
-      recorded.exchanges.every((item) => item.provider === "claude_a"),
-    ).toBe(true);
+    expect(recorded.exchanges).toEqual([]);
     expect(screen.getByText("Login with Google Cloud")).toBeInTheDocument();
+    expect(bus.opens).toHaveLength(1);
   });
 
   test("readonly providers cannot start or disconnect", () => {

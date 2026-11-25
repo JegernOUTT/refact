@@ -1,3 +1,4 @@
+import { useBuddyProjection } from "../../features/Buddy/bus/useBuddyProjection";
 import { buddyApi } from "./buddy";
 import { buildApiUrlFromState, type EngineApiConfig } from "./apiUrl";
 import { buddyOperatorIdentity } from "./buddyOperator";
@@ -259,7 +260,7 @@ function sameWorker(value: unknown, expected: WorkerIdentity): void {
 }
 export function parseSupervisionLink(
   value: unknown,
-  args: SupervisionArgs,
+  args: Pick<SupervisionArgs, "project" | "worker" | "id">,
 ): SupervisionLink {
   const v = object(value);
   sameProject(v.project, args.project);
@@ -282,7 +283,7 @@ export function parseSupervisionLink(
 }
 export function parseSupervisionStatus(
   value: unknown,
-  args: SupervisionArgs,
+  args: Pick<SupervisionArgs, "project" | "worker" | "id">,
 ): SupervisionStatus {
   const v = object(value);
   sameProject(v.project, args.project);
@@ -306,6 +307,49 @@ export function parseSupervisionStatus(
     native_pause: parseNativePause(v.native_pause),
   };
 }
+export type BuddySupervisionBody = {
+  privileged: boolean;
+  context: SupervisionContext;
+  mandates: { mandate_id: string; status: SupervisionStatus | null }[];
+  truncated: boolean;
+};
+
+export function parseBuddySupervisionBody(
+  body: Record<string, unknown>,
+): BuddySupervisionBody {
+  const privileged = flag(body.privileged);
+  const context = parseSupervisionContext(body.context);
+  const { project, worker } = context;
+  if (!Array.isArray(body.mandates) || body.mandates.length > 50)
+    throw new Error("Invalid supervision mandates");
+  const seen = new Set<string>();
+  return {
+    privileged,
+    context,
+    mandates: body.mandates.map((entry: unknown) => {
+      const row = object(entry);
+      const id = text(row.mandate_id);
+      if (seen.has(id)) throw new Error("Duplicate supervision mandate");
+      seen.add(id);
+      if (row.status === null) return { mandate_id: id, status: null };
+      if (!project || !worker) throw new Error("Missing supervision identity");
+      return {
+        mandate_id: id,
+        status: parseSupervisionStatus(row.status, { id, project, worker }),
+      };
+    }),
+    truncated: flag(body.truncated),
+  };
+}
+
+export function useBuddySupervisionProjection(skip = false) {
+  return useBuddyProjection(
+    "buddy.supervision",
+    parseBuddySupervisionBody,
+    skip,
+  );
+}
+
 function mandateAck(
   value: unknown,
   args: SupervisionArgs,
@@ -605,59 +649,6 @@ const path = (id: string) =>
   `/v1/buddy/supervision/mandates/${encodeURIComponent(id)}`;
 export const buddySupervisionApi = buddyApi.injectEndpoints({
   endpoints: (builder) => ({
-    getBuddySupervisionContext: builder.query<
-      SupervisionContext,
-      { endpoint_identity: string }
-    >({
-      queryFn: async (args, api, _options, baseQuery) => {
-        try {
-          assertIdentity(api.getState(), args.endpoint_identity);
-          const result = await baseQuery(
-            buildApiUrlFromState(
-              api.getState() as { config: EngineApiConfig },
-              "/v1/buddy/supervision/context",
-            ),
-          );
-          assertIdentity(api.getState(), args.endpoint_identity);
-          if (result.error) return { error: result.error };
-          return { data: parseSupervisionContext(result.data) };
-        } catch {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Supervision context unconfirmed",
-            },
-          };
-        }
-      },
-    }),
-    getBuddySupervisionStatus: builder.query<
-      SupervisionStatus,
-      SupervisionArgs
-    >({
-      queryFn: async (args, api, _options, baseQuery) => {
-        try {
-          assertIdentity(api.getState(), args.endpoint_identity);
-          const result = await baseQuery({
-            url: buildApiUrlFromState(
-              api.getState() as { config: EngineApiConfig },
-              `${path(args.id)}/status`,
-            ),
-            headers: supervisionHeaders(args),
-          });
-          assertIdentity(api.getState(), args.endpoint_identity);
-          if (result.error) return { error: result.error };
-          return { data: parseSupervisionStatus(result.data, args) };
-        } catch {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Native supervision status unconfirmed",
-            },
-          };
-        }
-      },
-    }),
     changeBuddySupervision: builder.mutation<
       { mandate?: Mandate; scope?: GrantedScope; link?: SupervisionLink },
       SupervisionArgs &
@@ -733,8 +724,4 @@ export const buddySupervisionApi = buddyApi.injectEndpoints({
     }),
   }),
 });
-export const {
-  useGetBuddySupervisionContextQuery,
-  useGetBuddySupervisionStatusQuery,
-  useChangeBuddySupervisionMutation,
-} = buddySupervisionApi;
+export const { useChangeBuddySupervisionMutation } = buddySupervisionApi;

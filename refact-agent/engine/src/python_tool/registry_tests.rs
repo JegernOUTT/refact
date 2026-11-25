@@ -115,6 +115,8 @@ async fn lru_evicts_idle_sessions_beyond_limit() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     drop(a);
+    let mut updates = registry.workspace_changes().0.subscribe();
+    assert!(registry.session_status("a").live);
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     let mut c = registry.reserve_turn("c", "3").acquire().await.unwrap();
@@ -124,6 +126,11 @@ async fn lru_evicts_idle_sessions_beyond_limit() {
 
     drop(b);
     wait_for_recycled_worker(&registry, "a").await;
+    let mut saw_a = false;
+    while let Ok(id) = updates.try_recv() {
+        saw_a |= id == "a";
+    }
+    assert!(saw_a, "recycling must republish the affected workspace");
     assert!(registry.session_status("b").live);
     assert_eq!(feed(&mut c, "x").await, 42);
 }
@@ -158,7 +165,9 @@ async fn evicted_session_restores_from_snapshot() {
     let mut a = registry.reserve_turn("a", "1").acquire().await.unwrap();
     a.ensure_ready(&app, false).await.unwrap();
     feed(&mut a, "x = 42").await;
+    assert!(a.capture_state("one", vec![]).await.unwrap().pending);
     drop(a);
+    assert_eq!(registry.wait_for_state_publication("a").await, "saved");
     let mut b = registry.reserve_turn("b", "2").acquire().await.unwrap();
     b.ensure_ready(&app, false).await.unwrap();
     drop(b);
@@ -567,7 +576,7 @@ async fn failed_idle_eviction_save_restores_last_snapshot_with_note() {
     assert_eq!(start.reset_reason, None);
     assert_eq!(
         start.notes,
-        ["the session was closed to free a worker and its last changes were not saved (Python worker gave no answer within 10 s); variables come from the last successful save"]
+        ["the session was closed to free a worker before its last variables could be captured"]
     );
     assert_eq!(feed(&mut a, "x").await, 1);
 }
@@ -932,7 +941,7 @@ async fn an_eviction_without_a_saved_state_says_the_session_starts_empty() {
     assert_eq!((start.restored, start.reset_reason), (false, None));
     assert_eq!(
         start.notes,
-        ["the session was closed to free a worker and its last changes were not saved (Python worker gave no answer within 120 s); the session starts empty"]
+        ["the session was closed to free a worker before its last variables could be captured"]
     );
 }
 
@@ -1385,7 +1394,7 @@ async fn idle_recycler_replaces_closed_task_and_accepts_wake_from_plain_thread()
 }
 
 #[tokio::test]
-async fn idle_sweep_keeps_newest_worker_when_another_becomes_busy_during_save() {
+async fn idle_sweep_keeps_newest_worker_when_another_becomes_busy_during_recycle() {
     let (_dir, app, registry) = fixture(3).await;
     registry.0.idle_recycler.lock().unwrap().closed = true;
     for id in ["a", "b", "c"] {
@@ -1400,7 +1409,7 @@ async fn idle_sweep_keeps_newest_worker_when_another_becomes_busy_during_save() 
         }
     }
     let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
-    let save = arm_pause(workspace.dir(), "snapshot_requested");
+    let save = arm_pause(workspace.dir(), "idle_recycle");
     registry.0.idle_cap.store(1, Ordering::Relaxed);
     let (_, _busy) = tokio::join!(registry.recycle_idle(), async {
         save.reached().await;
@@ -1430,7 +1439,7 @@ async fn idle_sweep_keeps_the_only_idle_worker_when_a_newer_worker_becomes_busy(
         }
     }
     let workspace = PythonWorkspace::for_chat(&app, "a").await.unwrap();
-    let save = arm_pause(workspace.dir(), "snapshot_requested");
+    let save = arm_pause(workspace.dir(), "idle_recycle");
     registry.0.idle_cap.store(1, Ordering::Relaxed);
     let (_, _busy) = tokio::join!(registry.recycle_idle(), async {
         save.reached().await;

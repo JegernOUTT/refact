@@ -21,8 +21,10 @@ pub use python_tool::*;
 mod role_checkpoint_tests;
 pub mod role_projection;
 pub mod seal;
+pub mod send;
 pub mod sub_goal;
 pub mod tool_enrichment;
+pub mod versioned_settings;
 
 pub use goal_ledger::{
     goal_budget_exhaustion_status, reduce_goal_ledger, seed_transferred_goal_ledger,
@@ -47,6 +49,12 @@ pub use app_workspace::{
 };
 pub use notification_event::{NotificationEvent, NotificationQuestion};
 pub use seal::SealReason;
+pub use send::{
+    OpenChatRequest, PendingSendSettings, PersistenceState, PreparationStage, RevisionSendSettings,
+    SendEvent, SendEventTopic, SendRequest, SendSettings, SetParamsVersionedRequest,
+    SettingsMutationRequest, SettingsMutationStatus, StopDisposition, StopDurability,
+    SubmissionProjection, SubmissionState, VersionedCommand,
+};
 pub use question::{
     AskQuestion, QuestionContract, QuestionError, QuestionKind, QuestionLimits, QuestionRegistry,
     QuestionSettlement, QuestionState, QUESTION_MAX_EXPIRY_SECS,
@@ -679,7 +687,6 @@ pub struct ThreadParams {
     #[serde(default)]
     pub auto_compression_cap_pending: bool,
     pub include_project_info: bool,
-    pub checkpoints_enabled: bool,
     #[serde(default)]
     pub is_title_generated: bool,
     #[serde(default)]
@@ -798,7 +805,6 @@ impl Default for ThreadParams {
             auto_compression_cap: None,
             auto_compression_cap_pending: true,
             include_project_info: true,
-            checkpoints_enabled: true,
             is_title_generated: false,
             auto_approve_editing_tools: false,
             auto_approve_dangerous_commands: false,
@@ -1064,6 +1070,63 @@ pub struct BackgroundAgentSummary {
     pub handoff: Option<HandoffReport>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnProgressStage {
+    Queued,
+    Preparing,
+    ExplicitContext,
+    AutomaticEnrichment,
+    Privacy,
+    Hooks,
+    Provider,
+    FirstOutput,
+    Completed,
+    Failed,
+    Cancelled,
+    Blocked,
+}
+
+impl TurnProgressStage {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Blocked
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TurnProgress {
+    #[serde(deserialize_with = "deserialize_turn_progress_version")]
+    version: u8,
+    pub turn_id: std::num::NonZeroU32,
+    pub stage: TurnProgressStage,
+}
+
+impl TurnProgress {
+    pub fn new(turn_id: std::num::NonZeroU32, stage: TurnProgressStage) -> Self {
+        Self {
+            version: 1,
+            turn_id,
+            stage,
+        }
+    }
+}
+
+fn deserialize_turn_progress_version<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match u8::deserialize(deserializer)? {
+        1 => Ok(1),
+        _ => Err(serde::de::Error::custom(
+            "unsupported turn progress version",
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatEvent {
@@ -1082,8 +1145,15 @@ pub enum ChatEvent {
     RecoveryUpdated {
         recovery: Option<RecoveryRecord>,
     },
+    TurnProgressUpdated {
+        turn_progress: TurnProgress,
+    },
     Snapshot {
         thread: ThreadParams,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settings_revision: Option<versioned_settings::SettingsRevision>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        admission_window: Option<String>,
         runtime: RuntimeState,
         messages: Vec<ChatMessage>,
         background_agents: Vec<BackgroundAgentSummary>,
@@ -1093,15 +1163,21 @@ pub enum ChatEvent {
         goal: Option<GoalSnapshot>,
         #[serde(default)]
         pending_questions: Vec<PendingQuestionSet>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_progress: Option<TurnProgress>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        submissions: Vec<SubmissionProjection>,
+    },
+    SendEvent {
+        topic: SendEventTopic,
+        incarnation: String,
+        send_seq: u64,
+        event: SendEvent,
     },
     BackgroundAgentUpdated {
-        chat_id: String,
-        seq: u64,
         agent: BackgroundAgentSummary,
     },
     ExecProcessSpawned {
-        chat_id: String,
-        seq: u64,
         process: ExecProcessSpawn,
     },
     ThreadUpdated {
@@ -1349,6 +1425,7 @@ pub enum ChatCommand {
         run_id: String,
         expected_revision: u64,
     },
+    #[serde(skip_deserializing)]
     UserMessage {
         content: serde_json::Value,
         #[serde(default)]
@@ -2476,6 +2553,18 @@ mod tests {
         assert!(params.auto_compression_cap.is_none());
     }
 
+    #[test]
+    fn legacy_workspace_checkpoint_setting_is_not_emitted_in_thread_params() {
+        let mut legacy = serde_json::to_value(ThreadParams::default()).unwrap();
+        legacy["checkpoints_enabled"] = json!(true);
+        legacy["include_project_info"] = json!(false);
+        let thread: ThreadParams = serde_json::from_value(legacy).unwrap();
+
+        assert!(!thread.include_project_info);
+        let snapshot = serde_json::to_value(&thread).unwrap();
+        assert!(snapshot.get("checkpoints_enabled").is_none());
+    }
+
     fn delivery_with(messages: Vec<ChatMessage>) -> PendingDelivery {
         PendingDelivery::with_id(
             "delivery-1",
@@ -2502,25 +2591,28 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_command_user_message_defaults() {
-        let json = r#"{"type":"user_message","content":"hello"}"#;
-        let cmd: ChatCommand = serde_json::from_str(json).unwrap();
-        match cmd {
-            ChatCommand::UserMessage {
-                content,
-                attachments,
-                context_files,
-                client_message_id,
-                suppress_auto_enrichment: _,
-                ..
-            } => {
-                assert_eq!(content, json!("hello"));
-                assert!(attachments.is_empty());
-                assert!(context_files.is_empty());
-                assert_eq!(client_message_id, None);
-            }
-            _ => panic!("Wrong variant"),
+    fn test_legacy_user_message_wire_is_not_decodable() {
+        for json in [
+            json!({"type":"user_message","content":"hello"}),
+            json!({"type":"user_message","content":"hi","attachments":[]}),
+        ] {
+            assert!(serde_json::from_value::<ChatCommand>(json.clone()).is_err());
+            let mut request = json;
+            request["client_request_id"] = json!("legacy");
+            assert!(serde_json::from_value::<CommandRequest>(request).is_err());
         }
+        let queued = ChatCommand::UserMessage {
+            content: json!("hello"),
+            attachments: vec![],
+            context_files: vec![],
+            suppress_auto_enrichment: false,
+            client_message_id: None,
+            app_context_ids: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&queued).unwrap()["type"],
+            "user_message"
+        );
     }
 
     #[test]
@@ -2536,7 +2628,6 @@ mod tests {
     #[test]
     fn test_chat_command_all_variants_roundtrip() {
         let commands = vec![
-            json!({"type":"user_message","content":"hi","attachments":[]}),
             json!({"type":"retry_from_index","index":2,"content":"retry","attachments":[]}),
             json!({"type":"set_params","patch":{"title":"New"}}),
             json!({"type":"set_goal","content":"finish the pond"}),
@@ -2574,7 +2665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_snapshot_missing_goal_defaults_none() {
+    fn test_snapshot_missing_goal_and_turn_progress_defaults_none() {
         let json = r#"{
             "type":"snapshot",
             "thread":{
@@ -2603,6 +2694,7 @@ mod tests {
                 runtime,
                 goal,
                 pending_questions,
+                turn_progress,
                 ..
             } => {
                 assert!(!runtime.goal_active);
@@ -2611,9 +2703,40 @@ mod tests {
                 assert_eq!(runtime.goal_tokens_used, 0);
                 assert_eq!(runtime.goal_no_progress_turns, 0);
                 assert_eq!(goal, None);
+                assert_eq!(turn_progress, None);
                 assert!(pending_questions.is_empty());
             }
             _ => panic!("Expected Snapshot"),
+        }
+    }
+
+    #[test]
+    fn test_turn_progress_wire_v1() {
+        let expected = json!({
+            "type": "turn_progress_updated",
+            "chat_id": "chat",
+            "seq": "9007199254740993",
+            "turn_progress": {"version": 1, "turn_id": 7, "stage": "explicit_context"},
+        });
+        let envelope: EventEnvelope = serde_json::from_value(expected.clone()).unwrap();
+        assert!(matches!(
+            &envelope.event,
+            ChatEvent::TurnProgressUpdated { turn_progress }
+                if turn_progress.stage == TurnProgressStage::ExplicitContext
+                    && turn_progress.turn_id.get() == 7
+        ));
+        assert_eq!(serde_json::to_value(envelope).unwrap(), expected);
+
+        for invalid in [
+            json!({"version": 2, "turn_id": 7, "stage": "explicit_context"}),
+            json!({"version": 1, "turn_id": 7, "stage": "unknown"}),
+            json!({"version": 1, "turn_id": 0, "stage": "explicit_context"}),
+            json!({"version": 1, "turn_id": 4294967296_u64, "stage": "explicit_context"}),
+            json!({"version": 1, "turn_id": 7, "stage": "explicit_context", "path": "private.txt"}),
+        ] {
+            let mut envelope = expected.clone();
+            envelope["turn_progress"] = invalid;
+            assert!(serde_json::from_value::<EventEnvelope>(envelope).is_err());
         }
     }
 

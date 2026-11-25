@@ -98,7 +98,6 @@ const scenarios = [
   "cancelled",
   "succeeded",
   "privacy",
-  "cooldown",
   "goal-held",
   "queued",
   "request",
@@ -128,9 +127,7 @@ function loadScenario(scenario: Scenario) {
     ? (scenario as RecoveryRecord["state"])
     : scenario === "privacy"
       ? "needs_action"
-      : scenario === "cooldown"
-        ? "waiting"
-        : "exhausted";
+      : "exhausted";
   const rawError =
     scenario === "privacy"
       ? privacyError
@@ -146,7 +143,6 @@ function loadScenario(scenario: Scenario) {
     latest_error: { ...base.latest_error, raw_error: rawError },
     attempts:
       scenario === "multiple" || scenario === "exhausted" ? base.attempts : [],
-    retry_not_before_ms: scenario === "cooldown" ? Date.now() + 60000 : null,
     run_id: `run-${seq}`,
     retries_used: state === "waiting" ? 0 : base.retries_used,
     next_retry_at_ms: state === "waiting" ? Date.now() + 60000 : null,
@@ -171,7 +167,6 @@ function loadScenario(scenario: Scenario) {
       boost_reasoning: false,
       context_tokens_cap: 8192,
       include_project_info: false,
-      checkpoints_enabled: false,
       is_title_generated: false,
     },
     runtime: {

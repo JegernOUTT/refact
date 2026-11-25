@@ -69,6 +69,7 @@ pub struct ReconstructionRequest<'a> {
     pub model_override: Option<String>,
     pub chat_model: Option<String>,
     pub abort_flag: Option<Arc<AtomicBool>>,
+    pub abort_token: Option<tokio_util::sync::CancellationToken>,
     pub hints: Option<ReconstructionHints>,
     pub target_budget_symbols: Option<usize>,
     pub preserve_goal_messages: bool,
@@ -520,6 +521,7 @@ async fn analyze_with_model<R: Fn(AnalysisRenderStep) -> String>(
     )
     .await?;
     config.trace_parent = TraceParent::from_parts(request.parent_chat_id, None);
+    config.abort_token = request.abort_token.clone();
     let caps = crate::global_context::try_load_caps_quickly_if_not_present(gcx.clone(), 0)
         .await
         .map_err(|e| e.to_string())?;
@@ -591,6 +593,7 @@ pub async fn reconstruct_context(
         model_override: request.model_override,
         chat_model: request.chat_model,
         abort_flag: request.abort_flag,
+        abort_token: request.abort_token,
         hints: request.hints,
         target_budget_symbols: request.target_budget_symbols,
         preserve_goal_messages: request.preserve_goal_messages,
@@ -777,6 +780,7 @@ pub async fn analyze_mode_transition(
             model_override: None,
             chat_model: None,
             abort_flag: None,
+            abort_token: None,
             hints: None,
             target_budget_symbols: None,
             preserve_goal_messages: false,
@@ -835,6 +839,7 @@ mod tests {
             model_override: None,
             chat_model: None,
             abort_flag: Some(flag.clone()),
+            abort_token: None,
             hints: None,
             target_budget_symbols: None,
             preserve_goal_messages: true,

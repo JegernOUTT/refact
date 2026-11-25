@@ -1,6 +1,7 @@
 import { http, HttpResponse, delay, type HttpHandler } from "msw";
 
 import { STUB_CAPS_RESPONSE } from "./caps";
+import { makeClientStateFixture } from "./msw";
 import type { ProviderListItem } from "../services/refact";
 
 export const activeProvider: ProviderListItem = {
@@ -22,19 +23,25 @@ export const inactiveProvider: ProviderListItem = {
 export function capsFailsOnceThenSucceeds({
   successDelayMs,
 }: { successDelayMs?: number } = {}): {
-  handler: HttpHandler;
+  handlers: HttpHandler[];
   hits: () => number;
 } {
   let hits = 0;
-  const handler = http.get("*/v1/caps", async () => {
-    hits += 1;
-    if (hits === 1) {
-      return HttpResponse.json({ detail: "caps exploded" }, { status: 500 });
-    }
-    if (successDelayMs !== undefined) {
-      await delay(successDelayMs);
-    }
-    return HttpResponse.json(STUB_CAPS_RESPONSE);
-  });
-  return { handler, hits: () => hits };
+  let ready = false;
+  const handlers = [
+    http.get(
+      "*/v1/client-state/subscribe",
+      () =>
+        makeClientStateFixture(
+          ready ? STUB_CAPS_RESPONSE : { status: "unavailable" },
+        ).response,
+    ),
+    http.get("*/v1/caps", async () => {
+      hits++;
+      if (successDelayMs !== undefined) await delay(successDelayMs);
+      ready = true;
+      return HttpResponse.json(STUB_CAPS_RESPONSE);
+    }),
+  ];
+  return { handlers, hits: () => hits };
 }

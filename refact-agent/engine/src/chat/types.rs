@@ -265,28 +265,11 @@ impl ExternalReloadPending {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TrajectoryCommitIntent {
-    Required,
-    Checkpoint,
-    Ephemeral,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EnrichmentTurnIdentity {
     pub revision: u64,
     pub latest_user_id: String,
     pub query_fingerprint: String,
-}
-
-impl TrajectoryCommitIntent {
-    pub const fn persists(self) -> bool {
-        !matches!(self, Self::Ephemeral)
-    }
-
-    pub const fn requires_durability(self) -> bool {
-        matches!(self, Self::Required)
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,6 +291,7 @@ pub(crate) struct ReviewReadinessContinuation {
 }
 
 pub struct ChatSession {
+    pub(crate) settings: std::sync::Mutex<super::handlers::instant_settings::SettingsState>,
     #[cfg(test)]
     pub(crate) test_queue_capacity: Option<usize>,
     pub(crate) review_readiness_pending: Option<ReviewReadinessContinuation>,
@@ -316,6 +300,11 @@ pub struct ChatSession {
         Option<super::goal_verifier::VerifierReadinessContinuation>,
     pub(crate) verifier_readiness_resume_nonce: Option<String>,
     pub(crate) delivery_save_id: uuid::Uuid,
+    pub(crate) instant_enrichment_epoch: u64,
+    pub(crate) instant_enrichment_results: VecDeque<(
+        super::instant_enrichment::InstantEnrichmentTicket,
+        super::instant_enrichment::InstantEnrichmentResult,
+    )>,
     pub(crate) native_commands_in_flight: Arc<std::sync::atomic::AtomicUsize>,
     /// Commands the queue processor has taken off the queue and not finished handling.
     pub(crate) commands_taken: usize,
@@ -330,6 +319,9 @@ pub struct ChatSession {
     pub derived_privacy_zones: crate::privacy::records::DerivedPrivacyZones,
     pub thread: ThreadParams,
     pub messages: Vec<ChatMessage>,
+    pub(super) persistence_history: super::persistence::history::History,
+    pub(super) persistence_source: Option<super::persistence::Source>,
+    pub(super) persistence_binding: Option<(std::path::PathBuf, super::persistence::FilePin)>,
     pub runtime: RuntimeState,
     pub(crate) planner_pause: Option<PlannerPause>,
     pub(crate) planner_pause_revision: u64,
@@ -353,29 +345,34 @@ pub struct ChatSession {
     pub(crate) active_compression_attempt: Option<u64>,
     pub(crate) compression_attempt_started_at_ms: Option<u64>,
     pub(crate) compression_abort_flag: Option<Arc<AtomicBool>>,
+    pub(crate) compression_abort_token: Option<tokio_util::sync::CancellationToken>,
     pub draft_message: Option<ChatMessage>,
     pub draft_usage: Option<ChatUsage>,
     pub command_queue: VecDeque<CommandRequest>,
-    pub(crate) queued_user_merge_targets: HashMap<String, String>,
-    pub(crate) queued_user_restart_target: Option<String>,
     pub event_seq: u64,
     pub event_tx: broadcast::Sender<Arc<String>>,
+    pub(crate) delivery_capacity: Arc<Notify>,
+    pub(crate) state_changed: Arc<Notify>,
     pub trajectory_events_tx: Option<broadcast::Sender<super::trajectories::TrajectoryEvent>>,
     pub recent_request_ids: VecDeque<String>,
     pub recent_request_ids_set: HashSet<String>,
     pub abort_flag: Arc<AtomicBool>,
     /// Origin-bound execution cancellation. Never reset an Arc held by an old job.
     pub execution_abort: Arc<AtomicBool>,
-    pub abort_notify: Arc<Notify>,
+    pub execution_cancellation: tokio_util::sync::CancellationToken,
     pub interruptible_waits: usize,
     pub wait_delivery_boundary: bool,
     pub(crate) wait_tool_window_active: bool,
     pub wait_interrupt_flag: Arc<AtomicBool>,
+    pub wait_interrupt_token: tokio_util::sync::CancellationToken,
     pub user_interrupt_flag: Arc<AtomicBool>,
     pub queue_processor_running: Arc<AtomicBool>,
     pub queue_notify: Arc<Notify>,
     pub queue_processor_counters: Arc<QueueProcessorCounters>,
     pub last_activity: Instant,
+    pub(crate) idle_cleanup_scheduled: bool,
+    pub(crate) observations: super::observations::Observations,
+    pub(crate) task_monitor_changed: Option<Arc<Notify>>,
     /// Trusted creation/restoration project; not request-editable thread metadata.
     pub(crate) work_project_root: Option<std::path::PathBuf>,
     pub(crate) restored_planner_path: Option<std::path::PathBuf>,

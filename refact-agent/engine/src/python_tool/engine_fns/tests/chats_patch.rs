@@ -98,7 +98,8 @@ async fn patch_applies_edit_remove_and_insert_as_one_saves_and_emits_one_snapsho
     assert_eq!(out["removed"], 1, "{out}");
     assert_eq!(out["inserted"], 1, "{out}");
     assert_eq!(out["opened"], false, "{out}");
-    assert_eq!(out["persisted"], true, "{out}");
+    assert_eq!(out["applied"], true, "{out}");
+    assert_eq!(out["persistence"], "pending", "{out}");
     let s = target.lock().await;
     assert_eq!(
         texts(&s),
@@ -111,7 +112,6 @@ async fn patch_applies_edit_remove_and_insert_as_one_saves_and_emits_one_snapsho
         ]
     );
     assert_eq!(s.trajectory_version, version + 1);
-    assert!(!s.trajectory_dirty, "the patch was not committed");
     assert_eq!(out["ids"], json!([s.messages[4].message_id]));
     assert_eq!(
         s.messages[2].extra["delivery"]["source"], "engine.chats.patch",
@@ -119,6 +119,7 @@ async fn patch_applies_edit_remove_and_insert_as_one_saves_and_emits_one_snapsho
     );
     let stored = texts(&s);
     drop(s);
+    crate::chat::trajectories::wait_live_writer_for_test(&app, &target).await;
     let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pa")
         .await
         .unwrap();
@@ -334,7 +335,6 @@ async fn patch_never_saves_over_a_file_another_engine_changed() {
     let (_dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-pk", |_| {}).await;
-    let before = other_fingerprint(&*target.lock().await);
     let app2 = app.clone();
     let out = moved_then_allowed(
         &app,
@@ -346,9 +346,9 @@ async fn patch_never_saves_over_a_file_another_engine_changed() {
         },
     )
     .await;
-    assert_eq!(out[0], false, "{out}");
-    assert!(out[1].as_str().unwrap().contains("disk"), "{out}");
-    assert_eq!(before, other_fingerprint(&*target.lock().await));
+    assert_eq!(out[0], true, "{out}");
+    assert_eq!(target.lock().await.messages[2].content.content_text_only(), "zone x");
+    crate::chat::trajectories::wait_live_writer_conflict_for_test(&target).await;
     let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pk")
         .await
         .unwrap();
@@ -883,88 +883,28 @@ async fn a_find_fragment_stays_off_the_call_file_and_record() {
     assert!(calls.iter().any(|call| call.contains("other words")));
 }
 
-/// T1: once an approved patch renamed its file into place, the patch also reaches that chat's
-/// live history, even when the call that started it is gone (a timeout or a stopped run), and a
-/// timeout of that call would say that the change is being completed.
 #[tokio::test]
-async fn a_patch_whose_call_ends_after_the_rename_still_completes_its_live_history() {
-    let (dir, app, ccx) = fixture().await;
+async fn a_live_patch_completes_while_the_writer_is_held() {
+    use crate::chat::trajectories::{hold_live_writer_for_test, wait_live_writer_for_test};
+    let (_dir, app, _) = fixture().await;
     install(&app).await;
     let target = other(&app, "zone-pt1", |_| {}).await;
-    let (renamed, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    crate::chat::trajectories::test_rename_hooks()
-        .lock()
-        .unwrap()
-        .insert("zone-pt1".into(), (renamed.clone(), release.clone()));
-    let ctx = super::super::EngineCtx {
-        app: app.clone(),
-        ccx,
-        chat_id: "python-test".into(),
-        run_id: "run".into(),
-        outer_tool_call_id: "outer".into(),
-        project_root: Some(dir.path().join("project")),
-        settings: crate::runtime_settings::current().coordination,
-        llm: None,
-        run_privacy: Default::default(),
-        nested: super::super::NestedCalls {
-            used: 0,
-            limit: 1,
-            parallel_limit: 1,
-        },
-        plan: Default::default(),
-        run: None,
-        completing: Default::default(),
-    };
-    let function = super::super::lookup("chats.patch").unwrap();
-    let args = json!({"chat_id":"zone-pt1","ops":[{"op":"edit","message_id":"zone-pt1-m2","text":"zone after the rename"}]});
-    let preview = (function.preview.unwrap())(&ctx, &args).await.unwrap();
-    *ctx.plan.lock().unwrap() = Some(preview.plan);
-    {
-        let call = (function.handler)(&ctx, &args);
-        tokio::pin!(call);
-        tokio::select! {
-            _ = &mut call => panic!("the patch ended before its file was renamed"),
-            _ = renamed.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(20)) => panic!("the patch did not reach its rename"),
-        }
-    }
-    release.notify_one();
-    super::chats_risky::until(&target, |s| {
-        s.messages[2].content.content_text_only() == "zone after the rename"
-    })
-    .await;
-    let (stored, dirty) = {
-        let s = target.lock().await;
-        (texts(&s), s.trajectory_dirty)
-    };
-    assert!(!dirty, "the live history was not committed");
-    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pt1")
-        .await
-        .unwrap();
-    let saved_texts: Vec<String> = saved
-        .messages
-        .iter()
-        .map(|m| format!("{}:{}", m.role, m.content.content_text_only()))
-        .collect();
-    assert_eq!(
-        saved_texts, stored,
-        "the saved file and the live history differ"
-    );
-    assert!(
-        ctx.completing
-            .lock()
-            .unwrap()
-            .as_deref()
-            .is_some_and(|note| note.contains("completes it")),
-        "a timeout of that call would not say that the change is being completed"
-    );
+    let (writer, path) = hold_live_writer_for_test(&app, "zone-pt1").await;
+    let before = std::fs::read(&path).unwrap();
+    let (_, out) = tokio::time::timeout(Duration::from_secs(20), approve(
+        &app,
+        "(await engine('chats.patch', chat_id='zone-pt1', ops=[{'op':'edit','message_id':'zone-pt1-m2','text':'zone applied while held'}]))['data']",
+    )).await.unwrap();
+    assert_eq!(out["applied"], true);
+    assert_eq!(out["persistence"], "pending");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert_eq!(target.lock().await.messages[2].content.content_text_only(), "zone applied while held");
+    drop(writer);
+    wait_live_writer_for_test(&app, &target).await;
+    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-pt1").await.unwrap();
+    assert_eq!(saved.messages[2].content.content_text_only(), "zone applied while held");
 }
 
-/// T17: a frozen prefix that keeps tools but no system prompt is partial: a system edit and a
-/// system insert are refused before any card.
 #[tokio::test]
 async fn a_tools_only_frozen_prefix_refuses_system_changes() {
     let (_dir, app, _) = fixture().await;
@@ -994,7 +934,7 @@ async fn a_tools_only_frozen_prefix_refuses_system_changes() {
     }
 }
 
-/// T18: the short forms show the usage, cost and checkpoints of the suffix they discard, and
+/// T18: the short forms show the usage and cost of the suffix they discard, and
 /// keep the delivery ids of what they remove in that chat's duplicate filter.
 #[tokio::test]
 async fn short_forms_show_what_their_cut_discards_and_keep_its_delivery_ids() {
@@ -1015,10 +955,6 @@ async fn short_forms_show_what_their_cut_discards_and_keep_its_delivery_ids() {
             )
             .unwrap(),
         );
-        s.messages[3].checkpoints = vec![serde_json::from_value(
-            json!({"workspace_folder":"/x","commit_hash":"abcdef0123456789"}),
-        )
-        .unwrap()];
         s.messages.extend(delivery.stamp_messages());
     })
     .await;
@@ -1034,12 +970,6 @@ async fn short_forms_show_what_their_cut_discards_and_keep_its_delivery_ids() {
         .find(|i| i.label == "recorded usage removed")
         .unwrap();
     assert_eq!(usage.old, Some(json!("15 tokens, $0.0000")));
-    let checkpoints = card
-        .items
-        .iter()
-        .find(|i| i.label == "file checkpoints removed")
-        .unwrap();
-    assert_eq!(checkpoints.old, Some(json!("#3: abcdef012345")));
     assert!(
         target
             .lock()
@@ -1154,62 +1084,6 @@ async fn an_oversized_saved_file_is_refused_before_it_is_parsed() {
     .await;
     let out = result(&m);
     assert!(out.as_str().unwrap().contains("over 96 MiB"), "{out}");
-}
-
-/// T24, K2: the guarded save itself refuses when another engine changed the file after the
-/// patch was planned under the lock: nothing is applied in memory or on disk.
-#[tokio::test]
-async fn the_guarded_save_refuses_a_file_another_engine_changed_after_the_plan() {
-    let (_dir, app, _) = fixture().await;
-    install(&app).await;
-    let target = other(&app, "zone-gs2", |_| {}).await;
-    let before = other_fingerprint(&*target.lock().await);
-    let path = crate::chat::trajectories::find_trajectory_path(app.gcx.clone(), "zone-gs2")
-        .await
-        .unwrap();
-    let (prepared, release) = (
-        Arc::new(tokio::sync::Notify::new()),
-        Arc::new(tokio::sync::Notify::new()),
-    );
-    crate::chat::trajectories::test_snapshot_prepared_hooks()
-        .lock()
-        .unwrap()
-        .insert(path.clone(), (prepared.clone(), release.clone()));
-    let task = spawn(
-        &app,
-        "r = await engine('chats.patch', chat_id='zone-gs2', ops=[{'op':'edit','message_id':'zone-gs2-m2','text':'zone x'}])\n[r['ok'], r.get('error')]",
-    );
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), prepared.notified())
-        .await
-        .expect("the patch did not reach its save");
-    let mut newer = build("zone-gs2", |_| {});
-    newer
-        .messages
-        .push(message("zone-gs2-m9", "user", "zone written elsewhere"));
-    save(&app, &newer).await;
-    release.notify_one();
-    let out = result(&finish(task).await);
-    assert_eq!(out[0], false, "{out}");
-    assert!(
-        out[1]
-            .as_str()
-            .unwrap()
-            .contains("changed on disk since the change was planned"),
-        "{out}"
-    );
-    assert_eq!(before, other_fingerprint(&*target.lock().await));
-    let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), "zone-gs2")
-        .await
-        .unwrap();
-    assert_eq!(
-        saved.messages.len(),
-        6,
-        "the other engine's file was overwritten"
-    );
 }
 
 /// T24: apply_patch checks the live chat again under its lock: a message that lands after the

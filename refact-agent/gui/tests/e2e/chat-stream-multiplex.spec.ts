@@ -7,6 +7,9 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
 }) => {
   const streams = new Set<ServerResponse>();
   const chatStreams = new Set<ServerResponse>();
+  const revision = "fixture-settings-revision";
+  const data = (response: ServerResponse, value: unknown) =>
+    response.write(`data: ${JSON.stringify(value)}\n\n`);
   const commands: { chatId: string; type: string; requestId: string }[] = [];
   const server = createServer((request, response) => {
     response.setHeader("Access-Control-Allow-Origin", "*");
@@ -24,17 +27,7 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
       response.on("close", () => streams.delete(response));
       return;
     }
-    if (
-      url.pathname === "/v1/chats/subscribe-many" ||
-      url.pathname === "/v1/chats/subscribe"
-    ) {
-      const ids: unknown = url.pathname.endsWith("subscribe-many")
-        ? JSON.parse(url.searchParams.get("chat_ids") ?? "[]")
-        : [url.searchParams.get("chat_id")];
-      if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string")) {
-        response.writeHead(400).end();
-        return;
-      }
+    if (url.pathname === "/v1/event-bus") {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
       streams.add(response);
       chatStreams.add(response);
@@ -42,17 +35,60 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
         streams.delete(response);
         chatStreams.delete(response);
       });
-      for (const chatId of ids) {
-        response.write(
-          `data: ${JSON.stringify({
+      data(response, {
+        v: 1,
+        topic: "_bus",
+        type: "hello",
+        payload: {
+          connection_id: "fixture",
+          identity: {
+            kind: "worker",
+            instance_id: "fixture",
+            project_id: "fixture",
+          },
+          heartbeat_interval_ms: 15_000,
+          heartbeat_deadline_ms: 45_000,
+        },
+      });
+      return;
+    }
+    if (url.pathname === "/v1/event-bus/control") {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(chunk));
+      request.on("end", () => {
+        const { request_id, replace } = JSON.parse(
+          Buffer.concat(chunks).toString(),
+        ) as {
+          request_id: number;
+          replace: { topic: string; scope: { chat_id: string } }[];
+        };
+        const [stream] = chatStreams;
+        const ack = { request_id, subscription_revision: request_id };
+        response
+          .writeHead(200, { "Content-Type": "application/json" })
+          .end(JSON.stringify(ack));
+        if (!stream) return;
+        data(stream, {
+          v: 1,
+          topic: "_bus",
+          type: "subscription_ack",
+          payload: ack,
+        });
+        for (const interest of replace)
+          data(stream, {
+            v: 1,
+            ...interest,
             type: "snapshot",
-            chat_id: chatId,
+            epoch: "fixture",
             seq: "1",
-            messages: [],
-            background_agents: [],
-          })}\n\n`,
-        );
-      }
+            subscription_revision: request_id,
+            payload: {
+              type: "snapshot",
+              chat_id: interest.scope.chat_id,
+              settings_revision: revision,
+            },
+          });
+      });
       return;
     }
     const commandPath = /^\/v1\/chats\/([^/]+)\/commands$/.exec(url.pathname);
@@ -70,7 +106,17 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
           requestId: body.client_request_id,
         });
         response.writeHead(202, { "Content-Type": "application/json" });
-        response.end('{"status":"accepted"}');
+        response.end(
+          JSON.stringify(
+            body.type === "user_message_versioned"
+              ? {
+                  status: "queued",
+                  client_request_id: body.client_request_id,
+                  settings_revision: revision,
+                }
+              : { status: "accepted" },
+          ),
+        );
       });
       return;
     }
@@ -105,7 +151,7 @@ test("visible chat streams leave HTTP/1.1 capacity for sends and question replie
       .toEqual([
         {
           chatId: "visible-chat-0",
-          type: "user_message",
+          type: "user_message_versioned",
           requestId: "message-request",
         },
         {

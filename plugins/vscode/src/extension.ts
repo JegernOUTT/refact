@@ -172,7 +172,7 @@ async function f1_pressed()
 
 export function activate(context: vscode.ExtensionContext)
 {
-    registerNativeHostRelease(context);
+    const reconcileHostRelease = registerNativeHostRelease(context);
     global.ide_log_capture_uninstall = installIdeConsoleCapture();
     global.global_context = context;
     global.last_positive_result = 0;
@@ -186,6 +186,27 @@ export function activate(context: vscode.ExtensionContext)
     global.toolbox_command_disposables = [];
 
     context.subscriptions.push(vscode.commands.registerCommand("refactaicmd.statusBarClick", status_bar_clicked));
+    context.subscriptions.push(vscode.commands.registerCommand("refactaicmd.refreshIndexingStatus", async () => {
+        const owner = global.rust_binary_blob;
+        if (!owner) {
+            void vscode.window.showWarningMessage("Refact indexing status refresh is unavailable.");
+            return;
+        }
+        await owner.refresh_indexing_status(result => {
+            if (global.rust_binary_blob !== owner) { return; }
+            switch (result) {
+                case "requested":
+                    void vscode.window.showInformationMessage("Refact indexing status refresh requested.");
+                    break;
+                case "unavailable":
+                    void vscode.window.showWarningMessage("Refact indexing status refresh is unavailable.");
+                    break;
+                case "failed":
+                    void vscode.window.showWarningMessage("Could not request a Refact indexing status refresh.");
+                    break;
+            }
+        });
+    }));
 
     codeLens.save_provider(new codeLens.LensProvider());
     if (codeLens.global_provider) {
@@ -238,9 +259,12 @@ export function activate(context: vscode.ExtensionContext)
         fileURLToPath(vscode.Uri.joinPath(context.extensionUri, "assets").toString()),
         context.globalStorageUri.fsPath,
     );
-    global.rust_binary_blob
-        .settings_changed() // async function will finish later
-        .then(() => fetchAPI.maybe_show_rag_status());
+    context.subscriptions.push(new vscode.Disposable(global.rust_binary_blob.on_customization_changed(() => codeLens.quick_refresh())));
+    context.subscriptions.push(new vscode.Disposable(global.rust_binary_blob.on_project_ready(reconcileHostRelease)));
+    void global.rust_binary_blob.settings_changed();
+    context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
+        global.rust_binary_blob?.workspace_folders_changed();
+    }));
 
     global.side_panel = new sidebar.PanelWebview(context);
     let view = vscode.window.registerWebviewViewProvider(
@@ -277,14 +301,6 @@ export function activate(context: vscode.ExtensionContext)
 
     context.subscriptions.push(openPromptCustomizationPage);
 
-    const reloadOnCommandFileChange = vscode.workspace.onDidSaveTextDocument(document => {
-        if(document.fileName === toolbox_config_file_uri.fsPath) {
-            global.rust_binary_blob?.fetch_toolbox_config();
-        }
-    });
-
-    context.subscriptions.push(reloadOnCommandFileChange);
-
 
     let config_debounce: NodeJS.Timeout|undefined;
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration(e => {
@@ -307,22 +323,6 @@ export function activate(context: vscode.ExtensionContext)
                     global.rust_binary_blob.settings_changed();
                 }
             }, 1000);
-        }
-
-        if (
-            e.affectsConfiguration("refactai.ast") ||
-            e.affectsConfiguration("refactai.astFileLimit") ||
-            e.affectsConfiguration("refactai.codegraph") ||
-            e.affectsConfiguration("refactai.codegraphFileLimit")
-        )  {
-            const hasAst = vscode.workspace.getConfiguration().get<boolean>("refactai.ast");
-            if(hasAst) {
-                fetchAPI.maybe_show_rag_status();
-            }
-            const hasCodegraph = vscode.workspace.getConfiguration().get<boolean>("refactai.codegraph");
-            if(hasCodegraph) {
-                fetchAPI.maybe_show_rag_status();
-            }
         }
 
         if (
@@ -437,9 +437,9 @@ export async function status_bar_clicked()
     let editor = vscode.window.activeTextEditor;
     let selection: string | undefined;
 
-    if (global.status_bar.ast_limit_hit || global.status_bar.codegraph_limit_hit) {
+    if (global.status_bar.codegraph_limit_hit) {
         selection = await vscode.window.showInformationMessage(
-            "AST or CodeGraph file number limit reached, you can increase the limit in settings if your computer has enough memory, or disable these features.",
+            "CodeGraph file number limit reached, you can increase the limit in settings if your computer has enough memory, or disable these features.",
             "Open Settings",
         );
         if (selection === "Open Settings") {

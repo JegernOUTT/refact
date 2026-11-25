@@ -18,10 +18,15 @@ import { describe, it, expect, vi } from "vitest";
 vi.setConfig({ testTimeout: 30000 });
 import {
   sendChatCommand,
-  sendUserMessage,
+  sendVersionedUserMessage,
+  openChatSession,
   updateChatParams,
   abortGeneration,
 } from "../../services/refact/chatCommands";
+import { EventBusClient } from "../../services/refact/eventBus/client";
+import { fetchBusTransport } from "../../services/refact/eventBus/transport";
+import { decodeChatThreadEvent } from "../../services/refact/chatSubscription";
+import { v4 as uuidv4 } from "uuid";
 
 const LSP_PORT = 8001;
 const LSP_URL = `http://127.0.0.1:${LSP_PORT}`;
@@ -72,7 +77,17 @@ async function withRetry<T>(
   throw lastError;
 }
 
-// Collect events from SSE stream
+async function sendUserMessage(chatId: string, content: string, port: number) {
+  const { revision, admissionWindow } = await openChatSession(chatId, port);
+  await sendVersionedUserMessage(
+    chatId,
+    content,
+    port,
+    { revision },
+    { clientMessageId: uuidv4(), requestId: `${admissionWindow}.${uuidv4()}` },
+  );
+}
+
 async function collectEvents(
   chatId: string,
   {
@@ -85,87 +100,54 @@ async function collectEvents(
     stopWhen?: (event: unknown, events: unknown[]) => boolean;
   },
 ): Promise<unknown[]> {
-  const events: unknown[] = [];
-
-  return new Promise((resolve) => {
-    const controller = new AbortController();
-    let settled = false;
-    const finish = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
+  await openChatSession(chatId, LSP_PORT);
+  return new Promise((resolve, reject) => {
+    const events: unknown[] = [];
+    const finish = (error?: Error) => {
       clearTimeout(timeout);
-      controller.abort();
-      resolve(events);
+      bus.stop();
+      if (error) reject(error);
+      else resolve(events);
     };
-    const timeout = setTimeout(() => {
-      finish();
-    }, timeoutMs);
-
-    fetch(`${LSP_URL}/v1/chats/subscribe?chat_id=${chatId}`, {
-      signal: controller.signal,
-    })
-      .then(async (response) => {
-        if (!response.ok) {
-          finish();
-          return;
-        }
-
-        const reader = response.body?.getReader();
-        if (!reader) {
-          finish();
-          return;
-        }
-
-        const decoder = new TextDecoder();
-        let buffer = "";
-
-        while (!settled && events.length < maxEvents) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const blocks = buffer.split("\n\n");
-          buffer = blocks.pop() ?? "";
-
-          for (const block of blocks) {
-            const dataLines = block
-              .split("\n")
-              .filter((line) => line.startsWith("data:"))
-              .map((line) => line.slice(5).trimStart());
-
-            if (dataLines.length === 0) {
-              continue;
-            }
-
-            const payload = dataLines.join("\n");
-            if (payload === "[DONE]") {
-              continue;
-            }
-
-            try {
-              const event = JSON.parse(payload);
-              events.push(event);
-
-              if (
-                (stopWhen?.(event, events) ?? false) ||
-                events.length >= maxEvents
-              ) {
-                finish();
-                return;
-              }
-            } catch {
-              // Ignore parse errors
-            }
+    const bus = new EventBusClient(
+      fetchBusTransport(`${LSP_URL}/v1/event-bus`),
+      {
+        status: (status, error) => {
+          if (status === "failed") finish(new Error(error?.message));
+        },
+        hello: (identity) => {
+          if (identity.kind !== "worker") {
+            finish(new Error("Expected worker identity"));
+            return;
           }
-        }
-
-        finish();
-      })
-      .catch(() => {
-        finish();
-      });
+          bus.replace([
+            {
+              topic: "chat.thread",
+              scope: {
+                kind: "project",
+                project_id: identity.project_id,
+                chat_id: chatId,
+              },
+            },
+          ]);
+        },
+        frame: (_key, frame) => {
+          if (frame.type === "unavailable") {
+            finish(new Error("Chat topic unavailable"));
+            return;
+          }
+          const event = decodeChatThreadEvent(frame.payload, chatId, frame.type)
+            ?.envelope;
+          if (!event) return;
+          events.push(event);
+          if (events.length >= maxEvents || stopWhen?.(event, events)) finish();
+        },
+        topicError: (_key, error) => finish(new Error(error.message)),
+        invalidate: () => undefined,
+      },
+    );
+    const timeout = setTimeout(() => finish(), timeoutMs);
+    bus.start();
   });
 }
 
@@ -249,7 +231,7 @@ describe.skipIf(
     });
   });
 
-  describe("SSE Subscription", () => {
+  describe("Event Bus subscription", () => {
     it("should receive snapshot on connect", async () => {
       const chatId = generateChatId("test-snapshot");
 

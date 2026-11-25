@@ -83,7 +83,6 @@ pub(super) async fn app_with_parent_session(
     let gcx = crate::global_context::tests::make_test_gcx().await;
     let workspace = tempdir().expect("workspace");
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.path().to_path_buf()];
-    let (root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
     {
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
@@ -98,13 +97,15 @@ pub(super) async fn app_with_parent_session(
                 ..Default::default()
             }),
         );
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = AppState::from_gcx(gcx.clone()).await;
     let session = Arc::new(tokio::sync::Mutex::new(ChatSession::new(
@@ -1166,22 +1167,10 @@ async fn runner_pending_recovery_retains_followups_until_explicit_continue() {
         .enqueue_delivery(&record.agent_id, delivery)
         .await
         .unwrap();
-    assert_eq!(
-        crate::agents::delivery::recover_runner_deliveries(&app, "runner-recovery")
-            .await
-            .unwrap(),
-        0
-    );
     app.agents
         .mark_interrupted(&record.agent_id, "restart".into())
         .await
         .unwrap();
-    assert_eq!(
-        crate::agents::delivery::recover_runner_deliveries(&app, "runner-recovery")
-            .await
-            .unwrap(),
-        0
-    );
     assert!(app
         .agents
         .pending_deliveries(&record.agent_id)

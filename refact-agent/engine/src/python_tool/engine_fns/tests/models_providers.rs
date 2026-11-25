@@ -35,13 +35,11 @@ async fn install_caps(app: &AppState) {
     );
     caps.defaults.chat_default_model = "zone/model-a".into();
     caps.defaults.chat_light_model = "zone/model-b".into();
-    let mut state = app.gcx.caps_state.write().await;
-    state.caps = Some(Arc::new(caps));
-    state.last_attempted_ts = std::time::SystemTime::now()
+    let loaded_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
-        .as_secs()
-        + 3600;
+        .as_secs();
+    crate::global_context::tests::install_stamped_caps(&app.gcx, Arc::new(caps), loaded_at).await;
 }
 
 #[tokio::test]
@@ -172,11 +170,7 @@ async fn providers_status_uses_a_fresh_cached_quota_and_redacts_blobs() {
     snapshot.available = true;
     snapshot.plan = Some("zone plan".into());
     snapshot.litellm = Some(json!({"api_key":"zonesecretblob","spend":3}));
-    app.gcx
-        .quota_cache
-        .lock()
-        .await
-        .insert("openai_2".into(), snapshot);
+    crate::providers::http::seed_provider_quota(&app.gcx, snapshot).await;
     let out = result(
         &run(
             &app,
@@ -188,41 +182,4 @@ async fn providers_status_uses_a_fresh_cached_quota_and_redacts_blobs() {
     assert_eq!(out["quotas"][0]["litellm"]["spend"], 3);
     assert!(!out.to_string().contains("zonesecret"), "{out}");
     assert!(out.get("health").is_none());
-}
-
-#[tokio::test]
-#[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
-async fn providers_pressure_shows_buckets_without_credentials() {
-    let (_dir, app, _) = fixture().await;
-    refact_providers::pressure::uninstall_pressure_registry();
-    let off = result(
-        &run(
-            &app,
-            "(await engine('providers.pressure'))['data']['enabled']",
-        )
-        .await,
-    );
-    assert_eq!(off, false);
-    let registry = refact_providers::pressure::install_pressure_registry(
-        refact_providers::pressure::PressureConfig::default(),
-    )
-    .unwrap();
-    let bucket = refact_providers::pressure::bucket_key("zone", "sk-zonesecretpressure");
-    let permit = registry
-        .try_admit(
-            &bucket,
-            refact_providers::pressure::RequestPriority::Interactive,
-        )
-        .unwrap();
-    let out = result(&run(&app, "(await engine('providers.pressure'))['data']").await);
-    drop(permit);
-    refact_providers::pressure::uninstall_pressure_registry();
-    let row = out["buckets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|b| b["bucket"] == bucket.as_str())
-        .cloned();
-    assert_eq!(row.unwrap()["in_flight"], 1, "{out}");
-    assert!(!out.to_string().contains("zonesecret"));
 }

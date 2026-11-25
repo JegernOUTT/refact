@@ -264,7 +264,8 @@ fn cookie_value_authorizes(value: &str, expected: &str, path: &str) -> bool {
     let Some((project_id, token)) = project_cookie_parts(value) else {
         return false;
     };
-    token_matches(token, expected) && project_cookie_authorizes_path(project_id, path)
+    project_cookie_signature_matches(project_id, token, expected)
+        && project_cookie_authorizes_path(project_id, path)
 }
 
 fn project_cookie_parts(value: &str) -> Option<(&str, &str)> {
@@ -317,7 +318,23 @@ fn is_project_api_path(path: &str) -> bool {
 }
 
 pub(crate) fn project_cookie_value(project_id: &str, token: &str) -> String {
-    format!("{PROJECT_COOKIE_PREFIX}{project_id}:{token}")
+    format!(
+        "{PROJECT_COOKIE_PREFIX}{project_id}:{}",
+        project_cookie_signature(project_id, token)
+    )
+}
+
+fn project_cookie_signature(project_id: &str, token: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2_observation::Sha256>::new_from_slice(token.as_bytes())
+        .expect("HMAC accepts arbitrary key lengths");
+    mac.update(b"refact.daemon.project-cookie.v1\0");
+    mac.update(project_id.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn project_cookie_signature_matches(project_id: &str, signature: &str, expected: &str) -> bool {
+    token_matches(signature, &project_cookie_signature(project_id, expected))
 }
 
 pub(crate) fn project_cookie_from_headers(
@@ -345,8 +362,9 @@ pub(crate) fn project_cookie_from_headers(
                     return Some(project_cookie_value(project_id, token));
                 }
                 let (cookie_project_id, project_token) = project_cookie_parts(token)?;
-                (cookie_project_id == project_id && token_matches(project_token, expected))
-                    .then(|| project_cookie_value(project_id, project_token))
+                (cookie_project_id == project_id
+                    && project_cookie_signature_matches(project_id, project_token, expected))
+                .then(|| project_cookie_value(project_id, expected))
             })
         })
     })
@@ -505,10 +523,132 @@ fn is_token_delimiter(ch: char) -> bool {
     )
 }
 
-pub(crate) async fn enforce<B>(policy: DaemonAuthPolicy, req: Request<B>, next: Next<B>) -> Response
+#[derive(Clone)]
+pub(super) struct BusAccess {
+    pub route_project: Option<String>,
+    pub principal: crate::event_bus::hub::Principal,
+}
+
+fn bus_project(path: &str) -> Option<Option<&str>> {
+    match path {
+        "/daemon/v1/event-bus" | "/daemon/v1/event-bus/control" => Some(None),
+        _ => {
+            let (id, tail) = path.strip_prefix("/p/")?.split_once('/')?;
+            (!id.is_empty() && matches!(tail, "v1/event-bus" | "v1/event-bus/control"))
+                .then_some(Some(id))
+        }
+    }
+}
+
+fn bus_authorize<B>(
+    policy: &DaemonAuthPolicy,
+    request: &Request<B>,
+    route_project: Option<&str>,
+) -> Result<BusAccess, StatusCode> {
+    let headers = request.headers();
+    if request.uri().query().is_some() || has_multiple_authorization_headers(headers) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let origin = headers.get(header::ORIGIN);
+    let same_origin = origin
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            let Ok(origin) = value.parse::<axum::http::Uri>() else {
+                return false;
+            };
+            matches!(origin.scheme_str(), Some("http" | "https"))
+                && origin.path() == "/"
+                && origin.query().is_none()
+                && origin
+                    .authority()
+                    .zip(
+                        headers
+                            .get(header::HOST)
+                            .and_then(|host| host.to_str().ok()),
+                    )
+                    .is_some_and(|(authority, host)| authority.as_str().eq_ignore_ascii_case(host))
+        });
+    if headers.get_all(header::ORIGIN).iter().count() > 1 || (origin.is_some() && !same_origin) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let token = policy.token.as_deref().filter(|token| !token.is_empty());
+    let has_daemon_cookie = headers.get_all(header::COOKIE).iter().any(|header| {
+        header.to_str().is_ok_and(|value| {
+            value.split(';').any(|cookie| {
+                cookie
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == DAEMON_AUTH_COOKIE)
+            })
+        })
+    });
+    let local_bus_host = headers.get(header::HOST).is_none_or(|value| {
+        value
+            .to_str()
+            .ok()
+            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok())
+            .is_some_and(|authority| origin_is_loopback(authority.host()))
+    });
+    let authority = if let Some(value) = bearer_token_from_headers(headers) {
+        if !token.is_some_and(|token| token_matches(value, token)) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        "bearer"
+    } else if policy
+        .basic_credentials()
+        .is_some_and(|(username, password)| basic_auth_matches(headers, username, password))
+    {
+        if request.method() == Method::POST
+            && origin.is_none()
+            && headers.contains_key("sec-fetch-site")
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        "basic"
+    } else if headers.contains_key(header::AUTHORIZATION) {
+        return Err(StatusCode::UNAUTHORIZED);
+    } else if has_daemon_cookie {
+        if headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site != "same-origin" && site != "none")
+            || (request.method() == Method::POST && !same_origin)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if !token.is_some_and(|token| cookie_token_matches(request, token)) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        "cookie"
+    } else if peer_is_loopback(request) && local_bus_host {
+        "loopback"
+    } else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    Ok(BusAccess {
+        route_project: route_project.map(str::to_owned),
+        principal: crate::event_bus::hub::Principal::new(format!(
+            "daemon:{authority}:{}",
+            route_project.unwrap_or("")
+        )),
+    })
+}
+
+pub(crate) async fn enforce<B>(
+    policy: DaemonAuthPolicy,
+    mut req: Request<B>,
+    next: Next<B>,
+) -> Response
 where
     B: Send + 'static,
 {
+    if let Some(route_project) = bus_project(req.uri().path()) {
+        return match bus_authorize(&policy, &req, route_project) {
+            Ok(access) => {
+                req.extensions_mut().insert(access);
+                next.run(req).await
+            }
+            Err(status) => (status, Json(json!({"code": "unauthorized"}))).into_response(),
+        };
+    }
     let peer_loopback = loopback_trust_allowed(&req);
     if is_hook_request(&req) {
         if query_contains_daemon_token(req.uri().query()) {
@@ -763,6 +903,28 @@ mod tests {
     }
 
     #[test]
+    fn project_cookie_signature_cannot_reveal_bearer_or_change_project() {
+        let value = project_cookie_value("project-a", "installation-credential");
+        assert!(!value.contains("installation-credential"));
+        assert!(cookie_value_authorizes(
+            &value,
+            "installation-credential",
+            "/p/project-a/v1/event-bus"
+        ));
+        assert!(!cookie_value_authorizes(
+            &value,
+            "installation-credential",
+            "/daemon/v1/event-bus"
+        ));
+        let changed = value.replace("project-a", "project-b");
+        assert!(!cookie_value_authorizes(
+            &changed,
+            "installation-credential",
+            "/p/project-b/v1/event-bus"
+        ));
+    }
+
+    #[test]
     fn project_cookie_from_headers_converts_global_cookie_to_project_cookie() {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -772,7 +934,7 @@ mod tests {
 
         assert_eq!(
             project_cookie_from_headers(&headers, "project-a", "secret-token").as_deref(),
-            Some("project:project-a:secret-token")
+            Some(project_cookie_value("project-a", "secret-token").as_str())
         );
         assert_eq!(
             project_cookie_from_headers(&headers, "project-a", "wrong"),
@@ -952,7 +1114,7 @@ mod tests {
             "/p/project/v1/files/tree",
             "/p/project/v1/git/status",
             "/p/project/v1/exec/spawn",
-            "/p/project/v1/exec/abc/subscribe",
+            "/p/project/v1/exec/abc/kill",
         ] {
             assert!(
                 !is_public_request(&request(uri)),

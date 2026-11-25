@@ -1,18 +1,28 @@
-import { setCurrentProjectInfo } from "../../../Chat/currentProject";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../../services/refact/eventBus/store";
+import { coreBusFixture } from "../../../../__tests__/coreBusFixture";
 import { upsertChatStub } from "../../../History/historySlice";
-import { QueryStatus } from "@reduxjs/toolkit/query";
-import { organizationApi } from "../../../../services/refact/organization";
+import { updateConfig } from "../../../Config/configSlice";
+import {
+  defaultOrganizationProjection,
+  emptyAssignment,
+  organizationFixture,
+} from "../../organizationTestHandlers";
+import { encodeVariant } from "../../../../services/refact/eventBus/variant";
 import { act } from "react-dom/test-utils";
 import type { Window as HappyWindow } from "happy-dom";
-import type {
-  Assignment,
-  OrganizationOperation,
+import {
+  ORGANIZATION_ASSIGNMENTS_VARIANT,
+  type Assignment,
+  type OrganizationOperation,
 } from "../../../../services/refact/organization";
 import {
   OrganizationContext,
   useOrganizationData,
 } from "../../hooks/useOrganization";
-import { organizationTestHandlers } from "../../organizationTestHandlers";
+import { PropertySymbol } from "happy-dom";
 import { http, HttpResponse } from "msw";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { server } from "../../../../utils/mockServer";
@@ -84,8 +94,6 @@ function trajectoryMeta(id: string, title: string) {
   };
 }
 
-beforeEach(() => server.use(...organizationTestHandlers));
-
 function OrganizationTestProvider({ children }: { children: React.ReactNode }) {
   const organization = useOrganizationData();
   return (
@@ -104,6 +112,38 @@ function render(
     options,
   );
 }
+
+function renderOrganizationOnBus(
+  ui: Parameters<typeof render>[0],
+  options: NonNullable<Parameters<typeof render>[1]>,
+) {
+  const view = render(ui, {
+    ...options,
+    preloadedState: {
+      ...options.preloadedState,
+      config: {
+        host: "web",
+        engineServed: true,
+        lspPort: 8001,
+        themeProps: {},
+      },
+    },
+  });
+  view.store.dispatch(startEventBus());
+  onTestFinished(() => {
+    view.store.dispatch(stopEventBus());
+  });
+  return view;
+}
+
+const labeledTaxonomy = (kind: "topics" | "tags") => ({
+  revision: 1,
+  items:
+    kind === "topics"
+      ? [{ id: "topic", name: "Interface", archived: false }]
+      : [{ id: "tag", name: "Review", archived: false }],
+  next_cursor: null,
+});
 
 const ALL_FILTER = { kind: "all" as const, query: "" };
 
@@ -194,38 +234,24 @@ describe("StreamSection", () => {
   );
 
   it("silently enriches metadata after failure and deferred success without remounting", async () => {
-    let ready = false;
-    let release: (() => void) | undefined;
-    server.use(
-      http.get("*/v1/organization/taxonomy", async ({ request }) => {
-        if (!ready) return new HttpResponse(null, { status: 503 });
-        if (new URL(request.url).searchParams.get("kind") === "tags")
-          return new HttpResponse(null, { status: 503 });
-        await new Promise<void>((resolve) => {
-          release = resolve;
-        });
-        return HttpResponse.json({
-          revision: 1,
-          items: [{ id: "topic", name: "Interface", archived: false }],
-          next_cursor: null,
-        });
-      }),
-      http.post("*/v1/organization/items", () =>
-        HttpResponse.json({
-          revision: 1,
-          assignments: [
-            {
-              item: { kind: "chat", id: "root" },
-              topic_id: "topic",
-              tag_ids: ["missing"],
-              topic_locked: false,
-              tags_locked: false,
-            },
-          ],
-        }),
-      ),
+    const bus = organizationFixture((kind) =>
+      kind === "items"
+        ? {
+            revision: 1,
+            truncated: false,
+            assignments: [
+              {
+                item: { kind: "chat", id: "root" },
+                topic_id: "topic",
+                tag_ids: ["missing"],
+                topic_locked: false,
+                tags_locked: false,
+              },
+            ],
+          }
+        : undefined,
     );
-    const { store } = render(
+    renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -252,23 +278,41 @@ describe("StreamSection", () => {
     expect(within(row).getByText("+12")).toBeInTheDocument();
     expect(within(row).getByText("−5")).toBeInTheDocument();
     expect(within(row).getByText("AGENT")).toBeInTheDocument();
+    const variant = encodeVariant("org-taxonomy", { kind: "topics" });
     await waitFor(() =>
       expect(
-        Object.values(store.getState().organizationApi.queries).some(
-          (query) => query?.status === QueryStatus.rejected,
-        ),
-      ).toBe(true),
+        bus.controls.flatMap((control) => control.replace ?? []),
+      ).toContainEqual(
+        expect.objectContaining({
+          scope: expect.objectContaining({ variant }) as unknown,
+        }),
+      ),
     );
+    await act(async () => {
+      bus.push({
+        topic: "workspace.organization",
+        variant,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await Promise.resolve();
+    });
     expect(
       screen.queryByText(/Organization unavailable|Unknown/),
     ).not.toBeInTheDocument();
-    ready = true;
-    act(() => {
-      store.dispatch(organizationApi.util.invalidateTags(["Organization"]));
-    });
-    await waitFor(() => expect(release).toBeDefined());
     expect(screen.getByTestId("stream-row-root")).toBe(row);
-    act(() => release?.());
+    await act(async () => {
+      bus.push({
+        topic: "workspace.organization",
+        variant,
+        payload: {
+          revision: 1,
+          items: [{ id: "topic", name: "Interface", archived: false }],
+          next_cursor: null,
+        },
+      });
+      await Promise.resolve();
+    });
     await waitFor(() =>
       expect(within(row).getByText("Interface")).toBeInTheDocument(),
     );
@@ -314,7 +358,16 @@ describe("StreamSection", () => {
   });
 
   it("keeps the manual create editor enabled with an empty taxonomy", async () => {
-    const { user } = render(
+    organizationFixture((kind) =>
+      kind === "items"
+        ? {
+            revision: 1,
+            truncated: false,
+            assignments: [emptyAssignment({ kind: "chat", id: "a" })],
+          }
+        : defaultOrganizationProjection(kind),
+    );
+    const { user } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -344,21 +397,17 @@ describe("StreamSection", () => {
   });
 
   it("preserves genuine history paging errors and retry", async () => {
-    let fail = true;
-    server.use(
-      http.get("*/v1/trajectories", () =>
-        fail
-          ? new HttpResponse(null, { status: 503 })
-          : HttpResponse.json({
-              items: [trajectoryMeta("older", "Recovered older chat")],
-              next_cursor: null,
-              has_more: false,
-              total_count: 2,
-            }),
-      ),
-    );
+    const bus = coreBusFixture([
+      {
+        topic: "history.list",
+        variant: "older-page",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
+    server.use(...bus.handlers);
     const state = preloadedStateWith([makeChat({ id: "a", title: "Current" })]);
-    render(
+    const { store } = render(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -367,6 +416,12 @@ describe("StreamSection", () => {
       {
         preloadedState: {
           ...state,
+          config: {
+            host: "web",
+            engineServed: true,
+            lspPort: 8001,
+            themeProps: {},
+          },
           history: {
             ...state.history,
             pagination: {
@@ -378,6 +433,11 @@ describe("StreamSection", () => {
         },
       },
     );
+    store.dispatch(startEventBus());
+    onTestFinished(() => {
+      store.dispatch(stopEventBus());
+      bus.close();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Load older chats" }));
     await waitFor(() =>
       expect(
@@ -385,43 +445,44 @@ describe("StreamSection", () => {
       ).toBeInTheDocument(),
     );
     expect(screen.getByText("Current")).toBeInTheDocument();
-    fail = false;
     fireEvent.click(
       screen.getByRole("button", { name: "Retry loading older chats" }),
     );
+    await waitFor(() =>
+      expect(bus.controls.at(-1)?.reset?.[0].scope).toMatchObject({
+        variant: "older-page",
+      }),
+    );
+    bus.push({
+      topic: "history.list",
+      variant: "older-page",
+      payload: {
+        trajectories: [trajectoryMeta("older", "Recovered older chat")],
+        pagination: { next_cursor: null, has_more: false, total_count: 2 },
+      },
+    });
     await waitFor(() =>
       expect(screen.getByText("Recovered older chat")).toBeInTheDocument(),
     );
   });
 
   it("keeps newly loaded uncovered rows visible after an assignment refresh fails", async () => {
-    server.use(
-      http.get("*/v1/organization/taxonomy", () =>
-        HttpResponse.json({
+    const bus = organizationFixture((kind) => {
+      if (kind === "topics") return labeledTaxonomy("topics");
+      if (kind === "items")
+        return {
           revision: 1,
-          items: [{ id: "topic", name: "Interface", archived: false }],
-          next_cursor: null,
-        }),
-      ),
-      http.post("*/v1/organization/items", async ({ request }) => {
-        const { items } = (await request.json()) as {
-          items: { kind: "chat"; id: string }[];
+          truncated: true,
+          assignments: [
+            {
+              ...emptyAssignment({ kind: "chat", id: "a" }),
+              topic_id: "topic",
+            },
+          ],
         };
-        if (items.some((item) => item.id === "new"))
-          return new HttpResponse(null, { status: 503 });
-        return HttpResponse.json({
-          revision: 1,
-          assignments: items.map((item) => ({
-            item,
-            topic_id: "topic",
-            tag_ids: [],
-            topic_locked: false,
-            tags_locked: false,
-          })),
-        });
-      }),
-    );
-    const { store } = render(
+      return defaultOrganizationProjection(kind);
+    });
+    const { store } = renderOrganizationOnBus(
       <StreamSection
         filter={{ ...ALL_FILTER, topicId: "topic" }}
         onOpenChat={vi.fn()}
@@ -439,37 +500,36 @@ describe("StreamSection", () => {
     act(() => {
       store.dispatch(upsertChatStub({ id: "new", title: "New uncovered" }));
     });
-    await waitFor(() =>
-      expect(
-        Object.values(store.getState().organizationApi.queries).some(
-          (query) => query?.status === QueryStatus.rejected,
-        ),
-      ).toBe(true),
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Some organization assignments are not shown",
     );
+    await act(async () => {
+      bus.push({
+        topic: "workspace.organization",
+        variant: ORGANIZATION_ASSIGNMENTS_VARIANT,
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await Promise.resolve();
+    });
     expect(screen.getByText("New uncovered")).toBeInTheDocument();
     expect(screen.getByText("Existing")).toBeInTheDocument();
   });
 
   it("does not leak retained labels into another project while its metadata loads", async () => {
     let nextProject = false;
-    let release: (() => void) | undefined;
-    server.use(
-      http.get("*/v1/organization/taxonomy", () =>
-        HttpResponse.json({
+    const bus = organizationFixture((kind) => {
+      if (nextProject) return undefined;
+      if (kind === "topics")
+        return {
           revision: 1,
           items: [{ id: "topic", name: "Old project label", archived: false }],
           next_cursor: null,
-        }),
-      ),
-      http.post("*/v1/organization/items", async () => {
-        if (nextProject) {
-          await new Promise<void>((resolve) => {
-            release = resolve;
-          });
-          return HttpResponse.json({ revision: 1, assignments: [] });
-        }
-        return HttpResponse.json({
+        };
+      if (kind === "items")
+        return {
           revision: 1,
+          truncated: false,
           assignments: [
             {
               item: { kind: "chat", id: "a" },
@@ -479,10 +539,10 @@ describe("StreamSection", () => {
               tags_locked: false,
             },
           ],
-        });
-      }),
-    );
-    const { store } = render(
+        };
+      return defaultOrganizationProjection(kind);
+    });
+    const { store } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -500,20 +560,12 @@ describe("StreamSection", () => {
     nextProject = true;
     act(() => {
       store.dispatch(
-        setCurrentProjectInfo({ name: "Other", projectRoot: "/other" }),
+        updateConfig({ engineServed: false, lspUrl: "http://127.0.0.1:19027" }),
       );
     });
     expect(screen.queryByText("Old project label")).not.toBeInTheDocument();
     expect(screen.getByText("Same item")).toBeInTheDocument();
-    await waitFor(() => expect(release).toBeDefined());
-    act(() => release?.());
-    await waitFor(() =>
-      expect(
-        Object.values(store.getState().organizationApi.queries).filter(
-          (query) => query?.status === QueryStatus.pending,
-        ),
-      ).toHaveLength(0),
-    );
+    await waitFor(() => expect(bus.requests).toHaveLength(2));
     expect(screen.queryByText("Old project label")).not.toBeInTheDocument();
   });
 
@@ -527,20 +579,19 @@ describe("StreamSection", () => {
     };
     let revision = 1;
     const operations: OrganizationOperation[] = [];
+    const bus = organizationFixture((kind) =>
+      kind === "items"
+        ? { revision, truncated: false, assignments: [assignment] }
+        : {
+            revision,
+            items:
+              kind === "tags"
+                ? [{ id: "tag", name: "Review", archived: false }]
+                : [],
+            next_cursor: null,
+          },
+    );
     server.use(
-      http.get("*/v1/organization/taxonomy", ({ request }) =>
-        HttpResponse.json({
-          revision,
-          items:
-            new URL(request.url).searchParams.get("kind") === "tags"
-              ? [{ id: "tag", name: "Review", archived: false }]
-              : [],
-          next_cursor: null,
-        }),
-      ),
-      http.post("*/v1/organization/items", () =>
-        HttpResponse.json({ revision, assignments: [assignment] }),
-      ),
       http.post("*/v1/organization/apply", async ({ request }) => {
         const body = (await request.json()) as {
           operations: OrganizationOperation[];
@@ -551,10 +602,15 @@ describe("StreamSection", () => {
         const operation = body.operations[0];
         if (operation.op === "assign_item") assignment = operation;
         revision++;
+        bus.push({
+          topic: "workspace.organization",
+          variant: ORGANIZATION_ASSIGNMENTS_VARIANT,
+          payload: { revision, truncated: false, assignments: [assignment] },
+        });
         return HttpResponse.json({ revision, results: [{ op_index: 0 }] });
       }),
     );
-    const { user } = render(
+    const { user } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -595,44 +651,27 @@ describe("StreamSection", () => {
     });
   });
   it("filters real loaded assignments while keeping unclassified history and pagination honest", async () => {
-    server.use(
-      http.get("*/v1/organization/taxonomy", ({ request }) =>
-        HttpResponse.json({
-          revision: 1,
-          items:
-            new URL(request.url).searchParams.get("kind") === "topics"
-              ? [{ id: "topic", name: "Interface", archived: false }]
-              : [{ id: "tag", name: "Review", archived: false }],
-          next_cursor: null,
-        }),
-      ),
-      http.post("*/v1/organization/items", () =>
-        HttpResponse.json({
-          revision: 1,
-          assignments: [
-            {
-              item: { kind: "chat", id: "a" },
-              topic_id: "topic",
-              tag_ids: ["tag"],
-              topic_locked: false,
-              tags_locked: false,
-            },
-            {
-              item: { kind: "chat", id: "b" },
-              topic_id: null,
-              tag_ids: [],
-              topic_locked: false,
-              tags_locked: false,
-            },
-          ],
-        }),
-      ),
+    organizationFixture((kind) =>
+      kind === "items"
+        ? {
+            revision: 1,
+            truncated: false,
+            assignments: [
+              {
+                ...emptyAssignment({ kind: "chat", id: "a" }),
+                topic_id: "topic",
+                tag_ids: ["tag"],
+              },
+              emptyAssignment({ kind: "chat", id: "b" }),
+            ],
+          }
+        : labeledTaxonomy(kind),
     );
     const state = preloadedStateWith([
       makeChat({ id: "a", title: "Classified" }),
       makeChat({ id: "b", title: "Unclassified" }),
     ]);
-    const { rerender } = render(
+    const { rerender } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -682,36 +721,22 @@ describe("StreamSection", () => {
     expect(screen.queryByText("Classified")).not.toBeInTheDocument();
   });
   it("keeps a valid root filterable and editable beside a forbidden orphan", async () => {
-    server.use(
-      http.get("*/v1/organization/taxonomy", ({ request }) =>
-        HttpResponse.json({
-          revision: 1,
-          items:
-            new URL(request.url).searchParams.get("kind") === "topics"
-              ? [{ id: "topic", name: "Interface", archived: false }]
-              : [{ id: "tag", name: "Review", archived: false }],
-          next_cursor: null,
-        }),
-      ),
-      http.post("*/v1/organization/items", async ({ request }) => {
-        const { items } = (await request.json()) as {
-          items: { kind: string; id: string }[];
-        };
-        if (items.some((item) => item.id === "orphan"))
-          return new HttpResponse(null, { status: 403 });
-        return HttpResponse.json({
-          revision: 1,
-          assignments: items.map((item) => ({
-            item,
-            topic_id: "topic",
-            tag_ids: ["tag"],
-            topic_locked: false,
-            tags_locked: false,
-          })),
-        });
-      }),
+    organizationFixture((kind) =>
+      kind === "items"
+        ? {
+            revision: 1,
+            truncated: false,
+            assignments: [
+              {
+                ...emptyAssignment({ kind: "chat", id: "root" }),
+                topic_id: "topic",
+                tag_ids: ["tag"],
+              },
+            ],
+          }
+        : labeledTaxonomy(kind),
     );
-    const { rerender, user } = render(
+    const { rerender, user } = renderOrganizationOnBus(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -754,7 +779,7 @@ describe("StreamSection", () => {
       />,
     );
     expect(screen.getByText("Valid root")).toBeInTheDocument();
-    expect(screen.queryByText("Legacy orphan")).not.toBeInTheDocument();
+    expect(screen.getByText("Legacy orphan")).toBeInTheDocument();
     rerender(
       <StreamSection
         filter={{ ...ALL_FILTER, topicId: "unclassified" }}
@@ -762,17 +787,12 @@ describe("StreamSection", () => {
         onOpenTask={vi.fn()}
       />,
     );
-    expect(screen.queryByText("Legacy orphan")).not.toBeInTheDocument();
+    expect(screen.getByText("Legacy orphan")).toBeInTheDocument();
     expect(screen.queryByText("Valid root")).not.toBeInTheDocument();
   });
   it("keeps history visible on organization failure even with topic filters", async () => {
-    server.use(
-      http.get(
-        "*/v1/organization/taxonomy",
-        () => new HttpResponse(null, { status: 503 }),
-      ),
-    );
-    render(
+    organizationFixture(() => undefined);
+    renderOrganizationOnBus(
       <StreamSection
         filter={{ ...ALL_FILTER, topicId: "missing" }}
         onOpenChat={vi.fn()}
@@ -972,20 +992,18 @@ describe("StreamSection", () => {
     const preloadedState = preloadedStateWith([
       makeChat({ id: "current", title: "Current" }),
     ]);
-    let requestedCursor: string | null = null;
-    server.use(
-      http.get("*/v1/trajectories", ({ request }) => {
-        requestedCursor = new URL(request.url).searchParams.get("cursor");
-        return HttpResponse.json({
-          items: [trajectoryMeta("older", "Older flat chat")],
-          next_cursor: null,
-          has_more: false,
-          total_count: 2,
-        });
-      }),
-    );
-
-    render(
+    const bus = coreBusFixture([
+      {
+        topic: "history.list",
+        variant: "older-page",
+        payload: {
+          trajectories: [trajectoryMeta("older", "Older flat chat")],
+          pagination: { next_cursor: null, has_more: false, total_count: 2 },
+        },
+      },
+    ]);
+    server.use(...bus.handlers);
+    const { store } = render(
       <StreamSection
         filter={ALL_FILTER}
         onOpenChat={vi.fn()}
@@ -994,6 +1012,12 @@ describe("StreamSection", () => {
       {
         preloadedState: {
           ...preloadedState,
+          config: {
+            host: "web",
+            engineServed: true,
+            lspPort: 8001,
+            themeProps: {},
+          },
           history: {
             ...preloadedState.history,
             pagination: {
@@ -1007,10 +1031,24 @@ describe("StreamSection", () => {
       },
     );
 
+    store.dispatch(startEventBus());
+    onTestFinished(() => {
+      store.dispatch(stopEventBus());
+      bus.close();
+    });
     fireEvent.click(screen.getByRole("button", { name: "Load older chats" }));
 
     await waitFor(() => {
-      expect(requestedCursor).toBe("older-page");
+      expect(
+        bus.controls.flatMap((control) => control.replace ?? []),
+      ).toContainEqual({
+        topic: "history.list",
+        scope: {
+          kind: "project",
+          project_id: "project-test",
+          variant: "older-page",
+        },
+      });
       expect(screen.getByText("Older flat chat")).toBeInTheDocument();
     });
   });
@@ -1039,6 +1077,22 @@ function makeStreamItem(kind: StreamItem["kind"]): StreamItem {
     agentsActive: null,
     linkedChats: null,
   };
+}
+
+function expectNativePopup(link: HTMLElement) {
+  if (!(link instanceof HTMLAnchorElement)) throw new Error("Expected a link");
+  const browserWindow = (
+    link as HTMLAnchorElement & { [PropertySymbol.window]: Window }
+  )[PropertySymbol.window];
+  const open = vi.spyOn(browserWindow, "open").mockReturnValue(null);
+  link.target = "_blank";
+  try {
+    expect(fireEvent.click(link)).toBe(true);
+    expect(open).toHaveBeenCalledExactlyOnceWith(link.href, "_blank", "");
+  } finally {
+    link.removeAttribute("target");
+    open.mockRestore();
+  }
 }
 
 describe("Stream native content links", () => {
@@ -1104,9 +1158,7 @@ describe("Stream native content links", () => {
               }),
             ),
           ).toBe(true);
-          link.setAttribute("target", "_blank");
-          expect(fireEvent.click(link)).toBe(true);
-          link.removeAttribute("target");
+          expectNativePopup(link);
           fireEvent.keyDown(link, { key: "Enter", ctrlKey: true });
           expect(onOpen).not.toHaveBeenCalled();
         }
@@ -1165,9 +1217,7 @@ describe("Stream native content links", () => {
     expect(fireEvent.click(link, { metaKey: true })).toBe(true);
     expect(fireEvent.click(link, { ctrlKey: true })).toBe(true);
     expect(fireEvent.click(link, { button: 1 })).toBe(true);
-    link.setAttribute("target", "_blank");
-    expect(fireEvent.click(link)).toBe(true);
-    link.removeAttribute("target");
+    expectNativePopup(link);
     fireEvent.keyDown(link, { key: "Enter" });
     expect(onOpenChat).not.toHaveBeenCalled();
     expect(fireEvent.click(link)).toBe(false);

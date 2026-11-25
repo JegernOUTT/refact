@@ -3,7 +3,7 @@ import { useEffect, useMemo } from "react";
 import { LoadingState } from "../../components/ui";
 import {
   reviewErrorMessage,
-  useGetReviewFileQuery,
+  reviewApi,
   type Anchor,
   type Review,
   type ReviewFileSide,
@@ -30,6 +30,8 @@ import {
 } from "./model";
 import styles from "./Review.module.css";
 import type { InlineHost } from "./diff/inlineDiscussions";
+import { useReviewCacheArgs, useReviewReadSubscription } from "./readOnly";
+import { isStaleReviewRead } from "./reviewAdmission";
 
 export type ReviewFileDiffProps = {
   navigationKey?: string;
@@ -87,10 +89,17 @@ function collect(
 function usePaneText(review: Review, source: PaneSource, path: string) {
   const candidate = findCandidate(review, source.candidateId);
   const present = candidate !== null && candidateHasPath(candidate, path);
-  const query = useGetReviewFileQuery(
-    { reviewId: review.id, candidateId: source.candidateId, path },
-    { skip: !present },
+  const queryArgs = useMemo(
+    () => ({ reviewId: review.id, candidateId: source.candidateId, path }),
+    [review.id, source.candidateId, path],
   );
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewFile;
+  const query = endpoint.useQueryState(args, {
+    skip: !present || args.cacheOwner === undefined,
+  });
+  const staleRead = isStaleReviewRead(query.error);
+  useReviewReadSubscription(endpoint, args, present, query.error);
   if (!present) {
     return {
       loading: false,
@@ -107,7 +116,7 @@ function usePaneText(review: Review, source: PaneSource, path: string) {
       absent: query.currentData[source.side].kind === "absent",
     };
   }
-  if (query.error && !query.isFetching) {
+  if (query.error && !staleRead && !query.isFetching) {
     return {
       loading: false,
       error: reviewErrorMessage(query.error),

@@ -7,16 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use parking_lot::RwLock as SyncRwLock;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{broadcast, Mutex, RwLock};
+use tokio::sync::{broadcast, watch, Mutex, RwLock};
 
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::events::EventBus;
 use crate::daemon::idle::{WorkerIdleSnapshot, STATUS_FRESH_MS};
+use crate::daemon::projects::{ProjectEntry, ProjectSettings};
 use crate::daemon::supervisor::{WorkerInfo, WorkerState};
 use crate::daemon_link::WorkerStatusReport;
 
@@ -40,6 +41,8 @@ pub struct DaemonInfo {
     pub version: String,
     pub executable_sha256: Option<String>,
     pub auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_nonce: Option<String>,
     pub started_at_ms: u64,
     pub hostname_local: String,
     pub urls: DaemonUrls,
@@ -89,6 +92,7 @@ pub struct DaemonState {
     pub version: String,
     relaunch_executable: Result<PathBuf, String>,
     pub projects: RwLock<crate::daemon::projects::ProjectRegistry>,
+    pending_project_forgets: SyncMutex<PendingProjectForgets>,
     worker_statuses: RwLock<HashMap<String, StoredWorkerStatus>>,
     buddy_observations: Mutex<Option<crate::daemon::buddy_reconciliation::ReconciliationStore>>,
     buddy_wakes: Mutex<Option<crate::daemon::buddy_wake::WakeStore>>,
@@ -99,6 +103,7 @@ pub struct DaemonState {
     pub proxy_stream_client: reqwest::Client,
     pub(crate) console: crate::daemon::console::Console,
     pub events: EventBus,
+    pub(crate) event_bus: super::event_bus::DaemonBus,
     pub daemon_dir: PathBuf,
     cron_pending: Arc<SyncRwLock<HashMap<String, u64>>>,
     pub update_state: Mutex<DaemonUpdateState>,
@@ -108,6 +113,20 @@ pub struct DaemonState {
     pub update_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: broadcast::Sender<String>,
     shutdown_requested: AtomicBool,
+}
+
+type ProjectForgetResult = Result<bool, String>;
+type PendingProjectForgets = HashMap<String, watch::Receiver<Option<ProjectForgetResult>>>;
+
+struct PendingProjectForget<'a> {
+    pending: &'a SyncMutex<PendingProjectForgets>,
+    id: &'a str,
+}
+
+impl Drop for PendingProjectForget<'_> {
+    fn drop(&mut self) {
+        self.pending.lock().remove(self.id);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,15 +306,17 @@ impl DaemonState {
             projects: RwLock::new(crate::daemon::projects::ProjectRegistry::empty(
                 daemon_dir.join("projects.json"),
             )),
+            pending_project_forgets: SyncMutex::new(HashMap::new()),
             worker_statuses: RwLock::new(HashMap::new()),
             buddy_observations: Mutex::new(None),
             buddy_wakes: Mutex::new(None),
             buddy_wake_epochs: SyncRwLock::new(HashMap::new()),
             proxy_activity,
-            supervisor,
+            supervisor: supervisor.clone(),
             proxy_client,
             proxy_stream_client,
             console: crate::daemon::console::Console::new(),
+            event_bus: supervisor.daemon_bus(),
             events,
             daemon_dir,
 
@@ -347,15 +368,16 @@ impl DaemonState {
     }
 
     pub(crate) async fn set_cron_pending(&self, project_id: &str, next_fire_ms: Option<u64>) {
-        match next_fire_ms {
-            Some(next_fire_ms) => {
-                self.cron_pending
-                    .write()
-                    .insert(project_id.to_string(), next_fire_ms);
-            }
-            None => {
-                self.cron_pending.write().remove(project_id);
-            }
+        let changed = {
+            let mut pending = self.cron_pending.write();
+            let previous = match next_fire_ms {
+                Some(next) => pending.insert(project_id.to_string(), next),
+                None => pending.remove(project_id),
+            };
+            previous != next_fire_ms
+        };
+        if changed {
+            self.event_bus.changed();
         }
     }
 
@@ -404,7 +426,10 @@ impl DaemonState {
             changed
         };
         if changed {
-            let payload = serde_json::to_value(&report).unwrap_or(Value::Null);
+            let payload = serde_json::json!({
+                "pid": report.pid, "lsp_clients": report.lsp_clients, "busy_chats": report.busy_chats,
+                "exec_running": report.exec_running, "last_activity_ts": report.last_activity_ts,
+            });
             let _ = self
                 .events
                 .emit("worker_status", Some(project_id), payload)
@@ -721,6 +746,18 @@ impl DaemonState {
         activity.live_proxy_streams = activity.live_proxy_streams.saturating_sub(1);
     }
 
+    async fn refresh_status_lease(
+        &self,
+        project: &str,
+        status: Option<StoredWorkerStatus>,
+    ) -> Option<StoredWorkerStatus> {
+        let mut status = status?;
+        if self.supervisor.bus_live(project).await {
+            status.received_ms = now_ms();
+        }
+        Some(status)
+    }
+
     async fn stored_status_matches_current_worker(
         &self,
         project_id: &str,
@@ -750,6 +787,7 @@ impl DaemonState {
             registry.get(project_id).cloned()
         }?;
         let status = self.worker_statuses.read().await.get(project_id).cloned();
+        let status = self.refresh_status_lease(project_id, status).await;
         let activity = self
             .proxy_activity
             .read()
@@ -786,7 +824,10 @@ impl DaemonState {
             let Some(info) = self.supervisor.worker_info(&entry.id).await else {
                 continue;
             };
-            let status = statuses.get(&entry.id);
+            let status = self
+                .refresh_status_lease(&entry.id, statuses.get(&entry.id).cloned())
+                .await;
+            let status = status.as_ref();
             let status = if self
                 .stored_status_matches_current_worker(&entry.id, Some(&info), status)
                 .await
@@ -842,16 +883,114 @@ impl DaemonState {
             .await
     }
 
-    pub(crate) async fn purge_project_runtime(&self, project_id: &str) -> Result<(), String> {
-        self.supervisor.invalidate_buddy_wake(project_id);
-        if let Some(store) = self.buddy_wakes.lock().await.as_mut() {
-            store.revoke(project_id).await?;
+    pub(super) async fn open_registered_project(
+        &self,
+        root: PathBuf,
+        settings: Option<ProjectSettings>,
+    ) -> Result<ProjectEntry, String> {
+        loop {
+            let mut registry = self.projects.write().await;
+            let id = registry.id_for_open(&root);
+            let pending = self.pending_project_forgets.lock().get(&id).cloned();
+            if let Some(mut done) = pending {
+                drop(registry);
+                let _ = done.changed().await;
+                continue;
+            }
+            let entry = registry.open_with_settings(root, settings).await?;
+            let entry = registry
+                .set_automation_suspended(&entry.id, false)
+                .await?
+                .expect("just opened project missing");
+            self.supervisor.set_automation_suspended(&entry.id, false);
+            return Ok(entry);
         }
-        self.supervisor.forget_worker(project_id).await?;
+    }
+
+    pub(super) async fn forget_registered_project(
+        self: &Arc<Self>,
+        id: String,
+    ) -> ProjectForgetResult {
+        let done = {
+            let registry = self.projects.read().await;
+            let mut pending = self.pending_project_forgets.lock();
+            if let Some(done) = pending.get(&id) {
+                Err(done.clone())
+            } else if registry.get(&id).is_none() {
+                return Ok(false);
+            } else {
+                let (done, receiver) = watch::channel(None);
+                pending.insert(id.clone(), receiver);
+                Ok(done)
+            }
+        };
+        let done = match done {
+            Ok(done) => done,
+            Err(mut done) => {
+                let result = done
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| "project forget task did not complete".to_string())?;
+                return result
+                    .clone()
+                    .expect("completed project forget")
+                    .map(|_| false);
+            }
+        };
+
+        // Once started, do not let a dropped HTTP request interrupt the registry write or teardown.
+        let state = self.clone();
+        tokio::spawn(async move {
+            let pending = PendingProjectForget {
+                pending: &state.pending_project_forgets,
+                id: &id,
+            };
+            let result = state.remove_project_and_runtime(&id).await;
+            drop(pending);
+            let _ = done.send_replace(Some(result.clone()));
+            match &result {
+                Ok(true) => {
+                    let _ = state
+                        .events
+                        .emit("project_forgotten", Some(id), serde_json::json!({}))
+                        .await;
+                }
+                Ok(false) => {}
+                Err(error) => tracing::warn!(project_id = %id, %error, "project forget failed"),
+            }
+            result
+        })
+        .await
+        .map_err(|error| format!("project forget task failed: {error}"))?
+    }
+
+    async fn remove_project_and_runtime(&self, id: &str) -> ProjectForgetResult {
+        self.supervisor.stop_worker(id).await?;
+        {
+            let mut registry = self.projects.write().await;
+            if !registry.forget(id).await? {
+                return Ok(false);
+            }
+            self.event_bus.hub.revoke_project(id);
+            self.event_bus.changed();
+            self.supervisor.invalidate_buddy_wake(id);
+        }
+        // Idle stop can hold the worker operation lock while acquiring a registry reader.
+        // The pending marker, not the registry writer, excludes same-ID reopen during cleanup.
+        self.purge_project_runtime(id).await?;
+        Ok(true)
+    }
+
+    async fn purge_project_runtime(&self, project_id: &str) -> Result<(), String> {
+        let wake_result = match self.buddy_wakes.lock().await.as_mut() {
+            Some(store) => store.revoke(project_id).await,
+            None => Ok(()),
+        };
+        let worker_result = self.supervisor.forget_worker(project_id).await;
         self.worker_statuses.write().await.remove(project_id);
         self.proxy_activity.write().remove(project_id);
         self.set_cron_pending(project_id, None).await;
-        Ok(())
+        wake_result.and(worker_result)
     }
 
     pub async fn proxy_activity(&self, project_id: &str) -> ProxyActivity {
@@ -863,17 +1002,33 @@ impl DaemonState {
     }
 
     pub async fn worker_rows(&self) -> Vec<WorkerRow> {
+        self.worker_rows_impl(false).await
+    }
+
+    pub(super) async fn bus_worker_rows(&self) -> Vec<WorkerRow> {
+        self.worker_rows_impl(true).await
+    }
+
+    async fn worker_rows_impl(&self, for_bus: bool) -> Vec<WorkerRow> {
         let projects = {
             let registry = self.projects.read().await;
-            registry.list()
+            registry
+                .list()
+                .into_iter()
+                .map(|entry| {
+                    let log_path = registry.project_log_path(&self.daemon_dir, &entry.id);
+                    (entry, log_path)
+                })
+                .collect::<Vec<_>>()
         };
         let statuses = self.worker_statuses.read().await.clone();
         let activity = self.proxy_activity.read().clone();
         let cron_pending = self.cron_pending_snapshot().await;
         let now = now_ms();
         let mut rows = Vec::new();
-        for entry in projects {
+        for (entry, log_path) in projects {
             let worker = self.supervisor.worker_info(&entry.id).await;
+            let feed_live = for_bus && self.supervisor.bus_live(&entry.id).await;
             let status = statuses.get(&entry.id);
             let status = if self
                 .stored_status_matches_current_worker(&entry.id, worker.as_ref(), status)
@@ -901,7 +1056,7 @@ impl DaemonState {
                 cron_pending.get(&entry.id).copied(),
                 self.config.idle_timeout_secs,
             );
-            if self.automation_background_active(&entry.root).await != Some(false) {
+            if for_bus || self.automation_background_active(&entry.root).await != Some(false) {
                 idle_deadline_ms = None;
             }
             rows.push(WorkerRow {
@@ -913,7 +1068,17 @@ impl DaemonState {
                 last_active_ms: last_activity_ms,
                 state: worker
                     .as_ref()
-                    .map(|worker| worker.state.clone())
+                    .map(|worker| match &worker.state {
+                        WorkerState::Ready if for_bus && !feed_live => WorkerState::Failed {
+                            reason: "worker bus unavailable".into(),
+                        },
+                        WorkerState::Failed {
+                            ..
+                        } if for_bus => WorkerState::Failed {
+                            reason: "worker failed".into(),
+                        },
+                        state => state.clone(),
+                    })
                     .unwrap_or(WorkerState::Stopped),
                 pid: worker.as_ref().and_then(|worker| worker.pid),
                 rss_bytes: None,
@@ -928,14 +1093,19 @@ impl DaemonState {
                 cron_next_fire_ms: cron_pending.get(&entry.id).copied(),
                 idle_deadline_ms,
                 last_status_report_ms: status.map(|status| status.received_ms),
-                last_error: worker.as_ref().and_then(|worker| worker.last_error.clone()),
-                log_path: self
-                    .daemon_dir
-                    .join("logs")
-                    .join(format!("worker-{}.log", entry.slug))
-                    .to_string_lossy()
-                    .to_string(),
+                last_error: if for_bus {
+                    None
+                } else {
+                    worker.as_ref().and_then(|worker| worker.last_error.clone())
+                },
+                log_path: log_path
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             });
+        }
+        if for_bus {
+            rows.sort_by(|a, b| a.project_id.cmp(&b.project_id));
+            return rows;
         }
         let pids = rows.iter().filter_map(|row| row.pid).collect::<Vec<_>>();
         let resources =
@@ -967,6 +1137,7 @@ impl DaemonState {
             version: self.version.clone(),
             executable_sha256: current_executable_sha256_if_computed(),
             auth_token: self.auth_token.clone(),
+            launch_nonce: super::event_bus::launch_nonce(),
             started_at_ms: self.started_at_ms,
             hostname_local: host_local.clone(),
             urls: DaemonUrls {
@@ -1191,7 +1362,6 @@ pub async fn remove_daemon_info(path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::projects::{ProjectEntry, ProjectSettings};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -1244,6 +1414,7 @@ mod tests {
             bind: "127.0.0.1".to_string(),
             version: "1.2.3".to_string(),
             executable_sha256: None,
+            launch_nonce: None,
             auth_token: None,
             started_at_ms: 100,
             hostname_local: "host.local".to_string(),
@@ -1280,6 +1451,126 @@ mod tests {
             automation_suspended: false,
             settings: ProjectSettings::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn same_id_reopen_waits_for_forgotten_runtime_even_if_request_is_cancelled() {
+        use crate::event_bus::hub::{Partition, Principal};
+        use refact_runtime_api::event_bus::{
+            ControlEnvelope, ControlRecord, ControlRequest, Identity, Interest, Scope, Topic,
+            TopicKey, WireRecord,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = DaemonState::new_with_daemon_dir(
+            DaemonConfig::default(),
+            EventBus::new(dir.path().join("events.jsonl")),
+            None,
+            dir.path().join("daemon"),
+            0,
+        );
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        let original = state
+            .open_registered_project(root.clone(), None)
+            .await
+            .unwrap();
+        let id = &original.id;
+        state
+            .supervisor
+            .set_test_worker_info(id, 7, WorkerState::Ready, "token")
+            .await;
+        let mut status = status_report(1, 0, 0);
+        status.project_id = id.clone();
+        state.store_worker_status(status).await;
+
+        let key = TopicKey {
+            topic: Topic::ProjectLogs,
+            scope: Scope::project(id.clone()),
+        };
+        let lane = (Partition::Project, key.clone());
+        let hub = &state.event_bus.hub;
+        let subscribe = |identity: &'static str| {
+            let key = key.clone();
+            async move {
+                let principal = Principal::new(identity.into());
+                let mut connection = hub
+                    .open(
+                        principal.clone(),
+                        Identity::Daemon {
+                            instance_id: "test-daemon".into(),
+                            launch_nonce: None,
+                            project_id: None,
+                        },
+                    )
+                    .unwrap();
+                let Some(WireRecord::Control(ControlEnvelope {
+                    record: ControlRecord::Hello(hello),
+                    ..
+                })) = connection.next().await
+                else {
+                    panic!("missing hello");
+                };
+                hub.commit(
+                    &principal,
+                    ControlRequest {
+                        connection_id: hello.connection_id,
+                        request_id: 1,
+                        replace: Some(vec![Interest {
+                            topic: key.topic,
+                            scope: key.scope,
+                            cursor: None,
+                        }]),
+                        reset: None,
+                    },
+                    |_| Ok(Partition::Project),
+                )
+                .unwrap();
+                connection
+            }
+        };
+        let _original_subscription = subscribe("old").await;
+        assert!(hub.interests().contains(&lane));
+        let mut changes = hub.interest_changes();
+        let wake_store = state.buddy_wakes.lock().await;
+        let forget = tokio::spawn({
+            let state = state.clone();
+            let id = id.clone();
+            async move { state.forget_registered_project(id).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while hub.interests().contains(&lane) {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("forget should revoke interests before waiting for the wake store");
+        let registry = state
+            .projects
+            .try_read()
+            .expect("purge must not hold registry");
+        assert!(registry.get(id).is_none());
+        drop(registry);
+        assert!(state.latest_worker_status(id).await.is_some());
+
+        forget.abort();
+        assert!(forget.await.unwrap_err().is_cancelled());
+        let reopen = state.open_registered_project(root, None);
+        tokio::pin!(reopen);
+        assert!(futures::poll!(&mut reopen).is_pending());
+        assert!(state.projects.try_write().is_ok());
+
+        drop(wake_store);
+        let reopened = tokio::time::timeout(Duration::from_secs(5), reopen)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reopened.id, id);
+        assert!(state.latest_worker_status(id).await.is_none());
+        assert!(state.supervisor.worker_info(id).await.is_none());
+        let _new_subscription = subscribe("new").await;
+        assert!(hub.interests().contains(&lane));
     }
 
     #[tokio::test]

@@ -311,10 +311,11 @@ fn take_partial(sink: &UsageSink) -> (u64, u64) {
     )
 }
 
-struct AbortOnDrop(Arc<AtomicBool>);
+struct AbortOnDrop(Arc<AtomicBool>, tokio_util::sync::CancellationToken);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
+        self.1.cancel();
     }
 }
 
@@ -813,7 +814,8 @@ impl super::dispatcher::NestedDispatcher {
         let c = &self.config;
         let abort = abort_flag();
         // Every exit, including this future being dropped on Stop, aborts the provider request.
-        let _abort_on_exit = AbortOnDrop(abort.clone());
+        let cancellation = c.cancel.child_token();
+        let _abort_on_exit = AbortOnDrop(abort.clone(), cancellation.clone());
         let (root, task_meta) = {
             let context = c.ccx.lock().await;
             (
@@ -845,6 +847,7 @@ impl super::dispatcher::NestedDispatcher {
             )
             .await,
         ));
+        ccx.lock().await.execution_cancellation = cancellation;
         let mut messages = Vec::new();
         if let Some(system) = system.filter(|s| !s.trim().is_empty()) {
             messages.push(ChatMessage::new("system".into(), system.into()));

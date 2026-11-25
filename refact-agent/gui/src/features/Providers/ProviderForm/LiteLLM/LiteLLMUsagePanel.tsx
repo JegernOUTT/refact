@@ -1,4 +1,5 @@
 import React from "react";
+import { skipToken } from "@reduxjs/toolkit/query";
 
 import {
   Badge,
@@ -12,6 +13,7 @@ import {
   type LiteLLMScope,
   type LiteLLMUsageResponse,
 } from "../../../../services/refact/providers";
+import { useProviderUsageScope } from "../../../../services/refact/providerUsage";
 import {
   FEATURE_STATE_LABEL,
   SCOPE_LABEL,
@@ -217,17 +219,20 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
   const [page, setPage] = React.useState(1);
 
   const rangeError = validateDateRange(range.start, range.end);
+  const identityScope = useProviderUsageScope(providerName);
   const { currentData, isError, isFetching, isLoading, refetch } =
     useGetLiteLLMUsageQuery(
-      {
-        providerName,
-        start: range.start,
-        end: range.end,
-        scope,
-        page,
-        pageSize: PAGE_SIZE,
-      },
-      { skip: rangeError !== null },
+      identityScope && rangeError === null
+        ? {
+            providerName,
+            usageScope: identityScope.revision,
+            start: range.start,
+            end: range.end,
+            scope,
+            page,
+            pageSize: PAGE_SIZE,
+          }
+        : skipToken,
     );
   const fetchedAt = formatWhen(currentData?.fetched_at);
   const state = currentData?.state;
@@ -260,7 +265,7 @@ export const LiteLLMUsagePanel: React.FC<{ providerName: string }> = ({
           <Button
             size="1"
             variant="ghost"
-            disabled={isFetching || rangeError !== null}
+            disabled={isFetching || rangeError !== null || !identityScope}
             onClick={() => void refetch()}
           >
             Refresh

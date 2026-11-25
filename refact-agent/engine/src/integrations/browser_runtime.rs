@@ -181,6 +181,7 @@ pub async fn register_browser_runtime(
         .lock()
         .await
         .insert(runtime_id.clone(), Arc::new(AMutex::new(runtime)));
+    changes::notify(changes::BrowserChange::Runtime);
     if managed {
         wake_visibility_scheduler();
     }
@@ -1229,6 +1230,23 @@ pub async fn find_runtime_by_chat_id(
     find_runtime_for_chat(app, &ChatRuntimeLookup::for_chat(chat_id)).await
 }
 
+pub async fn peek_runtime_for_chat(
+    app: &crate::app_state::AppState,
+    chat_id: &str,
+) -> Option<(String, Arc<AMutex<BrowserRuntime>>)> {
+    let records = registered_runtime_owners(app).await;
+    let owners = records.iter().map(RuntimeOwner::from).collect::<Vec<_>>();
+    let selection = select_runtime_for_chat(&owners, &ChatRuntimeLookup::for_chat(chat_id))?;
+    let runtime = app
+        .integrations
+        .browser_runtimes
+        .lock()
+        .await
+        .get(&selection.runtime_id)
+        .cloned()?;
+    Some((selection.runtime_id, runtime))
+}
+
 #[allow(dead_code)]
 pub const RELAUNCH_SETTLE: Duration = Duration::from_millis(800);
 
@@ -1394,10 +1412,17 @@ async fn reconnect_owned_runtime_before_deadline(
     )
     .await
     .map_err(|_| "Reconnect refused: runtime busy; live browser retained")?;
-    if runtime.attached_chat_id().as_deref() != Some(expected_owner) {
+    if !Arc::ptr_eq(&runtime.ownership, &owner)
+        || !owner.is_current_generation()
+        || runtime.attached_chat_id().as_deref() != Some(expected_owner)
+    {
         return Err("Reconnect refused: browser ownership changed".into());
     }
-    command_before(deadline, || runtime.reconnect_same_process())
+    let result = command_before(deadline, || runtime.reconnect_same_process());
+    if owner.render_on_demand() {
+        wake_visibility_scheduler();
+    }
+    result
 }
 
 pub async fn relaunch_runtime_for_chat(

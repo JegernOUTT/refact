@@ -2,6 +2,10 @@ import { describe, test, expect } from "vitest";
 import { render } from "../../utils/test-utils";
 import { SkillsIndicator } from "./SkillsIndicator";
 import type { RootState } from "../../app/store";
+import {
+  topicKeyId,
+  type ProjectionFrame,
+} from "../../services/refact/eventBus/protocol";
 
 function makeSkillsState(data: {
   skills_available: number;
@@ -9,36 +13,23 @@ function makeSkillsState(data: {
   skills_enabled: boolean;
   active_skill: string | null;
 }): Partial<RootState> {
+  const frame: ProjectionFrame = {
+    v: 1,
+    topic: "chat.skills",
+    scope: { kind: "project", project_id: "fixture", chat_id: "test-chat-id" },
+    epoch: "test",
+    seq: "0",
+    subscription_revision: 1,
+    type: "snapshot",
+    payload: data,
+  };
   return {
-    skillsStatusApi: {
-      queries: {
-        'getSkillsStatus("test-chat-id")': {
-          status: "fulfilled",
-          data,
-          error: undefined,
-          endpointName: "getSkillsStatus",
-          requestId: "test",
-          startedTimeStamp: Date.now(),
-          fulfilledTimeStamp: Date.now(),
-          originalArgs: "test-chat-id",
-        },
-      },
-      mutations: {},
-      provided: {},
-      subscriptions: {},
-      config: {
-        online: true,
-        focused: true,
-        middlewareRegistered: true,
-        refetchOnFocus: false,
-        refetchOnReconnect: false,
-        refetchOnMountOrArgChange: false,
-        keepUnusedDataFor: 60,
-        reducerPath: "skillsStatusApi",
-        invalidationBehavior: "delayed",
-      },
+    eventBus: {
+      status: "connected",
+      identity: { kind: "worker", project_id: "fixture", instance_id: "test" },
+      byKey: { [topicKeyId(frame)]: { frame } },
     },
-  } as unknown as Partial<RootState>;
+  };
 }
 
 describe("SkillsIndicator", () => {

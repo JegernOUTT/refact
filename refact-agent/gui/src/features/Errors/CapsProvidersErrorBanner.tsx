@@ -1,4 +1,4 @@
-import React, { useCallback } from "react";
+import React, { useCallback, useState } from "react";
 import { Flex, Text } from "@radix-ui/themes";
 import { Callout } from "../../components/Callout";
 import { Button } from "../../components/ui";
@@ -14,18 +14,35 @@ import styles from "./CapsProvidersErrorBanner.module.css";
 export type CapsProvidersErrorBannerProps = {
   onRetry: () => void;
   isRetrying: boolean;
+  capsError?: string;
+  capsAuthError?: boolean;
+  providerError?: string;
+  providerAuthError?: boolean;
 };
 
 export const CapsProvidersErrorBanner: React.FC<
   CapsProvidersErrorBannerProps
-> = ({ onRetry, isRetrying }) => {
+> = ({
+  onRetry,
+  isRetrying,
+  capsError,
+  capsAuthError,
+  providerError,
+  providerAuthError,
+}) => {
   const dispatch = useAppDispatch();
-  const message = useAppSelector(getCapsProvidersErrorMessage);
+  const legacyError = useAppSelector(getCapsProvidersErrorMessage);
+  const busError = providerError ?? capsError;
+  const [dismissedBusError, setDismissedBusError] = useState<string>();
+  if (dismissedBusError && !busError) setDismissedBusError(undefined);
+  const message =
+    legacyError ?? (dismissedBusError !== busError ? busError : undefined);
   const isAuthError = useAppSelector(getIsAuthError);
 
   const onDismiss = useCallback(() => {
+    if (busError) setDismissedBusError(busError);
     dispatch(clearCapsProvidersError());
-  }, [dispatch]);
+  }, [dispatch, busError]);
 
   if (!message) return null;
 
@@ -41,7 +58,7 @@ export const CapsProvidersErrorBanner: React.FC<
         <Flex direction="column" align="start" gap="2">
           <Text as="span">{message}</Text>
           <Flex gap="2">
-            {!isAuthError && (
+            {!isAuthError && !capsAuthError && !providerAuthError && (
               <Button
                 variant="soft"
                 size="sm"

@@ -1,4 +1,8 @@
 import { expect, test, type Page } from "@playwright/test";
+import {
+  BUDDY_TOPIC_UNAVAILABLE,
+  configureBuddyFixtureBus,
+} from "./buddy-event-bus-fixture";
 
 const BUDDY_ROUTE = "/tests/e2e/route-showcase.html?route=buddy";
 const WIDTHS = [360, 768, 1280, 1600] as const;
@@ -19,59 +23,37 @@ const REASSURING_EMPTY_COPY = [
 
 const NATIVE_PANEL_LABELS = ["Questions", "Approvals", "Buddy supervision"];
 
-const EMPTY_DECISIONS = {
-  schema_version: 1,
-  project_root: "/workspace/refact",
-  coverage: "loaded_native_sessions",
-  truncated: false,
-  questions: [],
-};
-
-const EMPTY_APPROVALS = {
-  schema_version: 1,
-  project_root: "/workspace/refact",
-  engine_identity: "showcase-engine",
-  coverage: "loaded_native_sessions",
-  truncated: false,
-  warnings: [],
-  sessions: [],
-};
-
-const supervisionContext = (supervision: boolean) => ({
-  schema_version: 1,
-  project: null,
-  worker: null,
-  authenticated_owner: null,
-  features: {
-    storage: false,
-    actions: false,
-    supervision,
-    improvement: false,
-    editorial: false,
-  },
-});
-
 type NativeFixture = "empty" | "unavailable" | "supervision-blocked";
 
 async function installNativeRoutes(page: Page, fixture: NativeFixture) {
-  const unavailable = fixture === "unavailable";
-  await page.route("**/v1/buddy/decisions/current*", (route) =>
-    unavailable
-      ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-      : route.fulfill({ json: EMPTY_DECISIONS }),
-  );
-  await page.route("**/v1/buddy/approvals/current*", (route) =>
-    unavailable
-      ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-      : route.fulfill({ json: EMPTY_APPROVALS }),
-  );
-  await page.route("**/v1/buddy/supervision/context*", (route) =>
-    unavailable
-      ? route.fulfill({ status: 503, json: { detail: "unavailable" } })
-      : route.fulfill({
-          json: supervisionContext(fixture === "supervision-blocked"),
-        }),
-  );
+  if (fixture === "unavailable") {
+    const unavailable = { status: "unavailable" };
+    await configureBuddyFixtureBus(page, {
+      "buddy.decisions": unavailable,
+      "buddy.approvals": unavailable,
+      "buddy.supervision": BUDDY_TOPIC_UNAVAILABLE,
+    });
+  } else if (fixture === "supervision-blocked") {
+    await configureBuddyFixtureBus(page, {
+      "buddy.supervision": {
+        privileged: true,
+        context: {
+          schema_version: 1,
+          project: null,
+          worker: null,
+          authenticated_owner: null,
+          features: {
+            storage: false,
+            actions: false,
+            supervision: true,
+            improvement: false,
+            editorial: false,
+          },
+        },
+        mandates: [],
+      },
+    });
+  }
 }
 
 async function openBuddy(
@@ -314,7 +296,7 @@ test.describe("Buddy layout", () => {
     for (const copy of REASSURING_EMPTY_COPY) {
       await expect(
         page.getByText(copy, { exact: false }),
-        `503 rendered the reassuring copy "${copy}"`,
+        `an unavailable projection rendered the reassuring copy "${copy}"`,
       ).toHaveCount(0);
     }
   });

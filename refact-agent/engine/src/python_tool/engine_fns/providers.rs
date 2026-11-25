@@ -57,16 +57,6 @@ pub fn functions() -> Vec<EngineFn> {
             preview: None,
             timeout: None,
         },
-        EngineFn {
-            name: "providers.pressure",
-            summary: "Request concurrency, backoff and circuit-breaker state per provider credential (keys are hashes, not secrets).",
-            class: EngineClass::Read,
-            input: || json!({"type":"object","additionalProperties":false,"properties":{}}),
-            output: || Some(json!({"type":"object","required":["enabled","buckets"],"properties":{"enabled":{"type":"boolean"},"buckets":{"type":"array","items":{"type":"object","properties":{"bucket":{"type":"string"},"limit":{"type":"integer"},"in_flight":{"type":"integer"},"interactive_in_flight":{"type":"integer"},"consecutive_successes":{"type":"integer"},"consecutive_retryable_failures":{"type":"integer"},"retry_after_until_ms":{"type":"integer"},"breaker":{"type":"object"}}}}}})),
-            handler: pressure,
-            preview: None,
-            timeout: None,
-        },
     ]
     .into_iter()
     .chain(change_functions())
@@ -272,40 +262,6 @@ fn available_models<'a>(
             response.source
         );
         Ok(EngineOutput::new(data, text))
-    })
-}
-
-fn pressure<'a>(
-    _ctx: &'a EngineCtx,
-    _args: &'a Value,
-) -> BoxFuture<'a, Result<EngineOutput, EngineError>> {
-    Box::pin(async move {
-        let Some(registry) = refact_providers::pressure::pressure_registry() else {
-            return Ok(EngineOutput::new(
-                json!({"enabled":false,"buckets":[]}),
-                "provider pressure control is off",
-            ));
-        };
-        let mut buckets = to_value(registry.snapshots())?;
-        let mut cooling = 0;
-        for bucket in buckets.as_array_mut().into_iter().flatten() {
-            if let Some(reason) = bucket.pointer_mut("/breaker/reason") {
-                if let Some(text) = reason.as_str() {
-                    *reason = json!(scrub_text(text, &[]));
-                }
-            }
-            if !bucket["breaker"].is_null() || !bucket["retry_after_until_ms"].is_null() {
-                cooling += 1;
-            }
-            if let Some(map) = bucket.as_object_mut() {
-                map.retain(|_, v| !v.is_null());
-            }
-        }
-        let count = buckets.as_array().map_or(0, Vec::len);
-        Ok(EngineOutput::new(
-            json!({"enabled":true,"buckets":buckets}),
-            format!("{count} buckets, {cooling} cooling down"),
-        ))
     })
 }
 

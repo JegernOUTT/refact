@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use refact_chat_api::{ChatEvent, PythonApprovalDecisionKind as Decision, PythonApprovalRequest};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_state::AppState;
@@ -55,9 +55,19 @@ pub(crate) struct Run {
     deadline: Option<tokio::time::Instant>,
 }
 
+pub(crate) struct WorkspaceChanges(pub broadcast::Sender<String>);
+
+impl Default for WorkspaceChanges {
+    fn default() -> Self {
+        Self(broadcast::channel(256).0)
+    }
+}
+
 #[derive(Default)]
 pub struct PythonToolRuntime {
     pub registry: super::registry::KernelRegistry,
+    pub(crate) task_bus: crate::event_bus::task_state::Cache,
+    pub(crate) task_goal_changes: WorkspaceChanges,
     pub approvals: ApprovalBroker,
     pub tickets: Mutex<HashMap<(String, String), super::registry::TurnTicket>>,
     pub detached: Mutex<HashMap<(String, String), String>>,
@@ -72,6 +82,7 @@ pub struct RunGuard {
     runs: Arc<Mutex<HashMap<(String, String), Run>>>,
     key: (String, String),
     token: CancellationToken,
+    workspace_changes: broadcast::Sender<String>,
 }
 
 impl RunGuard {
@@ -90,6 +101,7 @@ impl Drop for RunGuard {
         let mut runs = self.runs.lock().unwrap();
         if runs.get(&self.key).is_some_and(|run| run.id == self.id) {
             runs.remove(&self.key);
+            let _ = self.workspace_changes.send(self.key.0.clone());
         }
     }
 }
@@ -112,8 +124,17 @@ pub(crate) fn needs_person(request: &PythonApprovalRequest) -> bool {
 
 impl PythonToolRuntime {
     pub fn register_run(&self, chat_id: &str, tool_call_id: &str, run_id: &str) -> RunGuard {
+        self.register_run_with_token(chat_id, tool_call_id, run_id, CancellationToken::new())
+    }
+
+    pub(crate) fn register_run_with_token(
+        &self,
+        chat_id: &str,
+        tool_call_id: &str,
+        run_id: &str,
+        token: CancellationToken,
+    ) -> RunGuard {
         let key = (chat_id.to_string(), tool_call_id.to_string());
-        let token = CancellationToken::new();
         let id = uuid::Uuid::new_v4();
         if let Some(previous) = self.runs.lock().unwrap().insert(
             key.clone(),
@@ -126,6 +147,7 @@ impl PythonToolRuntime {
         ) {
             previous.token.cancel();
         }
+        let _ = self.registry.workspace_changes().0.send(chat_id.into());
         RunGuard {
             id,
             run_id: run_id.into(),
@@ -133,6 +155,7 @@ impl PythonToolRuntime {
             runs: self.runs.clone(),
             key,
             token,
+            workspace_changes: self.registry.workspace_changes().0.clone(),
         }
     }
 
@@ -488,12 +511,10 @@ impl ApprovalBroker {
                 session.touch();
             }
             drop(session);
-            crate::chat::trajectories::maybe_save_trajectory_with_intent(
+            crate::chat::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc(app, chat_id).await?,
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         let outcome = match decision {
             Decision::AllowOnce => ApprovalOutcome::Allowed {

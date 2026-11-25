@@ -2,21 +2,20 @@ import { fireEvent, waitFor } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it, vi } from "vitest";
 
-import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
 import {
   ChatThreadProvider,
   selectThreadTextFilesById,
 } from "../../features/Chat/Thread";
 import { setBackendStatus } from "../../features/Connection";
 import { createDefaultChatState, render } from "../../utils/test-utils";
-import { server } from "../../utils/mockServer";
+import { goodCaps, server } from "../../utils/mockServer";
 import { DropzoneProvider } from "./Dropzone";
 
 describe("DropzoneProvider", () => {
   it("rejects an unknown binary without reading it as text", async () => {
     server.use(
       http.get("*/v1/ping", () => HttpResponse.text("pong")),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
+      goodCaps,
       http.get("*/v1/chat-modes", () =>
         HttpResponse.json({ modes: [], errors: [] }),
       ),
@@ -74,7 +73,7 @@ describe("DropzoneProvider", () => {
   it("keeps Buddy companion chats text-only", async () => {
     server.use(
       http.get("*/v1/ping", () => HttpResponse.text("pong")),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
+      goodCaps,
       http.get("*/v1/chat-modes", () =>
         HttpResponse.json({ modes: [], errors: [] }),
       ),

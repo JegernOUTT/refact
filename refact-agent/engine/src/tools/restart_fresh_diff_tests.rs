@@ -87,12 +87,15 @@ impl Fixture {
             Arc::new(crate::caps::ChatModelRecord::default()),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut app = AppState::from_gcx(gcx.clone()).await;
         app.work_scheduler = Arc::new(refact_work_core::AdmissionScheduler::new(

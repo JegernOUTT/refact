@@ -112,13 +112,8 @@ interface PendingRemoval {
   origin: string | null;
 }
 
-const DISCOVERY_RETRY_MS = 3000;
-const DISCOVERY_MAX_RETRIES = 10;
-
 export function PrivacySettingsSection() {
-  const policyQuery = useGetPrivacyPolicyQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
+  const policyQuery = useGetPrivacyPolicyQuery();
   const statusQuery = useGetPrivacyStatusQuery(undefined);
   const [updatePolicy, updateState] = useUpdatePrivacyPolicyMutation();
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -137,8 +132,6 @@ export function PrivacySettingsSection() {
   const [matrixOpen, setMatrixOpen] = useState(false);
   const matrixRef = useRef<HTMLDivElement>(null);
   const matrixWasOpenRef = useRef(false);
-  const discoveryRetriesRef = useRef(0);
-  const discoveryOwnRefetchRef = useRef(false);
   const draftOriginsRef = useRef<(string | null)[]>([]);
   const reducedMotion = useReducedMotion();
 
@@ -153,42 +146,6 @@ export function PrivacySettingsSection() {
   }, [matrixOpen, reducedMotion]);
 
   const data = policyQuery.data;
-  const discoveryDeferred = data?.discovery_deferred === true;
-  const policyFetching = policyQuery.isFetching;
-  const policyStartedAt = policyQuery.startedTimeStamp;
-  const policyFulfilledAt = policyQuery.fulfilledTimeStamp;
-  const refetchPolicy = policyQuery.refetch;
-
-  useEffect(() => {
-    if (policyStartedAt === undefined) return;
-    if (discoveryOwnRefetchRef.current) {
-      discoveryOwnRefetchRef.current = false;
-      return;
-    }
-    discoveryRetriesRef.current = 0;
-  }, [policyStartedAt]);
-
-  useEffect(() => {
-    if (!discoveryDeferred) {
-      discoveryRetriesRef.current = 0;
-      return;
-    }
-    if (policyFetching) return;
-    if (discoveryRetriesRef.current >= DISCOVERY_MAX_RETRIES) return;
-    const timer = setTimeout(() => {
-      discoveryRetriesRef.current += 1;
-      discoveryOwnRefetchRef.current = true;
-      void refetchPolicy();
-    }, DISCOVERY_RETRY_MS);
-    return () => clearTimeout(timer);
-  }, [
-    discoveryDeferred,
-    policyFetching,
-    policyStartedAt,
-    policyFulfilledAt,
-    refetchPolicy,
-  ]);
-
   const setZoneDraft = useCallback(
     (zones: PrivacyZone[], origins: (string | null)[]) => {
       draftZonesRef.current = zones;
@@ -409,9 +366,9 @@ export function PrivacySettingsSection() {
       >
         <ErrorState
           title="Failed to load privacy policy"
-          description="The privacy policy endpoint could not be reached."
+          description="The privacy policy projection is unavailable."
           retry={
-            <Button variant="soft" onClick={() => void policyQuery.refetch()}>
+            <Button variant="soft" onClick={policyQuery.refetch}>
               Retry
             </Button>
           }

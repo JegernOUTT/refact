@@ -2,6 +2,7 @@ import {
   useEffect,
   useCallback,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -14,11 +15,12 @@ import {
   type ArtifactPolicy,
 } from "../../components/Markdown/ArtifactPolicyContext";
 import {
-  reviewApi,
   reviewErrorMessage,
   useGetReviewByChatQuery,
   useGetReviewStackByChatQuery,
+  type Review,
 } from "../../services/refact/review";
+import { useBusConnection } from "../../services/refact/eventBus/store";
 import { useAppSelector } from "../../hooks";
 import {
   selectRuntimeById,
@@ -29,7 +31,7 @@ import {
   ReviewAcceptedNavigationContext,
 } from "./ReviewCanvas";
 import { ReviewStackSurface } from "./ReviewStackSurface";
-import { ReviewReadOnlyContext } from "./readOnly";
+import { useReviewNativeTargetBlocked } from "./readOnly";
 import styles from "./Review.module.css";
 import { ReviewSplitHandle } from "./ReviewSplitHandle";
 import splitStyles from "./ReviewSplitHandle.module.css";
@@ -39,7 +41,6 @@ export type ReviewChatSurfaceProps = {
   children: ReactNode;
 };
 
-const REVIEW_POLL_MS = 15000;
 const MIN_CHAT_WIDTH = 272;
 const MAX_DEFAULT_CHAT_WIDTH = 460;
 const REVIEW_ARTIFACT_POLICY: ArtifactPolicy = {
@@ -72,42 +73,48 @@ export function ReviewChatSurface({
   const ready = useAppSelector(
     (state) => selectRuntimeById(state, chatId)?.snapshot_received ?? false,
   );
-  const cached = useAppSelector(
-    (state) =>
-      reviewApi.endpoints.getReviewByChat.select({ chatId })(state).data,
-  );
-  const { data, currentData, error, isFetching, refetch } =
-    useGetReviewByChatQuery(
-      { chatId },
-      {
-        refetchOnMountOrArgChange: true,
-        refetchOnFocus: true,
-        refetchOnReconnect: true,
-        skipPollingIfUnfocused: true,
-        pollingInterval: REVIEW_POLL_MS,
-      },
-    );
+  const { status } = useBusConnection();
+  const targetBlocked = useReviewNativeTargetBlocked();
+  const reviewQuery = useGetReviewByChatQuery({ chatId });
   const mode = useAppSelector((state) => selectThreadModeById(state, chatId));
-  const stackQuery = useGetReviewStackByChatQuery(
-    { chatId },
-    {
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-      skipPollingIfUnfocused: true,
-      pollingInterval: REVIEW_POLL_MS,
-    },
-  );
+  const stackQuery = useGetReviewStackByChatQuery({ chatId });
   const stack =
     stackQuery.data?.owner_chat_id === chatId ? stackQuery.data : null;
+  const stackCut = stackQuery.data === null ? null : stack ?? undefined;
+  const ownReview =
+    !reviewQuery.isError && reviewQuery.data?.owner_chat_id === chatId
+      ? reviewQuery.data
+      : null;
+  const admittedStandalone = useRef<Review | null>(null);
+  const standaloneFresh =
+    stackCut === null &&
+    status === "connected" &&
+    !stackQuery.isFetching &&
+    !reviewQuery.isFetching;
+  const retainedStandalone =
+    stackCut === null &&
+    ownReview !== null &&
+    admittedStandalone.current?.id === ownReview.id &&
+    admittedStandalone.current.owner_chat_id === chatId
+      ? admittedStandalone.current
+      : null;
+  useLayoutEffect(() => {
+    if (standaloneFresh) admittedStandalone.current = ownReview;
+    else admittedStandalone.current = retainedStandalone;
+  }, [ownReview, retainedStandalone, standaloneFresh]);
+  const review =
+    stack !== null || standaloneFresh ? ownReview : retainedStandalone;
   // The canvas does not wait for the chat transcript; it stays read-only until it arrives.
-  const available = data ?? cached;
-  const review = available?.owner_chat_id === chatId ? available : null;
-  const stale =
-    review !== null &&
-    (!ready || error !== undefined || currentData === undefined);
-  const unavailable = ready && review !== null && error !== undefined;
-  const hasWorkspace = review !== null || stack !== null;
+  const stale = !ready || status !== "connected";
+  const stackStale =
+    stale ||
+    stackQuery.isFetching ||
+    (stack === null && stackQuery.data !== null);
+  const hasWorkspace = !targetBlocked && (review !== null || stack !== null);
+  const hasError =
+    targetBlocked || (ready && (reviewQuery.isError || stackQuery.isError));
+  const refreshingWorkspace =
+    stackQuery.isFetching || (stack === null && reviewQuery.isFetching);
   const narrow = containerWidth > 0 && containerWidth <= 680;
   const resizable = hasWorkspace && !narrow && containerWidth > 0;
   const acceptNavigation = useCallback(
@@ -184,30 +191,58 @@ export function ReviewChatSurface({
             controls={chatSlotId}
           />
         )}
-        {hasWorkspace && (
+        {(hasWorkspace || hasError) && (
           <div
             className={styles.canvasSlot}
             id={canvasSlotId}
-            hidden={narrow && focusedSurface !== "canvas"}
+            hidden={hasWorkspace && narrow && focusedSurface !== "canvas"}
           >
-            {unavailable && (
+            {hasWorkspace &&
+              (status === "reconnecting" || refreshingWorkspace) && (
+                <p className={styles.notice} role="status">
+                  Waiting for a fresh Review snapshot. Showing the last loaded
+                  state read-only.
+                </p>
+              )}
+            {targetBlocked && (
+              <p className={styles.notice} role="alert">
+                Review cannot verify the changed IDE connection. Reopen the IDE
+                chat view to establish a new connection.
+              </p>
+            )}
+            {!targetBlocked && reviewQuery.error && (
               <div className={styles.notice} role="alert">
                 <span className={styles.grow}>
-                  Review unavailable: {reviewErrorMessage(error)}. Showing the
-                  last loaded state read-only.
+                  Review unavailable: {reviewErrorMessage(reviewQuery.error)}.
                 </span>
                 <Button
                   type="button"
                   size="sm"
                   variant="ghost"
-                  loading={isFetching}
-                  onClick={() => void refetch()}
+                  loading={reviewQuery.isFetching}
+                  onClick={reviewQuery.refetch}
                 >
                   Retry
                 </Button>
               </div>
             )}
-            <ReviewReadOnlyContext.Provider value={stale}>
+            {!targetBlocked && stackQuery.error && (
+              <div className={styles.notice} role="alert">
+                <span className={styles.grow}>
+                  Stack unavailable: {reviewErrorMessage(stackQuery.error)}.
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  loading={stackQuery.isFetching}
+                  onClick={stackQuery.refetch}
+                >
+                  Retry stack
+                </Button>
+              </div>
+            )}
+            {!targetBlocked && (
               <ArtifactPolicyProvider value={REVIEW_ARTIFACT_POLICY}>
                 <ReviewAcceptedNavigationContext.Provider
                   value={acceptNavigation}
@@ -217,17 +252,18 @@ export function ReviewChatSurface({
                   >
                     <ReviewStackSurface
                       chatId={chatId}
+                      stack={stack}
                       review={review}
-                      stale={
-                        stale ||
-                        !ready ||
-                        (stack !== null && stackQuery.error !== undefined)
+                      stale={stackStale}
+                      reviewStale={
+                        reviewQuery.isFetching || reviewQuery.isError
                       }
+                      stackCut={stackCut}
                     />
                   </ReviewSurfaceActiveContext.Provider>
                 </ReviewAcceptedNavigationContext.Provider>
               </ArtifactPolicyProvider>
-            </ReviewReadOnlyContext.Provider>
+            )}
           </div>
         )}
       </div>

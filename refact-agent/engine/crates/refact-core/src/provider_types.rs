@@ -316,7 +316,7 @@ mod legacy_defaults_input_tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProviderDefaults {
     #[serde(default)]
     pub chat: ModelTypeDefaults,
@@ -333,6 +333,13 @@ pub struct ProviderDefaults {
 }
 
 impl ProviderDefaults {
+    pub fn from_yaml_read_only(content: Option<&str>) -> Result<Self, serde_yaml::Error> {
+        let Some(content) = content else { return Ok(Self::default()); };
+        let mut defaults: Self = serde_yaml::from_str(content)?;
+        defaults.normalize_model_references();
+        Ok(defaults)
+    }
+
     fn clear_invalid_generic_gpt56_models(&mut self) -> bool {
         let mut changed = false;
         changed |= clear_invalid_generic_gpt56_model_field(&mut self.chat.model);

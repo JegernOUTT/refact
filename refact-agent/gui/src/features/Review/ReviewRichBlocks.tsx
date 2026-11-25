@@ -46,7 +46,7 @@ import {
 } from "./model";
 import { revealReview } from "./reviewNavigation";
 import { setHighlightsEffect, type LineRange } from "./diff/reviewHighlights";
-import { useReviewReadOnly } from "./readOnly";
+import { useReviewAuthority, useReviewReadOnly } from "./readOnly";
 import { PublishChoice, usePublishToPr } from "./ReviewRemote";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import styles from "./ReviewDocument.module.css";
@@ -150,9 +150,10 @@ export function BlockQuestion({
     shared ? shared.update(key, value) : setLocal(value);
   const [send, state] = useAddReviewCommentMutation();
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const submitting = useRef(false);
   const submit = async () => {
-    if (readOnly || submitting.current || state.isLoading || !draft.body.trim())
+    if (!pin() || submitting.current || state.isLoading || !draft.body.trim())
       return;
     submitting.current = true;
     const request = draft.request ?? {
@@ -223,8 +224,9 @@ export function BlockQuestion({
             placeholder="Ask a question about this explanation…"
             value={draft.body}
             readOnly={!!draft.request}
-            disabled={readOnly}
-            onChange={(body) => update({ body })}
+            onChange={(body) => {
+              if (!draft.request) update({ body });
+            }}
           />
           {draft.error && (
             <p role="alert" className={styles.error}>
@@ -349,6 +351,7 @@ function NativeBlock({ review, block }: { review: Review; block: RichBlock }) {
   const [counts, setCounts] = useState<{ left: number; right: number }>();
   const ancestors = useContext(RichAncestorThreads);
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const navigate = useContext(RichNavigationContext);
   const navigateFile = useContext(RichFileNavigationContext);
   const discussions = useInlineDiscussions({
@@ -371,7 +374,8 @@ function NativeBlock({ review, block }: { review: Review; block: RichBlock }) {
     focusAllowed: () => false,
   });
   const comment = async (pane: PaneId, range: LineRange) => {
-    if (!panes || readOnly) return;
+    const current = pin();
+    if (!panes || !current) return;
     const source = panes[pane];
     const result = await resolve({
       reviewId: review.id,
@@ -381,6 +385,7 @@ function NativeBlock({ review, block }: { review: Review; block: RichBlock }) {
       start_line: range.startLine,
       end_line: range.endLine,
     });
+    if (!current()) return;
     if (result.data) {
       const fresh = result.data;
       setDraftAnchors((current) =>
@@ -901,9 +906,10 @@ export function SharedReviewComposer({
     shared ? shared.update(key, value) : setLocal(value);
   const [send, state] = useAddReviewCommentMutation();
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const publish = usePublishToPr() && publishable;
   const submit = async () => {
-    if (readOnly || submitting.current || state.isLoading || !draft.body.trim())
+    if (!pin() || submitting.current || state.isLoading || !draft.body.trim())
       return;
     submitting.current = true;
     const request = draft.request ?? {
@@ -970,8 +976,9 @@ export function SharedReviewComposer({
           }
           value={draft.body}
           readOnly={!!draft.request}
-          disabled={readOnly}
-          onChange={(body) => update({ body })}
+          onChange={(body) => {
+            if (!draft.request) update({ body });
+          }}
         />
       </label>
       {draft.error && (

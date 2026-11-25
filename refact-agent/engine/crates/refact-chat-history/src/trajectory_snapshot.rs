@@ -1,9 +1,42 @@
+use refact_chat_api::versioned_settings::SettingsRevision;
 use refact_chat_api::{
     BuddyThreadMeta, ClaudeCodeIdentity, FrozenRequestPrefix, GoalLedgerEntry, GoalSnapshot,
     StoredAppWorkspace, TaskMeta, ThreadParams, WorktreeMeta,
 };
 use refact_core::chat_types::{ChatMessage, DeliveryStatusRecord, PendingDelivery};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendReceiptDisposition {
+    Accepted,
+    Preparing,
+    Parked,
+    Dispatched,
+    Completed,
+    Rejected,
+    OutcomeUnknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotSendReceipt {
+    pub request_id: String,
+    pub input_digest: String,
+    pub accepted_revision: SettingsRevision,
+    pub client_message_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub disposition: SendReceiptDisposition,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SnapshotPersistence {
+    pub generation: String,
+    pub version: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_receipts: Vec<SnapshotSendReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupted_draft: Option<ChatMessage>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingBrowserDecisionSnapshot {
@@ -27,8 +60,8 @@ pub struct TrajectorySnapshot {
     pub tool_use: String,
     pub messages: Vec<ChatMessage>,
     pub created_at: String,
-    pub boost_reasoning: bool,
-    pub checkpoints_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost_reasoning: Option<bool>,
     pub context_tokens_cap: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compression_cap: Option<usize>,
@@ -85,6 +118,8 @@ pub struct TrajectorySnapshot {
     pub pending_browser_decision: Option<PendingBrowserDecisionSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_workspace: Option<StoredAppWorkspace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence: Option<SnapshotPersistence>,
 }
 
 fn tolerant_goal_ledger<'de, D>(deserializer: D) -> Result<Vec<GoalLedgerEntry>, D::Error>
@@ -114,8 +149,7 @@ impl TrajectorySnapshot {
             tool_use: thread.tool_use.clone(),
             messages,
             created_at,
-            boost_reasoning: thread.boost_reasoning.unwrap_or(false),
-            checkpoints_enabled: thread.checkpoints_enabled,
+            boost_reasoning: thread.boost_reasoning,
             context_tokens_cap: thread.context_tokens_cap,
             recovery: None,
             recovery_policy: thread.recovery_policy.clone(),
@@ -158,6 +192,7 @@ impl TrajectorySnapshot {
             goal_verification_blocked_until_ms: None,
             pending_browser_decision: None,
             app_workspace: thread.app_workspace.clone(),
+            persistence: None,
         }
     }
 }
@@ -205,6 +240,61 @@ mod tests {
             "2026-06-18T00:00:00Z".to_string(),
             1,
         )
+    }
+
+    #[test]
+    fn persistence_metadata_is_optional_and_roundtrips() {
+        use refact_chat_api::versioned_settings::SettingsIncarnation;
+
+        let mut snapshot = snapshot();
+        let original = serde_json::to_value(&snapshot).unwrap();
+        assert!(original.get("persistence").is_none());
+        assert!(
+            serde_json::from_value::<TrajectorySnapshot>(original.clone())
+                .unwrap()
+                .persistence
+                .is_none()
+        );
+        snapshot.persistence = Some(SnapshotPersistence {
+            generation: "owner-generation".into(),
+            version: 1,
+            send_receipts: vec![SnapshotSendReceipt {
+                request_id: "request".into(),
+                input_digest: "digest".into(),
+                accepted_revision: SettingsRevision::initial(SettingsIncarnation::fresh()),
+                client_message_id: Some("optimistic".into()),
+                turn_id: Some("turn".into()),
+                disposition: SendReceiptDisposition::OutcomeUnknown,
+            }],
+            interrupted_draft: Some(ChatMessage::new("assistant".into(), "interrupted".into())),
+        });
+        let mut encoded = serde_json::to_value(&snapshot).unwrap();
+        let restored = serde_json::from_value::<TrajectorySnapshot>(encoded.clone()).unwrap();
+        assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
+        encoded.as_object_mut().unwrap().remove("persistence");
+        assert_eq!(encoded, original);
+    }
+
+    #[test]
+    fn trajectory_snapshot_boost_reasoning_roundtrips_optional_boolean() {
+        for boost_reasoning in [None, Some(false), Some(true)] {
+            let thread = ThreadParams {
+                boost_reasoning,
+                ..Default::default()
+            };
+            let snapshot = TrajectorySnapshot::from_thread_parts(
+                "reasoning-chat".to_string(),
+                &thread,
+                Vec::new(),
+                "2026-06-18T00:00:00Z".to_string(),
+                1,
+            );
+            let value = serde_json::to_value(snapshot).unwrap();
+            let expected = boost_reasoning.map(serde_json::Value::Bool);
+            assert_eq!(value.get("boost_reasoning"), expected.as_ref());
+            let restored: TrajectorySnapshot = serde_json::from_value(value).unwrap();
+            assert_eq!(restored.boost_reasoning, boost_reasoning);
+        }
     }
 
     #[test]

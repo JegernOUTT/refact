@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { ArrowLeft, Gauge, RefreshCw, RotateCcw } from "lucide-react";
 
 import {
@@ -25,46 +25,18 @@ import { LiveQueueDiagnostics } from "./LiveQueueDiagnostics";
 import { TrajectorySettingsPanel } from "./TrajectorySettingsPanel";
 import styles from "./PerformancePage.module.css";
 
-export const PERFORMANCE_POLLING_INTERVAL_MS = 5_000;
-
-function isDocumentVisible(): boolean {
-  return (
-    typeof document === "undefined" || document.visibilityState !== "hidden"
-  );
-}
-
-function useDocumentVisibility(): boolean {
-  const [visible, setVisible] = useState(isDocumentVisible);
-
-  useEffect(() => {
-    const onVisibilityChange = () => setVisible(isDocumentVisible());
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    return () =>
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-  }, []);
-
-  return visible;
-}
-
 export type PerformancePageProps = {
   onBack: () => void;
 };
 
 export function PerformancePage({ onBack }: PerformancePageProps) {
-  const visible = useDocumentVisibility();
-  const visibilityInitialized = useRef(false);
   const {
     data: telemetry,
     isError,
     isFetching,
     isLoading,
     refetch,
-  } = useGetPerformanceTelemetryQuery(undefined, {
-    pollingInterval: visible ? PERFORMANCE_POLLING_INTERVAL_MS : 0,
-    refetchOnFocus: true,
-    refetchOnReconnect: true,
-    skipPollingIfUnfocused: true,
-  });
+  } = useGetPerformanceTelemetryQuery();
   const [setEnabled, setEnabledState] =
     useSetPerformanceTelemetryEnabledMutation();
   const [resetTelemetry, resetState] = useResetPerformanceTelemetryMutation();
@@ -72,39 +44,29 @@ export function PerformancePage({ onBack }: PerformancePageProps) {
 
   const refresh = useCallback(() => {
     setActionError(null);
-    void refetch();
+    refetch();
   }, [refetch]);
-
-  useEffect(() => {
-    if (!visibilityInitialized.current) {
-      visibilityInitialized.current = true;
-      return;
-    }
-    if (visible) refresh();
-  }, [refresh, visible]);
 
   const changeCollection = useCallback(
     async (enabled: boolean) => {
       setActionError(null);
       try {
         await setEnabled(enabled).unwrap();
-        await refetch();
       } catch {
         setActionError("Could not update telemetry collection.");
       }
     },
-    [refetch, setEnabled],
+    [setEnabled],
   );
 
   const reset = useCallback(async () => {
     setActionError(null);
     try {
       await resetTelemetry(undefined).unwrap();
-      await refetch();
     } catch {
       setActionError("Could not reset telemetry.");
     }
-  }, [refetch, resetTelemetry]);
+  }, [resetTelemetry]);
 
   const collectionEnabled = telemetry?.enabled === true;
   const rollouts = Object.entries(telemetry?.rollout_switches ?? {});

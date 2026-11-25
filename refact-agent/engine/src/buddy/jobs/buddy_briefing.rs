@@ -84,6 +84,7 @@ impl BuddyJob for BuddyBriefingJob {
                 ..Default::default()
             };
         }
+        let _ = gcx.buddy.buddy_events_tx.send(crate::buddy::events::BuddyEvent::BriefingChanged);
         let mut event = crate::buddy::actor::make_runtime_event(
             "buddy_briefing",
             "Morning briefing ready",

@@ -52,6 +52,7 @@ pub struct RuntimeServices {
     pub shutdown_flag: Arc<AtomicBool>,
     pub cmdline: Arc<CommandLine>,
     pub http_client: reqwest::Client,
+    pub(crate) client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
@@ -110,7 +111,6 @@ pub struct IntegrationServices {
     pub browser_runtimes: Arc<AMutex<HashMap<String, Arc<AMutex<BrowserRuntime>>>>>,
     pub ext_cache_generation: Arc<AtomicU64>,
     pub project_registry_cache: Arc<StdRwLock<RegistryCacheManager>>,
-    pub init_shadow_repos_lock: Arc<AMutex<bool>>,
     pub git_operations_abort_flag: Arc<AtomicBool>,
 }
 
@@ -197,12 +197,10 @@ impl EngineChatSessionFacade {
             let should_save = session.trajectory_dirty;
             drop(session);
             if should_save {
-                chat::trajectories::maybe_save_trajectory_with_intent(
+                chat::trajectories::maybe_save_trajectory_background(
                     app,
                     session_arc,
-                    chat::types::TrajectoryCommitIntent::Required,
-                )
-                .await;
+                );
             }
             return Ok(());
         }
@@ -488,6 +486,28 @@ impl ChatSessionFacade for EngineChatSessionFacade {
         }
     }
 
+    async fn wait_for_session_not_running(&self, chat_id: &str) -> Result<(), String> {
+        let session = self.gcx.chat_sessions.read().await.get(chat_id).cloned();
+        let Some(session) = session else { return Ok(()); };
+        let state_changed = session.lock().await.state_changed.clone();
+        loop {
+            let changed = state_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let state = session.lock().await;
+                if state.closed || !matches!(state.runtime.state,
+                    refact_runtime_api::SessionState::Generating | refact_runtime_api::SessionState::ExecutingTools) {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = self.gcx.shutdown.cancelled() => return Err("Engine shutdown interrupted agent stop wait".into()),
+                _ = changed => {},
+            }
+        }
+    }
+
     async fn maybe_save_session(&self, chat_id: &str) -> Result<(), String> {
         let session_arc = {
             let sessions = self.gcx.chat_sessions.read().await;
@@ -505,21 +525,14 @@ impl ChatSessionFacade for EngineChatSessionFacade {
             if !crate::tasks::storage::bound_task_matches(task_id.as_deref())? {
                 return Err("Accepted task session lost its task binding".into());
             }
-            trajectories::try_save_trajectory_with_intent(
-                AppState::from_gcx(self.gcx.clone()).await,
-                session_arc,
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await?;
+            trajectories::maybe_save_trajectory_background(AppState::from_gcx(self.gcx.clone()).await, session_arc);
             return Ok(());
         }
         if let Some(session_arc) = session_arc {
-            trajectories::maybe_save_trajectory_with_intent(
+            trajectories::maybe_save_trajectory_background(
                 AppState::from_gcx(self.gcx.clone()).await,
                 session_arc,
-                crate::chat::types::TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         Ok(())
     }

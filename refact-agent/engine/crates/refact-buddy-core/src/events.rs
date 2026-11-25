@@ -55,4 +55,10 @@ pub enum BuddyEvent<Diagnostic = serde_json::Value> {
     DraftRemoved {
         draft_id: String,
     },
+    ServiceChanged,
+    ConversationsChanged,
+    ReceiptsChanged,
+    BriefingChanged,
+    SpeechDecisionsChanged,
+    DiagnosticsPersisted,
 }

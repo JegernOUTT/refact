@@ -6,7 +6,7 @@ import { getEngineEndpointIdentity } from "../../services/refact/apiUrl";
 import {
   isTerminalToolJob,
   useCancelToolJobMutation,
-  useGetToolJobQuery,
+  useToolJobStatus,
   type ToolJobReceipt,
 } from "../../services/refact/toolJobs";
 import { Button, StatusDot } from "../ui";
@@ -22,33 +22,25 @@ function PendingReview({ receipt }: { receipt: ToolJobReceipt }) {
   const [cancel, cancellation] = useCancelToolJobMutation();
   const [requested, setRequested] = useState(false);
   const [cancelError, setCancelError] = useState(false);
-  const [finished, setFinished] = useState(false);
   const args = { chatId: receipt.chat_id, jobId: receipt.job_id, endpoint };
-  const { currentData, isError } = useGetToolJobQuery(args, {
-    skip: changed,
-    pollingInterval: finished ? 0 : 3000,
-    skipPollingIfUnfocused: true,
-  });
-  const matching =
-    !changed &&
-    currentData?.receipt.tool_call_id === receipt.tool_call_id &&
-    currentData.receipt.turn_id === receipt.turn_id &&
-    currentData.receipt.tool_name === receipt.tool_name &&
-    currentData.receipt.model === receipt.model;
-  const status = matching ? currentData.status : receipt.status;
+  const {
+    status: liveStatus,
+    isError,
+    isFetching,
+  } = useToolJobStatus(changed ? undefined : receipt);
+  const status = liveStatus ?? receipt.status;
   const unavailable = changed || isError;
   const terminal = isTerminalToolJob(status);
-  if (!finished && matching && terminal) setFinished(true);
   const label = unavailable
     ? "Review preparation status unavailable"
     : status === "cancelled"
       ? "Review preparation cancelled — you can send a new message"
       : status === "failed" || status === "unknown"
         ? "Review preparation unavailable — you can send a new message"
-        : requested || status === "cancel_requested"
-          ? "Review preparation cancellation requested"
-          : status === "succeeded"
-            ? "Review preparation finished — waiting for context attachment"
+        : status === "succeeded"
+          ? "Review preparation finished — waiting for context attachment"
+          : requested || status === "cancel_requested"
+            ? "Review preparation cancellation requested"
             : "Preparing review… You can keep writing";
   const onCancel = async () => {
     setCancelError(false);
@@ -70,7 +62,8 @@ function PendingReview({ receipt }: { receipt: ToolJobReceipt }) {
           variant="ghost"
           disabled={
             unavailable ||
-            !matching ||
+            isFetching ||
+            liveStatus === undefined ||
             requested ||
             cancellation.isLoading ||
             status === "cancel_requested"

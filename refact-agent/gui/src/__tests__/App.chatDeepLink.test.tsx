@@ -25,18 +25,14 @@ import {
   chatLinks,
   chatSessionAbort,
   chatSessionCommand,
-  chatSessionSubscribe,
   emptyTasks,
-  goodCaps,
-  goodPing,
-  goodPrompts,
   goodTools,
-  goodUser,
   noCommandPreview,
   noCompletions,
   server,
 } from "../utils/mockServer";
 import { render, screen } from "../utils/test-utils";
+import { appBus } from "./appBusFixture";
 
 vi.mock("../features/Buddy/BuddyHome", async () => {
   const actual = await vi.importActual<typeof import("react")>("react");
@@ -65,6 +61,8 @@ vi.mock("../hooks", async () => {
     useProviderBootstrapState: () => ({
       status: "ready",
       canAccessApp: true,
+      capsQuery: { isSuccess: true, isAuthError: false },
+      providersQuery: { isSuccess: true, isAuthError: false },
       retry: () => undefined,
       isRetrying: false,
     }),
@@ -89,7 +87,6 @@ function snapshot(messages: ChatMessage[]): SnapshotEnvelope {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -316,49 +313,13 @@ describe("useChatDeepLink", () => {
 });
 
 const appHandlers = [
-  goodPing,
-  goodUser,
-  goodCaps,
   goodTools,
-  goodPrompts,
   chatLinks,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
   emptyTasks,
   noCommandPreview,
   noCompletions,
-  http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({ modes: [], errors: [] }),
-  ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
-  ),
-  http.get("*/v1/sidebar/subscribe", () => {
-    const encoder = new TextEncoder();
-    const event = {
-      protocol_version: 2,
-      seq: 0,
-      subscription_id: "test-sidebar",
-      event: {
-        type: "section_snapshot",
-        section: "workspace",
-        status: "ready",
-        snapshot: { workspace_roots: ["/tmp/project-a"] },
-      },
-    };
-    const stream = new ReadableStream({
-      start(controller) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-        );
-      },
-    });
-    return new HttpResponse(stream, {
-      headers: { "Content-Type": "text/event-stream" },
-    });
-  }),
 ];
 
 describe("App chat deep link", () => {
@@ -379,6 +340,7 @@ describe("App chat deep link", () => {
       pages: [{ name: "history" }],
     });
     store.dispatch(setBackendStatus({ status: "online" }));
+    appBus({ roots: ["/tmp/project-a"] }).start(store);
     render(<InnerApp />, { store });
 
     await waitFor(() => {

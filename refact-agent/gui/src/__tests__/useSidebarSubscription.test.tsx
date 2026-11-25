@@ -1,849 +1,437 @@
-import React from "react";
-import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderHook, waitFor } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 import { Provider } from "react-redux";
 import { http, HttpResponse } from "msw";
-
-import { setUpStore } from "../app/store";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setUpStore, type AppStore } from "../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../services/refact/eventBus/store";
 import { useSidebarSubscription } from "../hooks/useSidebarSubscription";
+import { useLoadMoreHistory } from "../hooks/useLoadMoreHistory";
 import { server } from "../utils/mockServer";
-import { setCurrentProjectInfo } from "../features/Chat/currentProject";
 import { updateConfig } from "../features/Config/configSlice";
-import { tasksApi } from "../services/refact/tasks";
+import {
+  selectTaskBoard,
+  selectTaskDetail,
+  taskBoardInterest,
+  taskDetailInterest,
+} from "../services/refact/tasks";
+import { coreBusFixture } from "./coreBusFixture";
+import { inactiveBuddyStateFrame } from "../features/Buddy/__tests__/inactiveBuddyStateFrame";
 
-function envelope(
-  seq: number,
-  event: Record<string, unknown>,
-  subscriptionId = "test-sidebar",
+const date = "2026-06-13T00:00:00Z";
+const chat = {
+  id: "chat-a",
+  title: "First",
+  updated_at: date,
+  created_at: date,
+  model: "model",
+  mode: "AGENT",
+};
+const task = {
+  id: "task-a",
+  name: "Task A",
+  status: "active",
+  updated_at: date,
+  created_at: date,
+  cards_total: 1,
+  cards_done: 0,
+  cards_failed: 0,
+  agents_active: 0,
+};
+const otherTask = { ...task, id: "task-b", name: "Task B" };
+const list = (tasks = [task]) => ({ type: "snapshot", seq: 0, tasks });
+const page = (trajectories = [chat], next_cursor: string | null = null) => ({
+  trajectories,
+  pagination: { next_cursor, total_count: 2, has_more: next_cursor !== null },
+});
+const roots = (root = "/workspace/project") => ({
+  project_root: root,
+  workspace_roots: [root],
+});
+let store: AppStore | undefined;
+function sidebarBus(
+  frames: NonNullable<Parameters<typeof coreBusFixture>[0]> = [],
 ) {
-  return {
-    protocol_version: 2,
-    seq,
-    subscription_id: subscriptionId,
-    event,
-  };
+  return coreBusFixture([...frames, inactiveBuddyStateFrame]);
 }
 
-function sectionSnapshot(
-  seq: number,
-  section: "workspace" | "chats" | "tasks" | "buddy",
-  snapshot: Record<string, unknown>,
-  status: "ready" | "error" = "ready",
-  error?: string,
-  subscriptionId?: string,
-) {
-  return envelope(
-    seq,
-    {
-      type: "section_snapshot",
-      section,
-      status,
-      snapshot,
-      ...(error ? { error } : {}),
-    },
-    subscriptionId,
-  );
-}
-
-function sidebarSnapshotHandler(...events: Record<string, unknown>[]) {
-  return http.get("*/v1/sidebar/subscribe", () => {
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream({
-      start(controller) {
-        for (const event of events) {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-          );
-        }
-      },
-    });
-
-    return new HttpResponse(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
-  });
-}
-
-function sidebarDelayedSnapshotHandler(
-  delayMs: number,
-  ...events: Record<string, unknown>[]
-) {
-  return http.get("*/v1/sidebar/subscribe", () => {
-    const encoder = new TextEncoder();
-    let cancelled = false;
-    const stream = new ReadableStream({
-      start(controller) {
-        void (async () => {
-          for (const event of events) {
-            if (cancelled) break;
-            try {
-              controller.enqueue(
-                encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-              );
-            } catch {
-              break;
-            }
-            await new Promise((resolve) => setTimeout(resolve, delayMs));
-          }
-        })();
-      },
-      cancel() {
-        cancelled = true;
-      },
-    });
-
-    return new HttpResponse(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
-  });
-}
-
-function pendingSidebarHandler(url: string, requests: string[]) {
-  return http.get(url, ({ request }) => {
-    requests.push(request.url);
-    return new HttpResponse(
-      new ReadableStream<Uint8Array>({
-        start() {
-          return undefined;
-        },
-      }),
-      {
-        headers: {
-          "Content-Type": "text/event-stream",
-          "Cache-Control": "no-cache",
-          Connection: "keep-alive",
-        },
-      },
-    );
-  });
-}
-
-function taskMeta(
-  id: string,
-  name: string,
-): {
-  id: string;
-  name: string;
-  status: "planning";
-  created_at: string;
-  updated_at: string;
-  cards_total: number;
-  cards_done: number;
-  cards_failed: number;
-  agents_active: number;
-} {
-  return {
-    id,
-    name,
-    status: "planning",
-    created_at: "2024-01-01T00:00:00Z",
-    updated_at: "2024-01-01T00:00:00Z",
-    cards_total: 0,
-    cards_done: 0,
-    cards_failed: 0,
-    agents_active: 0,
-  };
-}
-
-function renderSidebarSubscription(
-  preloadedState: Parameters<typeof setUpStore>[0] = {},
-) {
-  const store = setUpStore({
+function mount(bus: ReturnType<typeof coreBusFixture>) {
+  localStorage.setItem("refact-trajectories-migrated", "true");
+  server.use(...bus.handlers);
+  const testStore = setUpStore({
     config: {
-      apiKey: "test",
+      host: "web",
       lspPort: 8001,
+      engineServed: true,
+      apiKey: "key-a",
       themeProps: {},
-      host: "vscode",
     },
-    ...preloadedState,
   });
-
+  store = testStore;
   const wrapper = ({ children }: { children: React.ReactNode }) => (
-    <Provider store={store}>{children}</Provider>
+    <Provider store={testStore}>{children}</Provider>
   );
+  const view = renderHook(
+    () => {
+      useSidebarSubscription();
+      return useLoadMoreHistory();
+    },
+    { wrapper },
+  );
+  act(() => {
+    testStore.dispatch(startEventBus());
+  });
+  return { ...view, store: testStore };
+}
 
-  renderHook(() => useSidebarSubscription(), { wrapper });
-
-  return store;
+async function mountWithHistoryHead(
+  bus: ReturnType<typeof coreBusFixture>,
+  cursor: string,
+) {
+  const view = mount(bus);
+  await waitFor(() =>
+    expect(view.store.getState().eventBus.status).toBe("connected"),
+  );
+  bus.push({ topic: "history.list", payload: page([chat], cursor) });
+  await waitFor(() => expect(view.result.current.hasMore).toBe(true));
+  return view;
 }
 
 afterEach(() => {
+  if (store)
+    act(() => {
+      store?.dispatch(stopEventBus());
+    });
+  store = undefined;
+  localStorage.removeItem("refact-trajectories-migrated");
   vi.restoreAllMocks();
 });
 
-describe("useSidebarSubscription", () => {
-  it("reconnects when lspUrl changes with the same port", async () => {
-    const firstRequests: string[] = [];
-    const secondRequests: string[] = [];
-    server.use(
-      pendingSidebarHandler(
-        "https://first.example.com/v1/sidebar/subscribe",
-        firstRequests,
-      ),
-      pendingSidebarHandler(
-        "https://second.example.com/v1/sidebar/subscribe",
-        secondRequests,
-      ),
+describe("Core sidebar bus projections", () => {
+  it("independently folds history, workspace and tasks; replayed duplicates do not replace siblings", async () => {
+    const bus = sidebarBus([
+      { topic: "tasks.list", payload: list([task, otherTask]) },
+      { topic: "history.list", payload: page() },
+      { topic: "workspace.roots", payload: roots() },
+    ]);
+    const { store } = mount(bus);
+    await waitFor(() =>
+      expect(store.getState().sidebar.sections.workspace.status).toBe("ready"),
     );
-
-    const store = renderSidebarSubscription({
-      config: {
-        apiKey: "test",
-        lspPort: 8001,
-        themeProps: {},
-        host: "web",
-        lspUrl: "https://first.example.com/v1/ping",
+    expect(store.getState().current_project.workspaceRoots).toEqual([
+      "/workspace/project",
+    ]);
+    expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
+    expect(store.getState().history.chats[chat.id].title).toBe("First");
+    bus.push({
+      topic: "tasks.list",
+      type: "delta",
+      payload: { type: "task_created", task_id: task.id, meta: task, seq: 1 },
+    });
+    bus.push({
+      topic: "tasks.list",
+      type: "delta",
+      payload: {
+        type: "task_updated",
+        task_id: otherTask.id,
+        meta: { ...otherTask, name: "Updated" },
+        seq: 2,
       },
     });
-
-    await waitFor(() => {
-      expect(firstRequests).toHaveLength(1);
+    bus.push({
+      topic: "history.list",
+      type: "delta",
+      payload: { type: "updated", id: chat.id, title: "Renamed" },
     });
-
-    store.dispatch(
-      updateConfig({ lspUrl: "https://second.example.com/v1/ping" }),
-    );
-
     await waitFor(() => {
-      expect(secondRequests).toHaveLength(1);
+      expect(store.getState().tasksUI.list?.map((t) => t.name)).toEqual([
+        "Updated",
+        "Task A",
+      ]);
+      expect(store.getState().history.chats[chat.id].title).toBe("Renamed");
     });
-    expect(store.getState().config.lspPort).toBe(8001);
+    bus.push({
+      topic: "history.list",
+      type: "delta",
+      payload: { type: "deleted", id: chat.id },
+    });
+    bus.push({
+      topic: "tasks.list",
+      type: "delta",
+      payload: { type: "task_deleted", task_id: task.id, seq: 3 },
+    });
+    await waitFor(() => {
+      expect(store.getState().history.chats[chat.id]).toBeUndefined();
+      expect(store.getState().tasksUI.list?.map((t) => t.id)).toEqual([
+        otherTask.id,
+      ]);
+    });
+    expect(bus.requests).toHaveLength(1);
   });
 
-  it("connects to a remote web lspUrl when lspPort is zero", async () => {
-    const requests: string[] = [];
-    server.use(
-      pendingSidebarHandler(
-        "https://remote.example.com/v1/sidebar/subscribe",
-        requests,
-      ),
-    );
-
-    renderSidebarSubscription({
-      config: {
-        apiKey: "test",
-        lspPort: 0,
-        themeProps: {},
-        host: "web",
-        lspUrl: "https://remote.example.com/v1/ping",
-      },
-    });
-
-    await waitFor(() => {
-      expect(requests).toHaveLength(1);
-    });
-  });
-
-  it("keeps local project info while waiting for an explicit workspace snapshot", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "chats", { trajectories: [] }),
-        sectionSnapshot(1, "tasks", { tasks: [] }),
-        sectionSnapshot(2, "buddy", { buddy: null }),
-      ),
-    );
-
-    const store = renderSidebarSubscription({
-      current_project: {
-        name: "local-refact",
-        workspaceRoots: ["/local/refact"],
-      },
-    });
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-    });
-
-    expect(store.getState().current_project).toEqual({
-      name: "local-refact",
-      workspaceRoots: ["/local/refact"],
-    });
-    expect(store.getState().sidebar.sections.workspace.status).toBe("loading");
-  });
-
-  it("accepts an explicit empty server workspace snapshot as loaded", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", { workspace_roots: [] }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "",
-        workspaceRoots: [],
-      });
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-      expect(store.getState().sidebar.sections.buddy.status).toBe("ready");
-    });
-  });
-
-  it("keeps sidebar readiness for workspace-name-only config updates", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-      ),
-    );
-
-    const store = renderSidebarSubscription({
-      config: {
-        apiKey: "test",
-        lspPort: 8001,
-        themeProps: {},
-        host: "vscode",
-        currentWorkspaceName: "refact",
-      },
-    });
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-    });
-
-    store.dispatch(updateConfig({ currentWorkspaceName: "renamed-refact" }));
-
-    expect(store.getState().sidebar.sections).toMatchObject({
-      workspace: { status: "ready" },
-      chats: { status: "ready" },
-      tasks: { status: "ready" },
-      buddy: { status: "ready" },
-    });
-  });
-
-  it("keeps loaded sections while reconnecting after a closed stream", async () => {
-    let requestCount = 0;
-    server.use(
-      http.get("*/v1/sidebar/subscribe", () => {
-        requestCount += 1;
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            if (requestCount === 1) {
-              for (const event of [
-                sectionSnapshot(0, "workspace", {
-                  workspace_roots: ["/workspace/refact"],
-                }),
-                sectionSnapshot(1, "chats", { trajectories: [] }),
-                sectionSnapshot(2, "tasks", { tasks: [] }),
-                sectionSnapshot(3, "buddy", { buddy: null }),
-              ]) {
-                controller.enqueue(
-                  encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-                );
-              }
-              controller.close();
-            }
-          },
-        });
-
-        return new HttpResponse(stream, {
-          headers: {
-            "Content-Type": "text/event-stream",
-            "Cache-Control": "no-cache",
-            Connection: "keep-alive",
-          },
-        });
-      }),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-      expect(store.getState().history.isLoading).toBe(false);
-    });
-
-    await waitFor(
-      () => {
-        expect(requestCount).toBeGreaterThan(1);
-      },
-      { timeout: 2_000 },
-    );
-
-    expect(store.getState().sidebar.sections).toMatchObject({
-      workspace: { status: "ready" },
-      chats: { status: "ready" },
-      tasks: { status: "ready" },
-      buddy: { status: "ready" },
-    });
-    expect(store.getState().history.isLoading).toBe(false);
-  });
-
-  it("resets section readiness and cached tasks when the same subscription switches workspace", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/old"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "workspace", {
-          workspace_roots: ["/workspace/new"],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "new",
-        workspaceRoots: ["/workspace/new"],
-      });
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-    });
-
-    expect(store.getState().sidebar.sections.chats.status).toBe("loading");
-    expect(store.getState().sidebar.sections.tasks.status).toBe("loading");
-    expect(store.getState().sidebar.sections.buddy.status).toBe("loading");
-
-    const tasks = tasksApi.endpoints.listTasks.select(undefined)(
-      store.getState(),
-    );
-    expect(tasks.data).toBeUndefined();
-    expect(tasks.isUninitialized).toBe(true);
-  });
-
-  it("settles after a same-subscription workspace switch receives replacement section snapshots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/old"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "workspace", {
-          workspace_roots: ["/workspace/new"],
-        }),
-        sectionSnapshot(5, "chats", { trajectories: [] }),
-        sectionSnapshot(6, "tasks", { tasks: [taskMeta("new", "New task")] }),
-        sectionSnapshot(7, "buddy", { buddy: null }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "new",
-        workspaceRoots: ["/workspace/new"],
-      });
-      expect(store.getState().sidebar.subscriptionId).toBe("test-sidebar");
-      expect(store.getState().sidebar.sections).toMatchObject({
-        workspace: { status: "ready" },
-        chats: { status: "ready" },
-        tasks: { status: "ready" },
-        buddy: { status: "ready" },
-      });
-      expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-      ).toEqual([taskMeta("new", "New task")]);
-      expect(store.getState().history.isLoading).toBe(false);
-    });
-  });
-
-  it("does not poison canonical roots with workspace error snapshots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(
-          4,
-          "workspace",
-          { workspace_roots: [] },
-          "error",
-          "workspace timeout",
+  it("subscribes to the literal cursor only on demand and appends without a legacy read", async () => {
+    const historyGet = vi.fn(() => HttpResponse.json({}));
+    server.use(http.get("*/v1/trajectories", historyGet));
+    const cursor = "opaque-7-a_B";
+    const older = { ...chat, id: "chat-older", title: "Older" };
+    const bus = sidebarBus([
+      { topic: "workspace.roots", payload: roots() },
+      { topic: "history.list", variant: cursor, payload: page([older]) },
+    ]);
+    const { result, store } = await mountWithHistoryHead(bus, cursor);
+    expect(
+      bus.controls
+        .flatMap((request) => request.replace ?? [])
+        .some(
+          ({ scope }) => scope.kind === "project" && scope.variant === cursor,
         ),
-        sectionSnapshot(5, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-      expect(store.getState().sidebar.sections.workspace.error).toBeNull();
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-      expect(store.getState().sidebar.sections.buddy.status).toBe("ready");
-      expect(store.getState().current_project).toEqual({
-        name: "refact",
-        workspaceRoots: ["/workspace/refact"],
-      });
+    ).toBe(false);
+    act(() => {
+      result.current.loadMore();
+      result.current.loadMore();
     });
+    await waitFor(() =>
+      expect(store.getState().history.chats[older.id].title).toBe("Older"),
+    );
+    expect(Object.keys(store.getState().history.chats)).toEqual([
+      chat.id,
+      older.id,
+    ]);
+    expect(result.current.hasMore).toBe(false);
+    expect(historyGet).not.toHaveBeenCalled();
+    expect(bus.requests).toHaveLength(1);
   });
 
-  it("does not reset readiness for normalized-equivalent workspace snapshots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact/"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-      expect(store.getState().sidebar.sections.chats.status).toBe("ready");
-      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
-      expect(store.getState().sidebar.sections.buddy.status).toBe("ready");
-    });
-  });
-
-  it("does not reset readiness for reordered duplicate equivalent roots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/first", "/workspace/second"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "workspace", {
-          workspace_roots: [
-            "/workspace/second/",
-            "/workspace/first",
-            "/workspace/second",
-          ],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections).toMatchObject({
-        workspace: { status: "ready" },
-        chats: { status: "ready" },
-        tasks: { status: "ready" },
-        buddy: { status: "ready" },
-      });
+  it("does not append an older page after the history head was re-anchored", async () => {
+    const cursor = "old-cursor";
+    const bus = sidebarBus([
+      { topic: "history.list", payload: page([chat], cursor) },
+    ]);
+    const { result, store } = mount(bus);
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+    act(() => result.current.loadMore());
+    await waitFor(() =>
       expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-      ).toEqual([taskMeta("old", "Old task")]);
+        bus.controls
+          .flatMap((request) => request.replace ?? [])
+          .some(
+            ({ scope }) => scope.kind === "project" && scope.variant === cursor,
+          ),
+      ).toBe(true),
+    );
+    const replacement = { ...chat, id: "replacement" };
+    bus.push({ topic: "history.list", payload: page([replacement]) });
+    bus.push({
+      topic: "history.list",
+      variant: cursor,
+      payload: page([{ ...chat, id: "stale-old" }]),
     });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    expect(Object.keys(store.getState().history.chats)).toEqual([
+      replacement.id,
+    ]);
   });
 
-  it("preserves task cache on task errors and replaces it on ready retry", async () => {
-    server.use(
-      sidebarDelayedSnapshotHandler(
-        250,
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "tasks", { tasks: [] }, "error", "task timeout"),
-        sectionSnapshot(5, "tasks", { tasks: [taskMeta("new", "New task")] }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(
-      () => {
-        expect(store.getState().sidebar.sections.tasks).toEqual({
-          status: "error",
-          error: "task timeout",
-        });
-        expect(
-          tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-        ).toEqual([taskMeta("old", "Old task")]);
-      },
-      { timeout: 2_000, interval: 20 },
-    );
-
-    await waitFor(
-      () => {
-        expect(store.getState().sidebar.sections.tasks).toEqual({
-          status: "ready",
-          error: null,
-        });
-        expect(
-          tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-        ).toEqual([taskMeta("new", "New task")]);
-      },
-      { timeout: 2_000, interval: 20 },
-    );
-  });
-
-  it("does not reset roots after workspace error recovers with equivalent roots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/first", "/workspace/second"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(
-          4,
-          "workspace",
-          { workspace_roots: ["/workspace/other"] },
-          "error",
-          "workspace timeout",
+  it("retries an unavailable cursor in place on the same stream", async () => {
+    const cursor = "retry-cursor";
+    const bus = sidebarBus();
+    const { result, store } = await mountWithHistoryHead(bus, cursor);
+    act(() => result.current.loadMore());
+    await waitFor(() =>
+      expect(
+        bus.controls.some(
+          (control) =>
+            control.replace?.some(
+              ({ scope }) =>
+                scope.kind === "project" && scope.variant === cursor,
+            ),
         ),
-        sectionSnapshot(5, "workspace", {
-          workspace_roots: ["/workspace/second/", "/workspace/first"],
-        }),
-      ),
+      ).toBe(true),
     );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections).toMatchObject({
-        workspace: { status: "ready", error: null },
-        chats: { status: "ready" },
-        tasks: { status: "ready" },
-        buddy: { status: "ready" },
-      });
+    bus.push({
+      topic: "history.list",
+      variant: cursor,
+      type: "unavailable",
+      payload: { code: "unavailable" },
+    });
+    await waitFor(() =>
+      expect(result.current.error).toBe("Failed to load more chats"),
+    );
+    act(() => result.current.retry());
+    await waitFor(() =>
       expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-      ).toEqual([taskMeta("old", "Old task")]);
+        bus.controls.some(
+          (control) =>
+            control.reset?.some(
+              ({ scope }) =>
+                scope.kind === "project" && scope.variant === cursor,
+            ),
+        ),
+      ).toBe(true),
+    );
+    const older = { ...chat, id: "after-retry" };
+    bus.push({
+      topic: "history.list",
+      variant: cursor,
+      payload: page([older]),
     });
+    await waitFor(() =>
+      expect(store.getState().history.chats[older.id]).toBeDefined(),
+    );
+    expect(bus.requests).toHaveLength(1);
   });
 
-  it("does not replay stale old resync snapshots into a later workspace switch", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/old"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "tasks", { tasks: [taskMeta("old", "Old task")] }),
-        sectionSnapshot(3, "buddy", { buddy: null }),
-        sectionSnapshot(4, "chats", { trajectories: [] }),
-        sectionSnapshot(5, "tasks", {
-          tasks: [taskMeta("stale", "Stale old task")],
-        }),
-        sectionSnapshot(6, "buddy", { buddy: null }),
-        sectionSnapshot(7, "workspace", {
-          workspace_roots: ["/workspace/new"],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "new",
-        workspaceRoots: ["/workspace/new"],
-      });
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
+  it("fences stale cached state on auth changes", async () => {
+    const bus = sidebarBus();
+    const { store } = mount(bus);
+    await waitFor(() => expect(bus.controls.length).toBeGreaterThan(0));
+    bus.push({ topic: "history.list", payload: page() });
+    bus.push({ topic: "tasks.list", payload: list() });
+    await waitFor(() => expect(store.getState().tasksUI.list).toHaveLength(1));
+    act(() => {
+      store.dispatch(updateConfig({ apiKey: "key-b" }));
     });
-
-    expect(store.getState().sidebar.sections.chats.status).toBe("loading");
-    expect(store.getState().sidebar.sections.tasks.status).toBe("loading");
-    expect(store.getState().sidebar.sections.buddy.status).toBe("loading");
-    const tasks = tasksApi.endpoints.listTasks.select(undefined)(
-      store.getState(),
-    );
-    expect(tasks.data).toBeUndefined();
-    expect(tasks.isUninitialized).toBe(true);
+    expect(store.getState().history.chats).toEqual({});
+    expect(store.getState().tasksUI.list).toBeUndefined();
+    await waitFor(() => expect(bus.requests).toHaveLength(2));
+    expect(bus.requests[1].headers.get("authorization")).toBe("Bearer key-b");
   });
 
-  it("settles a workspace-first switch before the old workspace fully settles", async () => {
+  it("keeps task board state scoped independently of tasks.list updates", async () => {
+    let reads = 0;
+    const board = { schema_version: 1, rev: 1, columns: [], cards: [] };
     server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/old"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-        sectionSnapshot(2, "workspace", {
-          workspace_roots: ["/workspace/new"],
-        }),
-        sectionSnapshot(3, "chats", { trajectories: [] }),
-        sectionSnapshot(4, "tasks", { tasks: [taskMeta("new", "New task")] }),
-        sectionSnapshot(5, "buddy", { buddy: null }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "new",
-        workspaceRoots: ["/workspace/new"],
-      });
-      expect(store.getState().sidebar.sections).toMatchObject({
-        workspace: { status: "ready" },
-        chats: { status: "ready" },
-        tasks: { status: "ready" },
-        buddy: { status: "ready" },
-      });
-      expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState()).data,
-      ).toEqual([taskMeta("new", "New task")]);
-    });
-  });
-
-  it("normalizes root edge cases from workspace snapshots", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: [
-            "   ",
-            "/",
-            "C:\\\\",
-            "//server/share//",
-            "\\\\server\\share\\folder\\",
-          ],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().current_project).toEqual({
-        name: "/",
-        workspaceRoots: ["/", "//server/share", "//server/share/folder", "C:/"],
-      });
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-    });
-  });
-
-  it("keeps history loading false after an empty chat snapshot", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation((key) =>
-      key === "refact-trajectories-migrated" ? "true" : null,
-    );
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-        sectionSnapshot(1, "chats", { trajectories: [] }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().history.isLoading).toBe(false);
-    });
-  });
-
-  it("applies chat snapshot pagination from the sidebar", async () => {
-    vi.spyOn(Storage.prototype, "getItem").mockImplementation((key) =>
-      key === "refact-trajectories-migrated" ? "true" : null,
-    );
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "chats", {
-          trajectories: [],
-          pagination: {
-            next_cursor: "next-page",
-            has_more: true,
-            total_count: 51,
-          },
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().history.pagination).toMatchObject({
-        cursor: "next-page",
-        hasMore: true,
-        totalCount: 51,
-      });
-      expect(store.getState().history.isLoading).toBe(false);
-    });
-  });
-
-  it("does not return to project loading when local IDE project info matches the server snapshot", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-      ),
-    );
-
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-    });
-
-    store.dispatch(
-      setCurrentProjectInfo({
-        name: "refact",
-        workspaceRoots: ["/workspace/refact"],
+      http.get("*/v1/tasks/task-a/board", () => {
+        reads++;
+        return new HttpResponse(null, { status: 404 });
       }),
     );
-
-    expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
+    const bus = sidebarBus([
+      { topic: "workspace.roots", payload: roots() },
+      { topic: "tasks.list", payload: list() },
+      { topic: "task.board", resource_id: task.id, payload: board },
+    ]);
+    const { store } = mount(bus);
+    const unsubscribe = store.dispatch(
+      subscribeToBus(taskBoardInterest(task.id), () => undefined),
+    );
+    try {
+      await waitFor(() =>
+        expect(selectTaskBoard(store.getState(), task.id)?.rev).toBe(1),
+      );
+      bus.push({
+        topic: "tasks.list",
+        payload: list([{ ...task, name: "New name" }]),
+      });
+      await waitFor(() =>
+        expect(store.getState().tasksUI.list?.[0].name).toBe("New name"),
+      );
+      expect(selectTaskBoard(store.getState(), task.id)?.rev).toBe(1);
+      bus.push({
+        topic: "task.board",
+        resource_id: task.id,
+        type: "delta",
+        payload: { ...board, rev: 2 },
+      });
+      await waitFor(() =>
+        expect(selectTaskBoard(store.getState(), task.id)?.rev).toBe(2),
+      );
+      expect(reads).toBe(0);
+    } finally {
+      unsubscribe();
+    }
   });
 
-  it("tracks changed local IDE project info separately from sidebar section status", async () => {
-    server.use(
-      sidebarSnapshotHandler(
-        sectionSnapshot(0, "workspace", {
-          workspace_roots: ["/workspace/refact"],
-        }),
-      ),
+  it("keeps scoped task detail independent when tasks.list deltas and snapshots arrive", async () => {
+    const detail = {
+      meta: task,
+      board_summary: {},
+      planner_trajectories: [],
+      agent_trajectories: [],
+    };
+    const detailGet = vi.fn(() => new HttpResponse(null, { status: 404 }));
+    server.use(http.get("*/v1/tasks/task-a", detailGet));
+    const bus = sidebarBus([
+      { topic: "workspace.roots", payload: roots() },
+      { topic: "tasks.list", payload: list() },
+      { topic: "task.detail", resource_id: task.id, payload: detail },
+    ]);
+    const { store } = mount(bus);
+    const unsubscribe = store.dispatch(
+      subscribeToBus(taskDetailInterest(task.id), () => undefined),
     );
+    try {
+      await waitFor(() => {
+        expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
+        expect(selectTaskDetail(store.getState(), task.id)).toEqual(detail);
+      });
+      const updated = { ...task, name: "Renamed task" };
+      bus.push({
+        topic: "tasks.list",
+        type: "delta",
+        payload: {
+          seq: 1,
+          type: "task_updated",
+          task_id: task.id,
+          meta: updated,
+        },
+      });
+      await waitFor(() =>
+        expect(store.getState().tasksUI.list).toEqual([updated]),
+      );
+      expect(selectTaskDetail(store.getState(), task.id)).toEqual(detail);
+      bus.push({ topic: "tasks.list", payload: list([otherTask]) });
+      await waitFor(() =>
+        expect(store.getState().tasksUI.list).toEqual([otherTask]),
+      );
+      expect(selectTaskDetail(store.getState(), task.id)).toEqual(detail);
+      bus.push({
+        topic: "task.detail",
+        resource_id: task.id,
+        type: "delta",
+        payload: { ...detail, meta: updated },
+      });
+      await waitFor(() =>
+        expect(selectTaskDetail(store.getState(), task.id)?.meta).toEqual(
+          updated,
+        ),
+      );
+      expect(detailGet).not.toHaveBeenCalled();
+      expect(bus.requests).toHaveLength(1);
+    } finally {
+      unsubscribe();
+    }
+  });
 
-    const store = renderSidebarSubscription();
-
-    await waitFor(() => {
-      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
-    });
-
-    store.dispatch(
-      setCurrentProjectInfo({
-        name: "other-project",
-        workspaceRoots: ["/workspace/other-project"],
-      }),
+  it("forwards recoverable notifications after scope is known and deduplicates completion replays", async () => {
+    const postMessage = vi.spyOn(window, "postMessage");
+    const notice = {
+      type: "task_done",
+      chat_id: "chat",
+      tool_call_id: "tool",
+      summary: "Done",
+    };
+    const bus = sidebarBus([
+      { topic: "notifications", payload: { notifications: [notice] } },
+      { topic: "workspace.roots", payload: roots() },
+    ]);
+    mount(bus);
+    const delivered = () =>
+      postMessage.mock.calls.filter(
+        ([message]) =>
+          (message as { payload?: { summary?: string } }).payload?.summary ===
+          "Done",
+      ).length;
+    await waitFor(() => expect(delivered()).toBe(1));
+    bus.push({ topic: "notifications", type: "delta", payload: notice });
+    bus.push({ topic: "history.list", payload: page() });
+    await waitFor(() =>
+      expect(store?.getState().history.chats[chat.id]).toBeDefined(),
     );
-
-    expect(store.getState().current_project).toEqual({
-      name: "other-project",
-      workspaceRoots: ["/workspace/other-project"],
-    });
-    expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
+    expect(delivered()).toBe(1);
   });
 });

@@ -4,14 +4,12 @@ import {
   useOauthStartMutation,
   useOauthExchangeMutation,
   useOauthLogoutMutation,
-  providersApi,
-  capsApi,
 } from "../../../services/refact";
 import type {
   OAuthStartMode,
   OAuthStartResponse,
 } from "../../../services/refact";
-import { useAppDispatch } from "../../../hooks";
+import { useBusProjection } from "../../../services/refact/eventBus/store";
 import { useOpenUrl } from "../../../hooks/useOpenUrl";
 import { Button, FieldText, Surface } from "../../../components/ui";
 import type { ClaudeLoginKind } from "./schemaConditions";
@@ -39,8 +37,6 @@ const NATIVE_BACKEND_NAMES: Partial<Record<string, string>> = {
   foundry: "Microsoft Azure",
 };
 
-const NATIVE_POLL_SECONDS = 2;
-
 type ProviderOAuthProps = {
   providerName: string;
   baseProvider?: string;
@@ -54,7 +50,7 @@ type ProviderOAuthProps = {
 type ActiveSession = {
   providerName: string;
   sessionId: string;
-  native: boolean;
+  mode: OAuthStartMode;
 };
 
 function getErrorMessage(error: unknown, fallback: string) {
@@ -85,6 +81,15 @@ function inferOAuthMode(
   return "manual_code";
 }
 
+function nativeFailureMessage(
+  backend: string | undefined,
+  serviceName: string,
+) {
+  return backend === "bedrock"
+    ? "AWS SSO sign-in failed on the engine host. Check the AWS profile and SSO configuration, then try again. SSO login is not required when using existing AWS credentials or a Bedrock API key."
+    : `${serviceName} sign-in failed on the engine host. Check the cloud account configuration, then try again.`;
+}
+
 function nativeServiceName(backend: string | undefined): string {
   return (backend && NATIVE_BACKEND_NAMES[backend]) ?? "cloud provider";
 }
@@ -108,7 +113,6 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
   backend,
   readonly = false,
 }) => {
-  const dispatch = useAppDispatch();
   const openUrl = useOpenUrl();
   const [oauthStart] = useOauthStartMutation();
   const [oauthExchange] = useOauthExchangeMutation();
@@ -119,24 +123,22 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
   const [oauthMode, setOauthMode] = useState<OAuthStartMode | null>(null);
   const [userCode, setUserCode] = useState<string | null>(null);
   const [instructions, setInstructions] = useState<string | null>(null);
-  const [pollIntervalSeconds, setPollIntervalSeconds] = useState<number | null>(
-    null,
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  const attempt = useBusProjection<{
+    phase: "pending" | "completed" | "failed" | "cancelled" | "expired";
+  }>(
+    attemptId
+      ? { topic: "provider.oauth-attempt", resource_id: attemptId }
+      : undefined,
   );
-  const [deviceStatus, setDeviceStatus] = useState<string | null>(null);
   const [nativeOutput, setNativeOutput] = useState<string | null>(null);
   const [completionMessage, setCompletionMessage] = useState<string | null>(
     null,
   );
-  const [isDevicePolling, setIsDevicePolling] = useState(false);
-  const [devicePollTick, setDevicePollTick] = useState(0);
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [waitingForCallback, setWaitingForCallback] = useState(false);
-  const callbackPollTimerRef = useRef<ReturnType<typeof setInterval> | null>(
-    null,
-  );
-  const devicePollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeSessionRef = useRef<ActiveSession | null>(null);
 
   const loginLabel = loginLabelFor(baseProvider, loginKind, backend);
@@ -149,35 +151,6 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
   const mountedRef = useRef(false);
   const surfaceClassName = `${styles.container} rf-stagger`;
 
-  const clearCallbackPollTimer = useCallback(() => {
-    if (callbackPollTimerRef.current) {
-      clearInterval(callbackPollTimerRef.current);
-      callbackPollTimerRef.current = null;
-    }
-  }, []);
-
-  const clearDevicePollTimer = useCallback(() => {
-    if (devicePollTimerRef.current) {
-      clearTimeout(devicePollTimerRef.current);
-      devicePollTimerRef.current = null;
-    }
-  }, []);
-
-  const invalidateProvider = useCallback(() => {
-    dispatch(
-      providersApi.util.invalidateTags([
-        { type: "PROVIDER", id: providerName },
-        { type: "PROVIDERS", id: "LIST" },
-        { type: "AVAILABLE_MODELS", id: providerName },
-      ]),
-    );
-  }, [dispatch, providerName]);
-
-  const invalidateProviderAndCaps = useCallback(() => {
-    invalidateProvider();
-    dispatch(capsApi.util.invalidateTags(["CAPS"]));
-  }, [dispatch, invalidateProvider]);
-
   const resetOAuthState = useCallback(() => {
     activeSessionRef.current = null;
     setSessionId(null);
@@ -185,16 +158,11 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     setOauthMode(null);
     setUserCode(null);
     setInstructions(null);
-    setPollIntervalSeconds(null);
-    setDeviceStatus(null);
+    setAttemptId(null);
     setNativeOutput(null);
-    setIsDevicePolling(false);
-    setDevicePollTick(0);
     setCode("");
     setWaitingForCallback(false);
-    clearCallbackPollTimer();
-    clearDevicePollTimer();
-  }, [clearCallbackPollTimer, clearDevicePollTimer]);
+  }, []);
 
   const isCurrentSession = useCallback(
     (id: string) => activeSessionRef.current?.sessionId === id,
@@ -212,7 +180,7 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     const sessions = activeSessionRef;
     return () => {
       const active = sessions.current;
-      if (active?.native) {
+      if (active && (active.mode === "native" || active.mode === "device")) {
         void oauthLogout({
           providerName: active.providerName,
           session_id: active.sessionId,
@@ -230,8 +198,6 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     setError(null);
     setCompletionMessage(null);
     setIsLoading(true);
-    clearCallbackPollTimer();
-    clearDevicePollTimer();
     const startIdentity = identity;
     try {
       const result = await oauthStart({
@@ -239,7 +205,7 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
         mode: loginKind === "console" ? "console" : "max",
       }).unwrap();
       if (startIdentity !== identityRef.current || !mountedRef.current) {
-        if (result.mode === "native") {
+        if (result.attempt_id) {
           void oauthLogout({ providerName, session_id: result.session_id });
         }
         return;
@@ -248,41 +214,21 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
       activeSessionRef.current = {
         providerName,
         sessionId: result.session_id,
-        native: mode === "native",
+        mode,
       };
       setSessionId(result.session_id);
       setAuthorizeUrl(result.authorize_url);
       setOauthMode(mode);
       setUserCode(result.user_code ?? null);
       setInstructions(result.instructions ?? null);
-      setPollIntervalSeconds(
-        result.poll_interval ??
-          (mode === "native" ? NATIVE_POLL_SECONDS : null),
-      );
-      setDeviceStatus(null);
+      setAttemptId(result.attempt_id ?? null);
       setNativeOutput(null);
       setCode("");
       if (result.authorize_url) openUrl(result.authorize_url);
-
-      if (mode === "callback") {
-        setWaitingForCallback(true);
-        callbackPollTimerRef.current = setInterval(() => {
-          invalidateProvider();
-        }, 2000);
-      } else {
-        setWaitingForCallback(false);
-      }
-
-      if (mode === "device" || mode === "native") {
-        setDeviceStatus(
-          mode === "native"
-            ? "Waiting for the sign-in command to finish"
-            : "Waiting for device authorization",
-        );
-        setIsDevicePolling(true);
-        setDevicePollTick(0);
-      } else {
-        setIsDevicePolling(false);
+      setWaitingForCallback(mode === "callback");
+      if ((mode === "device" || mode === "native") && !result.attempt_id) {
+        resetOAuthState();
+        setError("Sign-in status could not be attached. Start sign-in again.");
       }
     } catch (e) {
       if (startIdentity === identityRef.current) {
@@ -293,116 +239,68 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     }
   };
 
-  const handlePollDeviceOAuth = useCallback(async () => {
-    if (!sessionId) return;
-    const polledSession = sessionId;
-    const native = oauthMode === "native";
-    setError(null);
+  useEffect(() => {
+    const phase = attempt.data?.phase;
+    if (!attemptId || !phase || phase === "pending") return;
+    if (phase === "completed") {
+      resetOAuthState();
+      setIsLoading(false);
+      if (oauthMode === "native") {
+        setCompletionMessage(
+          `${serviceName} sign-in finished on the engine host. The engine checks credentials on the next request.`,
+        );
+      }
+    } else if (phase === "cancelled") {
+      resetOAuthState();
+      setIsLoading(false);
+    } else if (phase === "expired") {
+      setError("Sign-in expired. Start sign-in again.");
+    } else {
+      setError((current) =>
+        oauthMode === "native"
+          ? current ?? nativeFailureMessage(backend, serviceName)
+          : `${serviceName} sign-in failed. Check your account configuration and try again.`,
+      );
+    }
+  }, [
+    attempt.data,
+    attemptId,
+    backend,
+    oauthMode,
+    resetOAuthState,
+    serviceName,
+  ]);
+
+  useEffect(() => {
+    if (waitingForCallback && oauthConnected) resetOAuthState();
+  }, [oauthConnected, resetOAuthState, waitingForCallback]);
+
+  const handleLoadNativeInstructions = async () => {
+    if (!sessionId || oauthMode !== "native") return;
     setIsLoading(true);
     try {
       const result = await oauthExchange({
         providerName,
-        session_id: polledSession,
+        session_id: sessionId,
         code: "",
       }).unwrap();
-      if (!isCurrentSession(polledSession)) return;
-      if (result.success) {
-        resetOAuthState();
-        invalidateProviderAndCaps();
-        if (native) {
-          setCompletionMessage(
-            `${serviceName} sign-in finished on the engine host. The engine checks the resulting credentials on the next request; explicit credentials saved for this provider still take precedence.`,
-          );
-        }
-        return;
-      }
-      if (native) {
-        setNativeOutput(result.output ?? null);
-        if (result.status !== "pending") {
-          activeSessionRef.current = null;
-          setIsDevicePolling(false);
-          const failure = result.auth_status.trim();
-          setError(
-            failure && !/^(error|failed)$/i.test(failure)
-              ? failure
-              : backend === "bedrock"
-                ? "AWS SSO sign-in failed on the engine host. Check the AWS profile and SSO configuration, then try again. SSO login is not required when using existing AWS credentials or a Bedrock API key."
-                : `${serviceName} sign-in failed on the engine host. Check the cloud account configuration, then try again.`,
-          );
-          return;
-        }
-        setDeviceStatus(
-          result.auth_status || "Waiting for the sign-in command to finish",
-        );
-      } else {
-        setDeviceStatus(
-          result.auth_status || "Waiting for device authorization",
+      if (!isCurrentSession(sessionId)) return;
+      setNativeOutput(result.output ?? null);
+      if (result.status === "failed") {
+        const failure = result.auth_status.trim();
+        setError(
+          failure && !/^(error|failed)$/i.test(failure)
+            ? failure
+            : nativeFailureMessage(backend, serviceName),
         );
       }
-      setPollIntervalSeconds(result.poll_interval ?? pollIntervalSeconds);
-      setIsDevicePolling(true);
-      setDevicePollTick((tick) => tick + 1);
     } catch (e) {
-      if (!isCurrentSession(polledSession)) return;
-      setIsDevicePolling(false);
-      setError(getErrorMessage(e, "Failed to check authorization"));
+      if (isCurrentSession(sessionId))
+        setError(getErrorMessage(e, "Could not load sign-in instructions"));
     } finally {
-      if (isCurrentSession(polledSession) || !activeSessionRef.current) {
-        setIsLoading(false);
-      }
+      if (isCurrentSession(sessionId)) setIsLoading(false);
     }
-  }, [
-    backend,
-    invalidateProviderAndCaps,
-    isCurrentSession,
-    oauthExchange,
-    oauthMode,
-    pollIntervalSeconds,
-    providerName,
-    resetOAuthState,
-    serviceName,
-    sessionId,
-  ]);
-
-  useEffect(() => {
-    if (!isDevicePolling || !sessionId) return;
-    clearDevicePollTimer();
-    const delaySeconds = Math.max(1, pollIntervalSeconds ?? 5);
-    devicePollTimerRef.current = setTimeout(() => {
-      void handlePollDeviceOAuth();
-    }, delaySeconds * 1000);
-    return () => {
-      clearDevicePollTimer();
-    };
-  }, [
-    clearDevicePollTimer,
-    devicePollTick,
-    handlePollDeviceOAuth,
-    isDevicePolling,
-    pollIntervalSeconds,
-    sessionId,
-  ]);
-
-  useEffect(() => {
-    if (waitingForCallback && oauthConnected) {
-      resetOAuthState();
-      invalidateProviderAndCaps();
-    }
-  }, [
-    invalidateProviderAndCaps,
-    oauthConnected,
-    resetOAuthState,
-    waitingForCallback,
-  ]);
-
-  useEffect(() => {
-    if (!waitingForCallback) return;
-    if (!authStatus) return;
-    if (/failed|error|unavailable|missing/i.test(authStatus)) {
-      setWaitingForCallback(false);
-      clearCallbackPollTimer();
-    }
-  }, [authStatus, clearCallbackPollTimer, waitingForCallback]);
+  };
 
   const handleExchangeCode = async () => {
     if (!sessionId || !code.trim()) return;
@@ -419,7 +317,6 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
         return;
       }
       resetOAuthState();
-      invalidateProviderAndCaps();
     } catch (e) {
       setError(getErrorMessage(e, "Failed to exchange code"));
     } finally {
@@ -434,7 +331,6 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     try {
       await oauthLogout({ providerName }).unwrap();
       resetOAuthState();
-      invalidateProviderAndCaps();
     } catch (e) {
       setError(getErrorMessage(e, "Failed to logout"));
     } finally {
@@ -442,15 +338,12 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     }
   };
 
-  const handleCancel = () => {
-    resetOAuthState();
-  };
-
-  const handleCancelNative = async () => {
+  const handleCancel = async () => {
     const active = activeSessionRef.current;
     resetOAuthState();
     setIsLoading(false);
-    if (!active?.native) return;
+    if (!active || (active.mode !== "native" && active.mode !== "device"))
+      return;
     try {
       await oauthLogout({
         providerName: active.providerName,
@@ -488,6 +381,8 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
     );
   }
 
+  const waitingForAttempt = !attempt.data || attempt.data.phase === "pending";
+
   if (sessionId && oauthMode === "native") {
     return (
       <Surface className={surfaceClassName} variant="glass" animated="rise">
@@ -505,16 +400,22 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
             ))}
           </div>
         ) : null}
-        {isDevicePolling ? (
+        {waitingForAttempt ? (
           <div className={`${styles.copy} rf-enter-rise`} role="status">
-            {deviceStatus ?? "Waiting for the sign-in command to finish"}
-            {pollIntervalSeconds
-              ? ` Checking every ${pollIntervalSeconds} seconds.`
-              : ""}
+            Waiting for the sign-in command to finish
           </div>
         ) : null}
         <div className={`${styles.actionRow} rf-enter-rise`}>
-          {!isDevicePolling ? (
+          <Button
+            variant="soft"
+            disabled={isLoading}
+            onClick={() => void handleLoadNativeInstructions()}
+          >
+            {nativeOutput
+              ? "Refresh sign-in instructions"
+              : "Load sign-in instructions"}
+          </Button>
+          {!waitingForAttempt ? (
             <Button
               variant="primary"
               disabled={isLoading || readonly}
@@ -523,11 +424,7 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
               Try again
             </Button>
           ) : null}
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={() => void handleCancelNative()}
-          >
+          <Button variant="ghost" size="sm" onClick={() => void handleCancel()}>
             Cancel
           </Button>
         </div>
@@ -575,23 +472,28 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
             </a>
           </div>
           <div className={`${styles.copy} rf-enter-rise`}>
-            {deviceStatus ?? "Waiting for device authorization"}
-            {pollIntervalSeconds
-              ? ` Checking every ${pollIntervalSeconds} seconds.`
-              : ""}
+            {waitingForAttempt
+              ? "Waiting for device authorization"
+              : "Device authorization ended"}
           </div>
           <div className={`${styles.actionRow} rf-enter-rise`}>
             <Button variant="primary" onClick={handleOpenAuthorizeUrl}>
               Open verification page
             </Button>
+            {!waitingForAttempt && (
+              <Button
+                variant="soft"
+                disabled={isLoading}
+                onClick={() => void handleStartOAuth()}
+              >
+                Try again
+              </Button>
+            )}
             <Button
-              variant="soft"
-              disabled={isLoading}
-              onClick={() => void handlePollDeviceOAuth()}
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleCancel()}
             >
-              {isLoading ? "Checking..." : "Retry"}
-            </Button>
-            <Button variant="ghost" size="sm" onClick={handleCancel}>
               Cancel
             </Button>
           </div>
@@ -626,7 +528,11 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
                 Click here
               </a>
             </span>
-            <Button variant="ghost" size="sm" onClick={handleCancel}>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => void handleCancel()}
+            >
               Cancel
             </Button>
           </div>
@@ -678,7 +584,7 @@ export const ProviderOAuth: React.FC<ProviderOAuthProps> = ({
               Click here
             </a>
           </span>
-          <Button variant="ghost" size="sm" onClick={handleCancel}>
+          <Button variant="ghost" size="sm" onClick={() => void handleCancel()}>
             Cancel
           </Button>
         </div>

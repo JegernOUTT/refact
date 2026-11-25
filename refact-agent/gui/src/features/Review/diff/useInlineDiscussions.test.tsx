@@ -1,7 +1,7 @@
 import { http, HttpResponse } from "msw";
 import { screen, waitFor } from "@testing-library/react";
 import { expect, test } from "vitest";
-import { render } from "../../../utils/test-utils";
+import { render } from "../authorizedReviewTestRender";
 import { server } from "../../../utils/mockServer";
 import { anchor, makeReview } from "../reviewFixtures";
 import { useInlineDiscussions } from "./useInlineDiscussions";

@@ -1,20 +1,38 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
+import {
+  daemonEventBus,
+  daemonKey,
+} from "../../../__fixtures__/daemonEventBus";
+import type {
+  DaemonSettings,
+  DaemonUpdateStatus,
+} from "../../../services/refact/daemon";
+import { daemonApi } from "../../../services/refact/daemon";
+import type { RuntimeObservedStatus } from "../../../services/refact/runtimeCoordinator";
 import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor } from "../../../utils/test-utils";
-import { SettingsPage } from "./SettingsPage";
+import { DaemonDashboardShell } from "../DaemonDashboardShell";
 
 const CONFIG_STATE = {
   config: {
     apiKey: "",
     host: "web" as const,
+    engineServed: true,
     lspPort: 8488,
-    lspUrl: "http://127.0.0.1:8488",
     surface: "dashboard" as const,
     themeProps: {},
   },
+  daemonDashboard: { navigation: { page: "settings" as const, params: {} } },
 };
+
+const identityKey = daemonKey("daemon.identity");
+const settingsKey = daemonKey("daemon.settings");
+const workersKey = daemonKey("daemon.workers");
+const runtimeKey = daemonKey("daemon.runtime");
+const updateKey = daemonKey("daemon.update");
 
 const workers = [
   {
@@ -25,8 +43,8 @@ const workers = [
     last_active_ms: null,
     state: "running",
     pid: 1,
-    http_port: 8001,
-    lsp_port: 8002,
+    http_port: 8491,
+    lsp_port: 8492,
     lsp_clients: 0,
     busy_chats: 0,
     exec_running: 0,
@@ -57,13 +75,16 @@ const workers = [
   },
 ];
 
-function daemonSettings(overrides: Record<string, unknown> = {}) {
+function daemonSettings(
+  overrides: Partial<DaemonSettings> = {},
+): DaemonSettings {
   return {
     bind: "127.0.0.1",
     lan_enabled: false,
     mdns_enabled: false,
     auth_enabled: false,
     username: null,
+    has_username: false,
     has_password: false,
     hostname_local: "refact.local",
     urls: {
@@ -74,72 +95,78 @@ function daemonSettings(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function daemonStatus(startedAt = 100) {
+function daemonIdentity(version = "1.0.0") {
   return {
     pid: 123,
-    version: "1.0.0",
+    version,
     port: 8488,
-    started_at_ms: startedAt,
-    uptime_secs: 10,
-    workers: workers.length,
-    cron_pending: {},
+    started_at_ms: Date.now(),
   };
 }
 
-function idleUpdateStatus() {
-  return {
-    phase: "idle",
-    detail: null,
-    target_version: null,
-    started_at_ms: null,
-    finished_at_ms: null,
-  };
+const idleUpdateStatus: DaemonUpdateStatus = {
+  phase: "idle",
+  detail: null,
+  target_version: null,
+  started_at_ms: null,
+  finished_at_ms: null,
+};
+
+const runtimeDiagnostic = "Runtime observation from the daemon";
+const runtimeStatus: RuntimeObservedStatus = {
+  running_build: {
+    version: "1.2.3",
+    executable: null,
+    managed: true,
+    dev_build: false,
+  },
+  status: {
+    selection_revision: 0,
+    selected: { state: "unknown" },
+    installed: { state: "unknown" },
+    staged: { state: "unknown" },
+    running: { state: "unknown" },
+  },
+  target: "x86_64-unknown-linux-gnu",
+  diagnostics: [runtimeDiagnostic],
+  activation_supported: false,
+  restart_dispatched: false,
+};
+
+function renderPage(settings = daemonSettings()) {
+  const bus = daemonEventBus();
+  bus.snapshot(identityKey, daemonIdentity());
+  bus.snapshot(settingsKey, settings);
+  bus.snapshot(workersKey, workers);
+  bus.snapshot(runtimeKey, runtimeStatus);
+  bus.snapshot(updateKey, idleUpdateStatus);
+  const view = render(<DaemonDashboardShell />, {
+    preloadedState: CONFIG_STATE,
+  });
+  bus.start(view.store);
+  return { ...view, bus };
 }
 
-function installBaseHandlers(settings = daemonSettings()) {
-  server.use(
-    http.get("*/daemon/v1/settings", () => HttpResponse.json(settings)),
-    http.get("*/daemon/v1/workers", () => HttpResponse.json(workers)),
-    http.get("*/daemon/v1/status", () => HttpResponse.json(daemonStatus())),
-    http.get("*/daemon/v1/update/status", () =>
-      HttpResponse.json(idleUpdateStatus()),
-    ),
-    http.get("*/daemon/v1/runtime/status", () =>
-      HttpResponse.json({
-        running_build: {
-          version: "1.2.3",
-          executable: null,
-          managed: true,
-          dev_build: false,
-        },
-        actions: {
-          select: { available: true, reason: null },
-          resolve: { available: true, reason: null },
-          stage: { available: true, reason: null },
-        },
-        status: {
-          selection_revision: 0,
-          selected: { state: "unknown" },
-          installed: { state: "unknown" },
-          staged: { state: "unknown" },
-          running: { state: "unknown" },
-        },
-        target: "x86_64-unknown-linux-gnu",
-        diagnostics: [],
-        activation_supported: false,
-        restart_dispatched: false,
-      }),
-    ),
-  );
-}
-
-function renderPage() {
-  return render(<SettingsPage />, { preloadedState: CONFIG_STATE });
+const commands: string[] = [];
+function recordCommand({ request }: { request: Request }) {
+  const { pathname, search } = new URL(request.url);
+  if (
+    pathname.startsWith("/daemon/v1/") &&
+    pathname !== "/daemon/v1/event-bus" &&
+    pathname !== "/daemon/v1/event-bus/control"
+  ) {
+    commands.push(`${request.method} ${pathname}${search}`);
+  }
 }
 
 describe("DaemonDashboard Settings", () => {
   beforeEach(() => {
-    installBaseHandlers();
+    commands.length = 0;
+    server.events.on("request:start", recordCommand);
+  });
+
+  afterEach(() => {
+    server.events.removeListener("request:start", recordCommand);
   });
 
   it("refuses LAN without credentials and does not call the mutation", async () => {
@@ -164,14 +191,36 @@ describe("DaemonDashboard Settings", () => {
     expect(settingsPosts).toBe(0);
   });
 
-  it("blur-saves daemon settings with the edited credentials", async () => {
-    installBaseHandlers(
+  it("preserves hidden configured credentials when changing discovery", async () => {
+    let posted: unknown;
+    server.use(
+      http.post("*/daemon/v1/settings", async ({ request }) => {
+        posted = await request.json();
+        return HttpResponse.json({ success: true, restarting: true });
+      }),
+    );
+    const { user } = renderPage(
       daemonSettings({
+        lan_enabled: true,
         auth_enabled: true,
-        username: "old-user",
+        has_username: true,
         has_password: true,
       }),
     );
+    expect(
+      await screen.findByRole("textbox", { name: "Basic-auth username" }),
+    ).toHaveValue("");
+    await user.click(screen.getByRole("switch", { name: /mDNS/i }));
+    await waitFor(() =>
+      expect(posted).toEqual({
+        lan_enabled: true,
+        auth_enabled: true,
+        mdns_enabled: true,
+      }),
+    );
+  });
+
+  it("blur-saves daemon settings with the edited credentials", async () => {
     let postedBody: unknown = null;
     server.use(
       http.post("*/daemon/v1/settings", async ({ request }) => {
@@ -179,7 +228,13 @@ describe("DaemonDashboard Settings", () => {
         return HttpResponse.json({ success: true, restarting: true });
       }),
     );
-    const { user } = renderPage();
+    const { user } = renderPage(
+      daemonSettings({
+        auth_enabled: true,
+        username: "old-user",
+        has_password: true,
+      }),
+    );
     const username = await screen.findByRole("textbox", {
       name: "Basic-auth username",
     });
@@ -220,7 +275,7 @@ describe("DaemonDashboard Settings", () => {
   });
 
   it("renders a QR code and defaults provider links to the pinned project", async () => {
-    installBaseHandlers(
+    const { bus } = renderPage(
       daemonSettings({
         bind: "0.0.0.0",
         lan_enabled: true,
@@ -230,8 +285,6 @@ describe("DaemonDashboard Settings", () => {
         has_password: true,
       }),
     );
-    renderPage();
-
     const qr = await screen.findByRole("img", {
       name: "QR code for http://refact.local:8488/",
     });
@@ -254,20 +307,30 @@ describe("DaemonDashboard Settings", () => {
       "Daemon",
       "Providers & Models",
       "Updates",
+      "Runtime",
       "Danger zone",
     ]) {
       expect(
         screen.getByRole("heading", { name: section }),
       ).toBeInTheDocument();
     }
+    expect(await screen.findByText(runtimeDiagnostic)).toBeVisible();
+    expect(screen.getByText(/v1\.0\.0 .* 2 workers/)).toBeVisible();
+    for (const key of [
+      identityKey,
+      settingsKey,
+      workersKey,
+      runtimeKey,
+      updateKey,
+    ]) {
+      expect(bus.has(key)).toBe(true);
+    }
+    expect(bus.opens).toHaveLength(1);
+    expect(commands).toEqual([]);
   });
 
-  it("moves through check, install, progress, restart, and reconnect states", async () => {
-    let installStarted = false;
-    let installationFinished = false;
-    let restartRequested = false;
-    let reconnectReady = false;
-
+  it("installs once, displays live update phases, and waits for a new daemon instance", async () => {
+    const installBodies: unknown[] = [];
     server.use(
       http.get("*/daemon/v1/update/check", () =>
         HttpResponse.json({
@@ -278,66 +341,229 @@ describe("DaemonDashboard Settings", () => {
           checked_at_ms: 200,
         }),
       ),
-      http.post("*/daemon/v1/update/install", () => {
-        installStarted = true;
+      http.post("*/daemon/v1/update/install", async ({ request }) => {
+        installBodies.push(await request.json());
         return HttpResponse.json(
           { started: true, target_version: "1.1.0" },
           { status: 202 },
         );
       }),
-      http.get("*/daemon/v1/update/status", () => {
-        if (!installStarted) return HttpResponse.json(idleUpdateStatus());
-        if (!installationFinished) {
-          return HttpResponse.json({
-            phase: "downloading",
-            detail: "Downloading update",
-            target_version: "1.1.0",
-            started_at_ms: 201,
-            finished_at_ms: null,
+    );
+    const { bus, store, user } = renderPage();
+    expect(await screen.findByText("Live")).toBeVisible();
+    const initialInstance = store.getState().eventBus.identity?.instance_id;
+    expect(initialInstance).toBeDefined();
+
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(await screen.findByText("Version 1.1.0")).toBeInTheDocument();
+
+    const install = screen.getByRole("button", { name: "Install update" });
+    await user.click(install);
+    await waitFor(() => expect(installBodies).toEqual([{ version: "1.1.0" }]));
+    expect(screen.queryByText("checking")).not.toBeInTheDocument();
+
+    const progress = {
+      ...idleUpdateStatus,
+      target_version: "1.1.0",
+      started_at_ms: 201,
+    };
+    const phases = [
+      { ...progress, phase: "checking", detail: "Checking the release" },
+      { ...progress, phase: "downloading", detail: "Downloading update" },
+      {
+        ...progress,
+        phase: "restarting",
+        detail: "installed 1.1.0",
+        finished_at_ms: 202,
+      },
+    ] satisfies DaemonUpdateStatus[];
+    for (const phase of phases) {
+      act(() => bus.snapshot(updateKey, phase));
+      expect(await screen.findByText(phase.phase)).toBeVisible();
+      expect(screen.getByText(phase.detail)).toBeVisible();
+      expect(install).toBeDisabled();
+    }
+    expect(bus.opens).toHaveLength(1);
+    expect(commands).not.toContain("POST /daemon/v1/restart");
+    expect(screen.queryByText("Daemon reconnected.")).not.toBeInTheDocument();
+
+    act(() => bus.close());
+    expect(
+      await screen.findByText("Reconnecting to the daemon…"),
+    ).toBeVisible();
+    expect(await screen.findByText("Live")).toBeVisible();
+    expect(bus.opens).toHaveLength(2);
+    expect(store.getState().eventBus.identity?.instance_id).toBe(
+      initialInstance,
+    );
+    expect(screen.queryByText("Daemon reconnected.")).not.toBeInTheDocument();
+
+    act(() => {
+      bus.restart();
+      bus.snapshot(identityKey, daemonIdentity("1.1.0"));
+      bus.snapshot(updateKey, idleUpdateStatus);
+    });
+    expect(await screen.findByText("Daemon reconnected.")).toBeVisible();
+    expect(await screen.findByText(/v1\.1\.0 .* 2 workers/)).toBeVisible();
+    expect(store.getState().eventBus.identity?.instance_id).not.toBe(
+      initialInstance,
+    );
+    expect(screen.queryByText("installed 1.1.0")).not.toBeInTheDocument();
+    expect(bus.opens).toHaveLength(3);
+    expect(commands).toEqual([
+      "GET /daemon/v1/update/check?refresh=true",
+      "POST /daemon/v1/update/install",
+    ]);
+  });
+
+  it("discards an old offer and a late check response when the daemon is replaced", async () => {
+    const installBodies: unknown[] = [];
+    let checks = 0;
+    let finishOldCheck: (() => void) | undefined;
+    server.use(
+      http.get("*/daemon/v1/update/check", async () => {
+        const check = ++checks;
+        if (check === 2) {
+          await new Promise<void>((resolve) => {
+            finishOldCheck = resolve;
           });
         }
         return HttpResponse.json({
-          phase: "restarting",
-          detail: "installed 1.1.0",
-          target_version: "1.1.0",
-          started_at_ms: 201,
-          finished_at_ms: 202,
+          current_version: check < 3 ? "1.0.0" : "1.2.0",
+          latest_version: check < 3 ? "1.1.0" : "1.3.0",
+          update_available: true,
+          releases: [],
+          checked_at_ms: check,
         });
       }),
-      http.post("*/daemon/v1/restart", () => {
-        restartRequested = true;
-        return HttpResponse.json(
-          { error: "connection closed during restart" },
-          { status: 503 },
+      http.post("*/daemon/v1/update/install", async ({ request }) => {
+        installBodies.push(await request.json());
+        return HttpResponse.json({ started: true, target_version: "1.3.0" });
+      }),
+    );
+    const { bus, store, user } = renderPage();
+    await screen.findByText("Live");
+    const oldInstance = store.getState().eventBus.identity?.instance_id;
+    if (!oldInstance) throw new Error("Missing initial daemon identity");
+
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    expect(await screen.findByText("Version 1.1.0")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Check for updates" }));
+    await waitFor(() => expect(finishOldCheck).toBeDefined());
+    try {
+      act(() => {
+        bus.restart();
+        bus.snapshot(identityKey, daemonIdentity("1.2.0"));
+      });
+      expect(await screen.findByText(/v1\.2\.0 .* 2 workers/)).toBeVisible();
+      expect(await screen.findByText("Live")).toBeVisible();
+      expect(store.getState().eventBus.identity?.instance_id).not.toBe(
+        oldInstance,
+      );
+      expect(screen.queryByText("Version 1.1.0")).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole("button", { name: "Install update" }),
+      ).not.toBeInTheDocument();
+
+      await act(async () => {
+        const stale = await store.dispatch(
+          daemonApi.endpoints.installDaemonUpdate.initiate({
+            instance: oldInstance,
+            version: "1.1.0",
+          }),
         );
-      }),
-      http.get("*/daemon/v1/status", () => {
-        if (restartRequested && !reconnectReady) {
-          return HttpResponse.json({ error: "offline" }, { status: 503 });
-        }
-        return HttpResponse.json(daemonStatus(restartRequested ? 300 : 100));
-      }),
+        expect(stale).toMatchObject({ error: { status: "CUSTOM_ERROR" } });
+      });
+      expect(installBodies).toEqual([]);
+      expect(commands).not.toContain("POST /daemon/v1/update/install");
+
+      await user.click(
+        screen.getByRole("button", { name: "Check for updates" }),
+      );
+      expect(await screen.findByText("Version 1.3.0")).toBeVisible();
+      await act(async () => {
+        finishOldCheck?.();
+        await Promise.all(
+          store.dispatch(daemonApi.util.getRunningQueriesThunk()),
+        );
+      });
+      expect(screen.queryByText("Version 1.1.0")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Install update" }));
+      await waitFor(() =>
+        expect(installBodies).toEqual([{ version: "1.3.0" }]),
+      );
+    } finally {
+      finishOldCheck?.();
+    }
+  });
+
+  it("restarts only after explicit confirmation for the connected daemon", async () => {
+    server.use(
+      http.post("*/daemon/v1/restart", () =>
+        HttpResponse.json({ success: true, restarting: true }),
+      ),
     );
-    const { user } = renderPage();
-
-    await user.click(
-      await screen.findByRole("button", { name: "Check for updates" }),
-    );
-    expect(await screen.findByText("Version 1.1.0")).toBeInTheDocument();
-
-    await user.click(screen.getByRole("button", { name: "Install update" }));
-    expect(await screen.findByText("downloading")).toBeInTheDocument();
-    expect(screen.getByText("Downloading update")).toBeInTheDocument();
-
-    installationFinished = true;
-    expect(await screen.findByText("installed")).toBeInTheDocument();
+    const { bus, user } = renderPage();
+    await screen.findByText("Live");
     await user.click(screen.getByRole("button", { name: "Restart daemon" }));
-    expect(
-      await screen.findByText("Reconnecting to the daemon…"),
-    ).toBeInTheDocument();
+    expect(commands).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(commands).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Restart daemon" }));
+    act(() => bus.restart());
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("button", { name: "Confirm restart" }),
+      ).not.toBeInTheDocument(),
+    );
+    expect(await screen.findByText("Live")).toBeVisible();
+    expect(commands).toEqual([]);
+    await user.click(screen.getByRole("button", { name: "Restart daemon" }));
+    await user.click(screen.getByRole("button", { name: "Confirm restart" }));
+    expect(await screen.findByText("Daemon is restarting…")).toBeVisible();
+    expect(commands).toEqual(["POST /daemon/v1/restart"]);
+  });
 
-    reconnectReady = true;
-    expect(await screen.findByText("Daemon reconnected.")).toBeInTheDocument();
+  it("does not show an old restart reply or block restart on the new daemon", async () => {
+    let release: (() => void) | undefined;
+    server.use(
+      http.post("*/daemon/v1/restart", async () => {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return HttpResponse.json({ success: true, restarting: true });
+      }),
+    );
+    const { bus, store, user } = renderPage();
+    await screen.findByText("Live");
+    const previous = store.getState().eventBus.identity?.instance_id;
+    await user.click(screen.getByRole("button", { name: "Restart daemon" }));
+    await user.click(screen.getByRole("button", { name: "Confirm restart" }));
+    await waitFor(() => expect(release).toBeDefined());
+    try {
+      act(() => bus.restart());
+      await waitFor(() =>
+        expect(store.getState().eventBus.identity?.instance_id).not.toBe(
+          previous,
+        ),
+      );
+      await screen.findByText("Live");
+      expect(
+        screen.getByRole("button", { name: "Restart daemon" }),
+      ).toBeEnabled();
+      await act(async () => {
+        release?.();
+        await Promise.all(
+          store.dispatch(daemonApi.util.getRunningMutationsThunk()),
+        );
+      });
+      expect(
+        screen.queryByText("Daemon is restarting…"),
+      ).not.toBeInTheDocument();
+      expect(commands).toEqual(["POST /daemon/v1/restart"]);
+    } finally {
+      release?.();
+    }
   });
 
   it("requires typed confirmation before shutting down", async () => {

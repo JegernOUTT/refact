@@ -1,9 +1,15 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
-import { browserApi } from "../../services/refact/browser";
-import { browserHintsHandled } from "../../features/Browser/browserViews";
-import { server } from "../../utils/mockServer";
 import { act } from "react-dom/test-utils";
+import { describe, expect, it } from "vitest";
+import {
+  browserEventBus,
+  browserStatusKey,
+} from "../../__fixtures__/browserEventBus";
+import {
+  openBrowserTabForChat,
+  selectProjectBrowserStatus,
+} from "../../features/Browser/browserViews";
+import { server } from "../../utils/mockServer";
 import {
   createDefaultChatState,
   fireEvent,
@@ -16,9 +22,6 @@ import {
   selectBrowserViewOwners,
   showBrowserTabForChat,
 } from "../../features/Workspace/workspaceSlice";
-import { BrowserDockPanel } from "../../features/Browser/BrowserDockPanel";
-import { STATUS_REFRESH_FAILED } from "../../features/Browser/useProjectBrowserTabActions";
-import { PROJECT_BROWSER_STATUS_POLL_MS } from "../../features/Browser/useProjectBrowserStatus";
 import { BrowserToggleButton } from "./BrowserToggleButton";
 
 const tab = (tabId: string, fields: Record<string, unknown>) => ({
@@ -45,13 +48,17 @@ function setup(tabs: (chatId: string) => ReturnType<typeof tab>[]) {
     active_tab: null,
     tabs: tabs(chatId),
   });
+  const bus = browserEventBus(status());
   server.use(
-    http.post("*/v1/browser/project/status", () => HttpResponse.json(status())),
     http.post("*/v1/browser/project/tab", async ({ request }) => {
       requests.push(await request.json());
-      return HttpResponse.json({
+      const next = {
         ...status(),
         tabs: [...status().tabs, tab("tab-new", {})],
+      };
+      bus.status(next);
+      return HttpResponse.json({
+        ...next,
         new_tab_id: "tab-new",
       });
     }),
@@ -60,6 +67,7 @@ function setup(tabs: (chatId: string) => ReturnType<typeof tab>[]) {
     preloadedState: { chat },
   });
   view.store.dispatch(openTab(`chat:${chatId}`));
+  bus.start(view.store);
   return { ...view, chatId, requests };
 }
 
@@ -114,21 +122,14 @@ describe("Composer browser toggle", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     const requests: unknown[] = [];
-    let busy = false;
+    const live = {
+      running: true,
+      connected: true,
+      runtime_id: "runtime-a",
+      tabs: [tab("tab-own", { last_chat: chatId, last_used_ms: 5 })],
+    };
+    const bus = browserEventBus(live);
     server.use(
-      http.post("*/v1/browser/project/status", () =>
-        HttpResponse.json({
-          project_id: "test-project",
-          running: true,
-          connected: true,
-          busy,
-          runtime_id: "runtime-a",
-          active_tab: null,
-          tabs: busy
-            ? []
-            : [tab("tab-own", { last_chat: chatId, last_used_ms: 5 })],
-        }),
-      ),
       http.post("*/v1/browser/project/tab", async ({ request }) => {
         requests.push(await request.json());
         return HttpResponse.json(
@@ -141,12 +142,16 @@ describe("Composer browser toggle", () => {
       preloadedState: { chat },
     });
     store.dispatch(openTab(`chat:${chatId}`));
-    await act(async () => {
-      await store.dispatch(
-        browserApi.endpoints.projectBrowserStatus.initiate(undefined),
-      );
-    });
-    busy = true;
+    bus.start(store);
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.tabs).toHaveLength(
+        1,
+      ),
+    );
+    bus.status({ ...live, busy: true, tabs: [] });
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.busy).toBe(true),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
     await waitFor(() =>
       expect(selectBrowserViewOwners(store.getState())).toEqual({
@@ -159,24 +164,22 @@ describe("Composer browser toggle", () => {
   it("announces a failed action to assistive technology", async () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
+    const bus = browserEventBus({
+      running: true,
+      connected: true,
+      runtime_id: "runtime-a",
+      tabs: [],
+    });
     server.use(
-      http.post("*/v1/browser/project/status", () =>
-        HttpResponse.json({
-          project_id: "test-project",
-          running: true,
-          connected: true,
-          runtime_id: "runtime-a",
-          active_tab: null,
-          tabs: [],
-        }),
-      ),
       http.post("*/v1/browser/project/tab", () =>
         HttpResponse.json({ detail: "Tab limit reached" }, { status: 409 }),
       ),
     );
-    render(<BrowserToggleButton chatId={chatId} />, {
-      preloadedState: { chat },
-    });
+    bus.start(
+      render(<BrowserToggleButton chatId={chatId} />, {
+        preloadedState: { chat },
+      }).store,
+    );
     fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Tab limit reached",
@@ -222,7 +225,6 @@ describe("Composer browser toggle", () => {
   it("starts the browser and creates a tab when the chat's views died with the browser", async () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
-    let running = false;
     let starts = 0;
     const requests: unknown[] = [];
     const live = (tabs: ReturnType<typeof tab>[]) => ({
@@ -233,28 +235,18 @@ describe("Composer browser toggle", () => {
       active_tab: null,
       tabs,
     });
+    const bus = browserEventBus({ running: false, connected: false, tabs: [] });
     server.use(
-      http.post("*/v1/browser/project/status", () =>
-        HttpResponse.json(
-          running
-            ? live([tab("tab-new", { last_chat: chatId })])
-            : {
-                project_id: "test-project",
-                running: false,
-                connected: false,
-                tabs: [],
-              },
-        ),
-      ),
       http.post("*/v1/browser/project/start", () => {
         starts += 1;
-        running = true;
         return HttpResponse.json(live([]));
       }),
       http.post("*/v1/browser/project/tab", async ({ request }) => {
         requests.push(await request.json());
+        const next = live([tab("tab-new", { last_chat: chatId })]);
+        bus.status(next);
         return HttpResponse.json({
-          ...live([tab("tab-new", { last_chat: chatId })]),
+          ...next,
           new_tab_id: "tab-new",
         });
       }),
@@ -266,6 +258,10 @@ describe("Composer browser toggle", () => {
       store.dispatch(openTab(`chat:${chatId}`));
       store.dispatch(showBrowserTabForChat({ chatId, tabId: "tab-dead" }));
     });
+    bus.start(store);
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.running).toBe(false),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: "Show browser" }),
     );
@@ -280,182 +276,61 @@ describe("Composer browser toggle", () => {
 
   it("treats a just-hinted view as shown before its status confirms it", async () => {
     const { store, chatId } = setup(() => []);
-    await act(async () => {
-      await store.dispatch(
-        browserApi.endpoints.projectBrowserStatus.initiate(undefined),
-      );
-    });
-    server.use(
-      http.post(
-        "*/v1/browser/project/status",
-        () => new Promise<never>(() => undefined),
-      ),
+    await waitFor(() =>
+      expect(selectProjectBrowserStatus(store.getState())?.tabs).toEqual([]),
     );
-    await screen.findByRole("button", { name: "Show browser" });
     act(() => {
-      store.dispatch(showBrowserTabForChat({ chatId, tabId: "tab-hinted" }));
       store.dispatch(
-        browserHintsHandled({
-          chatId,
-          toolCallIds: ["call-1"],
-          hintedTabId: "tab-hinted",
-        }),
+        openBrowserTabForChat({ chatId, tabId: "tab-hinted", automatic: true }),
       );
     });
     expect(
-      await screen.findByRole("button", { name: "Hide browser" }),
+      screen.getByRole("button", { name: "Hide browser" }),
     ).toBeInTheDocument();
   });
 
-  it("classifies dead views only from a status fetched after the click", async () => {
+  it("waits for the first status snapshot on click without creating a tab early", async () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
-    const requests: unknown[] = [];
-    let calls = 0;
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const status = (tabs: ReturnType<typeof tab>[]) => ({
-      project_id: "test-project",
-      running: true,
-      connected: true,
-      runtime_id: "runtime-a",
-      active_tab: null,
-      tabs,
-    });
-    server.use(
-      http.post("*/v1/browser/project/status", async () => {
-        calls += 1;
-        const call = calls;
-        if (call === 2) await gate;
-        return HttpResponse.json(
-          status(
-            call >= 3
-              ? [tab("tab-x", { last_chat: chatId, last_used_ms: 1 })]
-              : [],
-          ),
-        );
-      }),
-      http.post("*/v1/browser/project/tab", async ({ request }) => {
-        requests.push(await request.json());
-        return HttpResponse.json({
-          ...status([]),
-          new_tab_id: "tab-second",
-        });
-      }),
-    );
+    const bus = browserEventBus();
     const { store } = render(<BrowserToggleButton chatId={chatId} />, {
       preloadedState: { chat },
     });
-    act(() => {
-      store.dispatch(openTab(`chat:${chatId}`));
-      store.dispatch(showBrowserTabForChat({ chatId, tabId: "tab-x" }));
-    });
-    const button = await screen.findByRole("button", { name: "Show browser" });
-    await waitFor(() => expect(calls).toBe(1));
-    void store.dispatch(
-      browserApi.endpoints.projectBrowserStatus.initiate(undefined, {
-        forceRefetch: true,
-        subscribe: false,
-      }),
-    );
-    await waitFor(() => expect(calls).toBe(2));
-    fireEvent.click(button);
-    release();
-    await waitFor(() => expect(calls).toBeGreaterThanOrEqual(3));
-    await waitFor(() =>
-      expect(
-        screen.getByRole("button", { name: "Hide browser" }),
-      ).toBeInTheDocument(),
-    );
-    expect(selectBrowserViewOwners(store.getState())).toEqual({
-      "tab-x": chatId,
-    });
-    expect(requests).toEqual([]);
-  });
-
-  it("waits for an in-flight status poll instead of failing the click", async () => {
-    const chat = createDefaultChatState();
-    const chatId = chat.current_thread_id;
-    let calls = 0;
-    let release: () => void = () => undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    server.use(
-      http.post("*/v1/browser/project/status", async () => {
-        calls += 1;
-        if (calls === 2) await gate;
-        return HttpResponse.json({
-          project_id: "test-project",
-          running: true,
-          connected: true,
-          runtime_id: "runtime-a",
-          active_tab: null,
-          tabs: [tab("tab-own", { last_chat: chatId, last_used_ms: 1 })],
-        });
-      }),
-    );
-    const { store } = render(
-      <>
-        <BrowserDockPanel />
-        <BrowserToggleButton chatId={chatId} />
-      </>,
-      { preloadedState: { chat } },
-    );
-    act(() => {
-      store.dispatch(openTab(`chat:${chatId}`));
-    });
-    await waitFor(() => expect(calls).toBe(2), {
-      timeout: PROJECT_BROWSER_STATUS_POLL_MS + 2000,
-    });
+    store.dispatch(openTab(`chat:${chatId}`));
+    bus.start(store);
+    await waitFor(() => expect(bus.has(browserStatusKey)).toBe(true));
     fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    release();
-    await waitFor(() =>
-      expect(selectBrowserViewOwners(store.getState())).toEqual({
-        "tab-own": chatId,
-      }),
-    );
-    expect(calls).toBeGreaterThanOrEqual(3);
-    expect(screen.queryByText(STATUS_REFRESH_FAILED)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show browser" })).toBeDisabled();
+    expect(selectBrowserViewOwners(store.getState())).toEqual({});
+    const controls = bus.controls.length;
+    bus.status({
+      running: true,
+      connected: true,
+      runtime_id: "runtime-a",
+      tabs: [tab("tab-own", { last_chat: chatId })],
+    });
+    await screen.findByRole("button", { name: "Hide browser" });
+    expect(selectBrowserViewOwners(store.getState())).toEqual({
+      "tab-own": chatId,
+    });
+    expect(bus.controls).toHaveLength(controls);
   });
 
-  it("gives up on a status request that never returns and stays usable", async () => {
+  it("surfaces an unavailable browser status and keeps the toggle usable", async () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
-    server.use(
-      http.post(
-        "*/v1/browser/project/status",
-        () => new Promise<never>(() => undefined),
-      ),
+    const bus = browserEventBus();
+    const { store } = render(<BrowserToggleButton chatId={chatId} />, {
+      preloadedState: { chat },
+    });
+    bus.start(store);
+    await waitFor(() => expect(bus.has(browserStatusKey)).toBe(true));
+    fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
+    bus.unavailable(browserStatusKey);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Event bus topic unavailable",
     );
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    try {
-      const { store } = render(<BrowserToggleButton chatId={chatId} />, {
-        preloadedState: { chat },
-      });
-      act(() => {
-        store.dispatch(openTab(`chat:${chatId}`));
-      });
-      fireEvent.click(screen.getByRole("button", { name: "Show browser" }));
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(1000);
-      });
-      expect(store.getState().browserViews.showingChats).toEqual([chatId]);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10_000);
-      });
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        STATUS_REFRESH_FAILED,
-      );
-      expect(store.getState().browserViews.showingChats).toEqual([]);
-      expect(
-        screen.getByRole("button", { name: "Show browser" }),
-      ).toBeEnabled();
-    } finally {
-      vi.useRealTimers();
-    }
+    expect(store.getState().browserViews.showingChats).toEqual([]);
+    expect(screen.getByRole("button", { name: "Show browser" })).toBeEnabled();
   });
 });

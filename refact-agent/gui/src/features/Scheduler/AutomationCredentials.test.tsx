@@ -54,6 +54,10 @@ describe("operator credentials", () => {
         }),
     );
     render(<AutomationCredentials />);
+    expect(api.listCredentials).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh credential metadata" }),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: "Rotate fixture" }),
     );
@@ -79,6 +83,10 @@ describe("operator credentials", () => {
   });
   it("revokes only after confirmation using expected secret revision", async () => {
     render(<AutomationCredentials />);
+    expect(api.listCredentials).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh credential metadata" }),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: "Revoke fixture" }),
     );
@@ -116,6 +124,10 @@ describe("operator credentials", () => {
       credentials: [],
     });
     render(<AutomationCredentials />);
+    expect(api.listCredentials).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh credential metadata" }),
+    );
     await screen.findByText(/unsupported on this platform/);
     expect(screen.queryByLabelText("Secret value")).toBeNull();
   });
@@ -124,6 +136,10 @@ describe("operator credentials", () => {
       new Error("fixture-secret-in-error"),
     );
     render(<AutomationCredentials />);
+    expect(api.listCredentials).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Refresh credential metadata" }),
+    );
     fireEvent.click(
       await screen.findByRole("button", { name: "Rotate fixture" }),
     );

@@ -22,18 +22,13 @@ import {
   chatLinks,
   chatSessionAbort,
   chatSessionCommand,
-  chatSessionSubscribe,
   emptyTasks,
-  goodCaps,
-  goodPing,
-  goodPrompts,
   goodTools,
-  goodUser,
   noCommandPreview,
   noCompletions,
   server,
-  sidebarSubscribe,
 } from "../utils/mockServer";
+import { appBus } from "./appBusFixture";
 
 vi.mock("../features/Chat/Chat", async () => {
   const React = await vi.importActual<typeof import("react")>("react");
@@ -83,22 +78,13 @@ class QuietEventSource {
 }
 
 const appHandlers = [
-  goodPing,
-  goodUser,
-  goodCaps,
   goodTools,
-  goodPrompts,
   chatLinks,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
   emptyTasks,
   noCommandPreview,
   noCompletions,
-  sidebarSubscribe,
-  http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({ modes: [], errors: [] }),
-  ),
   http.get("*/v1/setup/status", () =>
     HttpResponse.json({
       configured: true,
@@ -110,18 +96,6 @@ const appHandlers = [
         has_trajectories: true,
       },
     }),
-  ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/chats/:chatId/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
   ),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
@@ -166,6 +140,7 @@ function renderApp(
   setup?: (store: AppStore) => void,
 ) {
   server.use(...appHandlers);
+  const bus = appBus();
   setProjectStorageNamespaceFromProjectInfo({
     workspaceRoots: ["/tmp/refact-test"],
     projectName: "refact-test",
@@ -180,6 +155,7 @@ function renderApp(
   });
   store.dispatch(setBackendStatus({ status: "online" }));
   setup?.(store);
+  bus.start(store);
 
   return render(<InnerApp />, { store });
 }

@@ -262,6 +262,8 @@ impl KernelClient {
         let mut child = ReapGuard(child);
         let rss = Arc::new(AtomicU64::new(0));
         let polled = rss.clone();
+        // A portable per-process RSS limit notification is unavailable. Sampling stays in the
+        // worker supervisor, off the run event receiver and off the async CPU threads.
         tokio::spawn(async move {
             let mut ticker =
                 tokio::time::interval(Duration::from_millis(options.memory_poll_ms.max(1)));

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Weak, Mutex as StdMutex};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use indexmap::IndexSet;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -742,6 +742,7 @@ pub struct DocumentsState {
     file_event_debounce_task: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>>,
     file_event_debounce_notify: Arc<Notify>,
     file_watcher_event_task: Arc<StdMutex<Option<tokio::task::JoinHandle<()>>>>,
+    global_config_watch_task: Arc<StdMutex<Option<tokio_util::task::AbortOnDropHandle<()>>>>,
     branch_head_debounce: Arc<StdMutex<HashMap<PathBuf, PendingBranchHeadChange>>>,
     branch_head_debounce_tasks: Arc<StdMutex<HashMap<PathBuf, tokio::task::JoinHandle<()>>>>,
     watch_registration_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
@@ -791,6 +792,7 @@ impl DocumentsState {
             file_event_debounce_task: Arc::new(StdMutex::new(None)),
             file_event_debounce_notify: Arc::new(Notify::new()),
             file_watcher_event_task: Arc::new(StdMutex::new(None)),
+            global_config_watch_task: Arc::new(StdMutex::new(None)),
             branch_head_debounce: Arc::new(StdMutex::new(HashMap::new())),
             branch_head_debounce_tasks: Arc::new(StdMutex::new(HashMap::new())),
             watch_registration_tasks: Arc::new(StdMutex::new(Vec::new())),
@@ -907,7 +909,215 @@ async fn run_file_watcher_event_queue(
     }
 }
 
+const GLOBAL_PROVIDER_YAML: u8 = 1;
+const GLOBAL_MODE_YAML: u8 = 2;
+const GLOBAL_PROVIDER_DIR: u8 = 4;
+const GLOBAL_MODE_DIR: u8 = 8;
+const GLOBAL_BUS_SETTINGS: u8 = 16;
+const GLOBAL_HOOK_METADATA: u8 = 32;
+
+pub(crate) fn read_config_yaml_dir(
+    root: &Path,
+    child: &str,
+    accept: impl Fn(&str) -> bool,
+) -> std::io::Result<std::collections::BTreeMap<String, std::io::Result<String>>> {
+    use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+    use std::io::{self, Read};
+
+    let parent = cap_std::fs::Dir::open_ambient_dir(
+        root.parent().ok_or_else(|| io::Error::other("missing config parent"))?,
+        cap_std::ambient_authority(),
+    )?;
+    let root = parent.open_dir_nofollow(
+        root.file_name().ok_or_else(|| io::Error::other("missing config name"))?,
+    )?;
+    let directory = match root.open_dir_nofollow(child) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+        Err(error) => return Err(error),
+    };
+    const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    let mut bytes = 0;
+    let mut files = std::collections::BTreeMap::new();
+    for entry in directory.entries()? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else { continue; };
+        if name.starts_with('.') || !Path::new(&name).extension().is_some_and(|ext| ext == "yaml" || ext == "yml") || !accept(&name) {
+            continue;
+        }
+        if files.len() >= 1024 {
+            return Err(io::Error::other("config directory exceeds entry limit"));
+        }
+        let content = (|| {
+            if !entry.file_type()?.is_file() {
+                return Err(io::Error::other("not a regular config file"));
+            }
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let file = directory.open_with(&name, &options)?;
+            if !file.metadata()?.is_file() {
+                return Err(io::Error::other("not a regular config file"));
+            }
+            let mut content = Vec::new();
+            file.take(MAX_FILE_BYTES + 1).read_to_end(&mut content)?;
+            bytes += content.len();
+            if content.len() as u64 > MAX_FILE_BYTES {
+                return Err(io::Error::other("config file exceeds size limit"));
+            }
+            String::from_utf8(content).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.utf8_error()))
+        })();
+        if bytes > 16 * 1024 * 1024 {
+            return Err(io::Error::other("config directory exceeds size limit"));
+        }
+        files.insert(name, content);
+    }
+    Ok(files)
+}
+
+fn global_config_event(root: &Path, event: &Event) -> u8 {
+    let structural = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    if !structural
+        && !matches!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any)
+                | EventKind::Access(AccessKind::Close(AccessMode::Write))
+        )
+    {
+        return 0;
+    }
+    event.paths.iter().fold(0, |flags, path| {
+        let Ok(relative) = path.strip_prefix(root) else { return flags; };
+        let mut parts = relative.components();
+        let Some(Component::Normal(dir)) = parts.next() else { return flags; };
+        if matches!(dir.to_str(), Some("hooks.yaml" | "settings.json" | "settings.local.json")) {
+            return flags | GLOBAL_HOOK_METADATA;
+        }
+        if crate::event_bus::metadata::config_filename(Path::new(dir)) {
+            return flags | GLOBAL_BUS_SETTINGS;
+        }
+        let (yaml, directory) = if dir == "providers.d" {
+            (GLOBAL_PROVIDER_YAML, GLOBAL_PROVIDER_DIR)
+        } else if dir == "modes" {
+            (GLOBAL_MODE_YAML, GLOBAL_MODE_DIR)
+        } else {
+            return flags;
+        };
+        match (parts.next(), parts.next()) {
+            (None, None) if structural => flags | yaml | directory,
+            (Some(Component::Normal(name)), None) => {
+                let path = Path::new(name);
+                let recognized = path.extension().is_some_and(|ext| ext == "yaml" || ext == "yml")
+                    && name.to_str().is_some_and(|name| !name.starts_with('.'))
+                    && (yaml == GLOBAL_MODE_YAML || name == "defaults.yaml"
+                        || path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|id| {
+                            refact_providers::identity::validate_provider_instance_id(id).is_ok()
+                        }));
+                if recognized { flags | yaml } else { flags }
+            }
+            _ => flags,
+        }
+    })
+}
+
+fn watch_global_config_dir(watcher: &mut RecommendedWatcher, path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        if watcher.watch(path, RecursiveMode::NonRecursive).is_err() {
+            tracing::warn!("Could not watch an engine config directory");
+        }
+    }
+}
+
+fn start_global_config_watcher(gcx: &Arc<GlobalContext>) {
+    let mut task = gcx.documents_state.global_config_watch_task.lock().unwrap();
+    if task.as_ref().is_some_and(|task| !task.is_finished()) {
+        return;
+    }
+    if !fs::symlink_metadata(&gcx.config_dir).is_ok_and(|metadata| metadata.is_dir()) {
+        return;
+    }
+    let Ok(root) = fs::canonicalize(&gcx.config_dir) else { return; };
+    let pending = Arc::new(AtomicU8::new(0));
+    let ready = Arc::new(Notify::new());
+    let callback_root = root.clone();
+    let callback_pending = pending.clone();
+    let callback_ready = ready.clone();
+    let mut watcher = match RecommendedWatcher::new(
+        move |result: notify::Result<Event>| {
+            if let Ok(event) = result {
+                let flags = if event.need_rescan() {
+                    GLOBAL_PROVIDER_YAML | GLOBAL_MODE_YAML | GLOBAL_PROVIDER_DIR | GLOBAL_MODE_DIR | GLOBAL_BUS_SETTINGS | GLOBAL_HOOK_METADATA
+                } else {
+                    global_config_event(&callback_root, &event)
+                };
+                if flags != 0 && callback_pending.fetch_or(flags, Ordering::AcqRel) == 0 {
+                    callback_ready.notify_one();
+                }
+            }
+        },
+        Config::default().with_follow_symlinks(false),
+    ) {
+        Ok(watcher) => watcher,
+        Err(_) => {
+            tracing::warn!("Could not start the engine config watcher");
+            return;
+        }
+    };
+    watch_global_config_dir(&mut watcher, &root);
+    let provider_dir = root.join("providers.d");
+    let mode_dir = root.join("modes");
+    watch_global_config_dir(&mut watcher, &provider_dir);
+    watch_global_config_dir(&mut watcher, &mode_dir);
+    let shutdown = gcx.shutdown_flag.clone();
+    let gcx = Arc::downgrade(gcx);
+    *task = Some(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+        let shut_down = wait_for_shutdown_flag(shutdown.clone());
+        tokio::pin!(shut_down);
+        loop {
+            tokio::select! {
+                _ = &mut shut_down => return,
+                _ = ready.notified() => {},
+            }
+            tokio::select! {
+                _ = &mut shut_down => return,
+                _ = tokio::time::sleep(Duration::from_millis(40)) => {},
+            }
+            let flags = pending.swap(0, Ordering::AcqRel);
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
+            for (directory, path) in [(GLOBAL_PROVIDER_DIR, &provider_dir), (GLOBAL_MODE_DIR, &mode_dir)] {
+                if flags & directory != 0 {
+                    let _ = watcher.unwatch(path);
+                    watch_global_config_dir(&mut watcher, path);
+                }
+            }
+            let Some(gcx) = gcx.upgrade() else { return; };
+            if flags & GLOBAL_HOOK_METADATA != 0 {
+                gcx.prompt_hook_metadata.changed();
+            }
+            if flags & GLOBAL_PROVIDER_YAML != 0 {
+                gcx.client_state_refresh.provider_files_changed();
+            }
+            if flags & (GLOBAL_BUS_SETTINGS | GLOBAL_PROVIDER_YAML) != 0 {
+                crate::event_bus::metadata::changed(&gcx);
+            }
+            if flags & GLOBAL_MODE_YAML != 0 {
+                crate::yaml_configs::customization_registry::invalidate_all_registry_caches(gcx).await;
+            }
+        }
+    })));
+}
+
 pub async fn watcher_init(gcx: Arc<GlobalContext>) {
+    start_global_config_watcher(&gcx);
     let gcx_weak = Arc::downgrade(&gcx);
     let (event_tx, event_rx) = mpsc::channel::<Event>(WATCHER_EVENT_CHANNEL_CAPACITY);
     let event_callback = make_watcher_event_callback(
@@ -1906,6 +2116,7 @@ async fn enqueue_resolved_docs(
             gcx.documents_state.cache_dirty.clone()
         };
         crate::files_correction::mark_files_cache_dirty(&dirty_arc).await;
+        crate::event_bus::metadata::privacy_matches_changed(&gcx);
     }
 }
 
@@ -1986,6 +2197,7 @@ pub async fn enqueue_all_files_from_workspace_folders(
     };
 
     crate::files_correction::mark_files_cache_dirty(&cache_dirty).await;
+    crate::event_bus::metadata::privacy_matches_changed(&gcx);
 
     let current_paths = all_files.iter().cloned().collect::<HashSet<_>>();
     let removed_paths = old_workspace_files
@@ -2033,14 +2245,22 @@ pub async fn on_workspaces_init(gcx: Arc<GlobalContext>) -> i32 {
     watcher_init(gcx.clone()).await;
     let files_enqueued = enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;
 
-    crate::git::checkpoints::enqueue_init_shadow_repos(gcx.clone()).await;
-
     crate::chat::start_trajectory_watcher(gcx.clone());
 
     crate::providers::litellm_mcp::reconcile_all(gcx.clone()).await;
     let _ = load_integrations(gcx.clone(), &["**/mcp_*".to_string()]).await;
 
     files_enqueued
+}
+
+pub(crate) async fn set_active_file_path(gcx: &GlobalContext, path: PathBuf) {
+    let mut active = gcx.documents_state.active_file_path.lock().await;
+    if active.as_ref() == Some(&path) {
+        return;
+    }
+    *active = Some(path);
+    drop(active);
+    gcx.chat_sessions.1.activity.project_changed();
 }
 
 pub async fn on_did_open(
@@ -2069,7 +2289,7 @@ pub async fn on_did_open(
             .as_secs_f64();
         *dirty_arc.lock().await = now;
     }
-    *gcx.documents_state.active_file_path.lock().await = Some(cpath.clone());
+    set_active_file_path(&gcx, cpath.clone()).await;
 }
 
 pub async fn on_did_close(gcx: Arc<GlobalContext>, cpath: &PathBuf) {
@@ -2108,7 +2328,7 @@ pub async fn on_did_change(gcx: Arc<GlobalContext>, path: &PathBuf, text: &Strin
         *dirty_arc.lock().await = now;
     }
 
-    *gcx.documents_state.active_file_path.lock().await = Some(path.clone());
+    set_active_file_path(&gcx, path.clone()).await;
 
     let mut go_ahead = true;
     {
@@ -2179,12 +2399,14 @@ pub async fn add_folder(gcx: Arc<GlobalContext>, fpath: &PathBuf) {
             false
         } else {
             folders.push(canonical_path.clone());
+            gcx.client_state_refresh.workspace_changed(&gcx);
             true
         }
     };
     if was_added {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
         gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
+        crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
         tracing::info!("Added folder {} to workspace", canonical_path.display());
         on_workspaces_init(gcx.clone()).await;
     } else {
@@ -2203,11 +2425,16 @@ pub async fn remove_folder(gcx: Arc<GlobalContext>, path: &PathBuf) {
         let mut folders = documents_state.workspace_folders.lock().unwrap();
         let before = folders.len();
         folders.retain(|p| *p != canonical_path && *p != *path);
-        folders.len() < before
+        let changed = folders.len() < before;
+        if changed {
+            gcx.client_state_refresh.workspace_changed(&gcx);
+        }
+        changed
     };
     if was_removed {
         gcx.enrichment_generation.fetch_add(1, Ordering::SeqCst);
         gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
+        crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
         tracing::info!("Removed folder {} from workspace", path.display());
         on_workspaces_init(gcx.clone()).await;
     } else {
@@ -2951,6 +3178,12 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             Some(gcx) => gcx,
             None => return,
         };
+        if matches!(event.kind, EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
+            gcx.preamble_cache.invalidate_files();
+        }
+        if event.paths.iter().any(|path| matches!(path.file_name().and_then(|name| name.to_str()), Some("hooks.yaml" | "settings.json" | "settings.local.json" | ".claude" | ".refact"))) {
+            gcx.prompt_hook_metadata.changed();
+        }
         // Inventory receives all names, including extensionless files and empty folders,
         // before the source-code indexing filters. A directory move may contain unseen
         // descendants: report uncertainty until the next bounded inventory rebuild.
@@ -2958,6 +3191,13 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             event.kind,
             EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
         );
+        if event
+            .paths
+            .iter()
+            .any(|path| crate::event_bus::metadata::project_path_changed(path))
+        {
+            crate::event_bus::metadata::changed(&gcx);
+        }
         if gcx.file_index.observe_event(&event.paths, structural) {
             let roots = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
             if let Some(dir) = subtree_scan_target(&event) {
@@ -3012,6 +3252,12 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             )
             .await;
         }
+        use refact_core::provider_types::{PROJECT_CONFIG_DIR, PROJECT_MODEL_DEFAULTS_FILE};
+        if event.paths.iter().any(|path| {
+            path.ends_with(Path::new(PROJECT_CONFIG_DIR).join(PROJECT_MODEL_DEFAULTS_FILE))
+        }) {
+            crate::providers::http::invalidate_caps(gcx.clone()).await;
+        }
         if event
             .paths
             .iter()
@@ -3044,6 +3290,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
             .any(|path| !path_is_refact_internal(path) && path_is_knowledge_document(path))
         {
             gcx.knowledge_generation.fetch_add(1, Ordering::SeqCst);
+            crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
         }
         let debounce_now = Instant::now();
         let is_remove_event = matches!(&event.kind, EventKind::Remove(_));
@@ -3109,6 +3356,7 @@ pub async fn file_watcher_event(event: Event, gcx_weak: Weak<GlobalContext>) {
         }
     }
 
+    crate::event_bus::state_topics::paths_changed(&event);
     match event.kind {
         // We may receive specific event that a folder is being added/removed, but not the .git itself, this happens on Unix systems
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
@@ -3197,7 +3445,6 @@ pub async fn files_in_workspace_init_task(gcx: Arc<GlobalContext>) {
         };
     }
     enqueue_all_docs_from_jsonl_but_read_first(gcx.clone(), false).await;
-    crate::git::checkpoints::enqueue_init_shadow_repos(gcx.clone()).await;
     let ev = crate::buddy::actor::make_runtime_event(
         "indexing",
         &format!("Workspace indexed: {} files", file_count),

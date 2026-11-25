@@ -20,7 +20,7 @@ import {
 import type { Chat, ChatThreadRuntime } from "../features/Chat/Thread/types";
 import {
   normalizeBackgroundAgentSummary,
-  subscribeToChatEvents,
+  decodeChatThreadEvent,
   type ChatEventEnvelope,
 } from "../services/refact/chatSubscription";
 import type {
@@ -153,7 +153,6 @@ function makeSnapshot(
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -195,39 +194,18 @@ function renderToolContent(
   });
 }
 
-async function parseSnapshot(
+function parseSnapshot(
   backgroundAgents: unknown[],
   onAgentRosterDenied = vi.fn(),
 ): Promise<ChatEventEnvelope> {
-  const onEvent = vi.fn<(event: ChatEventEnvelope) => void>();
-  const event = makeSnapshot(chatId, backgroundAgents);
-
-  vi.stubGlobal(
-    "fetch",
-    vi.fn<typeof fetch>(() =>
-      Promise.resolve(
-        new Response(`data: ${JSON.stringify(event)}\n\n`, {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        }),
-      ),
-    ),
-  );
-
-  subscribeToChatEvents(
+  const decoded = decodeChatThreadEvent(
+    makeSnapshot(chatId, backgroundAgents),
     chatId,
-    { host: "vscode", lspPort: 8001 },
-    {
-      onEvent,
-      onError: vi.fn(),
-      onAgentRosterDenied,
-    },
+    "snapshot",
   );
-
-  await new Promise((resolve) => setTimeout(resolve, 10));
-
-  expect(onEvent).toHaveBeenCalledTimes(1);
-  return onEvent.mock.calls[0][0];
+  if (!decoded) throw new Error("Expected snapshot");
+  if (!decoded.rosterValid) onAgentRosterDenied(decoded.envelope);
+  return Promise.resolve(decoded.envelope);
 }
 
 async function reduceParsedSnapshot(

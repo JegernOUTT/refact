@@ -41,10 +41,11 @@ async fn regenerate_queues_a_turn_and_its_card_says_what_that_chat_may_do() {
     );
     let (_, out) = approve(
         &app,
-        "(await engine('chats.regenerate', chat_id='zone-rg'))['data']",
+        "await engine('chats.regenerate', chat_id='zone-rg')",
     )
     .await;
-    assert_eq!(out["opened"], false, "{out}");
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["data"]["opened"], false, "{out}");
     let s = target.lock().await;
     let queued = queued_commands(&s);
     assert_eq!(queued.len(), 1);
@@ -269,10 +270,10 @@ async fn queue_lists_commands_as_metadata_and_deliveries_with_their_records() {
     );
     other(&app, "zone-q", |s| {
         hold_queue(s);
-        s.command_queue.push_back(
-            serde_json::from_value(json!({"client_request_id":"zone-q-cmd","type":"user_message","content":"zone queued secret words"}))
-                .unwrap(),
-        );
+        s.command_queue.push_back(crate::chat::queued_user_message(
+            "zone-q-cmd",
+            json!({"content":"zone queued secret words"}),
+        ));
         s.pending_deliveries.push_back(delivery);
     })
     .await;
@@ -335,10 +336,10 @@ async fn cancel_queued_removes_one_item_of_another_chat() {
     let target = other(&app, "zone-cq", |s| {
         hold_queue(s);
         s.runtime.state = refact_chat_api::SessionState::Generating;
-        s.command_queue.push_back(
-            serde_json::from_value(json!({"client_request_id":"zone-cq-cmd","type":"user_message","content":"zone queued"}))
-                .unwrap(),
-        );
+        s.command_queue.push_back(crate::chat::queued_user_message(
+            "zone-cq-cmd",
+            json!({"content":"zone queued"}),
+        ));
     })
     .await;
     let card = deny(
@@ -517,8 +518,7 @@ async fn the_queue_latches_the_origin_of_the_turn_it_starts() {
     })
     .await;
     let push = |id: &str, text: &str| -> refact_chat_api::CommandRequest {
-        serde_json::from_value(json!({"client_request_id":id,"type":"user_message","content":text}))
-            .unwrap()
+        crate::chat::queued_user_message(id, json!({"content": text}))
     };
     {
         let mut s = target.lock().await;

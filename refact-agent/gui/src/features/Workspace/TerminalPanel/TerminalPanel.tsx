@@ -1,11 +1,13 @@
 import "@xterm/xterm/css/xterm.css";
 
+import { useStore } from "react-redux";
 import classNames from "classnames";
 import { Plus, Search, SquareTerminal, X } from "lucide-react";
 import {
   useCallback,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,10 +29,12 @@ import { useAppDispatch, useAppSelector, useConfig } from "../../../hooks";
 import {
   ExecHttpError,
   killExec,
-  listExec,
+  isExecList,
   spawnExec,
   type ExecStatus,
 } from "../../../services/refact/exec";
+import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
+import { useBusProjection } from "../../../services/refact/eventBus/store";
 import { TerminalSession } from "./TerminalSession";
 import {
   clampDrawerHeight,
@@ -42,6 +46,7 @@ import {
 import {
   activeSessionChanged,
   isFinishedStatus,
+  resetTerminalProcesses,
   selectActiveTerminalProcessId,
   selectTerminalSessions,
   selectTerminalWorkbenchOpen,
@@ -71,13 +76,70 @@ function viewportHeight(): number {
   return typeof window === "undefined" ? Number.NaN : window.innerHeight;
 }
 
+type TerminalSource = {
+  endpoint: string;
+  host: string;
+  apiKey: string | null | undefined;
+  bus: string | undefined;
+};
+const terminalSources = new WeakMap<object, Map<string, TerminalSource>>();
+
 export function TerminalPanel({ chatId }: { chatId: string }) {
-  return <ChatTerminalPanel key={chatId} chatId={chatId} />;
+  const config = useConfig();
+  const dispatch = useAppDispatch();
+  const store = useStore();
+  const identity = useAppSelector((state) => state.eventBus.identity);
+  const busStatus = useAppSelector((state) => state.eventBus.status);
+  const endpoint = getEngineEndpointIdentity(config);
+  const bus = identity ? JSON.stringify(identity) : undefined;
+  const [, markReset] = useState(0);
+  const old = terminalSources.get(store)?.get(chatId);
+  const changed =
+    old !== undefined &&
+    (old.endpoint !== endpoint ||
+      old.host !== config.host ||
+      old.apiKey !== config.apiKey ||
+      (old.bus !== undefined &&
+        bus !== old.bus &&
+        (bus !== undefined || busStatus === "failed")));
+  useLayoutEffect(() => {
+    let sources = terminalSources.get(store);
+    if (!sources)
+      terminalSources.set(store, (sources = new Map<string, TerminalSource>()));
+    sources.set(chatId, {
+      endpoint,
+      host: config.host,
+      apiKey: config.apiKey,
+      bus: bus ?? (changed ? undefined : old?.bus),
+    });
+    if (changed) {
+      dispatch(resetTerminalProcesses(chatId));
+      markReset((version) => version + 1);
+    }
+  }, [
+    bus,
+    changed,
+    chatId,
+    config.apiKey,
+    config.host,
+    dispatch,
+    endpoint,
+    old?.bus,
+    store,
+  ]);
+  return changed ? null : <ChatTerminalPanel key={chatId} chatId={chatId} />;
 }
 
 function ChatTerminalPanel({ chatId }: { chatId: string }) {
   const dispatch = useAppDispatch();
   const config = useConfig();
+  const mounted = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
   const workspaceRoot = useAppSelector((state) =>
     selectChatWorkspaceRoot(state, chatId),
   );
@@ -91,11 +153,24 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
     selectTerminalWorkbenchOpen(state, chatId),
   );
   const drawer = useAppSelector(selectWorkspaceDrawer);
-  const [loading, setLoading] = useState(true);
+  const {
+    data: list,
+    error: listError,
+    isLoading: loading,
+    refetch,
+  } = useBusProjection<unknown>({ topic: "exec.list", chat_id: chatId });
   const [spawning, setSpawning] = useState(false);
-  const [disabled, setDisabled] = useState(false);
+  const [spawnDisabled, setSpawnDisabled] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [listAttempt, setListAttempt] = useState(0);
+  const disabled =
+    spawnDisabled ||
+    listError?.status === 403 ||
+    listError?.code === "unauthorized";
+  const listErrorMessage =
+    listError?.message ??
+    (list !== undefined && !isExecList(list)
+      ? "Invalid terminal sessions snapshot"
+      : undefined);
   const [dragging, setDragging] = useState(false);
   const lastFittedRef = useRef<{ rows: number; cols: number } | null>(null);
   const panelRef = useRef<HTMLElement>(null);
@@ -138,38 +213,14 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
   const readOnlyActive = activeSession?.tty === false;
 
   useEffect(() => {
-    setLoading(true);
-    setDisabled(false);
-    setError(null);
-    let cancelled = false;
-    void listExec(connection, apiKey, chatId)
-      .then((response) => {
-        if (cancelled) return;
-        setDisabled(false);
-        setError(null);
-        dispatch(
-          sessionsReattached({
-            chatId,
-            sessions: response.processes.map(terminalSessionFromProcess),
-          }),
-        );
-      })
-      .catch((cause: unknown) => {
-        if (cancelled) return;
-        if (cause instanceof ExecHttpError && cause.status === 403) {
-          setDisabled(true);
-          setError(null);
-        } else {
-          setError(cause instanceof Error ? cause.message : String(cause));
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [apiKey, chatId, connection, dispatch, listAttempt]);
+    if (!isExecList(list)) return;
+    dispatch(
+      sessionsReattached({
+        chatId,
+        sessions: list.processes.map(terminalSessionFromProcess),
+      }),
+    );
+  }, [chatId, dispatch, list]);
 
   const handleNewSession = useCallback(async () => {
     dispatch(setTerminalWorkbenchOpen({ chatId, open: true }));
@@ -189,6 +240,7 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
         connection,
         apiKey,
       );
+      if (!mounted.current) return;
       dispatch(
         sessionAdded({
           chatId,
@@ -201,13 +253,14 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
         }),
       );
     } catch (cause) {
+      if (!mounted.current) return;
       if (cause instanceof ExecHttpError && cause.status === 403) {
-        setDisabled(true);
+        setSpawnDisabled(true);
       } else {
         setError(cause instanceof Error ? cause.message : String(cause));
       }
     } finally {
-      setSpawning(false);
+      if (mounted.current) setSpawning(false);
     }
   }, [apiKey, chatId, connection, dispatch, workspaceRoot]);
 
@@ -223,8 +276,9 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
       setError(null);
       try {
         if (running) await killExec(processId, connection, chatId, apiKey);
-        dispatch(sessionRemoved({ chatId, processId }));
+        if (mounted.current) dispatch(sessionRemoved({ chatId, processId }));
       } catch (cause) {
+        if (!mounted.current) return;
         setError(cause instanceof Error ? cause.message : String(cause));
       }
     },
@@ -571,7 +625,10 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
                 variant="compact"
                 action={
                   <Button
-                    onClick={() => setListAttempt((attempt) => attempt + 1)}
+                    onClick={() => {
+                      setSpawnDisabled(false);
+                      refetch();
+                    }}
                   >
                     Try again
                   </Button>
@@ -609,7 +666,7 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
                   </div>
                 );
               })}
-              {!loading && sessions.length === 0 ? (
+              {!loading && !listErrorMessage && sessions.length === 0 ? (
                 <EmptyState
                   className={styles.emptyState}
                   icon={SquareTerminal}
@@ -629,6 +686,14 @@ function ChatTerminalPanel({ chatId }: { chatId: string }) {
               ) : null}
               {loading ? (
                 <div className={styles.loading}>Finding terminal sessions…</div>
+              ) : null}
+              {listErrorMessage ? (
+                <div className={styles.panelError} role="alert">
+                  <span className={styles.panelErrorText}>
+                    {listErrorMessage}
+                  </span>
+                  <Button onClick={refetch}>Try again</Button>
+                </div>
               ) : null}
               {error ? (
                 <div className={styles.panelError} role="alert">

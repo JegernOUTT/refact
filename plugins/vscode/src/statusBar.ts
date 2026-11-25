@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/naming-convention */
 import * as vscode from 'vscode';
 import * as fetchH2 from 'fetch-h2';
-import { RagStatus } from './fetchAPI';
+import type { IndexingMetadata } from './clientState';
 import { backendReadyForStatus, backendStatusLabel } from './backendStatus';
 
 
@@ -25,12 +25,11 @@ export class StatusBarMenu {
     socketerror: boolean = false;
     socketerror_msg: string = '';
     spinner: boolean = false;
-    ast_limit_hit: boolean = false;
     codegraph_limit_hit: boolean = false;
     codegraph_warning: string = "";
     access_level: number = -1;
     rag_status: string = "";
-    rag_tootip: string = "";
+    rag_tootip: string = "Indexing status unavailable";
 
     createStatusBarBlock(context: vscode.ExtensionContext)
     {
@@ -81,10 +80,6 @@ export class StatusBarMenu {
         } else if (this.spinner) {
             this.menu.text = `$(sync~spin) Refact.ai`;
             this.menu.backgroundColor = undefined;
-        } else if (this.ast_limit_hit) {
-            this.menu.text = `$(debug-disconnect) AST files limit`;
-            this.menu.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
-            this.menu.tooltip = "Click to make changes in settings";
         } else if (this.codegraph_limit_hit) {
             this.menu.text = `$(debug-disconnect) CodeGraph files limit`;
             this.menu.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
@@ -134,60 +129,26 @@ export class StatusBarMenu {
         this.choose_color();
     }
 
-    ast_status_limit_reached() {
-        this.ast_limit_hit = true;
-        this.choose_color();
-    }
-
-    codegraph_status_limit_reached() {
-        this.codegraph_limit_hit = true;
-        this.choose_color();
-    }
-
-    codegraph_error(error: string) {
-        this.codegraph_warning = error;
-        this.choose_color();
-    }
-
-    update_rag_status(status: RagStatus)
-    {
-        this.rag_status = '';
-        if (status.ast && !["done", "idle"].includes(status.ast.state)) {
-            if (status.ast.state === "parsing") {
-                const ast_parsed_qty = status.ast.files_total - status.ast.files_unparsed;
-                this.rag_status = `$(sync~spin) Parsing ${ast_parsed_qty}/${status.ast.files_total} `;
-            } else if (status.ast.state === "indexing") {
-                this.rag_status = `$(sync~spin) Indexing AST`;
-            } else if (status.ast.state === "starting") {
-                this.rag_status = `$(sync~spin) Starting`;
-            }
-        }
-        if (status.codegraph && status.codegraph.state === "indexing") {
-            this.rag_status = `$(sync~spin) CodeGraph ${status.codegraph.queued} queued`;
-        }
-
-        let rag_tootip = '';
-        if (status.ast) {
-            rag_tootip +=
-                `AST files: ${status.ast.ast_index_files_total}\n` +
-                `AST symbols: ${status.ast.ast_index_symbols_total}\n\n`
-            ;
+    update_indexing_status(status: IndexingMetadata | null) {
+        const fileLimit = vscode.workspace.getConfiguration().get<number>("refactai.codegraphFileLimit") ?? 35000;
+        this.codegraph_limit_hit = status !== null && status.state !== "turned_off" &&
+            status.counts !== null && status.counts.files >= fileLimit;
+        this.codegraph_warning = status?.state === "error" ? "CodeGraph indexing error" : "";
+        this.rag_status = status?.state === "indexing" ? `$(sync~spin) CodeGraph ${status.queued} queued` : "";
+        if (!status) {
+            this.rag_tootip = "Indexing status unavailable";
+        } else if (status.state === "turned_off") {
+            this.rag_tootip = "CodeGraph turned off";
         } else {
-            rag_tootip += "AST turned off\n\n";
+            const counts = status.counts;
+            this.rag_tootip = [
+                counts ? `CodeGraph files: ${counts.files}\nCodeGraph nodes: ${counts.nodes}\nCodeGraph edges: ${counts.edges}\nCodeGraph FTS docs: ${counts.fts_docs}`
+                    : "CodeGraph counts not measured yet",
+                `CodeGraph queued: ${status.queued}`,
+                `Cross-file edges: ${status.cross_file_edges ?? "not measured yet"}`,
+                `Files failed to parse: ${status.parse_failures ?? "not measured yet"}`,
+            ].join("\n");
         }
-        if (status.codegraph && status.codegraph.state !== "turned_off") {
-            rag_tootip +=
-                `CodeGraph files: ${status.codegraph.counts.files}\n` +
-                `CodeGraph nodes: ${status.codegraph.counts.nodes}\n` +
-                `CodeGraph edges: ${status.codegraph.counts.edges}\n` +
-                `CodeGraph FTS docs: ${status.codegraph.counts.fts_docs}\n` +
-                `CodeGraph queued: ${status.codegraph.queued}\n\n`
-            ;
-        } else {
-            rag_tootip += "CodeGraph turned off\n\n";
-        }
-        this.rag_tootip = rag_tootip.trim();
-
         this.choose_color();
     }
 }

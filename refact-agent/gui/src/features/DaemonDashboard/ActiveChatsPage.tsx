@@ -6,7 +6,6 @@ import {
   useGetLiveChatsQuery,
   type LiveChat,
 } from "../../services/refact/daemon";
-import { useObservationPolling } from "./useObservationPolling";
 import styles from "./Console.module.css";
 
 type Filter = "all" | "working" | "waiting" | "paused" | "idle";
@@ -20,9 +19,8 @@ function chatCategory(chat: LiveChat): Filter | "other" {
   return "other";
 }
 export function ActiveChatsPage() {
-  const polling = useObservationPolling();
-  const query = useGetLiveChatsQuery(undefined, polling);
-  const engines = useGetEnginesQuery(undefined, polling);
+  const query = useGetLiveChatsQuery();
+  const engines = useGetEnginesQuery();
   const [filter, setFilter] = useState<Filter>("all");
   return (
     <section className={styles.page}>

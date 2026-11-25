@@ -131,12 +131,15 @@ impl Fixture {
             Arc::new(crate::caps::ChatModelRecord::default()),
         );
         {
-            let mut state = self.gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &self.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut app = crate::app_state::AppState::from_gcx(self.gcx.clone()).await;
         app.chat.facade = Arc::new(RecordingFacade::default());

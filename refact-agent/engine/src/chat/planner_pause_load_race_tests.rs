@@ -51,7 +51,7 @@ async fn load_during_lifecycle_change(
             session.thread.task_meta.clone().unwrap(),
         )
     };
-    crate::chat::trajectories::maybe_save_trajectory(f.app.clone(), f.agent.clone()).await;
+    crate::chat::trajectories::wait_live_writer_for_test(&f.app, &f.agent).await;
     let trajectory =
         crate::chat::trajectories::load_trajectory_for_chat(f.app.gcx.clone(), &chat_id)
             .await

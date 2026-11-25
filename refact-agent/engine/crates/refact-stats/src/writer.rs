@@ -16,7 +16,6 @@ pub const RETENTION_MAX_DAYS: u64 = 180;
 pub const RETENTION_MAX_AGE: Duration = Duration::from_secs(RETENTION_MAX_DAYS * 24 * 60 * 60);
 pub const RETENTION_MAX_BYTES: u64 = 200 * 1024 * 1024;
 const BATCH_SIZE: usize = 32;
-const BATCH_TIMEOUT_MS: u64 = 100;
 
 struct StatsFileState {
     stats_dir: PathBuf,
@@ -183,30 +182,22 @@ fn prune_stats_files(
 pub async fn stats_writer_task(
     stats_dir_fn: StatsDirFn,
     mut receiver: tokio::sync::mpsc::Receiver<LlmCallEvent>,
+    committed: impl Fn() + Send + Sync,
 ) {
     let mut state: Option<StatsFileState> = None;
 
     loop {
         let mut batch = Vec::with_capacity(BATCH_SIZE);
 
-        let first = tokio::time::timeout(
-            std::time::Duration::from_millis(BATCH_TIMEOUT_MS),
-            receiver.recv(),
-        )
-        .await;
-
-        match first {
-            Ok(Some(event)) => {
-                batch.push(event);
-                while batch.len() < BATCH_SIZE {
-                    match receiver.try_recv() {
-                        Ok(e) => batch.push(e),
-                        Err(_) => break,
-                    }
-                }
+        let Some(first) = receiver.recv().await else {
+            break;
+        };
+        batch.push(first);
+        while batch.len() < BATCH_SIZE {
+            match receiver.try_recv() {
+                Ok(event) => batch.push(event),
+                Err(_) => break,
             }
-            Ok(None) => break,
-            Err(_) => continue,
         }
 
         let desired_stats_dir = stats_dir_fn().await;
@@ -236,6 +227,7 @@ pub async fn stats_writer_task(
             continue;
         };
 
+        let mut wrote = false;
         for event in batch {
             let line = match serde_json::to_string(&event) {
                 Ok(s) => s,
@@ -263,10 +255,13 @@ pub async fn stats_writer_task(
                 continue;
             }
             state.current_size += byte_len;
+            wrote = true;
         }
 
         if let Err(e) = state.file.flush().await {
             warn!("stats: flush failed: {}", e);
+        } else if wrote {
+            committed();
         }
     }
 }

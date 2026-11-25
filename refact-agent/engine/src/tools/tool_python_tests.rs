@@ -78,6 +78,30 @@ async fn writable_fixture() -> (tempfile::TempDir, AppState, Arc<AMutex<AtComman
 }
 
 async fn run(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> ChatMessage {
+    let (app, chat) = {
+        let ctx = ccx.lock().await;
+        (ctx.app.clone(), ctx.chat_id.clone())
+    };
+    let mut events = app.python_tool.registry.workspace_changes().0.subscribe();
+    let message = run_live(ccx, code, restart).await;
+    if message.extra["python"]["state"]["pending"] == true {
+        assert_eq!(app.python_tool.registry.wait_for_state_publication(&chat).await, "saved");
+    }
+    if let Some(dir) = message.extra["python"]["run_dir"].as_str() {
+        let marker = std::path::Path::new(dir).join(crate::python_tool::workspace::RUN_PRIVACY_PENDING);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while marker.exists() {
+                match events.recv().await {
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }).await.expect("run sidecars were not published");
+    }
+    message
+}
+
+async fn run_live(ccx: Arc<AMutex<AtCommandsContext>>, code: &str, restart: bool) -> ChatMessage {
     let (_, messages) = ToolPython::default()
         .tool_execute(
             ccx,
@@ -145,7 +169,7 @@ async fn long_output_never_pushes_out_error_and_state_lines() {
     assert!(text.chars().count() <= 1000, "{}", text.chars().count());
     assert!(
         text.starts_with(&format!(
-            "Error: ValueError: {message}\nState: not saved (state is 2.0 MB, over the limit 1.0 MB); variables stay in memory until this session is restarted or evicted; set large variables to None and the next run saves again\n\nPrinted output:\nyyy"
+            "Error: ValueError: {message}\nState: not saved (state is 2.0 MB, over the limit 1.0 MB); variables stay in memory\n\nPrinted output:\nyyy"
         )),
         "{text}"
     );
@@ -385,10 +409,10 @@ pub(crate) async fn execute(
         .await
         .thread
         .clone();
-    tokio::time::timeout(
+    let messages = tokio::time::timeout(
         Duration::from_secs(20),
         crate::chat::tools::execute_tools(
-            app,
+            app.clone(),
             calls,
             &[],
             &thread,
@@ -402,7 +426,14 @@ pub(crate) async fn execute(
     )
     .await
     .expect("python fixture execution exceeded 20 seconds")
-    .0
+    .0;
+    for message in &messages {
+        if let Some(run_dir) = message.extra.get("python").and_then(|python| python["run_dir"].as_str()) {
+            let path = std::path::Path::new(run_dir).join("result.json");
+            crate::python_tool::workspace::await_run_output(&app.python_tool.registry, &path).await.unwrap();
+        }
+    }
+    messages
 }
 #[tokio::test]
 async fn nested_call_result_is_usable_in_script() {
@@ -2012,7 +2043,7 @@ async fn configured_state_limit_reaches_worker_on_restore() {
     let settings = dir.path().join("project/.refact/coordination.yaml");
     std::fs::write(&settings, "python_max_state_bytes: 2097152\n").unwrap();
     let m = run(ccx.clone(), "large = 'x' * 1200000", false).await;
-    assert_eq!(m.extra["python"]["state"]["persisted"], true);
+    assert_eq!(m.extra["python"]["state"]["pending"], true);
     app.python_tool.registry.drop_chat("python-test").await;
     std::fs::write(&settings, "python_max_state_bytes: 1048576\n").unwrap();
     let m = run(ccx, "42", false).await;
@@ -2265,13 +2296,22 @@ async fn queued_python_turn_observes_cancellation_promptly() {
             .acquire()
             .await
             .unwrap();
-        let abort = ccx.lock().await.abort_flag.clone();
         let id = "queued-cancel".to_owned();
         let args = HashMap::from([("code".into(), json!("1"))]);
         let mut tool = ToolPython::default();
+        let mut changes = app.python_tool.registry.workspace_changes().0.subscribe();
         let mut queued = Box::pin(tool.tool_execute(ccx, &id, &args));
-        assert!(futures::poll!(&mut queued).is_pending());
-        abort.store(true, Ordering::Release);
+        loop {
+            tokio::select! {
+                result = &mut queued => panic!("queued run completed before Stop: {result:?}"),
+                changed = changes.recv() => {
+                    if changed.unwrap() == "python-test" {
+                        break;
+                    }
+                }
+            }
+        }
+        app.python_tool.stop_run("python-test", &id).expect("queued run must be registered before it waits");
         // The tool returns an error on cancellation, so avoid the run helper's unwrap.
         let result = tokio::time::timeout(Duration::from_millis(500), queued).await;
         drop(first);
@@ -2430,7 +2470,7 @@ async fn stop_drain_reports_waiting_once_and_engine_shutdown_ends_it() {
         assert!(started.elapsed() >= Duration::from_secs(4));
         assert!(seen.contains("stopping…"), "{seen}");
         assert!(!worker.is_finished());
-        app.gcx.shutdown_flag.store(true, Ordering::Release);
+        app.gcx.request_shutdown();
         let messages = tokio::time::timeout(Duration::from_secs(5), worker)
             .await
             .expect("engine shutdown did not end the drain")
@@ -3122,13 +3162,16 @@ async fn llm_answer_of_300_kb_returns_whole() {
         caps.defaults.chat_default_model = "model".into();
         caps.defaults.chat_light_model = "cheap/light".into();
         {
-            let mut state = app.gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs()
-                + 3600;
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 3600,
+            )
+            .await;
         }
         let answer = format!("{}end", "a".repeat(300 * 1024));
         crate::subchat::install_model_fixture(
@@ -3177,6 +3220,57 @@ async fn large_context_file_reaches_the_script_cut_only_with_the_flag() {
     let big = out[1].as_array().unwrap();
     assert_eq!(big[2], true, "a cut file must set truncated: {out}");
     assert!(big[1].as_u64().unwrap() < 200000, "{out}");
+}
+
+#[tokio::test]
+async fn code_mode_keeps_running_while_snapshot_and_privacy_publication_are_held() {
+    let (_dir, app, ccx) = fixture().await;
+    run(ccx.clone(), "x = 1", false).await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    let old = std::fs::read(workspace.dir().join("state.json")).unwrap();
+    let snapshot = crate::python_tool::workspace::arm_pause(workspace.dir(), "state_publication");
+    let privacy = crate::python_tool::workspace::arm_pause(workspace.dir(), "run_privacy_publication");
+    let first = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x = 2\nx", false)).await.unwrap();
+    snapshot.reached().await;
+    privacy.reached().await;
+    assert_eq!(first.extra["python"]["state"]["pending"], true);
+    let third = tokio::time::timeout(Duration::from_secs(10), run_live(ccx.clone(), "x += 1\nx", false)).await.unwrap();
+    assert!(third.content.content_text_only().contains("Result:\n3"));
+    assert_eq!(std::fs::read(workspace.dir().join("state.json")).unwrap(), old);
+    let first_dir = std::path::Path::new(first.extra["python"]["run_dir"].as_str().unwrap());
+    assert!(!first_dir.join("result.json").exists());
+    assert!(crate::python_tool::workspace::run_privacy_pending(workspace.dir()));
+    snapshot.release();
+    privacy.release();
+    assert_eq!(app.python_tool.registry.wait_for_state_publication("python-test").await, "saved");
+    assert_eq!(workspace.read_state_meta().await.unwrap().last_run_id, third.extra["python"]["run_id"].as_str().unwrap());
+    crate::python_tool::workspace::arm_save_fault(workspace.dir(), "install");
+    run_live(ccx.clone(), "x = 4", false).await;
+    assert_eq!(app.python_tool.registry.wait_for_state_publication("python-test").await, "failed");
+    let fourth = run_live(ccx, "x", false).await;
+    assert!(fourth.content.content_text_only().contains("Result:\n4"));
+}
+
+#[tokio::test]
+async fn later_python_run_reads_complete_output_after_publication() {
+    let (_dir, app, ccx) = fixture().await;
+    let workspace = PythonWorkspace::for_chat(&app, "python-test").await.unwrap();
+    let publication = crate::python_tool::workspace::arm_pause(workspace.dir(), "run_privacy_publication");
+    let first = run_live(ccx.clone(), "314159", false).await;
+    publication.reached().await;
+    let id = first.extra["python"]["run_id"].as_str().unwrap().to_owned();
+    assert!(!workspace.run_dir(&id).join("result.json").exists());
+    let reader = crate::python_tool::workspace::arm_pause(workspace.dir(), "prior_run_output_read");
+    let replay = tokio::spawn(async move {
+        run_live(ccx, &format!("from pathlib import Path\n(Path(RUNS_DIR) / '{id}' / 'result.json').read_text()"), false).await
+    });
+    reader.reached().await;
+    assert!(!replay.is_finished());
+    reader.release();
+    publication.release();
+    let read = tokio::time::timeout(Duration::from_secs(10), replay).await.unwrap().unwrap();
+    assert_eq!(read.tool_failed, Some(false));
+    assert!(read.content.content_text_only().contains("314159"));
 }
 
 #[tokio::test]
@@ -3326,16 +3420,17 @@ async fn a_stop_during_the_grep_listing_keeps_the_session() {
             std::path::Path::new(root.as_str().unwrap()),
             "grep_listing",
         );
-        let abort = ccx.lock().await.abort_flag.clone();
+        let origin = ccx.lock().await.execution_cancellation.clone();
+        let run_stop = origin.child_token();
+        ccx.lock().await.execution_cancellation = run_stop.clone();
         let stopped = tokio::spawn({
             let ccx = ccx.clone();
             async move { run(ccx, "grep('TODO', '.')", false).await }
         });
         tokio::task::spawn_blocking({
-            let abort = abort.clone();
             move || {
                 pause.reached();
-                abort.store(true, Ordering::Release);
+                run_stop.cancel();
                 pause.release();
             }
         })
@@ -3343,7 +3438,7 @@ async fn a_stop_during_the_grep_listing_keeps_the_session() {
         .unwrap();
         let stopped = stopped.await.unwrap();
         assert_eq!(stopped.extra["python"]["status"], "cancelled");
-        abort.store(false, Ordering::Release);
+        ccx.lock().await.execution_cancellation = origin;
         let next = run(ccx, "x + 1", false).await;
         let text = next.content.content_text_only();
         assert!(text.contains("Result:\n42"), "{text}");
@@ -3949,7 +4044,7 @@ async fn audited_scenario_capped_output_keeps_error_hint_and_state_notice() {
     let text = m.content.content_text_only();
     assert!(text.chars().count() <= 1000, "{text}");
     assert!(text.starts_with(&format!(
-        "Error: AttributeError: type object 'str' has no attribute 'maketrans'\nHint: {hint}\nState: reset (requested restart)\n\nPrinted output:\nyyy"
+        "Error: AttributeError: type object 'str' has no attribute 'maketrans'\nHint: {hint}\nState: reset (requested restart)\nState: save pending\n\nPrinted output:\nyyy"
     )), "{text}");
     assert!(text.contains("more chars"), "{text}");
 }

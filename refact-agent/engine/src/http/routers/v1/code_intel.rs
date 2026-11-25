@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::app_state::AppState;
 use crate::codegraph::code_intel_api::*;
 use crate::custom_error::ScratchError;
+use crate::global_context::GlobalContext;
 
 const CODEGRAPH_OFF: &str = "codegraph turned off";
 const OVERVIEW_TOP_N: usize = 15;
@@ -34,15 +35,21 @@ struct DetailResponse<'a> {
     detail: &'a str,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct GraphQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<usize>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeadCodeQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     min_confidence: Option<f64>,
 }
 
@@ -60,9 +67,12 @@ pub struct SecurityScanRequest {
     text: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CodeIntelListQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     limit: Option<usize>,
 }
 
@@ -314,11 +324,28 @@ fn duplication_pct_for_scope(
     duplicated_tokens as f64 / total_tokens as f64
 }
 
+fn projection_json(value: &impl Serialize) -> Result<serde_json::Value, ScratchError> {
+    serde_json::to_value(value).map_err(|error| store_error(error.to_string()))
+}
+
 pub async fn handle_v1_code_intel_overview(
     State(app): State<AppState>,
 ) -> Result<Response<Body>, ScratchError> {
-    let Some(service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+    json_response(&project_overview(app.gcx).await?)
+}
+
+pub async fn handle_v1_code_intel_health(
+    State(app): State<AppState>,
+    Query(query): Query<CodeIntelListQuery>,
+) -> Result<Response<Body>, ScratchError> {
+    json_response(&project_health(app.gcx, query).await?)
+}
+
+pub(crate) async fn project_overview(
+    gcx: Arc<GlobalContext>,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
 
     let index_state = codegraph_index_state(&service).await?;
@@ -332,7 +359,7 @@ pub async fn handle_v1_code_intel_overview(
         .file_centrality
         .truncated(FILE_CENTRALITY_TOP_N);
 
-    json_response(&OverviewResponse {
+    projection_json(&OverviewResponse {
         counts: CodeIntelCounts {
             nodes: usize_to_i64(overview.node_count),
             edges: usize_to_i64(overview.edge_count),
@@ -353,12 +380,12 @@ pub async fn handle_v1_code_intel_overview(
     })
 }
 
-pub async fn handle_v1_code_intel_graph(
-    State(app): State<AppState>,
-    Query(query): Query<GraphQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let Some(service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+pub(crate) async fn project_graph(
+    gcx: Arc<GlobalContext>,
+    query: GraphQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let limit = query
         .limit
@@ -405,7 +432,7 @@ pub async fn handle_v1_code_intel_graph(
             .then_with(|| a.kind.cmp(&b.kind))
     });
 
-    json_response(&GraphResponse {
+    projection_json(&GraphResponse {
         index_state,
         nodes: response_nodes,
         edges: response_edges,
@@ -450,68 +477,72 @@ fn select_graph_node_ids(
         .collect()
 }
 
-pub async fn handle_v1_code_intel_communities(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let Some(service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+pub(crate) async fn project_communities(
+    gcx: Arc<GlobalContext>,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let index_state = codegraph_index_state(&service).await?;
     let cached = service
         .cached_graph_analytics()
         .await
         .map_err(store_error)?;
-    let mut communities = cached.communities.iter().collect::<Vec<_>>();
-    communities.sort_by(|a, b| {
-        b.members
-            .len()
-            .cmp(&a.members.len())
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    let response = communities
-        .into_iter()
-        .map(|community| CommunityResponse {
-            id: community.id,
-            label: community.label.clone(),
-            member_count: community.members.len(),
-            cohesion: community.cohesion,
-            index_state: index_state.clone(),
-        })
-        .collect::<Vec<_>>();
-    json_response(&response)
+    tokio::task::spawn_blocking(move || {
+        let mut communities = cached.communities.iter().collect::<Vec<_>>();
+        communities.sort_by(|a, b| {
+            b.members
+                .len()
+                .cmp(&a.members.len())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let response = communities
+            .into_iter()
+            .map(|community| CommunityResponse {
+                id: community.id,
+                label: community.label.clone(),
+                member_count: community.members.len(),
+                cohesion: community.cohesion,
+                index_state: index_state.clone(),
+            })
+            .collect::<Vec<_>>();
+        projection_json(&response)
+    })
+    .await
+    .map_err(|error| store_error(format!("communities projection join: {error}")))?
 }
 
-pub async fn handle_v1_code_intel_dead_code(
-    State(app): State<AppState>,
-    Query(query): Query<DeadCodeQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    if codegraph_service(&app).await.is_none() {
-        return codegraph_off_response();
+pub(crate) async fn project_dead_code(
+    gcx: Arc<GlobalContext>,
+    query: DeadCodeQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    if gcx.codegraph.lock().await.clone().is_none() {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     }
     let limit = clamped_limit(query.limit, 500, 500);
     let filter = path_filter(query.path);
     let report = crate::tools::tool_codegraph::dead_code_report(
-        app.gcx.clone(),
+        gcx.clone(),
         limit,
         filter.as_deref(),
         query.min_confidence.unwrap_or(0.0),
     )
     .await
     .map_err(store_error)?;
-    json_response(&report)
+    projection_json(&report)
 }
 
-pub async fn handle_v1_code_intel_health(
-    State(app): State<AppState>,
-    Query(query): Query<CodeIntelListQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let Some(service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+pub(crate) async fn project_health(
+    gcx: Arc<GlobalContext>,
+    query: CodeIntelListQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let limit = clamped_limit(query.limit, DEFAULT_HEALTH_LIMIT, MAX_HEALTH_LIMIT);
     let filter = path_filter(query.path);
     let index_state = codegraph_index_state(&service).await?;
-    let project_root = crate::tools::tool_codegraph::project_dir(app.gcx.clone()).await;
+    let project_root = crate::tools::tool_codegraph::project_dir(gcx.clone()).await;
     let intel = match project_root.as_deref() {
         Some(dir) => {
             crate::tools::tool_codegraph::cached_mine_history_async(dir, GIT_HISTORY_MAX_COMMITS)
@@ -548,7 +579,7 @@ pub async fn handle_v1_code_intel_health(
     .await?;
 
     if analyses.is_empty() && filter.is_some() {
-        return detail_response("path is not indexed in codegraph");
+        return Ok(serde_json::json!({"detail": "path is not indexed in codegraph"}));
     }
 
     if filter.is_none() {
@@ -588,7 +619,7 @@ pub async fn handle_v1_code_intel_health(
     });
     files.truncate(limit);
 
-    json_response(&HealthResponse {
+    projection_json(&HealthResponse {
         index_state,
         aggregate,
         files,
@@ -638,24 +669,22 @@ async fn analyze_health_files_for_response(
     .await
     .map_err(|e| store_error(format!("health analysis join: {e}")))?
 }
-pub async fn handle_v1_code_intel_git_risk(
-    State(app): State<AppState>,
-    Query(query): Query<CodeIntelListQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let Some(service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+pub(crate) async fn project_git_risk(
+    gcx: Arc<GlobalContext>,
+    query: CodeIntelListQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let limit = clamped_limit(query.limit, DEFAULT_GIT_RISK_LIMIT, MAX_GIT_RISK_LIMIT);
     let filter = path_filter(query.path);
-    let Some(dir) = crate::tools::tool_codegraph::project_dir(app.gcx.clone()).await else {
-        return detail_response("no project directory available");
+    let Some(dir) = crate::tools::tool_codegraph::project_dir(gcx.clone()).await else {
+        return Ok(serde_json::json!({"detail": "no project directory available"}));
     };
-    let repo_root = super::git_read::resolve_requested_root(
-        app.gcx.clone(),
-        dir.to_string_lossy().into_owned(),
-    )
-    .await
-    .ok();
+    let repo_root =
+        super::git_read::resolve_requested_root(gcx.clone(), dir.to_string_lossy().into_owned())
+            .await
+            .ok();
     let (intel, assembly) = match repo_root {
         Some(repo_root) => {
             let intel = crate::tools::tool_codegraph::cached_mine_history_async(
@@ -776,7 +805,7 @@ pub async fn handle_v1_code_intel_git_risk(
         })
         .collect::<Vec<_>>();
 
-    json_response(&GitRiskResponse {
+    projection_json(&GitRiskResponse {
         commits_analyzed: intel.commits_analyzed,
         agent_authored_pct: intel.agent_authored_pct(),
         history_truncation: intel.history_truncation(),
@@ -790,12 +819,12 @@ pub async fn handle_v1_code_intel_git_risk(
     })
 }
 
-pub async fn handle_v1_code_intel_duplication(
-    State(app): State<AppState>,
-    Query(query): Query<CodeIntelListQuery>,
-) -> Result<Response<Body>, ScratchError> {
-    let Some(_service) = codegraph_service(&app).await else {
-        return codegraph_off_response();
+pub(crate) async fn project_duplication(
+    gcx: Arc<GlobalContext>,
+    query: CodeIntelListQuery,
+) -> Result<serde_json::Value, ScratchError> {
+    let Some(_service) = gcx.codegraph.lock().await.clone() else {
+        return Ok(serde_json::json!({"detail": CODEGRAPH_OFF}));
     };
     let limit = clamped_limit(
         query.limit,
@@ -803,11 +832,11 @@ pub async fn handle_v1_code_intel_duplication(
         MAX_DUPLICATION_LIMIT,
     );
     let filter = path_filter(query.path);
-    let analysis = crate::tools::tool_codegraph::cached_cross_file_clones(app.gcx.clone())
+    let analysis = crate::tools::tool_codegraph::cached_cross_file_clones(gcx.clone())
         .await
         .map_err(store_error)?;
     if analysis.files == 0 {
-        return json_response(&DuplicationResponse {
+        return projection_json(&DuplicationResponse {
             aggregate: DuplicationAggregateResponse {
                 file_count: 0,
                 clone_pair_count: 0,
@@ -819,41 +848,7 @@ pub async fn handle_v1_code_intel_duplication(
             test_smells: Vec::new(),
         });
     }
-    let matching_file_count = match filter.as_deref() {
-        Some(filter) => analysis
-            .text_by_path
-            .keys()
-            .filter(|path| path_matches_filter(path, filter))
-            .count(),
-        None => analysis.files,
-    };
-    if filter.is_some() && matching_file_count == 0 {
-        return detail_response("path is not indexed in codegraph");
-    }
-
-    let mut clones = analysis
-        .clones
-        .iter()
-        .cloned()
-        .into_iter()
-        .filter(|clone| {
-            filter.as_deref().is_none_or(|filter| {
-                path_matches_filter(&clone.file_a, filter)
-                    || path_matches_filter(&clone.file_b, filter)
-            })
-        })
-        .collect::<Vec<_>>();
-    clones.sort_by(|a, b| {
-        b.token_len
-            .cmp(&a.token_len)
-            .then_with(|| a.file_a.cmp(&b.file_a))
-            .then_with(|| a.file_b.cmp(&b.file_b))
-            .then_with(|| a.a_start_line.cmp(&b.a_start_line))
-            .then_with(|| a.b_start_line.cmp(&b.b_start_line))
-    });
-    let clone_pair_count = clones.len();
-    let duplication_pct = duplication_pct_for_scope(&analysis, filter.as_deref());
-    let project_root = crate::tools::tool_codegraph::project_dir(app.gcx.clone()).await;
+    let project_root = crate::tools::tool_codegraph::project_dir(gcx.clone()).await;
     let intel = match project_root.as_deref() {
         Some(dir) => {
             crate::tools::tool_codegraph::cached_mine_history_async(dir, GIT_HISTORY_MAX_COMMITS)
@@ -863,154 +858,195 @@ pub async fn handle_v1_code_intel_duplication(
         None => None,
     };
 
-    let clone_responses = clones
-        .iter()
-        .take(limit)
-        .map(|clone| {
-            let a_lines = clone
-                .a_end_line
-                .saturating_sub(clone.a_start_line)
-                .saturating_add(1);
-            let b_lines = clone
-                .b_end_line
-                .saturating_sub(clone.b_start_line)
-                .saturating_add(1);
-            DuplicationCloneResponse {
-                path_a: clone.file_a.clone(),
-                path_b: clone.file_b.clone(),
-                line_a: clone.line_a,
-                line_b: clone.line_b,
-                a_start_line: clone.a_start_line,
-                a_end_line: clone.a_end_line,
-                b_start_line: clone.b_start_line,
-                b_end_line: clone.b_end_line,
-                lines: a_lines.max(b_lines),
-                token_len: clone.token_len,
-                co_change: co_change_count(
-                    intel.as_ref(),
-                    &clone.file_a,
-                    &clone.file_b,
-                    project_root.as_deref(),
-                ),
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let mut per_file: HashMap<String, Vec<&refact_codehealth::duplication::CrossFileClonePair>> =
-        HashMap::new();
-    for clone in &clones {
-        per_file
-            .entry(clone.file_a.clone())
-            .or_default()
-            .push(clone);
-        per_file
-            .entry(clone.file_b.clone())
-            .or_default()
-            .push(clone);
-    }
-
-    let mut dry_violations = Vec::new();
-    let mut test_smells = Vec::new();
-    for (path, file_clones) in per_file {
-        if filter
-            .as_deref()
-            .is_some_and(|filter| !path_matches_filter(&path, filter))
-        {
-            continue;
+    tokio::task::spawn_blocking(move || {
+        let matching_file_count = match filter.as_deref() {
+            Some(filter) => analysis
+                .text_by_path
+                .keys()
+                .filter(|path| path_matches_filter(path, filter))
+                .count(),
+            None => analysis.files,
+        };
+        if filter.is_some() && matching_file_count == 0 {
+            return Ok(serde_json::json!({"detail": "path is not indexed in codegraph"}));
         }
-        let dry_clones = file_clones
+
+        let mut clones = analysis
+            .clones
             .iter()
-            .map(|clone| refact_codehealth::dry::DryClonePair {
-                file_a: clone.file_a.clone(),
-                a_start_line: clone.a_start_line,
-                a_line_count: clone
-                    .a_end_line
-                    .saturating_sub(clone.a_start_line)
-                    .saturating_add(1),
-                file_b: clone.file_b.clone(),
-                b_start_line: clone.b_start_line,
-                b_line_count: clone
-                    .b_end_line
-                    .saturating_sub(clone.b_start_line)
-                    .saturating_add(1),
-                co_change_count: co_change_count(
-                    intel.as_ref(),
-                    &clone.file_a,
-                    &clone.file_b,
-                    project_root.as_deref(),
-                ),
+            .cloned()
+            .into_iter()
+            .filter(|clone| {
+                filter.as_deref().is_none_or(|filter| {
+                    path_matches_filter(&clone.file_a, filter)
+                        || path_matches_filter(&clone.file_b, filter)
+                })
             })
             .collect::<Vec<_>>();
-        let file_dup_tokens = analysis
-            .duplicated_tokens_by_path
-            .get(&path)
-            .copied()
-            .unwrap_or(0);
-        let file_total = analysis
-            .tokens_by_path
-            .get(&path)
-            .copied()
-            .unwrap_or(0)
-            .max(1);
-        let file_dup_pct = (file_dup_tokens as f64 / file_total as f64).min(1.0);
-        let dry_input = refact_codehealth::dry::DryInput {
-            file_path: path.clone(),
-            duplication_pct: file_dup_pct,
-            clones: dry_clones,
-        };
-        dry_violations.extend(
-            refact_codehealth::dry::dry_violation(&dry_input)
-                .into_iter()
-                .map(|finding| duplication_finding_response(&path, finding)),
-        );
-        if refact_git_intel::paths::is_test_path(&path) {
-            if let Some((lang, text)) = analysis.text_by_path.get(&path) {
-                let assertion_blocks = refact_codehealth::assertions::assertion_blocks(lang, text);
-                let ts_clones = file_clones
-                    .iter()
-                    .map(|clone| refact_codehealth::test_smells::ClonePair {
-                        file_a: clone.file_a.clone(),
-                        a_start_line: clone.a_start_line,
-                        a_end_line: clone.a_end_line,
-                        file_b: clone.file_b.clone(),
-                        b_start_line: clone.b_start_line,
-                        b_end_line: clone.b_end_line,
-                    })
-                    .collect();
-                let ts_input = refact_codehealth::test_smells::TestSmellInput {
-                    file_path: path.clone(),
-                    is_test_file: true,
-                    assertion_blocks,
-                    clones: ts_clones,
-                };
-                test_smells.extend(
-                    refact_codehealth::test_smells::test_smell_biomarkers(&ts_input)
-                        .into_iter()
-                        .map(|finding| duplication_finding_response(&path, finding)),
-                );
+        clones.sort_by(|a, b| {
+            b.token_len
+                .cmp(&a.token_len)
+                .then_with(|| a.file_a.cmp(&b.file_a))
+                .then_with(|| a.file_b.cmp(&b.file_b))
+                .then_with(|| a.a_start_line.cmp(&b.a_start_line))
+                .then_with(|| a.b_start_line.cmp(&b.b_start_line))
+        });
+        let clone_pair_count = clones.len();
+        let duplication_pct = duplication_pct_for_scope(&analysis, filter.as_deref());
+        let clone_responses = clones
+            .iter()
+            .take(limit)
+            .map(|clone| {
+                let a_lines = clone
+                    .a_end_line
+                    .saturating_sub(clone.a_start_line)
+                    .saturating_add(1);
+                let b_lines = clone
+                    .b_end_line
+                    .saturating_sub(clone.b_start_line)
+                    .saturating_add(1);
+                DuplicationCloneResponse {
+                    path_a: clone.file_a.clone(),
+                    path_b: clone.file_b.clone(),
+                    line_a: clone.line_a,
+                    line_b: clone.line_b,
+                    a_start_line: clone.a_start_line,
+                    a_end_line: clone.a_end_line,
+                    b_start_line: clone.b_start_line,
+                    b_end_line: clone.b_end_line,
+                    lines: a_lines.max(b_lines),
+                    token_len: clone.token_len,
+                    co_change: co_change_count(
+                        intel.as_ref(),
+                        &clone.file_a,
+                        &clone.file_b,
+                        project_root.as_deref(),
+                    ),
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let mut per_file: HashMap<
+            String,
+            Vec<&refact_codehealth::duplication::CrossFileClonePair>,
+        > = HashMap::new();
+        for clone in &clones {
+            per_file
+                .entry(clone.file_a.clone())
+                .or_default()
+                .push(clone);
+            per_file
+                .entry(clone.file_b.clone())
+                .or_default()
+                .push(clone);
+        }
+
+        let mut dry_violations = Vec::new();
+        let mut test_smells = Vec::new();
+        for (path, file_clones) in per_file {
+            if filter
+                .as_deref()
+                .is_some_and(|filter| !path_matches_filter(&path, filter))
+            {
+                continue;
+            }
+            let dry_clones = file_clones
+                .iter()
+                .map(|clone| refact_codehealth::dry::DryClonePair {
+                    file_a: clone.file_a.clone(),
+                    a_start_line: clone.a_start_line,
+                    a_line_count: clone
+                        .a_end_line
+                        .saturating_sub(clone.a_start_line)
+                        .saturating_add(1),
+                    file_b: clone.file_b.clone(),
+                    b_start_line: clone.b_start_line,
+                    b_line_count: clone
+                        .b_end_line
+                        .saturating_sub(clone.b_start_line)
+                        .saturating_add(1),
+                    co_change_count: co_change_count(
+                        intel.as_ref(),
+                        &clone.file_a,
+                        &clone.file_b,
+                        project_root.as_deref(),
+                    ),
+                })
+                .collect::<Vec<_>>();
+            let file_dup_tokens = analysis
+                .duplicated_tokens_by_path
+                .get(&path)
+                .copied()
+                .unwrap_or(0);
+            let file_total = analysis
+                .tokens_by_path
+                .get(&path)
+                .copied()
+                .unwrap_or(0)
+                .max(1);
+            let file_dup_pct = (file_dup_tokens as f64 / file_total as f64).min(1.0);
+            let dry_input = refact_codehealth::dry::DryInput {
+                file_path: path.clone(),
+                duplication_pct: file_dup_pct,
+                clones: dry_clones,
+            };
+            dry_violations.extend(
+                refact_codehealth::dry::dry_violation(&dry_input)
+                    .into_iter()
+                    .map(|finding| duplication_finding_response(&path, finding)),
+            );
+            if refact_git_intel::paths::is_test_path(&path) {
+                if let Some((lang, text)) = analysis.text_by_path.get(&path) {
+                    let assertion_blocks =
+                        refact_codehealth::assertions::assertion_blocks(lang, text);
+                    let ts_clones = file_clones
+                        .iter()
+                        .map(|clone| refact_codehealth::test_smells::ClonePair {
+                            file_a: clone.file_a.clone(),
+                            a_start_line: clone.a_start_line,
+                            a_end_line: clone.a_end_line,
+                            file_b: clone.file_b.clone(),
+                            b_start_line: clone.b_start_line,
+                            b_end_line: clone.b_end_line,
+                        })
+                        .collect();
+                    let ts_input = refact_codehealth::test_smells::TestSmellInput {
+                        file_path: path.clone(),
+                        is_test_file: true,
+                        assertion_blocks,
+                        clones: ts_clones,
+                    };
+                    test_smells.extend(
+                        refact_codehealth::test_smells::test_smell_biomarkers(&ts_input)
+                            .into_iter()
+                            .map(|finding| duplication_finding_response(&path, finding)),
+                    );
+                }
             }
         }
-    }
-    dry_violations.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-    dry_violations.truncate(limit);
-    test_smells.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
-    test_smells.truncate(limit);
+        dry_violations.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+        dry_violations.truncate(limit);
+        test_smells.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
+        test_smells.truncate(limit);
 
-    json_response(&DuplicationResponse {
-        aggregate: DuplicationAggregateResponse {
-            file_count: if filter.is_some() {
-                matching_file_count
-            } else {
-                analysis.files
+        projection_json(&DuplicationResponse {
+            aggregate: DuplicationAggregateResponse {
+                file_count: if filter.is_some() {
+                    matching_file_count
+                } else {
+                    analysis.files
+                },
+                clone_pair_count,
+                duplication_pct,
+                duplication_percent: duplication_pct * 100.0,
             },
-            clone_pair_count,
-            duplication_pct,
-            duplication_percent: duplication_pct * 100.0,
-        },
-        clones: clone_responses,
-        dry_violations,
-        test_smells,
+            clones: clone_responses,
+            dry_violations,
+            test_smells,
+        })
     })
+    .await
+    .map_err(|error| store_error(format!("duplication projection join: {error}")))?
 }
 
 pub async fn handle_v1_code_intel_pr_blast(

@@ -1,12 +1,7 @@
+import { composerRenderer } from "../ChatForm/composerBusFixture";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
-import {
-  cleanup,
-  render,
-  screen,
-  waitFor,
-  within,
-} from "../../utils/test-utils";
+import { cleanup, screen, waitFor, within } from "../../utils/test-utils";
 import {
   server,
   goodCaps,
@@ -19,6 +14,8 @@ import { TrajectoryButton } from "./TrajectoryButton";
 vi.mock("../Portal/Portal", () => ({
   Portal: ({ children }: { children: JSX.Element }) => children,
 }));
+
+const renderWithCatalog = composerRenderer({ modes: [] });
 
 const CHAT_ID = "chat-llm-preview";
 
@@ -41,7 +38,7 @@ function usePreviewResponse(body: Record<string, unknown>) {
 }
 
 async function openAndPreview() {
-  const { user } = render(
+  const { user } = renderWithCatalog(
     <TrajectoryButton chatId={CHAT_ID} initialTab="llm-compress" />,
     { preloadedState: engineConfigState },
   );

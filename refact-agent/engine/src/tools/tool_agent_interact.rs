@@ -132,7 +132,7 @@ pub async fn records_for_root(app: &AppState, root_chat_id: &str) -> Vec<(Backgr
     records_from_chats(&all, [root_chat_id])
 }
 
-fn records_from_chats<'a>(
+pub(crate) fn records_from_chats<'a>(
     all: &[BackgroundAgent],
     chat_ids: impl IntoIterator<Item = &'a str>,
 ) -> Vec<(BackgroundAgent, usize)> {
@@ -1161,6 +1161,8 @@ mod tests {
     }
 
     async fn assert_parent_notice_persisted(app: &AppState, chat_id: &str, text: &str) {
+        let session = app.chat.sessions.read().await[chat_id].clone();
+        crate::chat::trajectories::wait_live_writer_for_test(app, &session).await;
         let saved = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
             .await
             .expect("parent notice trajectory persisted");
@@ -2056,7 +2058,7 @@ mod tests {
         assert_eq!(
             text(result),
             format!(
-                "Message queued for parent. Tracked question: {}.",
+                "Message queued for parent. Tracked question: {}. Accepted in memory; do not resend",
                 after.questions[0].id
             )
         );
@@ -2074,7 +2076,7 @@ mod tests {
             .unwrap();
         let note_receipt = receipt_of(&note);
         assert_eq!(note_receipt["question_id"], Value::Null);
-        assert_eq!(text(note), "Message queued for parent.");
+        assert_eq!(text(note), "Message queued for parent. Accepted in memory; do not resend");
         {
             let mut session = session.lock().await;
             assert!(session.messages.is_empty());
@@ -2232,7 +2234,6 @@ mod tests {
         let app = AppState::from_gcx(gcx.clone()).await;
         let (workspace, _parent_session) = parent_delivery_fixture(&app, "parent").await;
         let root = dunce::canonicalize(workspace.path()).unwrap();
-        let (defaults_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
         let mut caps = crate::caps::CodeAssistantCaps::default();
         caps.chat_models.insert(
             "test/model".into(),
@@ -2245,13 +2246,15 @@ mod tests {
             }),
         );
         {
-            let mut state = gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.loaded_project_root = Some(defaults_root);
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let child = create(&app, "parent", "child").await;
         app.agents
@@ -2291,6 +2294,7 @@ mod tests {
             parent_tool_call_id: None,
             parent_subchat_tx: None,
             abort_flag: Some(Arc::new(std::sync::atomic::AtomicBool::new(false))),
+            abort_token: None,
             soft_abort: false,
             activity_stamp: None,
             background_agent_id: Some(child.agent_id.clone()),
@@ -2359,11 +2363,10 @@ mod tests {
             .await
             .thread
             .clone();
-        crate::chat::trajectories::save_trajectory_as_with_intent(
+        crate::chat::trajectories::save_trajectory_as(
             gcx.clone(),
             &thread,
             &[],
-            crate::chat::types::TrajectoryCommitIntent::Required,
         )
         .await;
         tokio::time::timeout(std::time::Duration::from_secs(30), async {

@@ -10,20 +10,18 @@ use refact_codegraph::{
     lang_from_path, CodeGraphService, Counts, DatabaseRecovery, QueuedPath, WalCheckpointMode,
 };
 
+use super::cg_projection::{
+    progress_bucket, publish_before_store_ready, IndexingProjection, Phase,
+};
 use crate::global_context::GlobalContext;
 
 const CODEGRAPH_DB_FILE: &str = "codegraph.sqlite";
 const DRAIN_BATCH: usize = 512;
 const DRAIN_CONCURRENCY: usize = 8;
 const BATCH_TX_SIZE: usize = 64;
-const PROGRESS_REPORT_GRANULARITY: usize = 100;
 const CONNECT_EVERY_BATCHES: u32 = 8;
 const CONNECT_EVERY_SECS: u64 = 30;
 const WAL_TRUNCATE_MIN_INTERVAL_SECS: u64 = 60;
-
-fn progress_bucket(remaining: usize) -> usize {
-    (remaining + PROGRESS_REPORT_GRANULARITY - 1) / PROGRESS_REPORT_GRANULARITY
-}
 
 fn should_report_unprocessed(remaining: usize, reported_unprocessed: &mut usize) -> bool {
     if remaining == 0 || progress_bucket(remaining) == progress_bucket(*reported_unprocessed) {
@@ -227,12 +225,14 @@ pub(crate) async fn process_index_batch(
     service.record_index_completions(batch_len);
 }
 
-async fn connect_usages(gcx: &Arc<GlobalContext>, service: &Arc<CodeGraphService>) {
+async fn connect_usages(gcx: &Arc<GlobalContext>, service: &Arc<CodeGraphService>) -> bool {
     if let Err(err) = service.connect_usages().await {
         error!("codegraph: connect_usages failed: {err}");
         *gcx.codegraph_error.lock().unwrap() = err;
+        false
     } else {
         *gcx.codegraph_error.lock().unwrap() = String::new();
+        true
     }
 }
 
@@ -341,6 +341,7 @@ pub fn sweep_stale_codegraph_stores(
 }
 
 pub async fn codegraph_init(gcx: Arc<GlobalContext>) {
+    publish_before_store_ready(&gcx, Phase::Indexing);
     let db_path = codegraph_db_path(gcx.clone()).await;
     let sweep_path = db_path.clone();
     let sweep = tokio::task::spawn_blocking(move || {
@@ -366,6 +367,7 @@ pub async fn codegraph_init(gcx: Arc<GlobalContext>) {
         Err(err) => {
             error!("codegraph: failed to open store at {db_path:?}: {err}");
             *gcx.codegraph_error.lock().unwrap() = err;
+            publish_before_store_ready(&gcx, Phase::Error);
         }
     }
 }
@@ -376,12 +378,15 @@ pub async fn codegraph_init(gcx: Arc<GlobalContext>) {
 async fn recover_if_database_replaced(
     gcx: &Arc<GlobalContext>,
     service: &Arc<CodeGraphService>,
-) -> bool {
+    projection: &mut IndexingProjection,
+    workspace: u64,
+) {
     match service.recover_replaced_database().await {
-        DatabaseRecovery::NotNeeded | DatabaseRecovery::Deferred => false,
+        DatabaseRecovery::NotNeeded | DatabaseRecovery::Deferred => {}
         DatabaseRecovery::Recovered => {
             info!("codegraph: database was replaced on disk, reopened both connections");
             gcx.codegraph_error.lock().unwrap().clear();
+            projection.observe(gcx, workspace, service, service.queue_len(), Phase::Indexing);
             crate::files_in_workspace::enqueue_all_files_from_workspace_folders(gcx.clone(), false)
                 .await;
             match reconcile_deleted_paths(service.clone()).await {
@@ -394,12 +399,11 @@ async fn recover_if_database_replaced(
                     *gcx.codegraph_error.lock().unwrap() = err;
                 }
             }
-            true
         }
         DatabaseRecovery::Failed(err) => {
             error!("codegraph: reopen after replacement failed: {err}");
             *gcx.codegraph_error.lock().unwrap() = err;
-            true
+            projection.observe(gcx, workspace, service, service.queue_len(), Phase::Error);
         }
     }
 }
@@ -410,6 +414,8 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         None => return,
     };
 
+    let store_workspace = gcx.client_state.indexing_origin()
+        .unwrap_or_else(|| gcx.client_state.workspace_generation());
     let queue_len_before_enqueue = service.queue_len();
     crate::files_in_workspace::enqueue_all_files_from_workspace_folders(gcx.clone(), false).await;
     let initial_enqueued = service.queue_len().saturating_sub(queue_len_before_enqueue);
@@ -429,19 +435,23 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
     let mut last_connect = Instant::now();
     let mut idle_wal_checkpoint_pending = true;
     let mut last_wal_truncate: Option<Instant> = None;
-
+    let mut projection = IndexingProjection::new(store_workspace);
+    let mut force_measurement = false;
     loop {
         if gcx.shutdown_flag.load(Ordering::Relaxed) {
             break;
         }
 
-        recover_if_database_replaced(&gcx, &service).await;
+        let workspace = gcx.client_state.workspace_generation();
+        recover_if_database_replaced(&gcx, &service, &mut projection, workspace).await;
         if !service.is_available() {
+            projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Error);
             // A failed reopen must not turn into a busy loop: wait out the idle cadence and let
             // the next pass retry, keeping the queue intact meanwhile.
             let shutdown_flag = gcx.shutdown_flag.clone();
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = gcx.client_state.wait_for_indexing_workspace_change(workspace) => {}
                 _ = async move {
                     while !shutdown_flag.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -456,15 +466,20 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
             info!("codegraph: {remaining} unprocessed files in queue");
         }
 
-        let batch = service.drain_batch_entries(DRAIN_BATCH);
-        if batch.is_empty() {
+        if remaining == 0 {
             reported_unprocessed = 0;
-            match service.has_dirty_usage_paths().await {
+            let idle_phase = match service.has_dirty_usage_paths().await {
                 Ok(true) => {
-                    connect_usages(&gcx, &service).await;
+                    projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
+                    let linked = connect_usages(&gcx, &service).await;
                     batches_since_connect = 0;
                     last_connect = Instant::now();
                     idle_wal_checkpoint_pending = true;
+                    if linked {
+                        Phase::Working
+                    } else {
+                        Phase::Error
+                    }
                 }
                 Ok(false) => {
                     if idle_wal_checkpoint_pending
@@ -474,27 +489,37 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
                         idle_wal_checkpoint_pending = false;
                         last_wal_truncate = Some(Instant::now());
                     }
+                    Phase::Working
                 }
-                Err(err) => error!("codegraph: dirty usage check failed: {err}"),
-            }
-            if !service.is_initial_index_done() {
+                Err(err) => {
+                    error!("codegraph: dirty usage check failed: {err}");
+                    Phase::Error
+                }
+            };
+            let initial_completion = !service.is_initial_index_done();
+            if initial_completion {
                 service.mark_initial_index_done();
+            }
+            if initial_completion {
+                projection.observe(&gcx, workspace, &service, service.queue_len(), idle_phase);
                 report_parse_failures(&service).await;
-                let parse_failures = service.run_parse_failures();
-                match service.counts().await {
-                    Ok(counts) => {
-                        info!("{}", completion_message(&counts, parse_failures));
-                    }
-                    Err(err) => {
-                        error!("codegraph: index complete counts failed: {err}");
-                        *gcx.codegraph_error.lock().unwrap() = err;
+            }
+            if idle_phase == Phase::Working && gcx.client_state.workspace_generation() == workspace {
+                projection.measure(workspace, &service, force_measurement).await;
+                force_measurement = false;
+                if initial_completion {
+                    if let Some(stats) = projection.measured_stats() {
+                        info!("{}", completion_message(&stats.counts, service.run_parse_failures()));
                     }
                 }
             }
+            projection.observe(&gcx, workspace, &service, service.queue_len(), idle_phase);
             let shutdown_flag = gcx.shutdown_flag.clone();
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                _ = service.wait_for_enqueue() => {}
+                _ = service.wait_for_index_work() => {}
+                _ = gcx.client_state.wait_for_indexing_refresh() => force_measurement = true,
+                _ = gcx.client_state.wait_for_indexing_workspace_change(workspace) => {}
                 _ = async move {
                     while !shutdown_flag.load(Ordering::Relaxed) {
                         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -504,7 +529,13 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
             continue;
         }
 
+        projection.observe(&gcx, workspace, &service, remaining, Phase::Indexing);
+        if gcx.client_state.workspace_generation() != workspace {
+            continue;
+        }
+        let batch = service.drain_batch_entries(DRAIN_BATCH);
         process_index_batch(gcx.clone(), service.clone(), batch).await;
+        projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
         batches_since_connect = batches_since_connect.saturating_add(1);
         idle_wal_checkpoint_pending = true;
         if gcx.shutdown_flag.load(Ordering::Relaxed) {
@@ -520,6 +551,7 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
         {
             batches_since_connect = 0;
             last_connect = Instant::now();
+            projection.observe(&gcx, workspace, &service, service.queue_len(), Phase::Indexing);
         }
     }
 }
@@ -527,7 +559,363 @@ pub async fn codegraph_background_task(gcx: Arc<GlobalContext>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::{Body, BoxBody};
+    use axum::http::{header, Request, StatusCode};
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use crate::app_state::AppState;
+    use crate::http::routers::v1::client_state;
+    use crate::http::routers::v1::client_state::refresh::tests::next_axum_sse_frame;
     use crate::privacy::{FilePrivacySettings, PrivacySettings};
+
+    const STREAM_TOKEN: &str = "codegraph-test-token";
+
+    async fn indexing_fixture() -> (Arc<GlobalContext>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut gcx = crate::global_context::tests::make_test_gcx_with_dirs(
+            dir.path().join("cache"),
+            dir.path().join("config"),
+        )
+        .await;
+        Arc::get_mut(&mut gcx).unwrap().cmdline.daemon_auth_token = Some(STREAM_TOKEN.into());
+        set_privacy(&gcx, Vec::new());
+        (gcx, dir)
+    }
+
+    async fn subscribe_indexing(gcx: Arc<GlobalContext>) -> BoxBody {
+        subscribe_indexing_from(gcx, None).await
+    }
+
+    async fn subscribe_indexing_from(gcx: Arc<GlobalContext>, cursor: Option<&str>) -> BoxBody {
+        let mut request = Request::builder()
+            .uri("/client-state/subscribe")
+            .header(header::AUTHORIZATION, format!("Bearer {STREAM_TOKEN}"));
+        if let Some(cursor) = cursor {
+            request = request.header("last-event-id", cursor);
+        }
+        let request = request.body(Body::empty()).unwrap();
+        let response = client_state::router()
+            .with_state(AppState::from_gcx(gcx).await)
+            .oneshot(request)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        response.into_body()
+    }
+
+    async fn next_indexing(body: &mut BoxBody, event: &str) -> Value {
+        let frame = next_axum_sse_frame(body, Duration::from_secs(5)).await;
+        assert_eq!(frame.event, event);
+        let payload: Value = serde_json::from_str(&frame.data).unwrap();
+        if event == "snapshot" {
+            payload["sections"]["indexing"].clone()
+        } else {
+            assert_eq!(payload["section"], "indexing");
+            payload["value"].clone()
+        }
+    }
+
+    async fn record_indexing(body: &mut BoxBody, frames: &mut Vec<(Option<String>, Value)>) -> Value {
+        let frame = next_axum_sse_frame(body, Duration::from_secs(5)).await;
+        assert_eq!(frame.event, "change");
+        let payload: Value = serde_json::from_str(&frame.data).unwrap();
+        assert_eq!(payload["section"], "indexing");
+        let value = payload["value"].clone();
+        frames.push((frame.id, payload));
+        value
+    }
+
+    async fn next_working(body: &mut BoxBody) -> Value {
+        loop {
+            let frame = next_indexing(body, "change").await;
+            assert_eq!(frame["queued"], 0);
+            if frame["cross_file_ready"] == true {
+                assert_eq!(frame["state"], "working");
+                return frame;
+            }
+            assert!(frame["counts"].is_null());
+            assert!(frame["state"] == "indexing" || frame["state"] == "working");
+        }
+    }
+
+    #[tokio::test]
+    async fn indexing_stream_follows_worker_batches_and_keeps_legacy_details() {
+        let (gcx, dir) = indexing_fixture().await;
+        codegraph_init(gcx.clone()).await;
+        let mut events = subscribe_indexing(gcx.clone()).await;
+        let initial = next_axum_sse_frame(&mut events, Duration::from_secs(5)).await;
+        assert_eq!(initial.event, "snapshot");
+        let initial_id = initial.id.unwrap();
+        let (initial_epoch, initial_seq) = initial_id.split_once(':').unwrap();
+        uuid::Uuid::parse_str(initial_epoch).unwrap();
+        let initial_seq: u64 = initial_seq.parse().unwrap();
+        let loading: Value = serde_json::from_str(&initial.data).unwrap();
+        let loading = &loading["sections"]["indexing"];
+        assert_eq!(loading["state"], "indexing");
+        assert_eq!(loading["cross_file_ready"], false);
+        assert_eq!(loading["counts"], Value::Null);
+
+        let service = gcx.codegraph.lock().await.clone().unwrap();
+        assert!(!service.is_initial_index_done());
+        let file = dir.path().join("first.rs");
+        std::fs::write(&file, "pub fn helper() {}\n").unwrap();
+        service.enqueue_files(&[file.to_string_lossy().into_owned()]);
+        let worker = tokio::spawn(codegraph_background_task(gcx.clone()));
+
+        let mut live_frames = Vec::new();
+        let indexing = record_indexing(&mut events, &mut live_frames).await;
+        assert_eq!(indexing["state"], "indexing");
+        assert_eq!(indexing["queued"], 1);
+        assert_eq!(indexing["cross_file_ready"], false);
+
+        let mut ready = record_indexing(&mut events, &mut live_frames).await;
+        if ready["state"] == "indexing" {
+            assert_eq!(ready["queued"], 0);
+            ready = record_indexing(&mut events, &mut live_frames).await;
+        }
+        assert_eq!(ready["state"], "working");
+        assert_eq!(ready["queued"], 0);
+        assert_eq!(ready["cross_file_ready"], false);
+        assert_eq!(ready["counts"], Value::Null);
+        let measured = record_indexing(&mut events, &mut live_frames).await;
+        assert_eq!(measured["state"], "working");
+        assert_eq!(measured["counts"]["files"], 1);
+        assert_eq!(measured["cross_file_edges"], 0);
+        assert_eq!(measured["cross_file_ready"], true);
+        assert_eq!(measured["parse_failures"], 0);
+
+        assert_ne!(measured, *loading);
+        assert_eq!(service.queue_len(), 0);
+
+        let mut fresh = subscribe_indexing(gcx.clone()).await;
+        let snapshot = next_axum_sse_frame(&mut fresh, Duration::from_secs(5)).await;
+        assert_eq!(snapshot.event, "snapshot");
+        let before_caps = snapshot.id.unwrap();
+        let snapshot_value: Value = serde_json::from_str(&snapshot.data).unwrap();
+        assert_eq!(snapshot_value["sections"]["indexing"], measured);
+        assert_eq!(live_frames.last().unwrap().0.as_deref(), Some(before_caps.as_str()));
+        drop(fresh);
+
+        let mut replay = subscribe_indexing_from(gcx.clone(), Some(&initial_id)).await;
+        for (offset, (id, payload)) in live_frames.iter().enumerate() {
+            assert_eq!(id.as_deref(), Some(format!("{initial_epoch}:{}", initial_seq + offset as u64 + 1).as_str()));
+            let replayed = next_axum_sse_frame(&mut replay, Duration::from_secs(5)).await;
+            assert_eq!(replayed.event, "change");
+            assert_eq!(&replayed.id, id);
+            assert_eq!(&serde_json::from_str::<Value>(&replayed.data).unwrap(), payload);
+        }
+        drop(replay);
+
+        let (before_epoch, before_seq) = before_caps.split_once(':').unwrap();
+        let before_seq: u64 = before_seq.parse().unwrap();
+        assert_eq!(before_epoch, initial_epoch);
+        for caps_version in 0..65 {
+            let caps = crate::caps::CodeAssistantCaps { caps_version, ..Default::default() };
+            let projection = client_state::CapsMetadata::from_caps(&caps);
+            let expected = serde_json::to_value(&projection).unwrap();
+            gcx.client_state.publish(client_state::SectionUpdate::Caps(projection));
+            let frame = next_axum_sse_frame(&mut events, Duration::from_secs(5)).await;
+            assert_eq!(frame.event, "change");
+            assert_eq!(frame.id.as_deref(), Some(format!("{initial_epoch}:{}", before_seq + caps_version as u64 + 1).as_str()));
+            let payload: Value = serde_json::from_str(&frame.data).unwrap();
+            assert_eq!(payload, serde_json::json!({"schema_version": 1, "section": "caps", "value": expected}));
+        }
+        let mut current_body = subscribe_indexing(gcx.clone()).await;
+        let current = next_axum_sse_frame(&mut current_body, Duration::from_secs(5)).await;
+        drop(current_body);
+        assert_eq!(current.event, "snapshot");
+        let current_id = current.id.unwrap();
+        let (current_epoch, current_seq) = current_id.split_once(':').unwrap();
+        let current_seq: u64 = current_seq.parse().unwrap();
+        assert_eq!(current_epoch, initial_epoch);
+        assert_eq!(current_seq, before_seq + 65);
+        assert!(current_seq - initial_seq > 64);
+        let current_value: Value = serde_json::from_str(&current.data).unwrap();
+        assert_eq!(current_value["sections"]["indexing"], measured);
+
+        let mut expired = subscribe_indexing_from(gcx.clone(), Some(&initial_id)).await;
+        let recovered = next_axum_sse_frame(&mut expired, Duration::from_secs(5)).await;
+        assert_eq!(recovered.event, "snapshot");
+        assert_eq!(recovered.id.as_deref(), Some(current_id.as_str()));
+        let recovered_value: Value = serde_json::from_str(&recovered.data).unwrap();
+        assert_eq!(recovered_value["sections"]["indexing"], measured);
+        drop(expired);
+
+        let second_file = dir.path().join("second.rs");
+        std::fs::write(&second_file, "fn run() { helper(); }\n").unwrap();
+        service.enqueue_files(&[second_file.to_string_lossy().into_owned()]);
+        let indexing = next_indexing(&mut events, "change").await;
+        assert_eq!(indexing["state"], "indexing");
+        assert_eq!(indexing["queued"], 1);
+        assert_eq!(indexing["cross_file_ready"], false);
+
+        let ready = next_working(&mut events).await;
+        gcx.shutdown_flag.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("indexing worker ignored shutdown")
+            .unwrap();
+
+        assert_eq!(ready["counts"]["files"], 2);
+        let status = crate::http::routers::v1::status::get_rag_status(gcx.clone()).await;
+        assert_eq!(status.codegraph_alive, "working");
+        let exact = status.codegraph.unwrap();
+        assert_eq!(exact.counts.files, 2);
+        assert!(exact.cross_file_ready);
+        assert!(exact.cross_file_edges > 0);
+        assert_eq!(ready["cross_file_edges"], exact.cross_file_edges);
+
+        let mut warm = subscribe_indexing(gcx).await;
+        assert_eq!(next_indexing(&mut warm, "snapshot").await, ready);
+    }
+
+    #[tokio::test]
+    async fn idle_workspace_reset_seeds_working_without_queueing_any_files() {
+        let (gcx, dir) = indexing_fixture().await;
+        let service = Arc::new(CodeGraphService::open_in_memory().unwrap());
+        *gcx.codegraph.lock().await = Some(service.clone());
+        service.mark_initial_index_done();
+        let workspace = gcx.client_state.workspace_generation();
+        let mut projection = IndexingProjection::new(workspace);
+        service.record_index_completions(20);
+        projection.measure(workspace, &service, false).await;
+        projection.observe(&gcx, workspace, &service, 0, Phase::Working);
+        let mut events = subscribe_indexing(gcx.clone()).await;
+        let ready = next_indexing(&mut events, "snapshot").await;
+        assert_eq!(ready["counts"]["files"], 0);
+        assert_eq!(ready["parse_failures"], 0);
+        assert!(ready["throughput_files_per_min"].as_f64().unwrap() > 0.0);
+
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().join("empty")];
+        gcx.client_state_refresh.workspace_changed(&gcx);
+        let boundary = next_indexing(&mut events, "snapshot").await;
+        assert_eq!(boundary["state"], "working");
+        assert_eq!(boundary["queued"], 0);
+        assert_eq!(boundary["cross_file_ready"], false);
+        assert!(boundary["counts"].is_null());
+        assert!(boundary["parse_failures"].is_null());
+
+        let new_workspace = gcx.client_state.workspace_generation();
+        // Simulate a last old-generation batch committing after the epoch was reset.
+        service.index_file("old/malformed.rs", "fn broken( { ; ) } !!!\n", "rust").await.unwrap();
+        projection.observe(&gcx, workspace, &service, 0, Phase::Error);
+        assert_eq!(service.parse_failure_count().await.unwrap(), 1);
+        projection.measure(new_workspace, &service, true).await;
+        projection.observe(&gcx, new_workspace, &service, 0, Phase::Working);
+        let current = next_indexing(&mut subscribe_indexing(gcx).await, "snapshot").await;
+        assert_eq!(current, boundary);
+        assert_eq!(service.queue_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn indexing_reports_distinct_persisted_failures_then_clears_after_repair() {
+        let (gcx, dir) = indexing_fixture().await;
+        let file = dir.path().join("broken.rs");
+        let path = file.to_string_lossy().into_owned();
+        let malformed = "fn broken( { ; ) } !!!\n";
+        std::fs::write(&file, malformed).unwrap();
+        let db_path = dir.path().join("persisted.sqlite");
+        let persisted = CodeGraphService::open(db_path.clone()).unwrap();
+        assert!(persisted.index_file(&path, malformed, "rust").await.unwrap().parse_failure.is_some());
+        drop(persisted);
+        let service = Arc::new(CodeGraphService::open(db_path).unwrap());
+        *gcx.codegraph.lock().await = Some(service.clone());
+        let workspace = gcx.client_state.workspace_generation();
+        let mut projection = IndexingProjection::new(workspace);
+        projection.measure(workspace, &service, false).await;
+        service.mark_initial_index_done();
+        projection.observe(&gcx, workspace, &service, 0, Phase::Working);
+        let mut events = subscribe_indexing(gcx.clone()).await;
+        assert_eq!(service.run_parse_failures(), 0);
+        let failure = next_indexing(&mut events, "snapshot").await;
+        assert_eq!(failure["parse_failures"], 1);
+        assert!(failure["parse_failure_note"].as_str().unwrap().contains("symbols may be missing"));
+        assert!(failure.get("parse_failure_paths").is_none());
+        assert!(!failure.to_string().contains(&path));
+
+        let changed_malformed = format!("{malformed}\n");
+        for text in [malformed, changed_malformed.as_str()] {
+            assert!(service.index_file(&path, text, "rust").await.unwrap().parse_failure.is_some());
+        }
+        assert_eq!(service.run_parse_failures(), 2);
+        projection.measure(workspace, &service, false).await;
+        projection.observe(&gcx, workspace, &service, 0, Phase::Working);
+        assert_eq!(next_indexing(&mut subscribe_indexing(gcx.clone()).await, "snapshot").await["parse_failures"], 1);
+
+        service.index_file(&path, "fn fixed() {}\n", "rust").await.unwrap();
+        projection.measure(workspace, &service, false).await;
+        projection.observe(&gcx, workspace, &service, 0, Phase::Working);
+        assert_eq!(service.run_parse_failures(), 2);
+        let repaired = next_indexing(&mut events, "change").await;
+        assert_eq!(repaired["parse_failures"], 0);
+        assert!(repaired["parse_failure_note"].is_null());
+    }
+
+    #[tokio::test]
+    async fn file_inventory_projects_without_a_graph_and_never_crosses_a_workspace_reset() {
+        let (gcx, dir) = indexing_fixture().await;
+        let old_root = dir.path().join("previous");
+        std::fs::create_dir(&old_root).unwrap();
+        let file = old_root.join("old-private-name.rs");
+        std::fs::write(&file, "fn before() {}\n").unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![old_root.clone()];
+        crate::file_index::start_status_projection(&gcx);
+        crate::file_index::build_blocking(&gcx.file_index, &[old_root], &gcx.shutdown_flag);
+        let mut events = subscribe_indexing(gcx.clone()).await;
+        let mut sample = next_indexing(&mut events, "snapshot").await;
+        while sample["file_index"]["state"] != "ready" {
+            sample = next_indexing(&mut events, "change").await;
+        }
+        assert_eq!(sample["state"], "turned_off");
+        assert!(sample["counts"].is_null());
+        assert_eq!(sample["file_index"]["entries"], 1);
+        assert_eq!(sample["file_index"]["complete"], true);
+        assert!(!sample.to_string().contains("old-private-name"));
+
+        gcx.file_index.remove(&file);
+        let removed = next_indexing(&mut events, "change").await;
+        assert_eq!(removed["file_index"]["entries"], 0);
+
+        let new_root = dir.path().join("next");
+        std::fs::create_dir(&new_root).unwrap();
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![new_root.clone()];
+        gcx.client_state_refresh.workspace_changed(&gcx);
+        let boundary = next_indexing(&mut events, "snapshot").await;
+        assert!(boundary["file_index"].is_null());
+        gcx.file_index.upsert(&file, crate::file_index::facts_for(&file).unwrap());
+        assert!(gcx.file_index.status().entries > 0);
+        std::fs::remove_file(file).unwrap();
+        crate::file_index::build_blocking(&gcx.file_index, &[new_root], &gcx.shutdown_flag);
+        let replacement = next_indexing(&mut events, "change").await;
+        assert_eq!(replacement["file_index"]["entries"], 0);
+        assert_eq!(replacement["file_index"]["complete"], true);
+    }
+
+    #[tokio::test]
+    async fn indexing_open_failure_is_projected_without_raw_diagnostics() {
+        let (gcx, dir) = indexing_fixture().await;
+        std::fs::write(gcx.cache_dir.join("codegraph"), "not a directory").unwrap();
+        codegraph_init(gcx.clone()).await;
+        assert!(gcx.codegraph.lock().await.is_none());
+        assert!(!gcx.codegraph_error.lock().unwrap().is_empty());
+
+        let mut events = subscribe_indexing(gcx.clone()).await;
+        let snapshot = next_indexing(&mut events, "snapshot").await;
+        assert_eq!(snapshot["state"], "error");
+        assert_eq!(snapshot["counts"], Value::Null);
+        assert_eq!(snapshot["cross_file_ready"], false);
+        assert!(snapshot.get("error").is_none());
+        assert!(snapshot["parse_failures"].is_null());
+
+        *gcx.documents_state.workspace_folders.lock().unwrap() = vec![dir.path().join("empty")];
+        gcx.client_state_refresh.workspace_changed(&gcx);
+        assert_eq!(next_indexing(&mut events, "snapshot").await, snapshot);
+
+        let status = crate::http::routers::v1::status::get_rag_status(gcx).await;
+        assert_eq!(status.codegraph_alive, "error");
+        assert!(!status.codegraph_error.is_empty());
+    }
 
     fn set_privacy(gcx: &Arc<GlobalContext>, blocked: Vec<String>) {
         let loaded_ts = std::time::SystemTime::now()

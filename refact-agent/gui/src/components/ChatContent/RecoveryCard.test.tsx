@@ -435,18 +435,16 @@ describe("RecoveryCard", () => {
       "false",
     );
   });
-  it("keeps Stop during active recovery and respects cooldown", () => {
+  it("keeps Stop during active recovery", () => {
     render(
       <RecoveryCard
         chatId="chat"
         recovery={{
           ...recovery,
           state: "waiting",
-          retry_not_before_ms: Date.now() + 30000,
         }}
       />,
     );
-    expect(screen.getByRole("button", { name: "Retry now" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Stop" }));
     expect(mocks.abort).toHaveBeenCalledOnce();
     expect(

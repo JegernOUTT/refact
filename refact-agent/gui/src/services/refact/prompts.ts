@@ -1,50 +1,11 @@
-import { RootState } from "../../app/store";
-import { buildApiUrlFromState } from "./apiUrl";
-import { CUSTOM_PROMPTS_URL } from "./consts";
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { createApi, fakeBaseQuery } from "@reduxjs/toolkit/query/react";
 
 export const promptsApi = createApi({
   reducerPath: "prompts",
-  baseQuery: fetchBaseQuery({
-    prepareHeaders: (headers, api) => {
-      const getState = api.getState as () => RootState;
-      const state = getState();
-      const token = state.config.apiKey;
-      if (token) {
-        headers.set("Authorization", `Bearer ${token}`);
-      }
-      return headers;
-    },
-  }),
+  baseQuery: fakeBaseQuery(),
   endpoints: (builder) => ({
-    getPrompts: builder.query<SystemPrompts, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const getState = api.getState as () => RootState;
-        const state = getState();
-        const url = buildApiUrlFromState(state, CUSTOM_PROMPTS_URL);
-        const result = await baseQuery({
-          url,
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-
-        if (result.error) {
-          return {
-            error: result.error,
-          };
-        }
-        if (!isCustomPromptsResponse(result.data)) {
-          return {
-            error: {
-              data: result.data,
-              error: "Invalid response from server",
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data.system_prompts };
-      },
+    getPrompts: builder.query<SystemPrompts | null, undefined>({
+      queryFn: () => ({ data: null }),
     }),
   }),
 });

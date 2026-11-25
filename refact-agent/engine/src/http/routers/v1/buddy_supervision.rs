@@ -9,6 +9,8 @@ use crate::buddy::supervision::{
 };
 use crate::buddy::supervision_authority::{self as authority, MandateRequest};
 use crate::custom_error::ScratchError;
+use refact_buddy_core::operator_types::{NativeSourceIdentity, ProjectIdentity, WorkerIdentity};
+use serde::Serialize;
 
 fn error(message: String) -> ScratchError {
     ScratchError::new(StatusCode::CONFLICT, message)
@@ -51,8 +53,22 @@ async fn authorized_runtime(
     Ok(runtime)
 }
 
-pub async fn context(State(app): State<AppState>, headers: HeaderMap) -> Json<serde_json::Value> {
-    let authenticated_owner = authenticated_operator_request(&app, &headers).ok();
+/// What the `buddy.supervision` projection publishes as `context`. The owner identity
+/// is present only when the operator transport is authenticated: every bus reader then
+/// holds the configured operator credential.
+#[derive(Serialize)]
+pub(crate) struct SupervisionContext {
+    schema_version: u8,
+    features: crate::buddy::operator_runtime::OperatorFeatures,
+    project: Option<ProjectIdentity>,
+    worker: Option<WorkerIdentity>,
+    authenticated_owner: Option<NativeSourceIdentity>,
+}
+
+pub(crate) async fn supervision_context(
+    app: &AppState,
+    authenticated_owner: Option<NativeSourceIdentity>,
+) -> SupervisionContext {
     let roots = crate::files_correction::get_unscoped_project_dirs(app.gcx.clone()).await;
     let (features, project, worker) = {
         let buddy = app.buddy.buddy.lock().await;
@@ -73,13 +89,44 @@ pub async fn context(State(app): State<AppState>, headers: HeaderMap) -> Json<se
             None => (Default::default(), None, None),
         }
     };
-    Json(serde_json::json!({
-        "schema_version": 1,
-        "features": features,
-        "project": project,
-        "worker": worker,
-        "authenticated_owner": authenticated_owner,
-    }))
+    SupervisionContext {
+        schema_version: 1,
+        features,
+        project,
+        worker,
+        authenticated_owner,
+    }
+}
+
+/// A mandate's native status bound to the runtime that read it, exactly as the
+/// retired per-mandate status read answered.
+#[derive(Serialize)]
+pub(crate) struct BoundSupervisionStatus {
+    #[serde(flatten)]
+    status: supervision::SupervisionStatus,
+    worker: WorkerIdentity,
+    project: ProjectIdentity,
+}
+
+impl BoundSupervisionStatus {
+    /// Chats whose native state this status reports.
+    pub(crate) fn chat_ids(&self) -> Vec<String> {
+        std::iter::once(self.status.link.chat_id.clone())
+            .chain(self.status.link.child_chat_id.clone())
+            .collect()
+    }
+}
+
+pub(crate) async fn bound_status(
+    app: &AppState,
+    runtime: &crate::buddy::outcome_runtime::OutcomeRuntime,
+    id: String,
+) -> Result<BoundSupervisionStatus, String> {
+    Ok(BoundSupervisionStatus {
+        status: supervision::status(app, runtime, id).await?,
+        worker: runtime.worker(),
+        project: runtime.project(),
+    })
 }
 
 fn bound_response(
@@ -106,16 +153,6 @@ pub async fn create_mandate(
     let result = authority::create(&runtime, requester, request)
         .await
         .map_err(error)?;
-    Ok(Json(serde_json::json!(result)))
-}
-
-pub async fn get_mandate(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ScratchError> {
-    let runtime = authorized_runtime(&app, &headers).await?;
-    let result = authority::load(&runtime, id).await.map_err(error)?;
     Ok(Json(serde_json::json!(result)))
 }
 
@@ -159,20 +196,6 @@ pub async fn spawn_worker(
     let runtime = authorized_runtime(&app, &headers).await?;
     bound_response(
         supervision::spawn_worker(&app, &runtime, id)
-            .await
-            .map_err(error)?,
-        &runtime,
-    )
-}
-
-pub async fn get_status(
-    State(app): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-) -> Result<Json<serde_json::Value>, ScratchError> {
-    let runtime = authorized_runtime(&app, &headers).await?;
-    bound_response(
-        supervision::status(&app, &runtime, id)
             .await
             .map_err(error)?,
         &runtime,

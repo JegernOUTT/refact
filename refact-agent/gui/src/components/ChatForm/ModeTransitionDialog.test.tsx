@@ -66,7 +66,6 @@ function installSuccessfulTransitionHandlers(onApply?: () => void) {
         messages_count: 1,
       });
     }),
-    http.get("*/v1/trajectories/all", () => HttpResponse.json([])),
     http.post("*/v1/chats/new-chat/commands", () =>
       HttpResponse.json({ status: "queued" }),
     ),
@@ -185,7 +184,6 @@ describe("ModeTransitionDialog", () => {
       http.post("*/v1/chats/source-chat/trajectory/mode-transition/apply", () =>
         HttpResponse.json({ new_chat_id: "new-chat", messages_count: 1 }),
       ),
-      http.get("*/v1/trajectories/all", () => HttpResponse.json([])),
       http.post("*/v1/chats/new-chat/commands", async () => {
         regenerateRequested = true;
         await commandGate.promise;
@@ -238,7 +236,6 @@ describe("ModeTransitionDialog", () => {
       http.post("*/v1/chats/source-chat/trajectory/mode-transition/apply", () =>
         HttpResponse.json({ new_chat_id: "new-chat", messages_count: 1 }),
       ),
-      http.get("*/v1/trajectories/all", () => HttpResponse.json([])),
       http.post("*/v1/chats/new-chat/commands", () =>
         HttpResponse.json({ detail: "queue failed" }, { status: 500 }),
       ),

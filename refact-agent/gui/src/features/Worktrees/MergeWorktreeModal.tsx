@@ -20,7 +20,6 @@ import {
   kit,
   type KitTone,
 } from "../../components/ComposerKit";
-import { useAppDispatch } from "../../hooks";
 import { useWorktreeSync } from "../../hooks/useWorktreeActions";
 import {
   useMergeWorktreeMutation,
@@ -30,7 +29,6 @@ import {
   type WorktreeMeta,
   type WorktreeRecordView,
 } from "../../services/refact";
-import { tasksApi } from "../../services/refact/tasks";
 import { mergeConflictFiles } from "./worktreeConflict";
 import { worktreeErrorText } from "./worktreeError";
 import { WorktreeSyncPanel } from "./WorktreeSyncPanel";
@@ -150,14 +148,12 @@ export const MergeWorktreeModal: React.FC<MergeWorktreeModalProps> = ({
   worktreeId,
   worktree,
   record,
-  taskId,
   defaultTargetBranch,
   onOpenChange,
   onMerged,
   onAskRefact,
   onOpenWorktree,
 }) => {
-  const dispatch = useAppDispatch();
   const [strategy, setStrategy] = useState<WorktreeMergeStrategy>("squash");
   const [deleteAfterMerge, setDeleteAfterMerge] = useState(true);
   const [includeUncommitted, setIncludeUncommitted] = useState(true);
@@ -225,7 +221,6 @@ export const MergeWorktreeModal: React.FC<MergeWorktreeModalProps> = ({
     () => (result ? responseWarnings(result) : []),
     [result],
   );
-  const resolvedTaskId = taskId ?? record?.meta.task_id ?? worktree?.task_id;
 
   useEffect(() => {
     setAcknowledgeDirtyBaseline(false);
@@ -252,17 +247,6 @@ export const MergeWorktreeModal: React.FC<MergeWorktreeModalProps> = ({
     setActionFeedback(null);
   }, [defaultTargetBranch, open, queryId, record, worktree]);
 
-  const invalidateTask = useCallback(() => {
-    if (!resolvedTaskId) return;
-    dispatch(
-      tasksApi.util.invalidateTags([
-        { type: "Tasks", id: resolvedTaskId },
-        { type: "Board", id: resolvedTaskId },
-        "Tasks",
-      ]),
-    );
-  }, [dispatch, resolvedTaskId]);
-
   const handleMerge = useCallback(async () => {
     if (!canActOnWorktree || mergeState.isLoading) return;
     const generation = mergeGeneration.current.value;
@@ -286,7 +270,6 @@ export const MergeWorktreeModal: React.FC<MergeWorktreeModalProps> = ({
       }).unwrap();
       if (mergeGeneration.current.value !== generation) return;
       setCompletedResult({ response, id: queryId, label });
-      invalidateTask();
       const completed =
         !hasMergeConflict(response) &&
         response.success !== false &&
@@ -306,7 +289,6 @@ export const MergeWorktreeModal: React.FC<MergeWorktreeModalProps> = ({
     canActOnWorktree,
     deleteAfterMerge,
     includeUncommitted,
-    invalidateTask,
     label,
     mergeState.isLoading,
     mergeWorktree,

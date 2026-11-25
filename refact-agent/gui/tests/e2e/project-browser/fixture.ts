@@ -7,6 +7,232 @@ import { createServer, type IncomingMessage } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { EventBusClient } from "../../../src/services/refact/eventBus/client";
+import {
+  topicKeyId,
+  type Ack,
+  type Identity,
+  type TopicKey,
+} from "../../../src/services/refact/eventBus/protocol";
+import {
+  BusTransportError,
+  fetchBusTransport,
+  type BusTransport,
+} from "../../../src/services/refact/eventBus/transport";
+import { isRecord } from "../../../src/utils/isRecord";
+
+export type BrowserFrame = {
+  runtime_id: string;
+  tab_id: string;
+  url: string;
+  title: string;
+  width: number;
+  height: number;
+  viewport: { width: number; height: number; device_scale_factor: number };
+  spatial_input: boolean;
+  spatial_revision: string;
+};
+
+export type BrowserStatus = {
+  running: boolean;
+  connected: boolean;
+  busy?: boolean;
+  runtime_id?: string;
+  tabs: {
+    tab_id: string;
+    url: string;
+    title: string;
+    name: string | null;
+    opened_by_chat: string | null;
+    last_chat: string | null;
+  }[];
+};
+
+type BrowserBusError = {
+  tab_id: string;
+  code: string;
+  at: number;
+  detail?: string;
+};
+export type BrowserBusObservation =
+  | { type: "hello" }
+  | { type: "frame"; frame: BrowserFrame }
+  | { type: "status"; status: BrowserStatus }
+  | { type: "error"; error: BrowserBusError };
+
+export function installBrowserBusObserver() {
+  const nativeFetch = window.fetch;
+  const report = (record: BrowserBusObservation) =>
+    (
+      window as Window & {
+        __projectBrowserRecord?: (
+          value: BrowserBusObservation,
+        ) => Promise<void>;
+      }
+    ).__projectBrowserRecord?.(record);
+  window.fetch = async (...args) => {
+    const response = await nativeFetch(...args);
+    const signal =
+      args[1]?.signal ??
+      (args[0] instanceof Request ? args[0].signal : undefined);
+    if (
+      !new URL(response.url, location.href).pathname.endsWith(
+        "/v1/event-bus",
+      ) ||
+      !response.ok ||
+      !response.body
+    )
+      return response;
+    const reader = response.clone().body!.getReader();
+    const cancel = () => {
+      void reader.cancel().catch(() => undefined);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    void (async () => {
+      let buffer = "";
+      const decoder = new TextDecoder();
+      const chunks = new Map<string, string[]>();
+      type Wire = {
+        type: string;
+        topic: string;
+        scope?: { kind: string; project_id?: string; resource_id?: string };
+        epoch?: string;
+        seq?: string;
+        payload?: unknown;
+      };
+      const snapshot = async (record: Wire, payload: unknown) => {
+        if (record.topic === "browser.status") {
+          await report({ type: "status", status: payload as BrowserStatus });
+        } else {
+          const {
+            runtime_id,
+            tab_id,
+            url,
+            title,
+            width,
+            height,
+            viewport,
+            spatial_input,
+            spatial_revision,
+          } = payload as BrowserFrame;
+          if (
+            typeof spatial_input !== "boolean" ||
+            typeof spatial_revision !== "string" ||
+            spatial_input !== spatial_revision.length > 0
+          )
+            throw new Error(
+              "Invalid Browser frame spatial proof on the event bus",
+            );
+          await report({
+            type: "frame",
+            frame: {
+              runtime_id,
+              tab_id,
+              url,
+              title,
+              width,
+              height,
+              viewport,
+              spatial_input,
+              spatial_revision,
+            },
+          });
+        }
+      };
+      const read = async (record: Wire) => {
+        if (record.type === "hello") await report({ type: "hello" });
+        if (record.type === "topic_error") {
+          const error = record.payload as {
+            topic: string;
+            scope?: Wire["scope"];
+            code: string;
+          };
+          if (error.topic === "browser.frame")
+            await report({
+              type: "error",
+              error: {
+                tab_id: error.scope?.resource_id ?? "",
+                code: error.code,
+                at: Date.now(),
+              },
+            });
+        }
+        if (
+          record.topic !== "browser.status" &&
+          record.topic !== "browser.frame"
+        )
+          return;
+        const key = JSON.stringify([
+          record.topic,
+          record.scope,
+          record.epoch,
+          record.seq,
+        ]);
+        if (record.type === "snapshot") await snapshot(record, record.payload);
+        else if (record.type === "snapshot_begin") chunks.set(key, []);
+        else if (record.type === "snapshot_chunk") {
+          const payload = record.payload as { index: number; data: string };
+          const pending = chunks.get(key);
+          if (pending) pending[payload.index] = payload.data;
+        } else if (record.type === "snapshot_end") {
+          const pending = chunks.get(key);
+          chunks.delete(key);
+          if (pending) {
+            const parts = pending.map((part) =>
+              Uint8Array.from(atob(part), (char) => char.charCodeAt(0)),
+            );
+            const bytes = new Uint8Array(
+              parts.reduce((size, part) => size + part.length, 0),
+            );
+            let offset = 0;
+            for (const part of parts) {
+              bytes.set(part, offset);
+              offset += part.length;
+            }
+            await snapshot(
+              record,
+              JSON.parse(new TextDecoder().decode(bytes)) as unknown,
+            );
+          }
+        }
+      };
+      try {
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let boundary = /\r?\n\r?\n/.exec(buffer);
+          while (boundary) {
+            const data = buffer
+              .slice(0, boundary.index)
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith("data:"))
+              .map((line) => line.slice(5).trimStart())
+              .join("\n");
+            buffer = buffer.slice(boundary.index + boundary[0].length);
+            if (data) await read(JSON.parse(data) as Wire);
+            boundary = /\r?\n\r?\n/.exec(buffer);
+          }
+        }
+      } catch (error) {
+        if (!signal?.aborted && !(error instanceof TypeError))
+          await report({
+            type: "error",
+            error: {
+              tab_id: "",
+              code: "observer_error",
+              detail: String(error),
+              at: Date.now(),
+            },
+          });
+      } finally {
+        signal?.removeEventListener("abort", cancel);
+        reader.releaseLock();
+      }
+    })();
+    return response;
+  };
+}
 
 export const FIXTURE_MODEL = "custom/fixture-model";
 export const NON_LOOPBACK_HOST = "192.0.2.1";
@@ -89,6 +315,163 @@ export async function poll<T>(
     await delay(100);
   }
   throw new Error(`Timed out waiting for ${name}`);
+}
+
+async function readBusIdentity(url: string, token?: string): Promise<Identity> {
+  const abort = new AbortController();
+  const helloReceived = new Error("Event bus hello received");
+  let identity: Identity | undefined;
+  try {
+    await fetchBusTransport(url, token).open(
+      AbortSignal.any([abort.signal, AbortSignal.timeout(2_000)]),
+      (frame) => {
+        if (frame.type !== "hello")
+          throw new Error("Expected event bus hello as the first frame");
+        identity = frame.payload.identity;
+        throw helloReceived;
+      },
+    );
+  } catch (error) {
+    if (error !== helloReceived) throw error;
+  } finally {
+    abort.abort();
+  }
+  if (!identity) throw new Error("Event bus ended before hello");
+  return identity;
+}
+
+function toolMessageFields(messages: Record<string, unknown>[]) {
+  return messages
+    .filter((message) => message.role === "tool")
+    .map((message) => ({
+      tool_call_id: message.tool_call_id,
+      keys: Object.keys(message).sort(),
+      top_level_browser_project: message.browser_project ?? null,
+      extra_browser_project: isRecord(message.extra)
+        ? message.extra.browser_project ?? null
+        : null,
+    }));
+}
+
+function readWireToolMessages(transport: BusTransport, chatId: string) {
+  const projectId = "local";
+  const key: TopicKey = {
+    topic: "chat.thread",
+    scope: { kind: "project", project_id: projectId, chat_id: chatId },
+  };
+  const keyId = topicKeyId(key);
+  return new Promise<ReturnType<typeof toolMessageFields>>(
+    (resolve, reject) => {
+      let sawHello = false;
+      let streamAck: Ack | undefined;
+      let httpAck: Ack | undefined;
+      let messages: ReturnType<typeof toolMessageFields> | undefined;
+      const client = new EventBusClient(
+        {
+          open(signal, onFrame) {
+            return transport.open(signal, (frame) => {
+              if (signal.aborted) return;
+              if (frame.type === "hello") {
+                if (sawHello) return fail("unexpected second HELLO");
+                const { identity } = frame.payload;
+                if (
+                  identity.kind !== "worker" ||
+                  identity.project_id !== projectId
+                )
+                  return fail("HELLO did not identify the standalone project");
+                sawHello = true;
+              } else if (!sawHello) {
+                return fail("expected HELLO as the first frame");
+              }
+              if (frame.type === "subscription_ack") {
+                if (streamAck) return fail("unexpected second stream ACK");
+                streamAck = frame.payload;
+              }
+              onFrame(frame);
+              if (frame.type === "subscription_ack") complete();
+            });
+          },
+          async control(request, signal) {
+            try {
+              const ack = await transport.control(request, signal);
+              if (signal.aborted) return;
+              if (!ack) return fail("missing HTTP ACK");
+              httpAck = ack;
+              complete();
+              return ack;
+            } catch (error) {
+              if (!signal.aborted)
+                fail(
+                  error instanceof BusTransportError
+                    ? error.message
+                    : "invalid HTTP control response",
+                );
+            }
+          },
+        },
+        {
+          hello() {},
+          status(status, error) {
+            if (status === "failed")
+              queueMicrotask(() => fail(error?.message ?? "stream failed"));
+            else if (status === "reconnecting")
+              queueMicrotask(() =>
+                fail("stream ended or failed protocol checks"),
+              );
+          },
+          frame(id, frame) {
+            if (id !== keyId) return;
+            if (frame.type === "unavailable")
+              return fail("snapshot unavailable");
+            if (frame.type !== "snapshot" || messages !== undefined) return;
+            const payload = frame.payload;
+            if (
+              !isRecord(payload) ||
+              payload.type !== "snapshot" ||
+              payload.chat_id !== chatId ||
+              !Array.isArray(payload.messages) ||
+              !payload.messages.every(isRecord)
+            )
+              return fail("invalid snapshot payload for the requested chat");
+            messages = toolMessageFields(payload.messages);
+            complete();
+          },
+          topicError(id, error) {
+            if (id === keyId) fail(error.message);
+          },
+          refreshing(id) {
+            if (id === keyId) fail("snapshot was incomplete or needed a reset");
+          },
+          invalidate() {},
+        },
+      );
+      const deadline = setTimeout(
+        () => fail("timed out waiting for HELLO, ACKs, or snapshot"),
+        15_000,
+      );
+      function stop() {
+        clearTimeout(deadline);
+        client.stop();
+      }
+      function fail(detail: string) {
+        stop();
+        reject(new Error(`Browser chat.thread witness: ${detail}`));
+      }
+      function complete() {
+        if (!httpAck || !streamAck) return;
+        if (
+          httpAck.request_id !== streamAck.request_id ||
+          httpAck.subscription_revision !== streamAck.subscription_revision
+        )
+          return fail("HTTP and stream ACKs disagree");
+        if (messages === undefined) return;
+        stop();
+        resolve(messages);
+      }
+      client.replace([key]);
+      client.start();
+    },
+  );
 }
 
 export type Project = {
@@ -261,10 +644,12 @@ export class Worker extends OwnedProcess {
       poll(
         async () => {
           try {
-            const response = await fetch(`${this.origin}/v1/ping`, {
-              signal: AbortSignal.timeout(2_000),
-            });
-            return response.ok ? true : undefined;
+            const identity = await readBusIdentity(
+              `${this.origin}/v1/event-bus`,
+            );
+            return identity.kind === "worker" && identity.project_id === "local"
+              ? true
+              : undefined;
           } catch {
             return undefined;
           }
@@ -273,6 +658,19 @@ export class Worker extends OwnedProcess {
         90_000,
       ),
     ]);
+  }
+
+  wireToolMessages(chatId: string) {
+    const name = "REFACT_PROJECT_BROWSER_WORKER_TOKEN";
+    const token = process.env[name];
+    if (!token)
+      throw new Error(
+        `Browser chat.thread witness requires an existing worker bearer in ${name}`,
+      );
+    return readWireToolMessages(
+      fetchBusTransport(`${this.origin}/v1/event-bus`, token),
+      chatId,
+    );
   }
 
   async request(
@@ -319,6 +717,7 @@ export class Daemon extends OwnedProcess {
 
   async start(options: { authEnabled: boolean }) {
     this.authEnabled = options.authEnabled;
+    const launchNonce = randomUUID();
     await mkdir(this.dir, { recursive: true, mode: 0o700 });
     await writeFile(
       join(this.dir, "daemon.yaml"),
@@ -336,7 +735,11 @@ export class Daemon extends OwnedProcess {
       this.fixture.engine,
       ["daemon", "--foreground", "--port", "0"],
       this.fixture.scratch,
-      { ...this.fixture.env, REFACT_DAEMON_DIR: this.dir },
+      {
+        ...this.fixture.env,
+        REFACT_DAEMON_DIR: this.dir,
+        REFACT_DAEMON_LAUNCH_NONCE: launchNonce,
+      },
     );
     const port = await Promise.race([
       this.exitedEarly("Disposable daemon"),
@@ -357,7 +760,24 @@ export class Daemon extends OwnedProcess {
       }, "owned daemon PID and port"),
     ]);
     this.origin = `http://127.0.0.1:${port}`;
-    await this.request("/daemon/v1/status");
+    await Promise.race([
+      this.exitedEarly("Disposable daemon"),
+      poll(async () => {
+        try {
+          const identity = await readBusIdentity(
+            `${this.origin}/daemon/v1/event-bus`,
+            this.authEnabled ? this.token : undefined,
+          );
+          return identity.kind === "daemon" &&
+            identity.project_id === undefined &&
+            identity.launch_nonce === launchNonce
+            ? true
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      }, "owned daemon event bus readiness"),
+    ]);
   }
 
   async request(

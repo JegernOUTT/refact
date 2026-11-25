@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use headless_chrome::Tab;
 use headless_chrome::protocol::cdp::types::Event;
 use headless_chrome::protocol::cdp::{DOM, Page, Runtime, Target};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::tab_gate::TabGate;
 use crate::{ElementHandle, FrameTree, HandleError, HandleRegistry, RefRegistry, wrapped_bootstrap};
 
 pub const UTILITY_WORLD_NAME: &str = "__refact_utility__";
@@ -15,6 +16,113 @@ pub const BINDING_NAME: &str = "__refact_binding";
 pub const INJECTED_INSTANCE_NAME: &str = "__refact_injected__";
 
 pub type BindingCallback = Arc<dyn Fn(BindingCall) + Send + Sync>;
+
+const OVERLAY_BINDING: &str = "overlay";
+const MAX_OVERLAY_SELECTOR_CHARS: usize = 512;
+const MAX_OVERLAY_TEXT_CHARS: usize = 500;
+const MAX_OVERLAY_ANNOTATIONS: usize = 100;
+
+static NEXT_PICKER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayBox {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayPick {
+    pub selector: String,
+    #[serde(rename = "innerText")]
+    pub inner_text: String,
+    pub bbox: OverlayBox,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnnotationKind {
+    Element,
+    Rect,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OverlayAnnotation {
+    pub index: u32,
+    #[serde(rename = "type")]
+    pub kind: OverlayAnnotationKind,
+    pub selector: String,
+    #[serde(rename = "innerText")]
+    pub inner_text: String,
+    #[serde(default)]
+    pub caption: String,
+    pub bbox: OverlayBox,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayPicker {
+    pub active: bool,
+    pub token: u64,
+    pub picked: Option<OverlayPick>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlayAnnotations {
+    pub active: bool,
+    pub items: Vec<OverlayAnnotation>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OverlaySelection {
+    pub picker: OverlayPicker,
+    pub annotations: OverlayAnnotations,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OverlayReport {
+    Picker {
+        token: u64,
+        picked: Option<OverlayPick>,
+    },
+    Annotations {
+        token: u64,
+        active: bool,
+        items: Vec<OverlayAnnotation>,
+    },
+}
+
+fn bounded(text: &mut String, max_chars: usize) {
+    if let Some((end, _)) = text.char_indices().nth(max_chars) {
+        text.truncate(end);
+    }
+}
+
+impl OverlayBox {
+    fn is_finite(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|value| value.is_finite())
+    }
+}
+
+impl OverlayPick {
+    fn sanitized(mut self) -> Option<Self> {
+        bounded(&mut self.selector, MAX_OVERLAY_SELECTOR_CHARS);
+        bounded(&mut self.inner_text, MAX_OVERLAY_TEXT_CHARS);
+        self.bbox.is_finite().then_some(self)
+    }
+}
+
+impl OverlayAnnotation {
+    fn sanitized(mut self) -> Option<Self> {
+        bounded(&mut self.selector, MAX_OVERLAY_SELECTOR_CHARS);
+        bounded(&mut self.inner_text, MAX_OVERLAY_TEXT_CHARS);
+        bounded(&mut self.caption, MAX_OVERLAY_TEXT_CHARS);
+        self.bbox.is_finite().then_some(self)
+    }
+}
 
 pub trait HandleReleaser {
     fn release_scoped(&self, handle: &ElementHandle);
@@ -78,13 +186,21 @@ struct TabWorldState {
     installed: bool,
     main_world_created: bool,
     frames: FrameTree,
-    project_page: ProjectPage,
-    project_gate: Weak<TabGate>,
     frame_contexts: HashMap<Page::FrameId, Runtime::ExecutionContextId>,
     context_frames: HashMap<Runtime::ExecutionContextId, Page::FrameId>,
     utility_contexts: HashSet<Runtime::ExecutionContextId>,
+    utility_context_identities: HashMap<Runtime::ExecutionContextId, UtilityContextIdentity>,
+    project_page: ProjectPage,
+    project_navigation_observer: Option<ProjectNavigationObserver>,
     project_title_contexts: HashMap<Page::FrameId, ProjectTitleContext>,
     initialized_contexts: HashSet<Runtime::ExecutionContextId>,
+}
+
+type ProjectNavigationObserver = Arc<dyn Fn(SystemTime) + Send + Sync>;
+
+struct UtilityContextIdentity {
+    unique_id: String,
+    frame_id: Option<Page::FrameId>,
 }
 
 struct ProjectTitleContext {
@@ -180,6 +296,14 @@ pub(crate) fn bounded_url(url: &str, fragment: Option<&str>) -> Arc<str> {
 struct WorldState {
     tabs: HashMap<String, TabWorldState>,
     binding_callbacks: HashMap<String, Vec<BindingCallback>>,
+    overlays: HashMap<String, OverlayEntry>,
+}
+
+#[derive(Default)]
+struct OverlayEntry {
+    owner_epoch: u64,
+    annotation_token: u64,
+    selection: OverlaySelection,
 }
 
 #[derive(Clone, Default)]
@@ -224,7 +348,140 @@ impl WorldManager {
     pub fn tab_closed(&self, target_id: &str) {
         self.handles.contexts_cleared(target_id);
         self.refs.tab_closed(target_id);
-        self.state.lock().unwrap().tabs.remove(target_id);
+        let removed = {
+            let mut state = self.state.lock().unwrap();
+            state.tabs.remove(target_id);
+            state.overlays.remove(target_id).is_some()
+        };
+        if removed {
+            crate::changes::notify(crate::changes::BrowserChange::Overlay);
+        }
+    }
+
+    pub fn overlay_selection(&self, target_id: &str, owner_epoch: u64) -> OverlaySelection {
+        self.state
+            .lock()
+            .unwrap()
+            .overlays
+            .get(target_id)
+            .filter(|entry| entry.owner_epoch == owner_epoch)
+            .map(|entry| entry.selection.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn overlay_needs_reset(&self, target_id: &str, owner_epoch: u64) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .overlays
+            .get(target_id)
+            .is_none_or(|entry| entry.owner_epoch != owner_epoch)
+    }
+
+    pub fn prepare_overlay(&self, target_id: &str, owner_epoch: u64) {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.overlays.entry(target_id.to_string()).or_default();
+        if entry.owner_epoch == owner_epoch {
+            return;
+        }
+        *entry = OverlayEntry {
+            owner_epoch,
+            ..Default::default()
+        };
+    }
+
+    pub fn begin_picker(&self, target_id: &str) -> u64 {
+        let token = NEXT_PICKER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        self.update_overlay(target_id, |entry| {
+            entry.selection.picker = OverlayPicker {
+                active: true,
+                token,
+                picked: None,
+            };
+        });
+        token
+    }
+
+    pub fn end_picker(&self, target_id: &str, token: Option<u64>) {
+        self.update_overlay(target_id, |entry| {
+            let picker = &mut entry.selection.picker;
+            if token.is_none_or(|token| picker.token == token) {
+                picker.active = false;
+            }
+        });
+    }
+
+    pub fn annotation_token(&self, target_id: &str) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        let entry = state.overlays.entry(target_id.to_string()).or_default();
+        if entry.annotation_token == 0 {
+            entry.annotation_token = NEXT_PICKER_TOKEN.fetch_add(1, Ordering::Relaxed);
+        }
+        entry.annotation_token
+    }
+
+    fn update_overlay(&self, target_id: &str, update: impl FnOnce(&mut OverlayEntry)) {
+        let changed = {
+            let mut state = self.state.lock().unwrap();
+            let Some(entry) = state.overlays.get_mut(target_id) else {
+                return;
+            };
+            let before = entry.selection.clone();
+            update(entry);
+            entry.selection != before
+        };
+        if changed {
+            crate::changes::notify(crate::changes::BrowserChange::Overlay);
+        }
+    }
+
+    fn apply_overlay_report(&self, target_id: &str, payload: &Value) {
+        let Ok(report) = serde_json::from_value::<OverlayReport>(payload.clone()) else {
+            return;
+        };
+        match report {
+            OverlayReport::Picker {
+                token,
+                picked,
+            } => {
+                let picked = picked.and_then(OverlayPick::sanitized);
+                self.update_overlay(target_id, |entry| {
+                    let picker = &mut entry.selection.picker;
+                    if picker.token == token && picker.active {
+                        picker.active = false;
+                        picker.picked = picked;
+                    }
+                });
+            }
+            OverlayReport::Annotations {
+                token,
+                active,
+                items,
+            } => {
+                let items = items
+                    .into_iter()
+                    .take(MAX_OVERLAY_ANNOTATIONS)
+                    .filter_map(OverlayAnnotation::sanitized)
+                    .collect();
+                self.update_overlay(target_id, |entry| {
+                    if token != 0 && entry.annotation_token == token {
+                        entry.selection.annotations = OverlayAnnotations {
+                            active,
+                            items,
+                        };
+                    }
+                });
+            }
+        }
+    }
+
+    fn reset_overlay(&self, target_id: &str) {
+        self.update_overlay(target_id, |entry| {
+            entry.selection.picker.active = false;
+            entry.selection.picker.picked = None;
+            entry.selection.annotations = OverlayAnnotations::default();
+            entry.annotation_token = 0;
+        });
     }
 
     pub fn ensure_utility_world(&self, tab: &Tab) -> Result<Runtime::ExecutionContextId, String> {
@@ -261,7 +518,7 @@ impl WorldManager {
                     context_id
                 }
             };
-            self.record_context(tab.get_target_id(), frame_id, context_id);
+            self.record_context(tab.get_target_id(), frame_id, context_id)?;
             self.ensure_bootstrap(tab, context_id)?;
         }
         self.context_for_frame(tab.get_target_id(), &main_frame_id)
@@ -298,7 +555,7 @@ impl WorldManager {
                 format!("Failed to create browser utility world for frame {frame_id}: {error}")
             })?
             .execution_context_id;
-        self.record_context(tab.get_target_id(), frame_id.to_string(), context_id);
+        self.record_context(tab.get_target_id(), frame_id.to_string(), context_id)?;
         Ok(context_id)
     }
 
@@ -337,12 +594,10 @@ impl WorldManager {
     /// the isolated utility world of this one tab, on demand, then calls one of its
     /// `window.__refact_overlays` methods there. Never touches the page's main world.
     pub fn call_overlay(&self, tab: &Tab, method: &str, args: Value) -> Result<Value, String> {
-        const OVERLAY_METHODS: [&str; 7] = [
+        const OVERLAY_METHODS: [&str; 5] = [
             "startPicker",
             "cancelPicker",
-            "readPicked",
             "startAnnotate",
-            "readAnnotations",
             "clearAnnotations",
             "releaseAll",
         ];
@@ -411,6 +666,38 @@ impl WorldManager {
             ));
         }
         Ok(result.result.value.unwrap_or(Value::Null))
+    }
+
+    pub(crate) fn eval_project_stream_metadata(
+        &self,
+        tab: &Tab,
+        frame_id: &str,
+        expression: &str,
+    ) -> Option<Value> {
+        let context_id = self.utility_world_for_frame(tab, frame_id).ok()?;
+        let unique_id =
+            self.utility_context_unique_id(tab.get_target_id(), frame_id, context_id)?;
+        let result = tab
+            .call_method(Runtime::CallFunctionOn {
+                function_declaration: format!("function() {{ return {expression}; }}"),
+                object_id: None,
+                arguments: None,
+                silent: Some(true),
+                return_by_value: Some(true),
+                generate_preview: None,
+                user_gesture: None,
+                await_promise: Some(false),
+                execution_context_id: None,
+                object_group: None,
+                throw_on_side_effect: None,
+                unique_context_id: Some(unique_id),
+                serialization_options: None,
+            })
+            .ok()?;
+        if result.exception_details.is_some() {
+            return None;
+        }
+        result.result.value
     }
 
     pub fn call_injected(&self, tab: &Tab, method: &str, args: Value) -> Result<Value, String> {
@@ -938,14 +1225,20 @@ impl WorldManager {
         Ok(())
     }
 
-    pub(crate) fn observe_project_page(&self, target_id: &str, gate: &Arc<TabGate>) {
+    /// The callback runs with the page state locked so spatial invalidation precedes
+    /// readers observing the new page. It must not reenter this manager.
+    pub fn observe_project_page(
+        &self,
+        target_id: &str,
+        observer: Arc<dyn Fn(SystemTime) + Send + Sync>,
+    ) {
         self.state
             .lock()
             .unwrap()
             .tabs
             .entry(target_id.to_string())
             .or_default()
-            .project_gate = Arc::downgrade(gate);
+            .project_navigation_observer = Some(observer);
     }
 
     pub(crate) fn project_page(&self, target_id: &str) -> ProjectPage {
@@ -1007,21 +1300,24 @@ impl WorldManager {
             _ => false,
         };
         if transition {
-            if let Some(gate) = tab.project_gate.upgrade() {
-                gate.invalidate_spatial_at(received);
+            if let Some(observer) = &tab.project_navigation_observer {
+                observer(received);
             }
         }
     }
 
     fn handle_event(&self, target_id: &str, event: &Event) {
         match event {
-            Event::RuntimeExecutionContextCreated(event) => self.context_created(
-                target_id,
-                event.params.context.id,
-                &event.params.context.name,
-                &event.params.context.unique_id,
-                event.params.context.aux_data.as_ref(),
-            ),
+            Event::RuntimeExecutionContextCreated(event) => {
+                let context = &event.params.context;
+                self.record_context_creation(
+                    target_id,
+                    context.id,
+                    &context.name,
+                    &context.unique_id,
+                    context.aux_data.as_ref(),
+                );
+            }
             Event::RuntimeExecutionContextDestroyed(event) => self.context_destroyed(
                 target_id,
                 event.params.execution_context_id,
@@ -1091,6 +1387,12 @@ impl WorldManager {
         let Some(name) = payload.get("name").and_then(Value::as_str) else {
             return;
         };
+        if name == OVERLAY_BINDING {
+            if let Some(report) = payload.get("payload") {
+                self.apply_overlay_report(target_id, report);
+            }
+            return;
+        }
         let callbacks = self
             .state
             .lock()
@@ -1185,7 +1487,7 @@ impl WorldManager {
             .insert(context_id);
     }
 
-    fn context_created(
+    fn record_context_creation(
         &self,
         target_id: &str,
         context_id: Runtime::ExecutionContextId,
@@ -1193,35 +1495,80 @@ impl WorldManager {
         unique_id: &str,
         aux_data: Option<&Value>,
     ) {
+        let frame_id = aux_data
+            .filter(|data| data.get("type").and_then(Value::as_str) == Some("isolated"))
+            .and_then(|data| data.get("frameId").and_then(Value::as_str))
+            .filter(|id| !id.is_empty());
         let mut state = self.state.lock().unwrap();
-        let tab = state.tabs.entry(target_id.to_string()).or_default();
-        // A renderer may recycle its numeric ids; the title cache is safe only with a unique id.
-        tab.project_title_contexts.retain(|_, context| {
-            context.numeric_id != context_id || context.unique_id == unique_id
-        });
-        if context_name == UTILITY_WORLD_NAME {
-            tab.utility_contexts.insert(context_id);
-            let frame_id = aux_data
-                .filter(|data| data.get("type").and_then(Value::as_str) == Some("isolated"))
-                .and_then(|data| data.get("frameId").and_then(Value::as_str));
-            if let Some(frame_id) = frame_id.filter(|id| !id.is_empty() && !unique_id.is_empty()) {
-                let page = &tab.project_page;
-                // During adoption Runtime events can precede the initial frame-tree seed. Once
-                // a root is known, track only its world; a detached root waits for a new commit.
-                if page.root.as_deref() == Some(frame_id)
-                    || (page.root.is_none() && page.cutoff.is_none())
-                {
-                    tab.project_title_contexts.insert(
-                        frame_id.to_string(),
-                        ProjectTitleContext {
-                            numeric_id: context_id,
-                            unique_id: unique_id.to_string(),
-                            loader: page.loader.clone(),
-                        },
-                    );
+        if context_name != UTILITY_WORLD_NAME {
+            if let Some(tab) = state.tabs.get_mut(target_id) {
+                if tab.utility_contexts.contains(&context_id) {
+                    self.remove_context(target_id, tab, context_id);
                 }
             }
+            return;
         }
+        let tab = state.tabs.entry(target_id.to_string()).or_default();
+        let current = tab.utility_context_identities.get(&context_id);
+        let resolved_in_other_frame = frame_id.is_some_and(|frame_id| {
+            tab.context_frames
+                .get(&context_id)
+                .is_some_and(|known| known.as_str() != frame_id)
+        });
+        if resolved_in_other_frame
+            || current.is_some_and(|identity| {
+                identity.unique_id != unique_id
+                    || frame_id.is_some_and(|frame_id| {
+                        identity
+                            .frame_id
+                            .as_deref()
+                            .is_some_and(|known| known != frame_id)
+                    })
+            })
+        {
+            self.remove_context(target_id, tab, context_id);
+        }
+        tab.utility_contexts.insert(context_id);
+        if unique_id.is_empty() {
+            return;
+        }
+        let identity = tab
+            .utility_context_identities
+            .entry(context_id)
+            .or_insert_with(|| UtilityContextIdentity {
+                unique_id: unique_id.to_string(),
+                frame_id: None,
+            });
+        if let Some(frame_id) = frame_id {
+            identity.frame_id = Some(frame_id.to_string());
+            let page = &tab.project_page;
+            if page.root.as_deref() == Some(frame_id)
+                || (page.root.is_none() && page.cutoff.is_none())
+            {
+                tab.project_title_contexts.insert(
+                    frame_id.to_string(),
+                    ProjectTitleContext {
+                        numeric_id: context_id,
+                        unique_id: unique_id.to_string(),
+                        loader: page.loader.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn utility_context_unique_id(
+        &self,
+        target_id: &str,
+        frame_id: &str,
+        context_id: Runtime::ExecutionContextId,
+    ) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        let tab = state.tabs.get(target_id)?;
+        let identity = tab.utility_context_identities.get(&context_id)?;
+        (tab.frame_contexts.get(frame_id) == Some(&context_id)
+            && identity.frame_id.as_deref() == Some(frame_id))
+        .then(|| identity.unique_id.clone())
     }
 
     fn record_context(
@@ -1229,14 +1576,24 @@ impl WorldManager {
         target_id: &str,
         frame_id: Page::FrameId,
         context_id: Runtime::ExecutionContextId,
-    ) {
+    ) -> Result<(), String> {
         let mut state = self.state.lock().unwrap();
         let tab = state.tabs.entry(target_id.to_string()).or_default();
-        if let Some(previous_context) = tab.frame_contexts.insert(frame_id.clone(), context_id) {
-            tab.context_frames.remove(&previous_context);
-            tab.utility_contexts.remove(&previous_context);
-            tab.initialized_contexts.remove(&previous_context);
+        if tab
+            .utility_context_identities
+            .get(&context_id)
+            .and_then(|identity| identity.frame_id.as_ref())
+            .or_else(|| tab.context_frames.get(&context_id))
+            .is_some_and(|current| current != &frame_id)
+        {
+            return Err("Browser utility context belongs to a different frame".to_string());
         }
+        if let Some(previous) = tab.frame_contexts.get(&frame_id).copied() {
+            if previous != context_id {
+                self.remove_context(target_id, tab, previous);
+            }
+        }
+        tab.frame_contexts.insert(frame_id.clone(), context_id);
         tab.context_frames.insert(context_id, frame_id.clone());
         tab.utility_contexts.insert(context_id);
         if tab.frames.frame(&frame_id).is_none() {
@@ -1244,6 +1601,7 @@ impl WorldManager {
         }
         tab.frames
             .set_utility_context(&frame_id, None, i64::from(context_id));
+        Ok(())
     }
 
     fn context_destroyed(
@@ -1252,20 +1610,35 @@ impl WorldManager {
         context_id: Runtime::ExecutionContextId,
         unique_id: &str,
     ) {
-        let _ = self
-            .handles
-            .context_destroyed(target_id, i64::from(context_id));
         let mut state = self.state.lock().unwrap();
         let Some(tab) = state.tabs.get_mut(target_id) else {
             return;
         };
-        tab.project_title_contexts.retain(|_, context| {
-            context.numeric_id != context_id
-                || (!unique_id.is_empty() && context.unique_id != unique_id)
-        });
+        if unique_id.is_empty()
+            || !tab
+                .utility_context_identities
+                .get(&context_id)
+                .is_some_and(|identity| identity.unique_id == unique_id)
+        {
+            return;
+        }
+        self.remove_context(target_id, tab, context_id);
+    }
+
+    fn remove_context(
+        &self,
+        target_id: &str,
+        tab: &mut TabWorldState,
+        context_id: Runtime::ExecutionContextId,
+    ) {
+        self.handles
+            .context_destroyed(target_id, i64::from(context_id));
         tab.frames.destroy_context(None, i64::from(context_id));
         tab.utility_contexts.remove(&context_id);
+        tab.utility_context_identities.remove(&context_id);
         tab.initialized_contexts.remove(&context_id);
+        tab.project_title_contexts
+            .retain(|_, context| context.numeric_id != context_id);
         if let Some(frame_id) = tab.context_frames.remove(&context_id) {
             if tab.frame_contexts.get(&frame_id) == Some(&context_id) {
                 tab.frame_contexts.remove(&frame_id);
@@ -1276,13 +1649,14 @@ impl WorldManager {
     fn frame_navigated(&self, target_id: &str, frame_id: &Page::FrameId, top_level: bool) {
         if top_level {
             self.refs.top_level_navigation(target_id);
+            self.reset_overlay(target_id);
         }
         let mut state = self.state.lock().unwrap();
         let Some(tab) = state.tabs.get_mut(target_id) else {
             return;
         };
         let invalidation = tab.frames.navigate(frame_id);
-        Self::remove_invalidated_contexts(tab, &invalidation);
+        self.remove_invalidated_contexts(target_id, tab, &invalidation, Some(frame_id));
         drop(state);
         for frame_id in invalidation.frame_ids {
             let _ = self.handles.frame_navigated(target_id, &frame_id);
@@ -1299,6 +1673,7 @@ impl WorldManager {
         tab.frame_contexts.clear();
         tab.context_frames.clear();
         tab.utility_contexts.clear();
+        tab.utility_context_identities.clear();
         tab.project_title_contexts.clear();
         tab.initialized_contexts.clear();
     }
@@ -1341,9 +1716,8 @@ impl WorldManager {
             .tabs
             .get_mut(target_id)
             .map(|tab| {
-                tab.project_title_contexts.remove(frame_id);
                 let invalidation = tab.frames.detach(frame_id);
-                Self::remove_invalidated_contexts(tab, &invalidation);
+                self.remove_invalidated_contexts(target_id, tab, &invalidation, Some(frame_id));
                 invalidation
             })
             .unwrap_or_default();
@@ -1367,7 +1741,7 @@ impl WorldManager {
             parent_frame_id.cloned(),
             session_id.to_string(),
         );
-        Self::remove_invalidated_contexts(tab, &invalidation);
+        self.remove_invalidated_contexts(target_id, tab, &invalidation, None);
         drop(state);
         for frame_id in invalidation.frame_ids {
             let _ = self.handles.frame_navigated(target_id, &frame_id);
@@ -1381,7 +1755,7 @@ impl WorldManager {
             .get_mut(target_id)
             .map(|tab| {
                 let invalidation = tab.frames.detach_session(session_id);
-                Self::remove_invalidated_contexts(tab, &invalidation);
+                self.remove_invalidated_contexts(target_id, tab, &invalidation, None);
                 invalidation
             })
             .unwrap_or_default();
@@ -1392,18 +1766,42 @@ impl WorldManager {
     }
 
     fn remove_invalidated_contexts(
+        &self,
+        target_id: &str,
         tab: &mut TabWorldState,
         invalidation: &crate::FrameInvalidation,
+        extra_frame: Option<&str>,
     ) {
-        for context in &invalidation.contexts {
-            let context_id = context.context_id as Runtime::ExecutionContextId;
-            tab.utility_contexts.remove(&context_id);
-            tab.initialized_contexts.remove(&context_id);
-            if let Some(frame_id) = tab.context_frames.remove(&context_id) {
-                if tab.frame_contexts.get(&frame_id) == Some(&context_id) {
-                    tab.frame_contexts.remove(&frame_id);
-                }
+        let mut contexts: HashSet<_> = invalidation
+            .contexts
+            .iter()
+            .map(|context| context.context_id as Runtime::ExecutionContextId)
+            .collect();
+        for frame in invalidation
+            .frame_ids
+            .iter()
+            .map(String::as_str)
+            .chain(extra_frame)
+        {
+            if let Some(id) = tab.frame_contexts.get(frame) {
+                contexts.insert(*id);
             }
+        }
+        contexts.extend(
+            tab.utility_context_identities
+                .iter()
+                .filter_map(|(&id, identity)| {
+                    let frame = identity.frame_id.as_deref()?;
+                    (extra_frame == Some(frame)
+                        || invalidation
+                            .frame_ids
+                            .iter()
+                            .any(|invalid| invalid == frame))
+                    .then_some(id)
+                }),
+        );
+        for context_id in contexts {
+            self.remove_context(target_id, tab, context_id);
         }
     }
 }
@@ -1501,6 +1899,9 @@ mod tests {
             "id": id,
             "loaderId": loader,
             "url": URL,
+            "domainAndRegistry": "example.test",
+            "securityOrigin": "https://example.test",
+            "mimeType": "text/html",
             "secureContextType": "Secure",
             "crossOriginIsolatedContextType": "NotIsolated",
             "gatedAPIFeatures": [],
@@ -1527,7 +1928,8 @@ mod tests {
         unique_id: &str,
         aux_data: Option<Value>,
     ) {
-        let mut context = serde_json::json!({"id": 7, "name": name, "uniqueId": unique_id});
+        let mut context =
+            serde_json::json!({"id": 7, "origin": URL, "name": name, "uniqueId": unique_id});
         if let Some(aux_data) = aux_data {
             context["auxData"] = aux_data;
         }
@@ -1538,8 +1940,71 @@ mod tests {
         );
     }
 
+    fn project_context_destroyed(manager: &WorldManager, unique_id: &str) {
+        dispatch_event(
+            manager,
+            "Runtime.executionContextDestroyed",
+            serde_json::json!({"executionContextId": 7, "executionContextUniqueId": unique_id}),
+        );
+    }
+
     fn isolated_frame(frame: &str) -> Value {
         serde_json::json!({"frameId": frame, "type": "isolated", "isDefault": false})
+    }
+
+    #[test]
+    fn overlay_reports_are_bound_to_utility_context_token_and_owner() {
+        let manager = WorldManager::default();
+        manager.record_context_creation(TAB, 7, UTILITY_WORLD_NAME, "utility", None);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        manager.prepare_overlay(TAB, 11);
+        let token = manager.begin_picker(TAB);
+        let picked = |token| {
+            serde_json::json!({"name":"overlay","payload":{
+            "kind":"picker","token":token,"picked":{"selector":"button","innerText":"Private selection","bbox":{"x":1,"y":2,"width":3,"height":4}}
+        }}).to_string()
+        };
+        manager.dispatch_binding(TAB, 8, &picked(token));
+        manager.dispatch_binding(TAB, 7, &picked(token + 1));
+        assert!(manager.overlay_selection(TAB, 11).picker.active);
+        manager.dispatch_binding(TAB, 7, &picked(token));
+        let first = manager.overlay_selection(TAB, 11);
+        assert!(!first.picker.active);
+        assert_eq!(first.picker.picked.unwrap().inner_text, "Private selection");
+        let annotation = manager.annotation_token(TAB);
+        let report = |token| {
+            serde_json::json!({"name":"overlay","payload":{
+            "kind":"annotations","token":token,"active":true,"items":[{"index":1,"type":"rect","selector":"","innerText":"","caption":"Private note","bbox":{"x":1,"y":2,"width":3,"height":4}}]
+        }}).to_string()
+        };
+        manager.dispatch_binding(TAB, 7, &report(annotation));
+        assert_eq!(
+            manager.overlay_selection(TAB, 11).annotations.items.len(),
+            1
+        );
+        assert_eq!(
+            manager.overlay_selection(TAB, 12),
+            OverlaySelection::default()
+        );
+        manager.prepare_overlay(TAB, 12);
+        let new_token = manager.begin_picker(TAB);
+        manager.dispatch_binding(TAB, 7, &report(annotation));
+        manager.dispatch_binding(TAB, 7, &picked(token));
+        let next = manager.overlay_selection(TAB, 12);
+        assert!(next.picker.active);
+        assert_eq!(next.picker.token, new_token);
+        assert!(next.annotations.items.is_empty());
+        manager.frame_navigated(TAB, &FRAME.to_string(), true);
+        manager.dispatch_binding(TAB, 7, &picked(new_token));
+        let after_nav = manager.overlay_selection(TAB, 12);
+        assert_eq!(after_nav.picker.token, new_token);
+        assert!(!after_nav.picker.active);
+        assert!(after_nav.picker.picked.is_none());
+        manager.tab_closed(TAB);
+        assert_eq!(
+            manager.overlay_selection(TAB, 12),
+            OverlaySelection::default()
+        );
     }
 
     #[derive(Clone, Default)]
@@ -1588,14 +2053,163 @@ mod tests {
     #[test]
     fn closing_a_tab_forgets_its_world_and_ref_state() {
         let manager = WorldManager::default();
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "", None);
-        manager.record_context(TAB, FRAME.to_string(), 7);
+        manager.record_context_creation(TAB, 7, UTILITY_WORLD_NAME, "world-seven", None);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
         manager.refs.top_level_navigation(TAB);
         assert_eq!(manager.refs.ref_prefix(TAB).as_deref(), Some("f1"));
         manager.tab_closed(TAB);
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
         assert!(manager.frame_tree(TAB).is_none());
         assert_eq!(manager.refs.ref_prefix(TAB), None);
+    }
+
+    #[test]
+    fn stream_context_identity_requires_a_live_named_utility_world_for_the_frame() {
+        let manager = WorldManager::default();
+        let identity = || manager.utility_context_unique_id(TAB, FRAME, 7);
+        let create = |name, unique_id| {
+            project_context_created(&manager, name, unique_id, Some(isolated_frame(FRAME)));
+        };
+        create(UTILITY_WORLD_NAME, "world-seven");
+        assert_eq!(identity(), None);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        assert_eq!(identity().as_deref(), Some("world-seven"));
+        project_context_destroyed(&manager, "world-seven");
+        assert_eq!(identity(), None);
+        create("", "main-world");
+        assert_eq!(identity(), None);
+        create(UTILITY_WORLD_NAME, "");
+        assert_eq!(identity(), None);
+        create(UTILITY_WORLD_NAME, "replacement-world");
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        project_context_destroyed(&manager, "world-seven");
+        assert_eq!(identity().as_deref(), Some("replacement-world"));
+        manager.contexts_cleared(TAB);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        assert_eq!(identity(), None);
+    }
+
+    #[test]
+    fn reused_context_ignores_stale_destroy_events_without_revoking_replacement() {
+        let manager = WorldManager::default();
+        commit_project_frame(&manager, FRAME, "loader-one");
+        let create = |unique_id| {
+            project_context_created(
+                &manager,
+                UTILITY_WORLD_NAME,
+                unique_id,
+                Some(isolated_frame(FRAME)),
+            );
+            manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+            manager.mark_initialized(TAB, 7);
+        };
+        create("old-world");
+        assert_eq!(
+            manager.utility_context_unique_id(TAB, FRAME, 7).as_deref(),
+            Some("old-world")
+        );
+        let old_handle = element("old-object");
+        manager.handles.register(TAB, old_handle.clone());
+        create("replacement-world");
+        assert!(manager.handles.validate(TAB, &old_handle).is_err());
+        let replacement = element("replacement-object");
+        manager.handles.register(TAB, replacement.clone());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let recorded = calls.clone();
+        manager.register_binding_callback(
+            "fixture",
+            Arc::new(move |call| {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push(call.payload["payload"].clone());
+            }),
+        );
+        let bind = |value| {
+            dispatch_event(
+                &manager,
+                "Runtime.bindingCalled",
+                serde_json::json!({
+                    "name": BINDING_NAME, "executionContextId": 7,
+                    "payload": serde_json::json!({"name": "fixture", "payload": value}).to_string()
+                }),
+            )
+        };
+        let page = manager.project_page(TAB);
+        for (stale, value) in [("old-world", 1), ("", 2)] {
+            project_context_destroyed(&manager, stale);
+            assert_eq!(
+                manager.utility_context_unique_id(TAB, FRAME, 7).as_deref(),
+                Some("replacement-world")
+            );
+            assert_eq!(
+                manager.cached_project_title_context(TAB, &page).as_deref(),
+                Some("replacement-world")
+            );
+            assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), Some(7));
+            assert!(manager.is_initialized(TAB, 7));
+            assert!(manager.handles.validate(TAB, &replacement).is_ok());
+            bind(value);
+        }
+        project_context_destroyed(&manager, "replacement-world");
+        assert_eq!(manager.utility_context_unique_id(TAB, FRAME, 7), None);
+        assert_eq!(manager.cached_project_title_context(TAB, &page), None);
+        assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
+        assert_eq!(manager.frame_for_context(TAB, 7), None);
+        assert!(!manager.is_initialized(TAB, 7));
+        assert!(manager.handles.validate(TAB, &replacement).is_err());
+        bind(3);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![serde_json::json!(1), serde_json::json!(2)]
+        );
+    }
+
+    #[test]
+    fn isolated_identity_stays_with_its_creation_frame_and_expires_on_detach() {
+        let manager = WorldManager::default();
+        commit_project_frame(&manager, FRAME, "loader-one");
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "child-world",
+            Some(isolated_frame("child")),
+        );
+        assert!(manager.record_context(TAB, FRAME.to_string(), 7).is_err());
+        assert_eq!(manager.utility_context_unique_id(TAB, FRAME, 7), None);
+        // A frame event can precede the command reply that would populate FrameTree.
+        dispatch_event(
+            &manager,
+            "Page.frameDetached",
+            serde_json::json!({"frameId": "child", "reason": "remove"}),
+        );
+        {
+            let state = manager.state.lock().unwrap();
+            assert!(!state.tabs[TAB].utility_context_identities.contains_key(&7));
+            assert!(!state.tabs[TAB].utility_contexts.contains(&7));
+        }
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "root-world",
+            Some(isolated_frame(FRAME)),
+        );
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        project_context_destroyed(&manager, "child-world");
+        assert_eq!(
+            manager.utility_context_unique_id(TAB, FRAME, 7).as_deref(),
+            Some("root-world")
+        );
+        dispatch_event(
+            &manager,
+            "Page.frameDetached",
+            serde_json::json!({"frameId": FRAME, "reason": "remove"}),
+        );
+        assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
+        assert_eq!(manager.frame_for_context(TAB, 7), None);
+        assert!(!manager.state.lock().unwrap().tabs[TAB]
+            .utility_context_identities
+            .contains_key(&7));
     }
 
     #[test]
@@ -1642,8 +2256,9 @@ mod tests {
     #[test]
     fn root_detach_invalidates_project_page_until_a_new_commit() {
         let manager = WorldManager::default();
-        let gate = Arc::new(TabGate::default());
-        manager.observe_project_page(TAB, &gate);
+        let cutoffs = Arc::new(Mutex::new(Vec::new()));
+        let observed = cutoffs.clone();
+        manager.observe_project_page(TAB, Arc::new(move |at| observed.lock().unwrap().push(at)));
         commit_project_frame(&manager, FRAME, "loader-one");
         project_context_created(
             &manager,
@@ -1652,7 +2267,7 @@ mod tests {
             Some(isolated_frame(FRAME)),
         );
         let page = manager.project_page(TAB);
-        let revision = gate.display_revision();
+        assert_eq!(cutoffs.lock().unwrap().as_slice(), &[page.cutoff.unwrap()]);
         assert_eq!(
             manager.cached_project_title_context(TAB, &page).as_deref(),
             Some("world")
@@ -1664,7 +2279,7 @@ mod tests {
             serde_json::json!({"frameId": "child", "reason": "remove"}),
         );
         assert!(manager.project_page(TAB) == page);
-        assert_eq!(gate.display_revision(), revision);
+        assert_eq!(cutoffs.lock().unwrap().as_slice(), &[page.cutoff.unwrap()]);
 
         dispatch_event(
             &manager,
@@ -1675,7 +2290,10 @@ mod tests {
         assert!(!detached.has_root());
         assert!(detached.url.is_empty());
         assert!(detached.cutoff >= page.cutoff);
-        assert_ne!(gate.display_revision(), revision);
+        assert_eq!(
+            cutoffs.lock().unwrap().as_slice(),
+            &[page.cutoff.unwrap(), detached.cutoff.unwrap()]
+        );
         assert!(manager.cached_project_title_context(TAB, &page).is_none());
         assert!(manager
             .cached_project_title_context(TAB, &detached)
@@ -1732,7 +2350,7 @@ mod tests {
             "second-world",
             Some(isolated_frame(FRAME)),
         );
-        manager.context_destroyed(TAB, 7, "first-world");
+        project_context_destroyed(&manager, "first-world");
         assert!(manager.cached_project_title_context(TAB, &first).is_none());
         assert_eq!(
             manager
@@ -1740,7 +2358,7 @@ mod tests {
                 .as_deref(),
             Some("second-world")
         );
-        manager.context_destroyed(TAB, 7, "second-world");
+        project_context_destroyed(&manager, "second-world");
         assert!(manager.cached_project_title_context(TAB, &second).is_none());
 
         project_context_created(
@@ -1756,25 +2374,37 @@ mod tests {
     #[test]
     fn destroyed_context_removes_frame_mapping() {
         let manager = WorldManager::default();
-        manager.record_context(TAB, FRAME.to_string(), 7);
-        manager.context_destroyed(TAB, 7, "");
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "world-seven",
+            Some(isolated_frame(FRAME)),
+        );
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        project_context_destroyed(&manager, "world-seven");
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
     }
 
     #[test]
     fn replacement_context_ignores_late_old_destruction() {
         let manager = WorldManager::default();
-        manager.record_context(TAB, FRAME.to_string(), 7);
-        manager.record_context(TAB, FRAME.to_string(), 8);
-        manager.context_destroyed(TAB, 7, "");
+        project_context_created(
+            &manager,
+            UTILITY_WORLD_NAME,
+            "world-seven",
+            Some(isolated_frame(FRAME)),
+        );
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        manager.record_context(TAB, FRAME.to_string(), 8).unwrap();
+        project_context_destroyed(&manager, "world-seven");
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), Some(8));
     }
 
     #[test]
     fn cleared_event_removes_every_context() {
         let manager = WorldManager::default();
-        manager.record_context(TAB, FRAME.to_string(), 7);
-        manager.record_context(TAB, "child".to_string(), 8);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
+        manager.record_context(TAB, "child".to_string(), 8).unwrap();
         manager.contexts_cleared(TAB);
         assert_eq!(manager.context_for_frame(TAB, &FRAME.to_string()), None);
         assert_eq!(manager.context_for_frame(TAB, &"child".to_string()), None);
@@ -1834,8 +2464,8 @@ mod tests {
     #[test]
     fn detaching_a_frame_drops_its_utility_world_context() {
         let manager = WorldManager::default();
-        manager.context_created(TAB, 7, UTILITY_WORLD_NAME, "", None);
-        manager.record_context(TAB, FRAME.to_string(), 7);
+        manager.record_context_creation(TAB, 7, UTILITY_WORLD_NAME, "world-seven", None);
+        manager.record_context(TAB, FRAME.to_string(), 7).unwrap();
 
         manager.frame_detached(TAB, FRAME);
 
@@ -1851,7 +2481,7 @@ mod tests {
             "record",
             Arc::new(move |call| callback_calls.lock().unwrap().push(call)),
         );
-        manager.context_created(TAB, 9, UTILITY_WORLD_NAME, "", None);
+        manager.record_context_creation(TAB, 9, UTILITY_WORLD_NAME, "world-nine", None);
         manager.dispatch_binding(TAB, 9, r#"{"name":"record","payload":{"ok":true}}"#);
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);

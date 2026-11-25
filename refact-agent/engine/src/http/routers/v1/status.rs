@@ -1,11 +1,7 @@
-use axum::extract::State;
-use hyper::{Body, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::app_state::AppState;
-use refact_core::ast_types::AstStatus;
-use crate::custom_error::ScratchError;
 use crate::global_context::SharedGlobalContext;
+use refact_core::ast_types::AstStatus;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RagStatus {
@@ -37,7 +33,7 @@ impl Default for LegacyVecdbStatus {
     }
 }
 
-pub async fn get_rag_status(gcx: SharedGlobalContext) -> RagStatus {
+pub(crate) async fn get_rag_status(gcx: SharedGlobalContext) -> RagStatus {
     let codegraph_status = crate::codegraph::cg_status::get_codegraph_status(gcx.clone()).await;
     let codegraph_error = codegraph_status.error.clone();
     let codegraph_message = codegraph_status.state.clone();
@@ -50,62 +46,6 @@ pub async fn get_rag_status(gcx: SharedGlobalContext) -> RagStatus {
         codegraph_alive: codegraph_message,
         codegraph_error,
     }
-}
-
-pub async fn handle_v1_codegraph_status(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let status = crate::codegraph::cg_status::get_codegraph_status(gcx).await;
-
-    let json_string = serde_json::to_string_pretty(&status).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization problem: {}", e),
-        )
-    })?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(json_string))
-        .unwrap())
-}
-
-pub async fn handle_v1_file_index_status(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let status = app.gcx.file_index.status();
-
-    let json_string = serde_json::to_string_pretty(&status).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization problem: {}", e),
-        )
-    })?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(json_string))
-        .unwrap())
-}
-
-pub async fn handle_v1_rag_status(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let status = get_rag_status(gcx).await;
-
-    let json_string = serde_json::to_string_pretty(&status).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization problem: {}", e),
-        )
-    })?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .body(Body::from(json_string))
-        .unwrap())
 }
 
 #[cfg(test)]

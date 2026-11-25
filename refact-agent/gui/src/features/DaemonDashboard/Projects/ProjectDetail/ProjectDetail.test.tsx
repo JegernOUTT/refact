@@ -1,15 +1,22 @@
-import { delay, http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { http, HttpResponse } from "msw";
+import { act } from "react-dom/test-utils";
+import { describe, expect, it, vi } from "vitest";
 
+import {
+  daemonEventBus,
+  daemonKey,
+  projectKey,
+} from "../../../../__fixtures__/daemonEventBus";
 import { setUpStore } from "../../../../app/store";
+import type { IndexingStatus } from "../../../../services/refact/clientState";
+import { workingIndexingStatus } from "../../../../services/refact/clientStateFixture";
 import type { DaemonWorker } from "../../../../services/refact/daemon";
+import { stopEventBus } from "../../../../services/refact/eventBus/store";
+import { encodeVariant } from "../../../../services/refact/eventBus/variant";
 import { server } from "../../../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../../../utils/test-utils";
-import { daemonEventsReceived } from "../../dashboardSlice";
 import { ProjectsPage } from "../ProjectsPage";
 import { ProjectDetailPage } from "./ProjectDetailPage";
-import { codeIntelData, useProjectResource } from "./projectResource";
-import { ResourceView } from "./tabs/shared";
 
 const config = {
   apiKey: "",
@@ -22,6 +29,20 @@ const config = {
 
 const BASE = "https://daemon.example.test";
 const PROJECT = "demo-project";
+
+const workersKey = daemonKey("daemon.workers");
+const eventsKey = daemonKey("daemon.events");
+const indexingKey = projectKey("workspace.indexing", PROJECT);
+const overviewKey = projectKey("codeintel.status", PROJECT, "overview-e30");
+const healthKey = projectKey("codeintel.status", PROJECT, "health-e30");
+const gitKey = projectKey("workspace.git", PROJECT);
+const gitBranchesKey = projectKey(
+  "workspace.git",
+  PROJECT,
+  encodeVariant("branches", { root: `/work/${PROJECT}` }),
+);
+const chatsKey = projectKey("history.list", PROJECT);
+const tasksKey = projectKey("tasks.list", PROJECT);
 
 function worker(
   state: string,
@@ -51,19 +72,6 @@ function worker(
     ...extra,
   };
 }
-
-const ragStatus = {
-  ast: null,
-  ast_alive: "",
-  codegraph: {
-    counts: { nodes: 10, edges: 9, files: 3, fts_docs: 2 },
-    queued: 0,
-    state: "working",
-    error: "",
-  },
-  codegraph_alive: "true",
-  codegraph_error: "",
-};
 
 const codeIntelOverview = {
   counts: { nodes: 120, edges: 340, files: 25 },
@@ -115,30 +123,6 @@ const codeIntelHealth = {
     },
   ],
 };
-
-function parseHealth(data: unknown): typeof codeIntelHealth | null {
-  return codeIntelData<typeof codeIntelHealth>(data);
-}
-
-function TimeoutResourceHarness() {
-  const health = useProjectResource(
-    BASE,
-    PROJECT,
-    "/code-intel/health",
-    parseHealth,
-    20,
-  );
-  return (
-    <ResourceView
-      errorText="Code health could not be loaded."
-      onRetry={health.refetch}
-      resource={health.resource}
-      timeoutText="Code health request timed out."
-    >
-      {(data) => <span>{data.aggregate.file_count} files ready</span>}
-    </ResourceView>
-  );
-}
 
 const gitStatus = {
   roots: [
@@ -239,82 +223,54 @@ const tasks = [
   },
 ];
 
-type ProxyCounters = {
-  "rag-status": number;
-  overview: number;
-  health: number;
-  "git-status": number;
-  "git-log": number;
-  "git-branches": number;
-  trajectories: number;
-  tasks: number;
-};
-
-function registerProxyHandlers(workers: () => DaemonWorker[]): ProxyCounters {
-  const counters: ProxyCounters = {
-    "rag-status": 0,
-    overview: 0,
-    health: 0,
-    "git-status": 0,
-    "git-log": 0,
-    "git-branches": 0,
-    trajectories: 0,
-    tasks: 0,
-  };
-  const count = (key: keyof ProxyCounters) => {
-    counters[key] += 1;
-  };
-  server.use(
-    http.get(`${BASE}/daemon/v1/workers`, () => HttpResponse.json(workers())),
-    http.get(`${BASE}/p/${PROJECT}/v1/rag-status`, () => {
-      count("rag-status");
-      return HttpResponse.json(ragStatus);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/code-intel/overview`, () => {
-      count("overview");
-      return HttpResponse.json(codeIntelOverview);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/code-intel/health`, () => {
-      count("health");
-      return HttpResponse.json(codeIntelHealth);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/git/status`, () => {
-      count("git-status");
-      return HttpResponse.json(gitStatus);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/git/log`, () => {
-      count("git-log");
-      return HttpResponse.json(gitLog);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/git/branches`, () => {
-      count("git-branches");
-      return HttpResponse.json(gitBranches);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/trajectories`, () => {
-      count("trajectories");
-      return HttpResponse.json(trajectories);
-    }),
-    http.get(`${BASE}/p/${PROJECT}/v1/tasks`, () => {
-      count("tasks");
-      return HttpResponse.json(tasks);
-    }),
-  );
-  return counters;
+function renderDetail({
+  initialWorker = worker("ready"),
+  initialIndexing = workingIndexingStatus,
+  seedHealth = true,
+}: {
+  initialWorker?: DaemonWorker;
+  initialIndexing?: IndexingStatus;
+  seedHealth?: boolean;
+} = {}) {
+  const bus = daemonEventBus();
+  const store = setUpStore({ config });
+  bus.snapshot(workersKey, [initialWorker]);
+  bus.snapshot(indexingKey, {
+    schema_version: 1,
+    sections: { indexing: initialIndexing },
+  });
+  bus.snapshot(overviewKey, codeIntelOverview);
+  if (seedHealth) bus.snapshot(healthKey, codeIntelHealth);
+  bus.snapshot(gitKey, gitStatus);
+  bus.snapshot(gitBranchesKey, gitBranches);
+  bus.snapshot(chatsKey, {
+    trajectories,
+    pagination: { next_cursor: null, has_more: false, total_count: 2 },
+  });
+  bus.snapshot(tasksKey, { type: "snapshot", tasks });
+  bus.start(store);
+  const view = render(<ProjectDetailPage projectId={PROJECT} />, { store });
+  return { bus, store, view };
 }
 
-function renderDetail() {
-  const store = setUpStore({ config });
-  const view = render(<ProjectDetailPage projectId={PROJECT} />, { store });
-  return { store, view };
+function recordUnexpectedHttp() {
+  const requests: string[] = [];
+  server.use(
+    http.all("*", ({ request }) => {
+      requests.push(`${request.method} ${request.url}`);
+      return new HttpResponse(null, { status: 410 });
+    }),
+  );
+  return requests;
 }
 
 describe("ProjectDetailPage", () => {
-  it("gates proxied content behind a stopped worker and starts it on demand", async () => {
-    let restarted = false;
-    registerProxyHandlers(() => [worker(restarted ? "ready" : "stopped")]);
+  it("gates project subscriptions behind a stopped worker and starts it on demand", async () => {
+    const unexpected = recordUnexpectedHttp();
+    let restarts = 0;
     server.use(
       http.post(`${BASE}/daemon/v1/projects/${PROJECT}/restart`, () => {
-        restarted = true;
+        restarts += 1;
         return HttpResponse.json({
           project_id: PROJECT,
           pid: 42,
@@ -325,21 +281,32 @@ describe("ProjectDetailPage", () => {
       }),
     );
 
-    const { view } = renderDetail();
+    const { bus, view } = renderDetail({ initialWorker: worker("stopped") });
 
     expect(await screen.findByText("Worker is stopped")).toBeInTheDocument();
     expect(screen.getAllByText(`/work/${PROJECT}`).length).toBeGreaterThan(0);
+    expect(bus.has(workersKey)).toBe(true);
+    expect(bus.has(indexingKey)).toBe(false);
+    expect(bus.has(overviewKey)).toBe(false);
+    expect(restarts).toBe(0);
 
     await view.user.click(screen.getByRole("button", { name: "Start worker" }));
+    await waitFor(() => expect(restarts).toBe(1));
+    expect(screen.getByText("Worker is stopped")).toBeInTheDocument();
+    expect(bus.has(indexingKey)).toBe(false);
+    bus.snapshot(workersKey, [worker("ready")]);
 
     expect(await screen.findByText("Index brain")).toBeInTheDocument();
     expect(await screen.findByText("Code graph")).toBeInTheDocument();
-    expect(restarted).toBe(true);
+    expect(await screen.findByText("working")).toBeInTheDocument();
+    expect(bus.has(indexingKey)).toBe(true);
+    expect(bus.has(overviewKey)).toBe(true);
+    expect(bus.opens).toHaveLength(1);
+    expect(unexpected).toEqual([]);
   });
 
   it("surfaces restart failure in the worker gate and keeps retry available", async () => {
     let attempts = 0;
-    registerProxyHandlers(() => [worker("stopped")]);
     server.use(
       http.post(`${BASE}/daemon/v1/projects/${PROJECT}/restart`, () => {
         attempts += 1;
@@ -350,7 +317,7 @@ describe("ProjectDetailPage", () => {
       }),
     );
 
-    const { view } = renderDetail();
+    const { view } = renderDetail({ initialWorker: worker("stopped") });
 
     expect(await screen.findByText("Worker is stopped")).toBeInTheDocument();
     await view.user.click(screen.getByRole("button", { name: "Start worker" }));
@@ -365,26 +332,31 @@ describe("ProjectDetailPage", () => {
   });
 
   it("renders overview, health, git, chats, tasks, activity, and settings tabs from fixtures", async () => {
-    registerProxyHandlers(() => [worker("ready")]);
-    const { store, view } = renderDetail();
-    store.dispatch(
-      daemonEventsReceived([
-        {
-          seq: 1,
-          ts_ms: Date.now(),
-          kind: "worker_started",
-          project_id: PROJECT,
-          payload: {},
-        },
-        {
-          seq: 2,
-          ts_ms: Date.now(),
-          kind: "other_project_event",
-          project_id: "someone-else",
-          payload: {},
-        },
-      ]),
+    const unexpected = recordUnexpectedHttp();
+    const commitHistory: URL[] = [];
+    server.use(
+      http.get(`${BASE}/p/${PROJECT}/v1/git/log`, ({ request }) => {
+        commitHistory.push(new URL(request.url));
+        return HttpResponse.json(gitLog);
+      }),
     );
+    const { bus, view } = renderDetail();
+    bus.snapshot(eventsKey, [
+      {
+        seq: "9007199254740993",
+        ts_ms: Date.now(),
+        kind: "worker_started",
+        project_id: PROJECT,
+        payload: {},
+      },
+      {
+        seq: "9007199254740994",
+        ts_ms: Date.now(),
+        kind: "other_project_event",
+        project_id: "someone-else",
+        payload: {},
+      },
+    ]);
 
     expect(await screen.findByText("Index brain")).toBeInTheDocument();
     expect(screen.getByText("200 MB")).toBeInTheDocument();
@@ -399,9 +371,25 @@ describe("ProjectDetailPage", () => {
 
     await view.user.click(screen.getByRole("tab", { name: "Git" }));
     expect(await screen.findByText("main")).toBeInTheDocument();
+    const gitRoot = screen.getByLabelText(`Git root /work/${PROJECT}`);
+    await waitFor(() =>
+      expect(
+        within(gitRoot).getByText("Branches").nextElementSibling,
+      ).toHaveTextContent("2"),
+    );
+    expect(commitHistory).toEqual([]);
+    await view.user.click(
+      screen.getByRole("button", { name: "Load commit history" }),
+    );
     expect(
       await screen.findByText("feat: add detail page"),
     ).toBeInTheDocument();
+    expect(commitHistory).toHaveLength(1);
+    expect(Object.fromEntries(commitHistory[0].searchParams)).toEqual({
+      root: `/work/${PROJECT}`,
+      limit: "15",
+      skip: "0",
+    });
 
     await view.user.click(screen.getByRole("tab", { name: "Activity" }));
     expect(await screen.findByText("worker_started")).toBeInTheDocument();
@@ -433,139 +421,162 @@ describe("ProjectDetailPage", () => {
     expect(
       screen.getByRole("link", { name: "daemon log tail" }),
     ).toBeInTheDocument();
+    expect(unexpected).toEqual([]);
   });
 
-  it("fetches proxied tab data lazily on tab activation", async () => {
-    const counters = registerProxyHandlers(() => [worker("ready")]);
-    const { view } = renderDetail();
-
-    expect(await screen.findByText("Index brain")).toBeInTheDocument();
-    await waitFor(() => expect(counters["rag-status"]).toBe(1));
-    expect(counters.health).toBe(0);
-    expect(counters["git-status"]).toBe(0);
-    expect(counters.trajectories).toBe(0);
-    expect(counters.tasks).toBe(0);
-
-    await view.user.click(screen.getByRole("tab", { name: "Health" }));
-    await waitFor(() => expect(counters.health).toBe(1));
-    expect(counters["git-status"]).toBe(0);
-
-    await view.user.click(screen.getByRole("tab", { name: "Git" }));
-    await waitFor(() => expect(counters["git-status"]).toBe(1));
-  });
-
-  it("renders a slow health response for a large project", async () => {
-    registerProxyHandlers(() => [worker("ready")]);
-    server.use(
-      http.get(`${BASE}/p/${PROJECT}/v1/code-intel/health`, async () => {
-        await delay(3_100);
-        return HttpResponse.json({
-          ...codeIntelHealth,
-          aggregate: { ...codeIntelHealth.aggregate, file_count: 4_053 },
-        });
-      }),
-    );
-    const { view } = renderDetail();
-
-    await view.user.click(await screen.findByRole("tab", { name: "Health" }));
-
-    expect(
-      await screen.findByText("4,053", {}, { timeout: 5_000 }),
-    ).toBeInTheDocument();
-    expect(screen.getByLabelText("Health hotspots")).toBeInTheDocument();
-  }, 10_000);
-
-  it("keeps an in-flight health request when switching tabs", async () => {
-    registerProxyHandlers(() => [worker("ready")]);
-    let healthRequests = 0;
-    let releaseFirstResponse: () => void = () => undefined;
-    server.use(
-      http.get(`${BASE}/p/${PROJECT}/v1/code-intel/health`, async () => {
-        healthRequests += 1;
-        if (healthRequests === 1) {
-          await new Promise<void>((resolve) => {
-            releaseFirstResponse = resolve;
-          });
-        }
-        return HttpResponse.json(codeIntelHealth);
-      }),
-    );
-    const { view } = renderDetail();
-
-    await view.user.click(await screen.findByRole("tab", { name: "Health" }));
-    await waitFor(() => expect(healthRequests).toBe(1));
-    await view.user.click(screen.getByRole("tab", { name: "Git" }));
-    releaseFirstResponse();
-    expect(await screen.findByText("main")).toBeInTheDocument();
-    await view.user.click(screen.getByRole("tab", { name: "Health" }));
-
-    expect(await screen.findByText("src/messy.ts")).toBeInTheDocument();
-    expect(healthRequests).toBe(1);
-  });
-
-  it("distinguishes a timed-out health request and retries it", async () => {
-    let healthRequests = 0;
-    server.use(
-      http.get(`${BASE}/p/${PROJECT}/v1/code-intel/health`, async () => {
-        healthRequests += 1;
-        if (healthRequests === 1) await delay(100);
-        return HttpResponse.json(codeIntelHealth);
-      }),
-    );
-    const view = render(<TimeoutResourceHarness />, {
-      store: setUpStore({ config }),
+  it("pushes indexing changes and subscribes to other project resources only on demand", async () => {
+    const unexpected = recordUnexpectedHttp();
+    const { bus, view } = renderDetail({
+      initialIndexing: {
+        ...workingIndexingStatus,
+        counts: null,
+        state: "indexing",
+        queued: 7,
+      },
     });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Code health request timed out.",
-    );
+    expect(await screen.findByText("indexing · 7 queued")).toBeInTheDocument();
+    const nodes = screen.getByText("Nodes").nextElementSibling;
+    expect(nodes).toHaveTextContent("—");
+    bus.delta(indexingKey, {
+      schema_version: 1,
+      section: "indexing",
+      value: {
+        ...workingIndexingStatus,
+        counts: { nodes: 47, edges: 41, files: 8, fts_docs: 8 },
+      },
+    });
+    expect(await screen.findByText("working")).toBeInTheDocument();
+    expect(nodes).toHaveTextContent("47");
+    bus.delta(indexingKey, {
+      schema_version: 1,
+      section: "indexing",
+      value: null,
+    });
     expect(
-      screen.queryByText("Code health could not be loaded."),
-    ).not.toBeInTheDocument();
+      await screen.findByText("Index status is unavailable."),
+    ).toBeInTheDocument();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.has(overviewKey)).toBe(true);
+    for (const key of [healthKey, gitKey, chatsKey, tasksKey]) {
+      expect(bus.has(key)).toBe(false);
+    }
 
-    await view.user.click(screen.getByRole("button", { name: "Retry" }));
+    await view.user.click(screen.getByRole("tab", { name: "Health" }));
+    expect(await screen.findByText("src/messy.ts")).toBeInTheDocument();
+    expect(bus.has(healthKey)).toBe(true);
+    expect(bus.has(gitKey)).toBe(false);
 
-    expect(await screen.findByText("25 files ready")).toBeInTheDocument();
-    expect(healthRequests).toBe(2);
+    await view.user.click(screen.getByRole("tab", { name: "Git" }));
+    expect(await screen.findByText("main")).toBeInTheDocument();
+    expect(bus.has(gitKey)).toBe(true);
+    expect(bus.has(projectKey("workspace.git", "someone-else"))).toBe(false);
+    expect(unexpected).toEqual([]);
   });
 
-  it("renders genuine health failures honestly and retries them", async () => {
-    registerProxyHandlers(() => [worker("ready")]);
-    let healthRequests = 0;
-    server.use(
-      http.get(`${BASE}/p/${PROJECT}/v1/code-intel/health`, () => {
-        healthRequests += 1;
-        return healthRequests === 1
-          ? HttpResponse.json({ error: "failed" }, { status: 500 })
-          : HttpResponse.json(codeIntelHealth);
-      }),
-    );
-    const { view } = renderDetail();
+  it("waits for a late health snapshot and resubscribes to the same key on tab revisit", async () => {
+    const { bus, view } = renderDetail({ seedHealth: false });
+
+    await view.user.click(await screen.findByRole("tab", { name: "Health" }));
+    await waitFor(() => expect(bus.has(healthKey)).toBe(true));
+    expect(
+      screen.getByRole("heading", { name: "Code health" }).nextElementSibling,
+    ).toHaveTextContent("Loading…");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+    await view.user.click(screen.getByRole("tab", { name: "Git" }));
+    expect(await screen.findByText("main")).toBeInTheDocument();
+    expect(bus.has(healthKey)).toBe(false);
+    bus.snapshot(healthKey, {
+      ...codeIntelHealth,
+      aggregate: { ...codeIntelHealth.aggregate, file_count: 4_053 },
+    });
+    await view.user.click(screen.getByRole("tab", { name: "Health" }));
+
+    expect(await screen.findByText("4,053")).toBeInTheDocument();
+    expect(screen.getByLabelText("Health hotspots")).toBeInTheDocument();
+    expect(bus.has(healthKey)).toBe(true);
+    expect(bus.opens).toHaveLength(1);
+  });
+
+  it("shows unavailable health without an empty result and recovers on the next snapshot", async () => {
+    const unexpected = recordUnexpectedHttp();
+    const { bus, view } = renderDetail({ seedHealth: false });
+    bus.unavailable(healthKey, { code: "unavailable" });
 
     await view.user.click(await screen.findByRole("tab", { name: "Health" }));
     expect(
       await screen.findByText("Code health could not be loaded."),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByText("Code health request timed out."),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Health hotspots")).not.toBeInTheDocument();
+    expect(bus.has(healthKey)).toBe(true);
 
-    await view.user.click(screen.getAllByRole("button", { name: "Retry" })[0]);
-
+    bus.snapshot(healthKey, codeIntelHealth);
     expect(await screen.findByText("src/messy.ts")).toBeInTheDocument();
-    expect(healthRequests).toBe(2);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(unexpected).toEqual([]);
+  });
+
+  it("holds one idle bus for five minutes without polling or replacing subscriptions", async () => {
+    const unexpected = recordUnexpectedHttp();
+    vi.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+      ],
+    });
+    let stop: (() => void) | undefined;
+    try {
+      const { bus, store, view } = renderDetail();
+      stop = () => {
+        view.unmount();
+        store.dispatch(stopEventBus());
+      };
+      await vi.waitFor(() => {
+        expect(screen.getByText("working")).toBeInTheDocument();
+        expect(
+          screen.getByText("Dead code candidates").nextElementSibling,
+        ).toHaveTextContent("7");
+      });
+      expect(bus.has(workersKey)).toBe(true);
+      expect(bus.has(indexingKey)).toBe(true);
+      expect(bus.has(overviewKey)).toBe(true);
+      const opened = bus.opens.length;
+      const controls = bus.controls.length;
+      expect(opened).toBe(1);
+      expect(controls).toBeGreaterThan(0);
+      const requests = bus.requests.length;
+      const start = Date.now();
+
+      for (let heartbeat = 0; heartbeat < 20; heartbeat += 1) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+          bus.heartbeat();
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+
+      expect(Date.now() - start).toBe(300_000);
+      expect(store.getState().eventBus.status).toBe("connected");
+      expect(bus.opens).toHaveLength(1);
+      expect(bus.controls).toHaveLength(controls);
+      expect(bus.requests).toHaveLength(requests);
+      expect(unexpected).toEqual([]);
+      expect(screen.getByText("working")).toBeInTheDocument();
+    } finally {
+      stop?.();
+      vi.useRealTimers();
+    }
   });
 
   it("navigates to the detail route from a project card title", async () => {
-    server.use(
-      http.get(`${BASE}/daemon/v1/workers`, () =>
-        HttpResponse.json([worker("ready")]),
-      ),
-      http.get(`${BASE}/p/${PROJECT}/v1/rag-status`, () =>
-        HttpResponse.json(ragStatus),
-      ),
-    );
+    const bus = daemonEventBus();
     const store = setUpStore({ config });
+    bus.snapshot(workersKey, [worker("ready")]);
+    bus.start(store);
     const view = render(<ProjectsPage />, { store });
 
     await view.user.click(

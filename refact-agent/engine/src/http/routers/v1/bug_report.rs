@@ -163,19 +163,15 @@ async fn newest_log_candidate_in_dir(dir: &Path) -> Option<PathBuf> {
     files.into_iter().next().map(|(path, _, _)| path)
 }
 
-pub(crate) async fn resolve_engine_log(
-    logs_to_file: String,
-    cache_dir: &Path,
-) -> ResolvedLogSource {
-    if !logs_to_file.is_empty() {
-        let path = PathBuf::from(logs_to_file);
-        let exists = tokio::fs::metadata(&path)
+pub(crate) async fn resolve_engine_log(logs_to_file: &Path, cache_dir: &Path) -> ResolvedLogSource {
+    if !logs_to_file.as_os_str().is_empty() {
+        let exists = tokio::fs::metadata(logs_to_file)
             .await
             .map(|meta| meta.is_file())
             .unwrap_or(false);
         return ResolvedLogSource {
             source: "engine",
-            path,
+            path: logs_to_file.to_path_buf(),
             exists,
         };
     }
@@ -210,7 +206,7 @@ pub(crate) async fn resolve_daemon_log() -> ResolvedLogSource {
 
 pub(crate) async fn resolve_log_source(
     source: &str,
-    logs_to_file: String,
+    logs_to_file: &Path,
     cache_dir: &Path,
 ) -> Result<ResolvedLogSource, ScratchError> {
     match source {
@@ -225,7 +221,6 @@ pub(crate) async fn resolve_log_source(
 
 pub(crate) async fn build_context_response(app: &AppState) -> BugReportContextResponse {
     let gcx = app.gcx.clone();
-    let logs_to_file = gcx.cmdline.logs_to_file.clone();
     let http_port = gcx.cmdline.http_port;
     let cache_dir = gcx.cache_dir.clone();
     let config_dir = gcx.config_dir.clone();
@@ -238,7 +233,7 @@ pub(crate) async fn build_context_response(app: &AppState) -> BugReportContextRe
         .map(|path| path.to_string_lossy().to_string())
         .collect::<Vec<_>>();
 
-    let engine = resolve_engine_log(logs_to_file, &cache_dir).await;
+    let engine = resolve_engine_log(&gcx.cmdline.logs_to_file, &cache_dir).await;
     let daemon = resolve_daemon_log().await;
     build_context_response_from_parts(
         http_port,
@@ -794,8 +789,7 @@ pub async fn handle_v1_bug_report_logs(
     let source = query.source.unwrap_or_else(|| "engine".to_string());
     let tail = clamp_tail_lines(query.tail);
     let gcx = app.gcx.clone();
-    let resolved =
-        resolve_log_source(&source, gcx.cmdline.logs_to_file.clone(), &gcx.cache_dir).await?;
+    let resolved = resolve_log_source(&source, &gcx.cmdline.logs_to_file, &gcx.cache_dir).await?;
     let (exists, lines, read_error) = read_redacted_lines(&resolved, tail).await;
     Ok(Json(BugReportLogsResponse {
         source,
@@ -810,7 +804,7 @@ pub async fn handle_v1_bug_report_errors(
     State(app): State<AppState>,
 ) -> Result<Json<BugReportErrorsResponse>, ScratchError> {
     let gcx = app.gcx.clone();
-    let engine = resolve_engine_log(gcx.cmdline.logs_to_file.clone(), &gcx.cache_dir).await;
+    let engine = resolve_engine_log(&gcx.cmdline.logs_to_file, &gcx.cache_dir).await;
     let daemon = resolve_daemon_log().await;
     Ok(Json(BugReportErrorsResponse {
         errors: scan_recent_errors(&[engine, daemon], 50).await,
@@ -825,7 +819,7 @@ pub async fn handle_v1_bug_report_bundle(
     let cache_dir = gcx.cache_dir.clone();
     let dest_dir = expand_dest_dir(req.dest_dir, &cache_dir)?;
     let context = build_context_response(&app).await;
-    let engine = resolve_engine_log(gcx.cmdline.logs_to_file.clone(), &cache_dir).await;
+    let engine = resolve_engine_log(&gcx.cmdline.logs_to_file, &cache_dir).await;
     let daemon = resolve_daemon_log().await;
     let response = build_bug_report_bundle(BugReportBundleInput {
         dest_dir,

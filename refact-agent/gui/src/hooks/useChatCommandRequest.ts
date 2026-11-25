@@ -12,10 +12,7 @@ import {
   selectCurrentThreadId,
 } from "../features/Chat/Thread/selectors";
 import { ChatThreadContext } from "../features/Chat/Thread/ChatThreadContext";
-import {
-  markQueuedCommandCancelled,
-  requestSseRefresh,
-} from "../features/Chat/Thread/actions";
+import { markQueuedCommandCancelled } from "../features/Chat/Thread/actions";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import {
   ChatCommandHttpError,
@@ -25,7 +22,6 @@ import {
 } from "../services/refact/chatCommands";
 
 const ACK_WAIT_MS = 15_000;
-const STATUS_REFRESH_MS = 2_000;
 const useAppStore = useStore.withTypes<AppStore>();
 
 export type ChatCommandRequestPhase =
@@ -115,6 +111,7 @@ export function useChatCommandRequest(
         request.observing = true;
         let done = false;
         let unsubscribe: () => void = () => undefined;
+        let timeout: ReturnType<typeof setTimeout> | undefined;
         const finish = (
           applied: boolean,
           message?: string,
@@ -126,7 +123,6 @@ export function useChatCommandRequest(
           request.observing = false;
           unsubscribe();
           clearTimeout(timeout);
-          clearInterval(refresh);
           request.controller.abort();
           if (unknown) request.sent = true;
           if (!unknown && active.current === request) active.current = null;
@@ -148,6 +144,16 @@ export function useChatCommandRequest(
             setStatus(null);
           }
           resolve(applied);
+        };
+        const armDeadline = () => {
+          if (timeout !== undefined) return;
+          timeout = setTimeout(() => {
+            finish(
+              false,
+              "Outcome not confirmed. Check status before sending another request; it may already have applied.",
+              true,
+            );
+          }, ACK_WAIT_MS);
         };
         const check = () => {
           if (done) return;
@@ -172,10 +178,13 @@ export function useChatCommandRequest(
           );
           setQueuedCommandId(queued ? request.id : null);
           if (queued) {
+            clearTimeout(timeout);
+            timeout = undefined;
             setPhase("queued");
             setStatus("Request queued; waiting for the server to process it.");
             return;
           }
+          armDeadline();
           const appliedAck =
             !!ack?.result &&
             typeof ack.result === "object" &&
@@ -223,28 +232,7 @@ export function useChatCommandRequest(
         request.check = check;
         request.cancel = (message, unknown) => finish(false, message, unknown);
         unsubscribe = store.subscribe(check);
-        const checkTimeout = () => {
-          if (
-            isMountedScope() &&
-            selectQueuedItemsById(store.getState(), chatId).some(
-              (item) => item.client_request_id === request.id,
-            )
-          ) {
-            timeout = setTimeout(checkTimeout, ACK_WAIT_MS);
-            return;
-          }
-          finish(
-            false,
-            "Outcome not confirmed. Check status before sending another request; it may already have applied.",
-            true,
-          );
-        };
-        let timeout = setTimeout(checkTimeout, ACK_WAIT_MS);
-        const refresh = setInterval(() => {
-          if (isMountedScope() && request.sent) {
-            store.dispatch(requestSseRefresh({ chatId }));
-          }
-        }, STATUS_REFRESH_MS);
+        armDeadline();
         check();
       }),
     [chatId, isMountedScope, store],
@@ -293,9 +281,6 @@ export function useChatCommandRequest(
           if (request.controller.signal.aborted) return;
           request.sent = true;
           request.check();
-          if (isCurrent() && active.current === request) {
-            store.dispatch(requestSseRefresh({ chatId }));
-          }
         } catch (cause) {
           if (request.controller.signal.aborted) return;
           const rejected =
@@ -336,7 +321,6 @@ export function useChatCommandRequest(
     setUncertain(false);
     setError(null);
     const observed = observe(request);
-    store.dispatch(requestSseRefresh({ chatId }));
     await observed;
   }, [chatId, isMountedScope, observe, scope, store]);
 
@@ -367,7 +351,6 @@ export function useChatCommandRequest(
         setError(
           "Cancellation was not confirmed. Check status before retrying.",
         );
-      store.dispatch(requestSseRefresh({ chatId }));
       request.check();
     } catch {
       if (isMountedScope() && active.current === request)

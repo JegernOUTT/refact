@@ -51,6 +51,37 @@ pub struct SourceEvent {
     pub status: SourceStatus,
     pub data: Option<Value>,
     pub health: Value,
+    #[serde(skip)]
+    view_stamp: Option<SourceViewStamp>,
+}
+
+impl SourceEvent {
+    pub fn view_stamp(&self) -> Option<SourceViewStamp> {
+        self.view_stamp
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SourceViewStamp {
+    generation: uuid::Uuid,
+    observed: bool,
+}
+
+impl SourceViewStamp {
+    pub fn same_grant(self, other: Self) -> bool {
+        self.generation == other.generation
+    }
+
+    pub fn project_health(self, health: &mut Value) {
+        // Transport state may intentionally survive a reset for administrative
+        // replay; a cursor or event type is not a current-grant observation.
+        health["checkpoint"] = Value::Null;
+        health["upstream_event_type"] = Value::Null;
+        if !self.observed {
+            health["last_data_at_ms"] = Value::Null;
+            health["data_age_ms"] = Value::Null;
+        }
+    }
 }
 
 pub struct SourceSubscription(broadcast::Receiver<SourceEvent>);
@@ -144,6 +175,8 @@ struct Source {
     status: SourceStatus,
     last_data: Option<Value>,
     granted: bool,
+    view_generation: uuid::Uuid,
+    view_has_observation: bool,
     endpoint_grant: Option<EndpointGrant>,
     file_grant: Option<FileGrant>,
     paused: bool,
@@ -151,6 +184,25 @@ struct Source {
     refresh: Arc<Notify>,
     refresh_pending: bool,
     task: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+}
+
+impl Source {
+    fn view_stamp(&self) -> Option<SourceViewStamp> {
+        self.granted.then_some(SourceViewStamp {
+            generation: self.view_generation,
+            observed: self.view_has_observation,
+        })
+    }
+
+    fn reset_view_authorization(&mut self) {
+        self.view_generation = uuid::Uuid::new_v4();
+        self.view_has_observation = false;
+    }
+
+    fn revoke(&mut self) {
+        self.granted = false;
+        self.reset_view_authorization();
+    }
 }
 
 #[derive(Default)]
@@ -259,6 +311,8 @@ impl AutomationService {
                     status: SourceStatus::Passive,
                     last_data: journal.latest(&key.0, &key.1)?,
                     granted: runtime.approved,
+                    view_generation: uuid::Uuid::new_v4(),
+                    view_has_observation: false,
                     file_grant: runtime
                         .grant
                         .as_ref()
@@ -365,7 +419,7 @@ impl AutomationService {
         if validator.as_ref().is_none_or(|v| v(&key.0, &key.1).is_ok()) {
             return true;
         }
-        source.granted = false;
+        source.revoke();
         source.paused = true;
         if let Some((cancel, _)) = &source.task {
             let _ = cancel.send(true);
@@ -422,8 +476,8 @@ impl AutomationService {
             }
             stop(source).await;
             if replacing {
-                source.granted = false;
-                self.journal.grant_source(&GrantRecord {
+                source.revoke();
+                let revoked = self.journal.grant_source(&GrantRecord {
                     app_id: key.0.clone(),
                     source_id: key.1.clone(),
                     config_digest: source.config_digest.clone(),
@@ -438,7 +492,9 @@ impl AutomationService {
                         .map(|b| b.reference.clone())
                         .collect(),
                     granted: false,
-                })?;
+                });
+                self.emit(key, source, SourceStatus::Passive, None);
+                revoked?;
             }
         }
         *self
@@ -547,7 +603,7 @@ impl AutomationService {
             }
             if let Some(source) = state.sources.get_mut(&key) {
                 stop(source).await;
-                source.granted = false;
+                source.revoke();
                 source.paused = true;
                 if let Err(error) = self.journal.remove_source(&key.0, &key.1) {
                     source.error_class = Some("durable_revoke_failed".into());
@@ -595,6 +651,8 @@ impl AutomationService {
                 status: SourceStatus::Passive,
                 last_data: None,
                 granted: runtime.approved,
+                view_generation: uuid::Uuid::new_v4(),
+                view_has_observation: false,
                 file_grant: None,
                 endpoint_grant: runtime
                     .grant
@@ -651,7 +709,7 @@ impl AutomationService {
             return Ok(());
         }
         stop(source).await;
-        source.granted = false;
+        source.revoke();
         source.endpoint_grant = None;
         source.file_grant = None;
         source.background = false;
@@ -659,8 +717,11 @@ impl AutomationService {
         source.checkpoint = None;
         source.last_data = None;
         source.generation = uuid::Uuid::new_v4().to_string();
-        self.journal
-            .reconcile_app_source(app, id, &digest, &compiled)?;
+        let key = (app.into(), id.into());
+        if let Err(error) = self.journal.reconcile_app_source(app, id, &digest, &compiled) {
+            self.emit(&key, source, SourceStatus::Error, None);
+            return Err(error);
+        }
         source.policy = policy;
         source.config_digest = digest;
         source.source_generation = self
@@ -668,12 +729,7 @@ impl AutomationService {
             .source_state(app, id)?
             .ok_or("missing source")?
             .source_generation;
-        self.emit(
-            &(app.into(), id.into()),
-            source,
-            SourceStatus::Passive,
-            None,
-        );
+        self.emit(&key, source, SourceStatus::Passive, None);
         Ok(())
     }
 
@@ -684,7 +740,14 @@ impl AutomationService {
         source: &str,
         granted: bool,
     ) -> Result<(), String> {
-        self.control(app, source, |s| s.granted = granted).await
+        self.control(app, source, |s| {
+            if granted {
+                s.granted = true;
+            } else {
+                s.revoke();
+            }
+        })
+        .await
     }
 
     /// Host-only exact file authorization, persisted bound to the source digest.
@@ -716,6 +779,15 @@ impl AutomationService {
                 }
             }
             stop(source).await;
+            let unchanged = match (&source.file_grant, &grant) {
+                (Some(old), Some(new)) => old.path == new.path
+                    && std::mem::discriminant(&old.rotation) == std::mem::discriminant(&new.rotation),
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                source.reset_view_authorization();
+            }
             source.file_grant = grant;
         }
         self.control(app, id, |_| {}).await
@@ -757,6 +829,14 @@ impl AutomationService {
                 }
             }
             stop(source).await;
+            let unchanged = match (&source.endpoint_grant, &grant) {
+                (Some(old), Some(new)) => old.origin == new.origin && old.allowed_private_ips == new.allowed_private_ips,
+                (None, None) => true,
+                _ => false,
+            };
+            if !unchanged {
+                source.reset_view_authorization();
+            }
             source.endpoint_grant = grant;
         }
         self.control(app, source, |_| {}).await
@@ -925,7 +1005,6 @@ impl AutomationService {
             }
         }
         // Cancel before changing authority; state lock fences all result forwarding.
-        let was_granted = source.granted;
         change(source);
 
         if !source.granted || source.paused {
@@ -949,7 +1028,7 @@ impl AutomationService {
             granted: source.granted,
         });
         if let Err(error) = persisted {
-            source.granted = false;
+            source.revoke();
             stop(source).await;
             source.error_class = Some("control_persistence_failed".into());
             self.emit(&key, source, SourceStatus::Error, None);
@@ -968,7 +1047,7 @@ impl AutomationService {
             },
         );
         if let Err(error) = persisted {
-            source.granted = false;
+            source.revoke();
             stop(source).await;
             source.error_class = Some("control_persistence_failed".into());
             self.emit(&key, source, SourceStatus::Error, None);
@@ -979,7 +1058,6 @@ impl AutomationService {
             .source_state(app, id)?
             .ok_or("missing source")?
             .source_generation;
-        let _ = was_granted;
         let active = !suspended && source.granted && !source.paused && source_is_demanded(source);
         if !active {
             stop(source).await;
@@ -1276,6 +1354,7 @@ impl AutomationService {
         if matches!(status, SourceStatus::Data) {
             source.last_data = data.clone();
             source.last_data_at = Some(now_ms());
+            source.view_has_observation = true;
         }
         let _ = self.events.send(SourceEvent {
             app_id: key.0.clone(),
@@ -1286,6 +1365,7 @@ impl AutomationService {
             status,
             data,
             health: health(source),
+            view_stamp: source.view_stamp(),
         });
         Ok(())
     }
@@ -1296,15 +1376,41 @@ impl AutomationService {
             .sources
             .iter()
             .filter(|((a, _), _)| a == app)
-            .map(|(key, source)| SourceEvent {
-                app_id: key.0.clone(),
-                source_id: key.1.clone(),
-                channel: source.definition.channel.clone(),
-                generation: source.generation.clone(),
-                seq: source.seq,
-                status: source.status.clone(),
-                data: source.last_data.clone(),
-                health: health(source),
+            .map(|(key, source)| snapshot_row(key, source, true))
+            .collect()
+    }
+
+    /// Apps view-only projection; administrative latest may come from an older grant.
+    pub fn try_view_snapshot(
+        &self,
+        app: &str,
+        revision: &str,
+        source_ids: &[String],
+    ) -> Option<Vec<SourceEvent>> {
+        let state = self.state.try_lock().ok()?;
+        if state.revisions.get(app).map(String::as_str) != Some(revision) {
+            return Some(vec![]);
+        }
+        Some(Self::view_snapshot_locked(&state, app, source_ids))
+    }
+
+    pub async fn wait_for_view_snapshot_access(&self) {
+        drop(self.state.lock().await);
+    }
+
+    fn view_snapshot_locked(state: &State, app: &str, source_ids: &[String]) -> Vec<SourceEvent> {
+        if state.closed || state.suspended {
+            return vec![];
+        }
+        source_ids
+            .iter()
+            .filter_map(|id| {
+                let key = (app.to_owned(), id.clone());
+                let source = state.sources.get(&key)?;
+                let stamp = source.view_stamp()?;
+                let mut row = snapshot_row(&key, source, stamp.observed);
+                stamp.project_health(&mut row.health);
+                Some(row)
             })
             .collect()
     }
@@ -1323,7 +1429,7 @@ impl AutomationService {
         for key in keys {
             let source = state.sources.get_mut(&key).unwrap();
             stop(source).await;
-            source.granted = false;
+            source.revoke();
             source.paused = true;
             match self.journal.remove_source(&key.0, &key.1) {
                 Ok(_) => {
@@ -1370,6 +1476,20 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
         .as_millis() as u64
 }
+fn snapshot_row(key: &(String, String), source: &Source, include_latest: bool) -> SourceEvent {
+    SourceEvent {
+        app_id: key.0.clone(),
+        source_id: key.1.clone(),
+        channel: source.definition.channel.clone(),
+        generation: source.generation.clone(),
+        seq: source.seq,
+        status: source.status.clone(),
+        data: if include_latest { source.last_data.clone() } else { None },
+        health: health(source),
+        view_stamp: source.view_stamp(),
+    }
+}
+
 fn health(source: &Source) -> Value {
     json!({"last_data_at_ms":source.last_data_at,"data_age_ms":source.last_data_at.map(|t|now_ms().saturating_sub(t)),
         "retry_at_ms":source.retry_at,"error_class":source.error_class,"background":source.background,"resume_after_restart":source.resume_after_restart,"expires_at_ms":source.expires_at_ms,

@@ -1,9 +1,15 @@
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../../__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../../bus/useBuddyStateBridge";
+
 import { render, screen, within } from "../../../../utils/test-utils";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { server } from "../../../../utils/mockServer";
 import { setUpStore } from "../../../../app/store";
-import { setBuddySnapshot } from "../../buddySlice";
 import { BuddyHome } from "../../BuddyHome";
 
 import {
@@ -13,14 +19,10 @@ import {
   makeSnapshot,
 } from "../../__tests__/buddyHomeFixtures";
 
-// Existing legacy tests explicitly exercise the disabled compatibility contract.
-beforeEach(() => {
-  server.use(
-    http.get("*/v1/buddy/operator/status", () =>
-      HttpResponse.json(operatorStatus("disabled")),
-    ),
-  );
-});
+function BuddyHomeWithBridge() {
+  useBuddyStateBridge(true);
+  return <BuddyHome />;
+}
 
 vi.mock("../../BuddyCharacter", async () => {
   const { mockBuddyCharacterModule } = await import(
@@ -38,10 +40,6 @@ describe("BuddyHome_operator_surface", () => {
     next_cursor: null,
   });
   const surfaceHandlers = [
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
-    http.get("*/v1/buddy/conversations", () => HttpResponse.json([])),
     http.get("*/v1/stats/llm/summary", () =>
       HttpResponse.json({
         totals: { total_calls: 50, successful_calls: 48, total_tokens: 900 },
@@ -54,15 +52,18 @@ describe("BuddyHome_operator_surface", () => {
   it("renders Play as a section with one header action and the scene first", async () => {
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot(makePulse()))],
+      operatorStatus("enabled"),
+    );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     const content = await screen.findByTestId("buddy-home-content");
     content.scrollTop = 900;
@@ -96,15 +97,18 @@ describe("BuddyHome_operator_surface", () => {
   it("keeps the speech bubble and scene controls in Play but not in the Home portrait", async () => {
     server.use(
       ...surfaceHandlers,
-      http.get("*/v1/buddy/operator/status", () =>
-        HttpResponse.json(operatorStatus("enabled")),
-      ),
       http.get("*/v1/buddy/work", () => HttpResponse.json(envelope([]))),
     );
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot(makePulse())));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(
+      store,
+      [buddyStateFrame(makeSnapshot(makePulse()))],
+      operatorStatus("enabled"),
+    );
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     const homeWorld = await screen.findByTestId("buddy-world");
     expect(homeWorld).toHaveAttribute("data-portrait", "true");

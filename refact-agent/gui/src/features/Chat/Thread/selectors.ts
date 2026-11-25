@@ -242,6 +242,9 @@ export const selectRecoveryById = (state: RootState, chatId: string) =>
 export const selectReviewReadinessById = (state: RootState, chatId: string) =>
   selectRuntimeById(state, chatId)?.review_readiness;
 
+export const selectTurnProgressById = (state: RootState, chatId: string) =>
+  selectRuntimeById(state, chatId)?.turn_progress;
+
 const EMPTY_PENDING_QUESTION_SETS: PendingQuestionSet[] = [];
 
 export const selectPendingQuestionSetsById = (
@@ -882,16 +885,6 @@ export const selectAutoApproveDangerousCommandsById = (
 
 export const selectAutoApproveDangerousCommands = (state: RootState) =>
   selectAutoApproveDangerousCommandsById(state, state.chat.current_thread_id);
-
-export const selectCheckpointsEnabledById = (
-  state: RootState,
-  chatId: string,
-) =>
-  state.chat.threads[chatId]?.thread.checkpoints_enabled ??
-  state.chat.checkpoints_enabled;
-
-export const selectCheckpointsEnabled = (state: RootState) =>
-  selectCheckpointsEnabledById(state, state.chat.current_thread_id);
 
 export const selectThreadBoostReasoningById = (
   state: RootState,

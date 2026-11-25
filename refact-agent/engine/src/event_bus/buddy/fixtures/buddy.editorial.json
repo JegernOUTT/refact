@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "revision": 1,
+  "privileged": true,
+  "metrics": {
+    "generated": 0,
+    "eligible": 0,
+    "selected": 0,
+    "delivered": 0,
+    "skipped": 0
+  }
+}

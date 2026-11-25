@@ -7,6 +7,7 @@ import { AbortControllerProvider } from "../contexts/AbortControllers";
 import { ChatThreadProvider } from "../features/Chat/Thread";
 import type { ChatThread } from "../features/Chat/Thread";
 import type { ChatMessages } from "../services/refact";
+import { makeChatBusState } from "./chatBusState";
 import {
   makeChatSlice,
   makeChatThread,
@@ -73,6 +74,7 @@ export const ChatStoryHarness: React.FC<ChatStoryHarnessProps> = ({
         visibleChatMounts: {},
         suspended: false,
       },
+      eventBus: makeChatBusState(),
       ...extraState,
       config: config
         ? withStoryAppearance(config, resolvedAppearance)

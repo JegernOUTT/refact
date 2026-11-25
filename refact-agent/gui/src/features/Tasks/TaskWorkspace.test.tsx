@@ -1,11 +1,23 @@
+import { STUB_CAPS_RESPONSE } from "../../__fixtures__/caps";
+import { taskBusFixture, type TaskTestProjection } from "./taskBusFixture";
+import type { Topic } from "../../services/refact/eventBus/protocol";
+import type { RequestHandler } from "msw";
+import { inactiveBuddyStateFrame } from "../Buddy/__tests__/inactiveBuddyStateFrame";
+import {
+  selectBusProjection,
+  startEventBus,
+  stopEventBus,
+  subscribeToBus,
+} from "../../services/refact/eventBus/store";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { delay, http, HttpResponse } from "msw";
+import type { ComponentProps } from "react";
 import { act } from "react-dom/test-utils";
 import {
   cleanup,
-  render,
+  render as renderWithStore,
   screen,
   waitFor,
   within,
@@ -22,6 +34,7 @@ import type { PlannerInfo } from "./tasksSlice";
 import { openTask, taskSseEventReceived } from "./tasksSlice";
 import {
   applyChatEvent,
+  observeChatSettingsHeader,
   createChatWithId,
   switchToThread,
 } from "../Chat/Thread";
@@ -35,18 +48,20 @@ import {
 import type { ChatThreadRuntime } from "../Chat/Thread/types";
 import {
   tasksApi,
+  selectTaskBoard,
+  selectTaskDetail,
   type BoardCard,
   type TaskBoard,
   type TaskMeta,
   type TrajectoryInfo,
 } from "../../services/refact/tasks";
-import type {
-  WorktreeListResponse,
-  WorktreeMeta,
-  WorktreeRecordView,
+import {
+  useGetWorktreesSummaryQuery,
+  type WorktreeListResponse,
+  type WorktreeMeta,
+  type WorktreeRecordView,
 } from "../../services/refact";
-import { taskDocumentsApi } from "../../services/refact/taskDocumentsApi";
-import { taskMemoriesApi } from "../../services/refact/taskMemoriesApi";
+import { inventorySnapshot } from "../Worktrees/worktreeBusTestFixture";
 import { server } from "../../utils/mockServer";
 import { updateConfig } from "../Config/configSlice";
 import { change } from "../Pages/pagesSlice";
@@ -55,7 +70,116 @@ import { selectContentRoute } from "../../utils/contentRoutes";
 import { collectTabIds } from "../ChatPanes/panesTree";
 import { worktreeDiffDescriptorFromSurfaceKey } from "../Workspace/surfaceKey";
 
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
+
 const TASK_ID = "task-1";
+
+type TestTopic = Topic | "task-meta" | "planners" | "workers";
+type TestProjection = {
+  topic: TestTopic;
+  taskId?: string;
+  read: () => unknown;
+};
+const projections = new Map<string, TestProjection>();
+const keyFor = (topic: string, taskId?: string) =>
+  JSON.stringify([topic, taskId]);
+const projection = (
+  topic: TestTopic,
+  arg: string | (() => unknown),
+  read?: () => unknown,
+): TestProjection => ({
+  topic,
+  ...(typeof arg === "string" ? { taskId: arg } : {}),
+  read: typeof arg === "function" ? arg : read ?? (() => undefined),
+});
+let taskBus: ReturnType<typeof taskBusFixture>;
+const stores: import("../../app/store").AppStore[] = [];
+function registerHandlers(...handlers: (RequestHandler | TestProjection)[]) {
+  for (const handler of handlers) {
+    if ("read" in handler) {
+      projections.set(keyFor(handler.topic, handler.taskId), handler);
+    } else {
+      server.use(handler);
+    }
+  }
+}
+function catalogSnapshots(values: Partial<Record<Topic, unknown>>) {
+  for (const [topic, value] of Object.entries(values)) {
+    registerHandlers(projection(topic as Topic, () => value));
+  }
+}
+async function resolveProjection(
+  topic: TestTopic,
+  resourceId?: string,
+): Promise<unknown> {
+  const handler =
+    projections.get(keyFor(topic, resourceId)) ??
+    (resourceId === TASK_ID ? projections.get(keyFor(topic)) : undefined);
+  const value = await handler?.read();
+  if (value instanceof Response) {
+    return value.ok ? ((await value.json()) as unknown) : undefined;
+  }
+  return value;
+}
+async function readTaskProjection(
+  topic: Topic,
+  resourceId?: string,
+): Promise<TaskTestProjection | undefined> {
+  if (topic === "buddy.state") return inactiveBuddyStateFrame;
+  const frame = { topic, ...(resourceId ? { resource_id: resourceId } : {}) };
+  if (topic === "task.detail") {
+    const [task, planners, workers] = await Promise.all([
+      resolveProjection("task-meta", resourceId),
+      resolveProjection("planners", resourceId),
+      resolveProjection("workers", resourceId),
+    ]);
+    return task && typeof task === "object"
+      ? {
+          ...frame,
+          payload: {
+            ...task,
+            board_summary: {},
+            planner_trajectories: planners ?? [],
+            agent_trajectories: workers ?? [],
+          },
+        }
+      : { ...frame, type: "unavailable", payload: { code: "not_found" } };
+  }
+  const data = await resolveProjection(topic, resourceId);
+  if (topic === "task.goal") {
+    return data === undefined
+      ? { ...frame, type: "unavailable", payload: { code: "unavailable" } }
+      : { ...frame, payload: { goal: data } };
+  }
+  return data === undefined ? undefined : { ...frame, payload: data };
+}
+async function publishTaskTopic(topic: Topic, taskId = TASK_ID) {
+  const frame = await readTaskProjection(topic, taskId);
+  if (frame) taskBus.push({ ...frame, type: frame.type ?? "delta" });
+}
+function render(...args: Parameters<typeof renderWithStore>) {
+  const result = renderWithStore(...args);
+  stores.push(result.store);
+  void act(() => result.store.dispatch(startEventBus()));
+  return result;
+}
+
+beforeEach(() => {
+  projections.clear();
+  taskBus = taskBusFixture(({ topic, scope }) =>
+    readTaskProjection(
+      topic,
+      scope.kind === "project" ? scope.resource_id : undefined,
+    ),
+  );
+  server.use(...taskBus.handlers);
+});
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  taskBus.close();
+});
+
 const CARD_ID = "T-1";
 const PLANNER_ID = "planner-test-1";
 const LEGACY_PATH = "/tmp/refact/legacy/wt-path";
@@ -114,23 +238,12 @@ vi.mock("../Worktrees/WorktreeDiffPanel", () => ({
   },
 }));
 
-vi.mock("../Worktrees/MergeWorktreeModal", () => ({
-  MergeWorktreeModal: (props: MockWorktreePanelProps) => {
-    mergeWorktreeModalProps.push(props);
-    return props.open ? (
-      <div
-        data-testid="merge-worktree-modal"
-        data-worktree-id={props.worktreeId ?? ""}
-      />
-    ) : null;
-  },
-}));
-
 vi.mock("../Worktrees/WorktreeStatusBadge", () => ({
   WorktreeStatusBadge: () => <span data-testid="worktree-status-badge" />,
 }));
 
-vi.mock("../Worktrees/worktreeConflict", () => ({
+vi.mock("../Worktrees/worktreeConflict", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../Worktrees/worktreeConflict")>()),
   buildWorktreeConflictPrompt: () => "Resolve conflicts.",
 }));
 
@@ -138,30 +251,30 @@ vi.mock("../Worktrees/worktreeError", () => ({
   worktreeErrorText: () => "worktree error",
 }));
 
-vi.mock("../Worktrees", () => ({
-  BranchIcon: () => <span data-testid="branch-icon" />,
-  WorktreeDiffPanel: (props: MockWorktreePanelProps) => {
-    worktreeDiffPanelProps.push(props);
-    return props.open ? (
-      <div
-        data-testid="worktree-diff-panel"
-        data-worktree-id={props.worktreeId ?? ""}
-      />
-    ) : null;
-  },
-  MergeWorktreeModal: (props: MockWorktreePanelProps) => {
-    mergeWorktreeModalProps.push(props);
-    return props.open ? (
-      <div
-        data-testid="merge-worktree-modal"
-        data-worktree-id={props.worktreeId ?? ""}
-      />
-    ) : null;
-  },
-  WorktreeStatusBadge: () => <span data-testid="worktree-status-badge" />,
-  buildWorktreeConflictPrompt: () => "Resolve conflicts.",
-  worktreeErrorText: () => "worktree error",
-}));
+vi.mock("../Worktrees", async () => {
+  const { MergeWorktreeModal } = await vi.importActual<
+    typeof import("../Worktrees/MergeWorktreeModal")
+  >("../Worktrees/MergeWorktreeModal");
+  return {
+    BranchIcon: () => <span data-testid="branch-icon" />,
+    WorktreeDiffPanel: (props: MockWorktreePanelProps) => {
+      worktreeDiffPanelProps.push(props);
+      return props.open ? (
+        <div
+          data-testid="worktree-diff-panel"
+          data-worktree-id={props.worktreeId ?? ""}
+        />
+      ) : null;
+    },
+    MergeWorktreeModal: (props: ComponentProps<typeof MergeWorktreeModal>) => {
+      mergeWorktreeModalProps.push(props);
+      return <MergeWorktreeModal {...props} />;
+    },
+    WorktreeStatusBadge: () => <span data-testid="worktree-status-badge" />,
+    buildWorktreeConflictPrompt: () => "Resolve conflicts.",
+    worktreeErrorText: () => "worktree error",
+  };
+});
 
 const makePlanner = (waitingForCardIds?: string[]): PlannerInfo => ({
   id: PLANNER_ID,
@@ -200,6 +313,8 @@ const makeRuntime = (
     status: { wasInteracted: false, confirmationStatus: true },
   },
   snapshot_received: true,
+  settings_revision: "task-revision",
+  admission_window: WINDOW,
   task_widget_expanded: false,
   memory_enrichment_user_touched: false,
   manual_preview_items: [],
@@ -223,6 +338,8 @@ function configState() {
   return {
     host: "web" as const,
     lspPort: 8001,
+    engineServed: true,
+    lspUrl: "http://127.0.0.1:8001",
     apiKey: null,
     themeProps: { appearance: "dark" as const },
     features: { images: true, statistics: true, ast: true },
@@ -325,7 +442,7 @@ function makeBoard(card: BoardCard): TaskBoard {
 }
 
 function savedWorkersHandler(cards: BoardCard[]) {
-  return http.get("*/v1/tasks/task-1/trajectories/agents", () =>
+  return projection("workers", () =>
     HttpResponse.json(
       cards
         .filter((card) => card.agent_chat_id && card.started_at)
@@ -357,15 +474,9 @@ function taskWorkspaceHandlers(
   deleteCalls: string[] = [],
 ) {
   return [
-    http.get("*/v1/tasks/task-1", () =>
-      HttpResponse.json({ meta: makeTask() }),
-    ),
-    http.get("*/v1/tasks/task-1/board", () =>
-      HttpResponse.json(makeBoard(card)),
-    ),
-    http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-      HttpResponse.json([]),
-    ),
+    projection("task-meta", () => HttpResponse.json({ meta: makeTask() })),
+    projection("task.board", () => HttpResponse.json(makeBoard(card))),
+    projection("planners", () => HttpResponse.json([])),
     savedWorkersHandler([card]),
     http.get("*/v1/trajectories/:id", ({ params }) =>
       HttpResponse.json({
@@ -379,23 +490,16 @@ function taskWorkspaceHandlers(
         updated_at: "2026-01-01T00:00:00Z",
       }),
     ),
-    http.get("*/v1/worktrees", () =>
-      HttpResponse.json(makeWorktreeList(records)),
-    ),
+    projection("workspace.worktrees", () => ({
+      list: makeWorktreeList(records),
+      summary: {},
+    })),
     http.get("*/v1/ping", () => HttpResponse.json({ status: "ok" })),
-    http.get("*/v1/chat-modes", () =>
-      HttpResponse.json({ modes: [], errors: [] }),
-    ),
+    projection("catalog.modes", () => ({
+      schema_version: 1,
+      sections: { modes: { modes: [] } },
+    })),
     http.get("*/v1/caps", () => HttpResponse.json({ chat_models: [] })),
-    http.get("*/v1/voice/status", () =>
-      HttpResponse.json({ enabled: false, available: false }),
-    ),
-    http.get("*/v1/chats/:id/skills-status", () =>
-      HttpResponse.json({ enabled: false, skills: [] }),
-    ),
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
     http.get("*/v1/task/:id/memories", () =>
       HttpResponse.json({
         task_id: TASK_ID,
@@ -415,9 +519,8 @@ function taskWorkspaceHandlers(
         pinned_count: 0,
       }),
     ),
-    http.get("*/v1/task/:id/documents", () =>
-      HttpResponse.json({ task_id: TASK_ID, documents: [] }),
-    ),
+    projection("task.documents", () => ({ task_id: TASK_ID, documents: [] })),
+    projection("task.memories", () => ({ revision: 1 })),
     http.post("*/v1/buddy/diagnostics/collect", () => HttpResponse.json({})),
     http.get("*/v1/worktrees/:id/diff", ({ params }) => {
       const id = String(params.id);
@@ -514,6 +617,23 @@ function openedIds(props: MockWorktreePanelProps[]): string[] {
 
 describe("TaskWorkspace owner workflow requests", () => {
   const ownerId = "actual-board-owner";
+  const ownerBuses: import("../../app/store").AppStore[] = [];
+  afterEach(() => {
+    for (const store of ownerBuses.splice(0)) store.dispatch(stopEventBus());
+  });
+  function renderOwner(
+    preloadedState: ReturnType<typeof setupOwnerRequest>["preloadedState"],
+  ) {
+    const rendered = render(
+      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
+      { preloadedState },
+    );
+    ownerBuses.push(rendered.store);
+    act(() => {
+      rendered.store.dispatch(startEventBus());
+    });
+    return rendered;
+  }
 
   function setupOwnerRequest() {
     clearWorkspaceStorage();
@@ -521,10 +641,27 @@ describe("TaskWorkspace owner workflow requests", () => {
     let board: TaskBoard = { ...makeBoard(card), owner_chat_id: ownerId };
     const commands: { chatId: string; body: Record<string, unknown> }[] = [];
     const mutations: string[] = [];
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () => HttpResponse.json(board)),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    catalogSnapshots({
+      "catalog.caps": {
+        schema_version: 1,
+        sections: {
+          caps: {
+            ...STUB_CAPS_RESPONSE,
+            chat_default_model: "test-provider/test-model",
+            chat_models: {
+              "test-provider/test-model": {
+                ...STUB_CAPS_RESPONSE.chat_models["gpt-4o"],
+                id: "test-provider/test-model",
+              },
+            },
+          },
+        },
+      },
+    });
+    registerHandlers(
+      projection("task.board", () => HttpResponse.json(board)),
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: ownerId,
@@ -559,7 +696,7 @@ describe("TaskWorkspace owner workflow requests", () => {
           chat_models: { "test-provider/test-model": { enabled: true } },
         }),
       ),
-      http.get("*/v1/tools", () =>
+      projection("catalog.tools", () =>
         HttpResponse.json([
           {
             name: "tasks",
@@ -600,11 +737,16 @@ describe("TaskWorkspace owner workflow requests", () => {
         }),
       ),
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
-        commands.push({
-          chatId: String(params.id),
-          body: (await request.json()) as Record<string, unknown>,
-        });
-        return HttpResponse.json({ queued: true }, { status: 202 });
+        const body = (await request.json()) as Record<string, unknown>;
+        commands.push({ chatId: String(params.id), body });
+        return HttpResponse.json(
+          {
+            status: "queued",
+            client_request_id: body.client_request_id,
+            settings_revision: "task-revision",
+          },
+          { status: 202 },
+        );
       }),
       http.post("*/v1/tasks/task-1/board", () => {
         mutations.push("board patch");
@@ -643,8 +785,15 @@ describe("TaskWorkspace owner workflow requests", () => {
           },
         },
       },
-      setBoard: (next: TaskBoard) => {
+      setBoard: (next: TaskBoard, publish = true) => {
         board = next;
+        if (!publish) return;
+        taskBus.push({
+          topic: "task.board",
+          resource_id: TASK_ID,
+          payload: board,
+          type: "delta",
+        });
       },
       getBoard: () => board,
     };
@@ -652,10 +801,7 @@ describe("TaskWorkspace owner workflow requests", () => {
 
   it("sends the exact user-message request to the current owner, not the selected planner; ACK is not execution", async () => {
     const fixture = setupOwnerRequest();
-    const { user, store } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user, store } = renderOwner(fixture.preloadedState);
     const request = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -668,7 +814,8 @@ describe("TaskWorkspace owner workflow requests", () => {
     expect(fixture.commands).toHaveLength(1);
     expect(fixture.commands[0].chatId).toBe(ownerId);
     expect(fixture.commands[0].body).toMatchObject({
-      type: "user_message",
+      type: "user_message_versioned",
+      settings: { revision: "task-revision" },
       priority: false,
       client_request_id: expect.any(String) as unknown,
     });
@@ -724,17 +871,45 @@ describe("TaskWorkspace owner workflow requests", () => {
     );
     act(() => {
       store.dispatch(updateConfig({ apiKey: "synthetic-owner-principal" }));
+      const runtime = store.getState().chat.threads[ownerId];
+      if (!runtime) throw new Error("Expected owner chat runtime");
+      store.dispatch(
+        observeChatSettingsHeader({
+          chatId: ownerId,
+          supported: true,
+          revision: "task-revision",
+          thread: {
+            ...runtime.thread,
+            title: runtime.thread.title ?? "",
+            mode: runtime.thread.mode ?? "agent",
+            tool_use: runtime.thread.tool_use ?? "agent",
+            context_tokens_cap: runtime.thread.context_tokens_cap ?? null,
+            is_title_generated: false,
+            include_project_info: true,
+            auto_approve_editing_tools: false,
+            auto_approve_dangerous_commands: false,
+          },
+        }),
+      );
     });
     let releaseDelivery: () => void = () => undefined;
     const delivery = new Promise<void>((resolve) => {
       releaseDelivery = resolve;
     });
-    server.use(
+    registerHandlers(
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
-        fixture.commands.push({
-          chatId: String(params.id),
-          body: (await request.json()) as Record<string, unknown>,
-        });
+        const body = (await request.json()) as Record<string, unknown>;
+        if (body.type === "open_chat") {
+          const incarnation = "12345678123442348223123456789abc";
+          return HttpResponse.json({
+            status: "existing",
+            client_request_id: body.client_request_id,
+            incarnation,
+            admission_window: WINDOW,
+            settings_revision: `${incarnation}.0000000000000000`,
+          });
+        }
+        fixture.commands.push({ chatId: String(params.id), body });
         await delivery;
         return HttpResponse.error();
       }),
@@ -760,8 +935,10 @@ describe("TaskWorkspace owner workflow requests", () => {
       return Promise.resolve();
     });
     expect(
-      await screen.findByText(/Owner request delivery is unconfirmed/),
-    ).toHaveTextContent(uncertainId);
+      await screen.findByText(
+        new RegExp(`Owner request delivery is unconfirmed.*${uncertainId}`),
+      ),
+    ).toBeInTheDocument();
     expect(fixture.commands).toHaveLength(2);
     expect(screen.getByLabelText("Request text")).toBeDisabled();
     act(() => {
@@ -786,10 +963,7 @@ describe("TaskWorkspace owner workflow requests", () => {
     const fixture = setupOwnerRequest();
     fixture.preloadedState.chat.threads[PLANNER_ID].thread.model =
       "test-provider/test-model";
-    const { user, store } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user, store } = renderOwner(fixture.preloadedState);
     const submit = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -826,16 +1000,10 @@ describe("TaskWorkspace owner workflow requests", () => {
       owner_chat_id: PLANNER_ID,
       rev: 2,
     });
-    await act(async () => {
-      await store
-        .dispatch(
-          tasksApi.endpoints.getBoard.initiate(TASK_ID, {
-            forceRefetch: true,
-            subscribe: false,
-          }),
-        )
-        .unwrap();
-    });
+    await publishTaskTopic("task.board");
+    await waitFor(() =>
+      expect(selectTaskBoard(store.getState(), TASK_ID)?.rev).toBe(2),
+    );
     await user.click(
       screen.getByLabelText(
         "I inspected the prior request and current board evidence",
@@ -883,7 +1051,7 @@ describe("TaskWorkspace owner workflow requests", () => {
 
   it("requires inspection after uncertain delivery and reruns privacy before any separate request", async () => {
     const fixture = setupOwnerRequest();
-    server.use(
+    registerHandlers(
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
         fixture.commands.push({
           chatId: String(params.id),
@@ -892,10 +1060,7 @@ describe("TaskWorkspace owner workflow requests", () => {
         return HttpResponse.error();
       }),
     );
-    const { user } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user } = renderOwner(fixture.preloadedState);
     const submit = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -929,7 +1094,7 @@ describe("TaskWorkspace owner workflow requests", () => {
       screen.getByText(/Owner request delivery is unconfirmed/),
     ).toHaveTextContent(firstId);
     let inspections = 0;
-    server.use(
+    registerHandlers(
       http.post("*/v1/privacy/inspect", () => {
         inspections += 1;
         return HttpResponse.json({
@@ -948,7 +1113,7 @@ describe("TaskWorkspace owner workflow requests", () => {
     await screen.findByText(/Separate request privacy denied/);
     expect(inspections).toBe(1);
     expect(fixture.commands).toHaveLength(1);
-    server.use(
+    registerHandlers(
       http.post("*/v1/privacy/inspect", () =>
         HttpResponse.json({
           chat_id: ownerId,
@@ -957,11 +1122,16 @@ describe("TaskWorkspace owner workflow requests", () => {
         }),
       ),
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
-        fixture.commands.push({
-          chatId: String(params.id),
-          body: (await request.json()) as Record<string, unknown>,
-        });
-        return HttpResponse.json({ queued: true }, { status: 202 });
+        const body = (await request.json()) as Record<string, unknown>;
+        fixture.commands.push({ chatId: String(params.id), body });
+        return HttpResponse.json(
+          {
+            status: "queued",
+            client_request_id: body.client_request_id,
+            settings_revision: "task-revision",
+          },
+          { status: 202 },
+        );
       }),
     );
     await user.click(
@@ -982,10 +1152,7 @@ describe("TaskWorkspace owner workflow requests", () => {
   it("blocks missing owners without substituting or creating a planner", async () => {
     const fixture = setupOwnerRequest();
     fixture.setBoard({ ...fixture.getBoard(), owner_chat_id: undefined });
-    const { user } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user } = renderOwner(fixture.preloadedState);
     const request = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -1000,10 +1167,7 @@ describe("TaskWorkspace owner workflow requests", () => {
 
   it("retains request text when a fresh board changes owner and revision, with no automatic send", async () => {
     const fixture = setupOwnerRequest();
-    const { user } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user } = renderOwner(fixture.preloadedState);
     const request = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -1013,11 +1177,14 @@ describe("TaskWorkspace owner workflow requests", () => {
       screen.getByLabelText("Request text"),
       "Keep this request draft",
     );
-    fixture.setBoard({
-      ...fixture.getBoard(),
-      owner_chat_id: PLANNER_ID,
-      rev: 2,
-    });
+    fixture.setBoard(
+      {
+        ...fixture.getBoard(),
+        owner_chat_id: PLANNER_ID,
+        rev: 2,
+      },
+      false,
+    );
     await user.click(request);
     expect(
       await screen.findByText(/Request blocked or not confirmed:/),
@@ -1036,7 +1203,7 @@ describe("TaskWorkspace owner workflow requests", () => {
 
   it("blocks denied model permission rather than delivering a workflow request", async () => {
     const fixture = setupOwnerRequest();
-    server.use(
+    registerHandlers(
       http.post("*/v1/privacy/inspect", () =>
         HttpResponse.json({
           chat_id: ownerId,
@@ -1046,10 +1213,7 @@ describe("TaskWorkspace owner workflow requests", () => {
         }),
       ),
     );
-    const { user } = render(
-      <TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />,
-      { preloadedState: fixture.preloadedState },
-    );
+    const { user } = renderOwner(fixture.preloadedState);
     const request = await screen.findByRole("button", {
       name: "Request verify card from owner planner",
     });
@@ -1459,9 +1623,9 @@ describe("TaskWorkspace worktree actions", () => {
         },
       ],
     });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({
           ...makeBoard(card),
           columns: [
@@ -1507,7 +1671,7 @@ describe("TaskWorkspace worktree actions", () => {
 
   it("legacy_target_disables_diff_merge_open_delete_buttons", async () => {
     const card = makeCard({ agent_worktree: LEGACY_PATH });
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -1536,7 +1700,7 @@ describe("TaskWorkspace worktree actions", () => {
       { path_exists: false },
     );
     const card = makeCard({ agent_worktree_name: record.meta.id });
-    server.use(...taskWorkspaceHandlers(card, [record]));
+    registerHandlers(...taskWorkspaceHandlers(card, [record]));
 
     const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -1563,7 +1727,9 @@ describe("TaskWorkspace worktree actions", () => {
     });
     const openCalls: string[] = [];
     const deleteCalls: string[] = [];
-    server.use(...taskWorkspaceHandlers(card, [], openCalls, deleteCalls));
+    registerHandlers(
+      ...taskWorkspaceHandlers(card, [], openCalls, deleteCalls),
+    );
 
     const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -1597,17 +1763,116 @@ describe("TaskWorkspace worktree actions", () => {
   });
 
   it("worktree_merge_and_delete_refresh_inventory_summary", async () => {
-    const source = await readGuiSource("services/refact/worktrees.ts");
-    const mutationInvalidatesSummary = (endpoint: string) => {
-      const match = new RegExp(
-        `${endpoint}: builder\\.mutation[\\s\\S]*?invalidatesTags:[\\s\\S]*?\\],`,
-      ).exec(source);
-      if (!match) throw new Error(`Missing invalidation block for ${endpoint}`);
-      return match[0].includes('id: "SUMMARY"');
+    const record = makeRecord(
+      { id: "wt-inventory" },
+      { dirty: false, staged_count: 0, unstaged_count: 0 },
+    );
+    const card = makeCard({ agent_worktree_name: record.meta.id });
+    const list = makeWorktreeList([record]);
+    const inspection = {
+      id: record.meta.id,
+      root: record.meta.root,
+      branch: record.meta.branch,
+      base_branch: record.meta.base_branch,
+      source: "registered",
+      status: record.status,
+      references: record.references,
+      reference_count: record.reference_count,
+      shared: false,
+      stale: false,
+      conflicted: false,
+      changed_files: 0,
+      committed_files: 0,
+      staged_files: 0,
+      unstaged_files: 0,
+      untracked_files: 0,
+      additions: 0,
+      deletions: 0,
+      cleanup_candidate: false,
+      cleanup_blockers: [],
+      branch_merged: false,
+      registry_missing: false,
+      cache_dir_missing_from_registry: false,
+      attached_chat_ids: [],
+      attached_task_ids: [TASK_ID],
     };
+    let inventory = inventorySnapshot(list, [inspection]);
+    const legacyInventoryRead = vi.fn(() => HttpResponse.error());
+    registerHandlers(
+      ...taskWorkspaceHandlers(card, [record]),
+      projection("workspace.worktrees", () => inventory),
+      http.get("*/v1/worktrees", legacyInventoryRead),
+      http.get("*/v1/worktrees/summary", legacyInventoryRead),
+      http.post(
+        `*/v1/worktrees/${record.meta.id}/merge`,
+        async ({ request }) => {
+          expect(await request.json()).toMatchObject({
+            strategy: "merge",
+            delete_after_merge: false,
+          });
+          inventory = inventorySnapshot(list, [
+            { ...inspection, branch_merged: true },
+          ]);
+          inventory.summary.summary.merged_branches = 1;
+          return HttpResponse.json({ status: "merged", merged: true });
+        },
+      ),
+      http.delete(`*/v1/worktrees/${record.meta.id}`, () => {
+        inventory = inventorySnapshot(makeWorktreeList([]));
+        return HttpResponse.json({ deleted: true });
+      }),
+    );
 
-    expect(mutationInvalidatesSummary("mergeWorktree")).toBe(true);
-    expect(mutationInvalidatesSummary("deleteWorktree")).toBe(true);
+    function InventorySummary() {
+      const { data } = useGetWorktreesSummaryQuery(undefined);
+      const counts = data?.summary;
+      return counts ? (
+        <output>
+          {counts.total_registered} registered, {counts.merged_branches} merged
+        </output>
+      ) : null;
+    }
+    const { user } = render(
+      <>
+        <TaskWorkspace taskId={TASK_ID} />
+        <InventorySummary />
+      </>,
+      { preloadedState: workspacePreloadedState() },
+    );
+    await screen.findByText("1 registered, 0 merged");
+    await user.click(await openCardDetail(card));
+    await user.click(screen.getByRole("button", { name: "Merge" }));
+    const mergeDialog = within(
+      await screen.findByRole("dialog", { name: "Merge worktree" }),
+    );
+    await user.click(mergeDialog.getByRole("radio", { name: /Regular merge/ }));
+    await user.click(
+      mergeDialog.getByRole("checkbox", {
+        name: /^Delete worktree after merge/,
+      }),
+    );
+    await user.click(mergeDialog.getByRole("button", { name: "Merge" }));
+    await screen.findByText("Worktree merge completed.");
+    expect(screen.getByText("1 registered, 0 merged")).toBeVisible();
+
+    taskBus.push({ topic: "workspace.worktrees", payload: inventory });
+    await screen.findByText("1 registered, 1 merged");
+    await user.click(screen.getByRole("button", { name: "Discard/Delete" }));
+    const deleteDialog = within(
+      await screen.findByRole("dialog", { name: "Delete worktree" }),
+    );
+    await user.click(
+      deleteDialog.getByRole("button", { name: "Delete worktree" }),
+    );
+    await screen.findByText("Worktree deleted.");
+    expect(screen.getByText("1 registered, 1 merged")).toBeVisible();
+
+    taskBus.push({ topic: "workspace.worktrees", payload: inventory });
+    expect(await screen.findByText("0 registered, 0 merged")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Discard/Delete" }),
+    ).toBeDisabled();
+    expect(legacyInventoryRead).not.toHaveBeenCalled();
   });
 
   it("worktree_id_passed_to_apis_is_never_a_filesystem_path", async () => {
@@ -1664,17 +1929,26 @@ describe("TaskWorkspace worktree actions", () => {
     for (const scenario of scenarios) {
       cleanup();
       server.resetHandlers();
+      server.use(...taskBus.handlers);
       worktreeDiffPanelProps.length = 0;
       mergeWorktreeModalProps.length = 0;
+      const mergeCalls: string[] = [];
       const openCalls: string[] = [];
       const deleteCalls: string[] = [];
-      server.use(
+      registerHandlers(
         ...taskWorkspaceHandlers(
           scenario.card,
           scenario.records,
           openCalls,
           deleteCalls,
         ),
+        http.post("*/v1/worktrees/:id/merge", async ({ params, request }) => {
+          mergeCalls.push(String(params.id));
+          expect(await request.json()).toMatchObject({
+            delete_after_merge: false,
+          });
+          return HttpResponse.json({ status: "merged", merged: true });
+        }),
       );
 
       const { user, store } = render(<TaskWorkspace taskId={TASK_ID} />, {
@@ -1697,6 +1971,7 @@ describe("TaskWorkspace worktree actions", () => {
         expect(discard).toBeDisabled();
         expect(openedIds(worktreeDiffPanelProps)).toEqual([]);
         expect(openedIds(mergeWorktreeModalProps)).toEqual([]);
+        expect(mergeCalls).toEqual([]);
         expect(openCalls).toEqual([]);
         expect(deleteCalls).toEqual([]);
         continue;
@@ -1727,8 +2002,7 @@ describe("TaskWorkspace worktree actions", () => {
       document.body.style.pointerEvents = "";
       await user.click(await openCardDetail(scenario.card));
       await user.click(screen.getByRole("button", { name: "Merge" }));
-      expect(openedIds(mergeWorktreeModalProps)).toEqual([]);
-      const mergeDialog = screen.getByRole("dialog", {
+      const mergeDialog = await screen.findByRole("dialog", {
         name: "Merge worktree",
       });
       expect(mergeDialog).toBeInTheDocument();
@@ -1737,7 +2011,16 @@ describe("TaskWorkspace worktree actions", () => {
       );
       expect(mergeDialog.innerHTML).not.toContain(LEGACY_PATH);
 
-      await user.click(screen.getByRole("button", { name: "Close" }));
+      const mergeContents = within(mergeDialog);
+      await user.click(
+        mergeContents.getByRole("checkbox", {
+          name: /^Delete worktree after merge/,
+        }),
+      );
+      await user.click(mergeContents.getByRole("button", { name: "Merge" }));
+      await screen.findByText("Worktree merge completed.");
+      expect(mergeCalls).toEqual([scenario.expectedId]);
+
       document.body.style.pointerEvents = "";
       await user.click(screen.getByRole("button", { name: "Open" }));
       await user.click(screen.getByRole("button", { name: "Discard/Delete" }));
@@ -1748,6 +2031,7 @@ describe("TaskWorkspace worktree actions", () => {
       await waitFor(() => expect(openCalls).toEqual([scenario.expectedId]));
       await waitFor(() => expect(deleteCalls).toEqual([scenario.expectedId]));
       expect([
+        ...mergeCalls,
         ...openCalls,
         ...deleteCalls,
         ...openedIds(worktreeDiffPanelProps),
@@ -1768,9 +2052,9 @@ describe("TaskWorkspace layout and chat surfaces", () => {
       setProjectStorageNamespace("content-route-initial-view");
       saveTaskWorkspaceTab(TASK_ID, "board");
       expect(loadTaskWorkspaceTab(TASK_ID)).toBe("board");
-      server.use(...taskWorkspaceHandlers(makeCard(), []));
-      server.use(
-        http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+      registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+      registerHandlers(
+        projection("planners", () =>
           HttpResponse.json([
             {
               id: PLANNER_ID,
@@ -1829,9 +2113,9 @@ describe("TaskWorkspace layout and chat surfaces", () => {
       releasePlanners = resolve;
     });
     let requested = false;
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", async () => {
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", async () => {
         requested = true;
         await heldPlanners;
         return HttpResponse.json([
@@ -1886,7 +2170,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
   it("persists_workspace_tab_choice_round_trip", async () => {
     setProjectStorageNamespace("ds-204-layout");
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const { user, unmount } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(PLANNER_ID),
@@ -1900,7 +2184,8 @@ describe("TaskWorkspace layout and chat surfaces", () => {
 
     unmount();
     server.resetHandlers();
-    server.use(...taskWorkspaceHandlers(card, []));
+    server.use(...taskBus.handlers);
+    registerHandlers(...taskWorkspaceHandlers(card, []));
     render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(PLANNER_ID),
     });
@@ -1915,7 +2200,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
 
   it("defaults_to_board_tab_for_fresh_tasks_without_planners", async () => {
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -1933,9 +2218,9 @@ describe("TaskWorkspace layout and chat surfaces", () => {
 
   it("defaults_to_chat_tab_when_saved_planners_exist", async () => {
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: PLANNER_ID,
@@ -1965,9 +2250,9 @@ describe("TaskWorkspace layout and chat surfaces", () => {
 
   it("board_tab_shows_running_and_waiting_badges", async () => {
     const card = makeCard({ column: "doing", agent_chat_id: "agent-T-1" });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: PLANNER_ID,
@@ -2011,10 +2296,10 @@ describe("TaskWorkspace layout and chat surfaces", () => {
       column: "regressed",
       agent_chat_id: "regressed-chat",
     });
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
       savedWorkersHandler([makeCard(), paused, regressed]),
-      http.get("*/v1/tasks/task-1/board", () =>
+      projection("task.board", () =>
         HttpResponse.json({
           ...makeBoard(makeCard()),
           cards: [makeCard(), paused, regressed],
@@ -2070,9 +2355,9 @@ describe("TaskWorkspace layout and chat surfaces", () => {
 
   it("board_rail_shows_linked_card_badge_for_agent_spawned_by_chat", async () => {
     const card = makeCard({ column: "doing", agent_chat_id: "agent-T-1" });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: PLANNER_ID,
@@ -2082,7 +2367,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
           },
         ]),
       ),
-      http.get("*/v1/tasks/task-1/trajectories/agents", () =>
+      projection("workers", () =>
         HttpResponse.json([
           {
             id: "agent-T-1",
@@ -2122,13 +2407,11 @@ describe("TaskWorkspace layout and chat surfaces", () => {
         agent_chat_id: `agent-overflow-${index}`,
       }),
     );
-    server.use(...taskWorkspaceHandlers(cards[0], []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(cards[0], []));
+    registerHandlers(
       savedWorkersHandler(cards),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-        HttpResponse.json(planners),
-      ),
-      http.get("*/v1/tasks/task-1/board", () =>
+      projection("planners", () => HttpResponse.json(planners)),
+      projection("task.board", () =>
         HttpResponse.json({ ...makeBoard(cards[0]), cards }),
       ),
     );
@@ -2195,13 +2478,13 @@ describe("TaskWorkspace layout and chat surfaces", () => {
       agent_chat_id: "agent-T-1",
       assignee: "agent-1",
     });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1", () => {
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task-meta", () => {
         reads.task++;
         return HttpResponse.json({ meta: makeTask() });
       }),
-      http.get("*/v1/tasks/task-1/board", () => {
+      projection("task.board", () => {
         reads.board++;
         return HttpResponse.json(makeBoard(card));
       }),
@@ -2215,7 +2498,7 @@ describe("TaskWorkspace layout and chat surfaces", () => {
           mode: "AGENT",
         });
       }),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () => {
+      projection("planners", () => {
         reads.planners++;
         return HttpResponse.json([
           {
@@ -2314,8 +2597,8 @@ describe("TaskWorkspace layout and chat surfaces", () => {
     expect(screen.getByText(/Reference documents only/)).toBeVisible();
 
     let goalResponse: Record<string, unknown> | null = null;
-    server.use(
-      http.get("*/v1/tasks/:id/goal", () => HttpResponse.json(goalResponse)),
+    registerHandlers(
+      projection("task.goal", () => HttpResponse.json(goalResponse)),
     );
     await user.click(screen.getByRole("button", { name: "Task goal" }));
     await screen.findByText(/No task goal installed/);
@@ -2337,11 +2620,8 @@ describe("TaskWorkspace layout and chat surfaces", () => {
     await screen.findByText("Canonical task objective");
     await screen.findByText("Canonical goal-owned plan");
     expect(screen.getByText(/revision 3/)).toBeVisible();
-    server.use(
-      http.get(
-        "*/v1/tasks/:id/goal",
-        () => new HttpResponse(null, { status: 409 }),
-      ),
+    registerHandlers(
+      projection("task.goal", () => new HttpResponse(null, { status: 409 })),
     );
     await user.click(screen.getByRole("button", { name: "Reload goal" }));
     await screen.findByRole("alert");
@@ -2351,37 +2631,34 @@ describe("TaskWorkspace layout and chat surfaces", () => {
   });
 });
 
-describe("TaskWorkspace SSE invalidation", () => {
-  it("simulated_board_changed_event_updates_board_without_refetch", async () => {
+describe("TaskWorkspace scoped projections", () => {
+  it("updates the board from a live delta without requesting a new snapshot", async () => {
     const card = makeCard();
     const updatedCard = makeCard({ title: "Updated board card" });
-    let boardFetchCount = 0;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () => {
-        boardFetchCount++;
+    let snapshots = 0;
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () => {
+        snapshots++;
         return HttpResponse.json(makeBoard(card));
       }),
     );
 
-    const { store } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
     await screen.findAllByText(card.title);
-    const initialCount = boardFetchCount;
-
-    store.dispatch(
-      taskSseEventReceived({
-        type: "board_changed",
-        task_id: TASK_ID,
-        rev: 2,
-        board: makeBoard(updatedCard),
-      }),
-    );
+    const initialCount = snapshots;
+    taskBus.push({
+      topic: "task.board",
+      resource_id: TASK_ID,
+      payload: makeBoard(updatedCard),
+      type: "delta",
+    });
 
     await screen.findAllByText(updatedCard.title);
-    expect(boardFetchCount).toBe(initialCount);
+    expect(snapshots).toBe(initialCount);
   });
 
   it("selected_card_modal_shows_latest_data_after_board_refresh", async () => {
@@ -2392,14 +2669,14 @@ describe("TaskWorkspace SSE invalidation", () => {
       ],
     });
     let returnUpdated = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json(makeBoard(returnUpdated ? updatedCard : card)),
       ),
     );
 
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
@@ -2407,14 +2684,12 @@ describe("TaskWorkspace SSE invalidation", () => {
     expect(screen.queryByText(/Agent progress update/)).not.toBeInTheDocument();
 
     returnUpdated = true;
-    store.dispatch(
-      taskSseEventReceived({
-        type: "board_changed",
-        task_id: TASK_ID,
-        rev: 2,
-        board: makeBoard(updatedCard),
-      }),
-    );
+    taskBus.push({
+      topic: "task.board",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: makeBoard(updatedCard),
+    });
 
     await screen.findByText(/Agent progress update/);
   });
@@ -2425,29 +2700,27 @@ describe("TaskWorkspace SSE invalidation", () => {
       agent_worktree_name: undefined,
       agent_branch: undefined,
     });
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
     await user.click(await openCardDetail(card));
     expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
 
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({ ...makeBoard(card), cards: [] }),
       ),
     );
 
-    store.dispatch(
-      taskSseEventReceived({
-        type: "board_changed",
-        task_id: TASK_ID,
-        rev: 2,
-        board: { ...makeBoard(card), cards: [] },
-      }),
-    );
+    taskBus.push({
+      topic: "task.board",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: { ...makeBoard(card), cards: [] },
+    });
 
     await waitFor(() =>
       expect(
@@ -2462,9 +2735,9 @@ describe("TaskWorkspace SSE invalidation", () => {
   it("task_updated_event_refreshes_task_meta", async () => {
     const card = makeCard();
     let returnActive = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task-meta", () =>
         HttpResponse.json({
           meta: {
             ...makeTask(),
@@ -2481,6 +2754,13 @@ describe("TaskWorkspace SSE invalidation", () => {
     await screen.findAllByText(card.title);
 
     returnActive = true;
+    const meta = { ...makeTask(), status: "active" };
+    taskBus.push({
+      topic: "task.detail",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: { ...selectTaskDetail(store.getState(), TASK_ID), meta },
+    });
     store.dispatch(
       taskSseEventReceived({
         type: "task_updated",
@@ -2494,13 +2774,20 @@ describe("TaskWorkspace SSE invalidation", () => {
 
   it("task_updated_event_replaces_stale_planner_session_state", async () => {
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const { store } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
     await screen.findAllByText(card.title);
+    const meta = { ...makeTask(), planner_session_state: "paused" };
+    taskBus.push({
+      topic: "task.detail",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: { ...selectTaskDetail(store.getState(), TASK_ID), meta },
+    });
     store.dispatch(
       taskSseEventReceived({
         type: "task_updated",
@@ -2510,12 +2797,21 @@ describe("TaskWorkspace SSE invalidation", () => {
     );
 
     await waitFor(() =>
-      expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState())
-          .data?.[0].planner_session_state,
-      ).toBe("paused"),
+      expect(store.getState().tasksUI.list?.[0].planner_session_state).toBe(
+        "paused",
+      ),
     );
 
+    const updatedMeta = { ...makeTask(), updated_at: "2026-04-30T00:00:01Z" };
+    taskBus.push({
+      topic: "task.detail",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: {
+        ...selectTaskDetail(store.getState(), TASK_ID),
+        meta: updatedMeta,
+      },
+    });
     store.dispatch(
       taskSseEventReceived({
         type: "task_updated",
@@ -2526,19 +2822,17 @@ describe("TaskWorkspace SSE invalidation", () => {
 
     await waitFor(() =>
       expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState())
-          .data?.[0].planner_session_state,
+        store.getState().tasksUI.list?.[0].planner_session_state,
       ).toBeUndefined(),
     );
     expect(
-      tasksApi.endpoints.getTask.select(TASK_ID)(store.getState()).data
-        ?.planner_session_state,
+      selectTaskDetail(store.getState(), TASK_ID)?.meta.planner_session_state,
     ).toBeUndefined();
   });
 
   it("task_updated_event_refreshes_open_task_name_and_list_cache", async () => {
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const { store } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -2546,6 +2840,17 @@ describe("TaskWorkspace SSE invalidation", () => {
 
     await screen.findAllByText(card.title);
 
+    const meta = {
+      ...makeTask(),
+      name: "Renamed task",
+      updated_at: "2026-04-30T00:00:01Z",
+    };
+    taskBus.push({
+      topic: "task.detail",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: { ...selectTaskDetail(store.getState(), TASK_ID), meta },
+    });
     store.dispatch(
       taskSseEventReceived({
         type: "task_updated",
@@ -2559,10 +2864,7 @@ describe("TaskWorkspace SSE invalidation", () => {
     );
 
     await waitFor(() =>
-      expect(
-        tasksApi.endpoints.listTasks.select(undefined)(store.getState())
-          .data?.[0].name,
-      ).toBe("Renamed task"),
+      expect(store.getState().tasksUI.list?.[0].name).toBe("Renamed task"),
     );
     await waitFor(() =>
       expect(
@@ -2572,41 +2874,25 @@ describe("TaskWorkspace SSE invalidation", () => {
     );
   });
 
-  it("task_deleted_event_clears_open_workspace_and_subresource_caches", async () => {
+  it("cleans up the open workspace and clears scoped projections after task deletion", async () => {
     const card = makeCard();
     let deleted = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task-meta", () =>
         deleted
           ? HttpResponse.json({ error: "not found" }, { status: 404 })
           : HttpResponse.json({ meta: makeTask() }),
       ),
-      http.get("*/v1/tasks/task-1/board", () =>
+      projection("task.board", () =>
         deleted
           ? HttpResponse.json({ error: "not found" }, { status: 404 })
           : HttpResponse.json(makeBoard(card)),
       ),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+      projection("planners", () =>
         deleted
           ? HttpResponse.json({ error: "not found" }, { status: 404 })
           : HttpResponse.json([]),
-      ),
-      http.get("*/v1/task/:id/documents", () =>
-        deleted
-          ? HttpResponse.json({ error: "not found" }, { status: 404 })
-          : HttpResponse.json({ task_id: TASK_ID, documents: [] }),
-      ),
-      http.get("*/v1/task/:id/memories", () =>
-        deleted
-          ? HttpResponse.json({ error: "not found" }, { status: 404 })
-          : HttpResponse.json({
-              task_id: TASK_ID,
-              since: "",
-              new_count: 0,
-              memories: [],
-              warnings: [],
-            }),
       ),
     );
 
@@ -2633,72 +2919,71 @@ describe("TaskWorkspace SSE invalidation", () => {
     );
     store.dispatch(switchToThread({ id: taskThreadId, openTab: false }));
 
-    await store.dispatch(
-      tasksApi.endpoints.listTaskTrajectories.initiate({
-        taskId: TASK_ID,
-        role: "planner",
-      }),
-    );
-    await store.dispatch(
-      taskDocumentsApi.endpoints.listTaskDocuments.initiate({
-        taskId: TASK_ID,
-      }),
-    );
-    await store.dispatch(
-      taskMemoriesApi.endpoints.listTaskMemories.initiate({ taskId: TASK_ID }),
-    );
+    const subresources = [
+      { topic: "task.documents", payload: { task_id: TASK_ID, documents: [] } },
+      { topic: "task.memories", payload: { revision: 1 } },
+    ] as const;
+    const subscriptions = subresources.map(({ topic }) => {
+      const interest = { topic, resource_id: TASK_ID };
+      return {
+        interest,
+        unsubscribe: store.dispatch(subscribeToBus(interest, () => undefined)),
+      };
+    });
+    try {
+      await waitFor(() => {
+        expect(
+          selectTaskDetail(store.getState(), TASK_ID)?.planner_trajectories,
+        ).toEqual([]);
+        for (const { topic, payload } of subresources)
+          expect(
+            selectBusProjection(store.getState(), {
+              topic,
+              resource_id: TASK_ID,
+            }),
+          ).toEqual(payload);
+      });
 
-    expect(
-      taskDocumentsApi.endpoints.listTaskDocuments.select({ taskId: TASK_ID })(
-        store.getState(),
-      ).status,
-    ).toBe("fulfilled");
-    expect(
-      taskMemoriesApi.endpoints.listTaskMemories.select({ taskId: TASK_ID })(
-        store.getState(),
-      ).status,
-    ).toBe("fulfilled");
+      deleted = true;
+      await publishTaskTopic("task.detail");
+      for (const topic of [
+        "task.board",
+        ...subresources.map(({ topic }) => topic),
+      ] as const)
+        taskBus.push({
+          topic,
+          resource_id: TASK_ID,
+          type: "unavailable",
+          payload: { code: "not_found" },
+        });
+      store.dispatch(
+        taskSseEventReceived({ type: "task_deleted", task_id: TASK_ID }),
+      );
 
-    deleted = true;
-    store.dispatch(
-      taskSseEventReceived({ type: "task_deleted", task_id: TASK_ID }),
-    );
-
-    await waitFor(() =>
-      expect(
-        store.getState().tasksUI.openTasks.some((task) => task.id === TASK_ID),
-      ).toBe(false),
-    );
-    expect(store.getState().pages.at(-1)).toEqual({ name: "history" });
-    expect(store.getState().chat.threads[taskThreadId]).toBeUndefined();
-    await screen.findByText("Task is no longer available.");
-    await waitFor(() =>
-      expect(
-        tasksApi.endpoints.getTask.select(TASK_ID)(store.getState()).status,
-      ).toBe("rejected"),
-    );
-    expect(
-      tasksApi.endpoints.getBoard.select(TASK_ID)(store.getState()).status,
-    ).toBe("rejected");
-    expect(
-      tasksApi.endpoints.listTaskTrajectories.select({
-        taskId: TASK_ID,
-        role: "planner",
-      })(store.getState()).status,
-    ).toBe("rejected");
-    expect(
-      taskDocumentsApi.endpoints.listTaskDocuments.select({ taskId: TASK_ID })(
-        store.getState(),
-      ).status,
-    ).toBe("rejected");
-    expect(
-      taskMemoriesApi.endpoints.listTaskMemories.select({ taskId: TASK_ID })(
-        store.getState(),
-      ).status,
-    ).toBe("rejected");
+      await waitFor(() =>
+        expect(
+          store
+            .getState()
+            .tasksUI.openTasks.some((task) => task.id === TASK_ID),
+        ).toBe(false),
+      );
+      expect(store.getState().pages.at(-1)).toEqual({ name: "history" });
+      expect(store.getState().chat.threads[taskThreadId]).toBeUndefined();
+      await screen.findByText(/Failed to load task workspace/);
+      await waitFor(() => {
+        expect(selectTaskDetail(store.getState(), TASK_ID)).toBeUndefined();
+        expect(selectTaskBoard(store.getState(), TASK_ID)).toBeUndefined();
+        for (const { interest } of subscriptions)
+          expect(
+            selectBusProjection(store.getState(), interest),
+          ).toBeUndefined();
+      });
+    } finally {
+      for (const { unsubscribe } of subscriptions) unsubscribe();
+    }
   });
 
-  it("task_comments_changed_event_refetches_board_comments", async () => {
+  it("updates open comments from task.board", async () => {
     const card = makeCard({ comments: [] });
     const updatedCard = makeCard({
       comments: [
@@ -2713,14 +2998,14 @@ describe("TaskWorkspace SSE invalidation", () => {
       ],
     });
     let returnUpdated = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json(makeBoard(returnUpdated ? updatedCard : card)),
       ),
     );
 
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
@@ -2730,23 +3015,17 @@ describe("TaskWorkspace SSE invalidation", () => {
     ).not.toBeInTheDocument();
 
     returnUpdated = true;
-    store.dispatch(
-      taskSseEventReceived({
-        type: "task_comments_changed",
-        task_id: TASK_ID,
-        card_id: CARD_ID,
-      }),
-    );
+    await publishTaskTopic("task.board");
 
     await screen.findByText("External agent comment");
   });
 
-  it("task_document_changed_event_refetches_open_documents_panel", async () => {
+  it("updates open document metadata from task.documents", async () => {
     const card = makeCard();
     let returnUpdated = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/task/:id/documents", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.documents", () =>
         HttpResponse.json({
           task_id: TASK_ID,
           documents: returnUpdated
@@ -2768,7 +3047,7 @@ describe("TaskWorkspace SSE invalidation", () => {
       ),
     );
 
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
@@ -2777,22 +3056,16 @@ describe("TaskWorkspace SSE invalidation", () => {
     await screen.findByText(/No documents yet/);
 
     returnUpdated = true;
-    store.dispatch(
-      taskSseEventReceived({
-        type: "task_document_changed",
-        task_id: TASK_ID,
-        slug: "main-plan",
-      }),
-    );
+    await publishTaskTopic("task.documents");
 
     await screen.findByText("Main Plan");
   });
 
-  it("task_memories_changed_event_refetches_open_memories_panel", async () => {
+  it("marks memories stale until explicitly refreshed", async () => {
     const card = makeCard();
     let returnUpdated = false;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
       http.get("*/v1/task/:id/memories", () =>
         HttpResponse.json({
           task_id: TASK_ID,
@@ -2829,7 +3102,7 @@ describe("TaskWorkspace SSE invalidation", () => {
       ),
     );
 
-    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
 
@@ -2838,24 +3111,27 @@ describe("TaskWorkspace SSE invalidation", () => {
     await screen.findByText(/No memories match/);
 
     returnUpdated = true;
-    store.dispatch(
-      taskSseEventReceived({
-        type: "task_memories_changed",
-        task_id: TASK_ID,
-      }),
-    );
+    taskBus.push({
+      topic: "task.memories",
+      resource_id: TASK_ID,
+      type: "delta",
+      payload: { revision: 2 },
+    });
+    await screen.findByText(/Memories or filters may be out of date/);
+    expect(screen.queryByText("External memory")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh memories" }));
 
     await screen.findByText("External memory");
     await screen.findByText(/Show all 1 tags/);
   });
 
-  it("visibilitychange_to_visible_invalidates_board", async () => {
+  it("making the document visible does not request a board snapshot", async () => {
     const card = makeCard();
-    let boardFetchCount = 0;
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () => {
-        boardFetchCount++;
+    let snapshots = 0;
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () => {
+        snapshots++;
         return HttpResponse.json(makeBoard(card));
       }),
     );
@@ -2865,11 +3141,12 @@ describe("TaskWorkspace SSE invalidation", () => {
     });
 
     await screen.findAllByText(card.title);
-    const initialCount = boardFetchCount;
+    const initialCount = snapshots;
 
     document.dispatchEvent(new Event("visibilitychange"));
 
-    await waitFor(() => expect(boardFetchCount).toBeGreaterThan(initialCount));
+    await act(async () => Promise.resolve());
+    expect(snapshots).toBe(initialCount);
   });
 });
 
@@ -2884,9 +3161,9 @@ describe("TaskWorkspace revision-checked card management", () => {
     });
     let revision = 7;
     const requests: unknown[] = [];
-    server.use(...taskWorkspaceHandlers(dependency, []));
-    server.use(
-      http.get(`*/v1/tasks/${TASK_ID}/board`, () =>
+    registerHandlers(...taskWorkspaceHandlers(dependency, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({ ...makeBoard(dependency), rev: revision }),
       ),
       http.post(`*/v1/tasks/${TASK_ID}/board`, async ({ request }) => {
@@ -2978,9 +3255,9 @@ describe("TaskWorkspace revision-checked card management", () => {
     });
     const card = makeCard({ depends_on: [dependency.id] });
     const requests: unknown[] = [];
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get(`*/v1/tasks/${TASK_ID}/board`, () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({
           ...makeBoard(card),
           rev: 12,
@@ -3029,8 +3306,8 @@ describe("TaskWorkspace revision-checked card management", () => {
   it("sends an explicit metadata move and only a confirmed nonforce deletion, preserving server refusals", async () => {
     const card = makeCard();
     const requests: unknown[] = [];
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
       http.post(`*/v1/tasks/${TASK_ID}/board`, async ({ request }) => {
         const body: unknown = await request.json();
         requests.push(body);
@@ -3118,12 +3395,12 @@ describe("TaskWorkspace planner CRUD", () => {
     let created = false;
     const newId = "dialog-planner";
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({ ...makeBoard(card), owner_chat_id: PLANNER_ID }),
       ),
-      http.get("*/v1/tasks/task-1/trajectories/planner", async () => {
+      projection("planners", async () => {
         if (created) await heldList;
         return HttpResponse.json([makePlannerTrajectory()]);
       }),
@@ -3166,12 +3443,9 @@ describe("TaskWorkspace planner CRUD", () => {
       act(() => releaseList());
     }
     await waitFor(() =>
-      expect(
-        tasksApi.endpoints.listTaskTrajectories.select({
-          taskId: TASK_ID,
-          role: "planner",
-        })(store.getState()).isSuccess,
-      ).toBe(true),
+      expect(selectTaskDetail(store.getState(), TASK_ID) !== undefined).toBe(
+        true,
+      ),
     );
     expect(store.getState().chat.current_thread_id).toBe(newId);
     expect(store.getState().tasksUI.openTasks[0]?.activeChat?.chatId).toBe(
@@ -3181,9 +3455,9 @@ describe("TaskWorkspace planner CRUD", () => {
 
   it("delete_planner_cancel_sends_no_request", async () => {
     const deleteCalls: string[] = [];
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([makePlannerTrajectory()]),
       ),
       http.delete(
@@ -3224,9 +3498,9 @@ describe("TaskWorkspace planner CRUD", () => {
       finishDelete = resolve;
     });
     const deleteCalls: string[] = [];
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([makePlannerTrajectory()]),
       ),
       http.delete(
@@ -3279,9 +3553,9 @@ describe("TaskWorkspace planner CRUD", () => {
 
   it("delete_planner_409_is_nonforce_and_keeps_selection_with_safe_references", async () => {
     const deleteCalls: string[] = [];
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json([makePlannerTrajectory()]),
       ),
       http.delete(
@@ -3331,13 +3605,14 @@ describe("TaskWorkspace planner CRUD", () => {
 
   it("successful_delete_removes_only_the_confirmed_planner_without_stale_resurrection", async () => {
     let deleted = false;
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", () =>
         HttpResponse.json(deleted ? [] : [makePlannerTrajectory()]),
       ),
       http.delete(`*/v1/tasks/${TASK_ID}/planner-chats/${PLANNER_ID}`, () => {
         deleted = true;
+        void publishTaskTopic("task.detail");
         return HttpResponse.json({ deleted: true });
       }),
     );
@@ -3372,22 +3647,20 @@ describe("TaskWorkspace planner CRUD", () => {
       finishCreate = resolve;
     });
     const completed = vi.fn();
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
       http.post(`*/v1/tasks/${TASK_ID}/planner-chats`, async () => {
         await pendingCreate;
         completed();
         return HttpResponse.json({ chat_id: "late-planner" });
       }),
-      http.get("*/v1/tasks/task-2", () =>
+      projection("task-meta", "task-2", () =>
         HttpResponse.json({ meta: { ...makeTask(), id: "task-2" } }),
       ),
-      http.get("*/v1/tasks/task-2/board", () =>
+      projection("task.board", "task-2", () =>
         HttpResponse.json({ ...makeBoard(makeCard()), cards: [] }),
       ),
-      http.get("*/v1/tasks/task-2/trajectories/:role", () =>
-        HttpResponse.json([]),
-      ),
+      projection("planners", "task-2", () => HttpResponse.json([])),
     );
     const { store, user, rerender } = render(
       <TaskWorkspace taskId={TASK_ID} />,
@@ -3417,12 +3690,8 @@ describe("TaskWorkspace planner CRUD", () => {
   });
 
   it("cached_savedPlanners_does_not_resurrect_deleted_planner", async () => {
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-        HttpResponse.json([]),
-      ),
-    );
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(projection("planners", () => HttpResponse.json([])));
 
     render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -3447,11 +3716,9 @@ describe("TaskWorkspace planner CRUD", () => {
       finishCreate = resolve;
     });
     const createCalls = vi.fn();
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-        HttpResponse.json([]),
-      ),
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
+      projection("planners", () => HttpResponse.json([])),
       http.post(`*/v1/tasks/${TASK_ID}/planner-chats`, async () => {
         createCalls();
         await pendingCreate;
@@ -3512,16 +3779,16 @@ describe("TaskWorkspace planner restore race", () => {
     const heldBoard = new Promise<void>((resolve) => {
       releaseBoard = resolve;
     });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", async () => {
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", async () => {
         await heldBoard;
         return HttpResponse.json({
           ...makeBoard(card),
           owner_chat_id: owner.id,
         });
       }),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+      projection("planners", () =>
         HttpResponse.json([linked, newerPlanner, owner]),
       ),
     );
@@ -3568,12 +3835,12 @@ describe("TaskWorkspace planner restore race", () => {
       const heldList = new Promise<void>((resolve) => {
         releaseList = resolve;
       });
-      server.use(...taskWorkspaceHandlers(card, []));
-      server.use(
-        http.get("*/v1/tasks/task-1/board", () =>
+      registerHandlers(...taskWorkspaceHandlers(card, []));
+      registerHandlers(
+        projection("task.board", () =>
           HttpResponse.json({ ...makeBoard(card), owner_chat_id: owner.id }),
         ),
-        http.get("*/v1/tasks/task-1/trajectories/planner", async () => {
+        projection("planners", async () => {
           await heldList;
           return HttpResponse.json([linked, owner]);
         }),
@@ -3596,8 +3863,7 @@ describe("TaskWorkspace planner restore race", () => {
       try {
         await waitFor(() =>
           expect(
-            tasksApi.endpoints.getBoard.select(TASK_ID)(store.getState()).data
-              ?.owner_chat_id,
+            selectTaskBoard(store.getState(), TASK_ID)?.owner_chat_id,
           ).toBe(owner.id),
         );
         expect(store.getState().tasksUI.openTasks[0].activeChat?.chatId).toBe(
@@ -3624,12 +3890,12 @@ describe("TaskWorkspace planner restore race", () => {
       clearWorkspaceStorage();
       const card = makeCard();
       const createChat = vi.fn();
-      server.use(...taskWorkspaceHandlers(card, []));
-      server.use(
-        http.get("*/v1/tasks/task-1/board", () =>
+      registerHandlers(...taskWorkspaceHandlers(card, []));
+      registerHandlers(
+        projection("task.board", () =>
           HttpResponse.json({ ...makeBoard(card), owner_chat_id: boardOwner }),
         ),
-        http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+        projection("planners", () =>
           HttpResponse.json([
             { ...linked, task_role: "linked", mode: "task_planner" },
             { ...owner, task_role: "planner", mode: "ask" },
@@ -3673,7 +3939,7 @@ describe("TaskWorkspace planner restore race", () => {
       .spyOn(console, "warn")
       .mockImplementation(() => undefined);
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     try {
       const preloaded = workspacePreloadedState("unrelated-chat");
@@ -3726,12 +3992,12 @@ describe("TaskWorkspace planner restore race", () => {
       title: "Pending setup",
       started_at: null,
     });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1/board", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task.board", () =>
         HttpResponse.json({ ...makeBoard(card), owner_chat_id: "linked-row" }),
       ),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: "linked-row",
@@ -3773,7 +4039,7 @@ describe("TaskWorkspace planner restore race", () => {
       column: "doing",
       agent_chat_id: "agent-T-1",
     });
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     try {
       const preloaded = workspacePreloadedState("unrelated-chat");
@@ -3826,7 +4092,7 @@ describe("TaskWorkspace planner restore race", () => {
       column: "doing",
       agent_chat_id: "agent-T-1",
     });
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const preloaded = workspacePreloadedState("unrelated-chat");
     const { store } = render(<TaskWorkspace taskId={TASK_ID} />, {
@@ -3869,10 +4135,10 @@ describe("TaskWorkspace planner restore race", () => {
     const taskPromise = delay(50).then(() =>
       HttpResponse.json({ meta: makeTask() }),
     );
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
-      http.get("*/v1/tasks/task-1", () => taskPromise),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
+      projection("task-meta", () => taskPromise),
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: "planner-fast",
@@ -3928,7 +4194,7 @@ describe("TaskWorkspace CardDetail dialog", () => {
     setProjectStorageNamespace("ui-n-card-link");
     saveTaskWorkspaceTab(TASK_ID, "documents");
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
     render(<TaskWorkspace taskId={TASK_ID} cardId={CARD_ID} />, {
       preloadedState: workspacePreloadedState(),
     });
@@ -3946,8 +4212,8 @@ describe("TaskWorkspace CardDetail dialog", () => {
       instructions:
         "[unsupported](refact://card/T-9) [denied](refact://chat/denied-chat) [card](refact://task/task-1/card/T-1)",
     });
-    server.use(...taskWorkspaceHandlers(card, []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(card, []));
+    registerHandlers(
       http.get("*/v1/trajectories/denied-chat", () =>
         HttpResponse.json({ detail: "Access denied" }, { status: 403 }),
       ),
@@ -3980,7 +4246,7 @@ describe("TaskWorkspace CardDetail dialog", () => {
 
   it("escape_closes_card_detail_dialog", async () => {
     const card = makeCard();
-    server.use(...taskWorkspaceHandlers(card, []));
+    registerHandlers(...taskWorkspaceHandlers(card, []));
 
     const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -4004,7 +4270,7 @@ describe("TaskWorkspace CardDetail dialog", () => {
   it("tab_cycles_focus_within_card_detail_dialog", async () => {
     const record = makeRecord();
     const card = makeCard({ agent_worktree_name: record.meta.id });
-    server.use(...taskWorkspaceHandlers(card, [record]));
+    registerHandlers(...taskWorkspaceHandlers(card, [record]));
 
     const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: workspacePreloadedState(),
@@ -4026,6 +4292,10 @@ describe("TaskWorkspace CardDetail dialog", () => {
 });
 
 describe("TaskWorkspace new-chat mode picker", () => {
+  const stopTaskBuses: import("../../app/store").AppStore[] = [];
+  afterEach(() => {
+    for (const store of stopTaskBuses.splice(0)) store.dispatch(stopEventBus());
+  });
   const RICH_MODES = {
     modes: [
       {
@@ -4035,7 +4305,6 @@ describe("TaskWorkspace new-chat mode picker", () => {
         tools_count: 57,
         thread_defaults: {
           include_project_info: true,
-          checkpoints_enabled: true,
           auto_approve_editing_tools: false,
           auto_approve_dangerous_commands: false,
         },
@@ -4048,7 +4317,6 @@ describe("TaskWorkspace new-chat mode picker", () => {
         tools_count: 20,
         thread_defaults: {
           include_project_info: true,
-          checkpoints_enabled: false,
           auto_approve_editing_tools: false,
           auto_approve_dangerous_commands: false,
         },
@@ -4061,7 +4329,6 @@ describe("TaskWorkspace new-chat mode picker", () => {
         tools_count: 0,
         thread_defaults: {
           include_project_info: false,
-          checkpoints_enabled: false,
           auto_approve_editing_tools: false,
           auto_approve_dangerous_commands: false,
         },
@@ -4076,16 +4343,20 @@ describe("TaskWorkspace new-chat mode picker", () => {
   }
 
   it("renders rich mode rows and excludes planner/agent modes", async () => {
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
-      http.get("*/v1/chat-modes", () => HttpResponse.json(RICH_MODES)),
-    );
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    catalogSnapshots({
+      "catalog.modes": { schema_version: 1, sections: { modes: RICH_MODES } },
+    });
 
     const preloaded = workspacePreloadedState();
-    const { user } = render(<TaskWorkspace taskId={TASK_ID} />, {
+    const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: { ...preloaded, config: configWithModes(preloaded) },
     });
 
+    stopTaskBuses.push(store);
+    act(() => {
+      store.dispatch(startEventBus());
+    });
     await user.click(await screen.findByRole("button", { name: "New chat" }));
 
     // Rich row content reused from the chat composer's ModeSelect:
@@ -4107,17 +4378,17 @@ describe("TaskWorkspace new-chat mode picker", () => {
   });
 
   it("stays on the just-created chat and does not bounce to an older planner", async () => {
-    server.use(...taskWorkspaceHandlers(makeCard(), []));
-    server.use(
+    registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
+    registerHandlers(
       // The saved-planner list lags behind and never returns the new chat,
       // emulating the window before the trajectory index catches up.
-      http.get("*/v1/tasks/task-1/board", () =>
+      projection("task.board", () =>
         HttpResponse.json({
           ...makeBoard(makeCard()),
           owner_chat_id: "planner-existing",
         }),
       ),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
+      projection("planners", () =>
         HttpResponse.json([
           {
             id: "planner-existing",
@@ -4127,7 +4398,6 @@ describe("TaskWorkspace new-chat mode picker", () => {
           },
         ]),
       ),
-      http.get("*/v1/chat-modes", () => HttpResponse.json(RICH_MODES)),
       http.post(`*/v1/tasks/${TASK_ID}/planner-chats`, async ({ request }) => {
         const body = (await request.json()) as { mode?: string };
         return HttpResponse.json({
@@ -4139,6 +4409,9 @@ describe("TaskWorkspace new-chat mode picker", () => {
       }),
     );
 
+    catalogSnapshots({
+      "catalog.modes": { schema_version: 1, sections: { modes: RICH_MODES } },
+    });
     const preloaded = workspacePreloadedState("planner-existing");
     const { store, user } = render(<TaskWorkspace taskId={TASK_ID} />, {
       preloadedState: {
@@ -4168,6 +4441,10 @@ describe("TaskWorkspace new-chat mode picker", () => {
       expect(store.getState().chat.current_thread_id).toBe("planner-existing"),
     );
 
+    stopTaskBuses.push(store);
+    act(() => {
+      store.dispatch(startEventBus());
+    });
     await user.click(await screen.findByRole("button", { name: "New chat" }));
     const agentRow = await screen.findByText(
       "Autonomous task execution with the full toolset enabled",
@@ -4200,10 +4477,9 @@ describe("TaskWorkspace new-chat mode picker", () => {
       role: "linked",
       planner_chat_id: "planner-existing",
     });
-    expect(
-      tasksApi.endpoints.getBoard.select(TASK_ID)(store.getState()).data
-        ?.owner_chat_id,
-    ).toBe("planner-existing");
+    expect(selectTaskBoard(store.getState(), TASK_ID)?.owner_chat_id).toBe(
+      "planner-existing",
+    );
     expect(
       store
         .getState()
@@ -4222,7 +4498,7 @@ describe("TaskWorkspace embedded focus ownership", () => {
     async ({ focused, active }) => {
       clearWorkspaceStorage();
       saveTaskWorkspaceTab(TASK_ID, "board");
-      server.use(...taskWorkspaceHandlers(makeCard(), []));
+      registerHandlers(...taskWorkspaceHandlers(makeCard(), []));
       const { store, rerender } = render(
         <PaneSurfaceActivityProvider active={active}>
           <TaskWorkspace taskId={TASK_ID} embedded focused={focused} />

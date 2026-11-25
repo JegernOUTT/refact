@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import type { Dispatch } from "@reduxjs/toolkit";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
@@ -184,7 +185,7 @@ export function isPrivacyRefusalContent(content: unknown): boolean {
 
 export const privacyApi = createApi({
   reducerPath: "privacyApi",
-  tagTypes: ["PRIVACY_POLICY", "PRIVACY_STATUS"],
+  tagTypes: ["PRIVACY_POLICY"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, api) => {
       const getState = api.getState as () => RootState;
@@ -197,19 +198,9 @@ export const privacyApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getPrivacyPolicy: builder.query<PrivacyPolicyResponse, undefined>({
-      providesTags: ["PRIVACY_POLICY"],
-      async queryFn(_arg, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/privacy/policy");
-        const response = await baseQuery({ url, ...extraOptions });
-        if (response.error) return { error: response.error };
-        return { data: response.data as PrivacyPolicyResponse };
-      },
-    }),
     updatePrivacyPolicy: builder.mutation<PrivacyPolicyResponse, PrivacyPolicy>(
       {
-        invalidatesTags: ["PRIVACY_POLICY", "PRIVACY_STATUS"],
+        invalidatesTags: ["PRIVACY_POLICY"],
         async queryFn(policy, api, extraOptions, baseQuery) {
           const state = api.getState() as RootState;
           const url = buildApiUrlFromState(state, "/v1/privacy/policy");
@@ -224,16 +215,6 @@ export const privacyApi = createApi({
         },
       },
     ),
-    getPrivacyStatus: builder.query<PrivacyStatusResponse, undefined>({
-      providesTags: ["PRIVACY_STATUS"],
-      async queryFn(_arg, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/privacy/status");
-        const response = await baseQuery({ url, ...extraOptions });
-        if (response.error) return { error: response.error };
-        return { data: response.data as PrivacyStatusResponse };
-      },
-    }),
     inspectPrivacy: builder.query<
       PrivacyInspectResponse,
       PrivacyInspectRequest
@@ -290,9 +271,25 @@ export async function invalidatePrivacyPolicyAfter(
 }
 
 export const {
-  useGetPrivacyPolicyQuery,
   useUpdatePrivacyPolicyMutation,
-  useGetPrivacyStatusQuery,
   useInspectPrivacyQuery,
   useClearPrivacyRecordsMutation,
 } = privacyApi;
+
+export function useGetPrivacyPolicyQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<PrivacyPolicyResponse>(
+    options?.skip ? undefined : { topic: "settings.privacy-policy" },
+  );
+}
+
+export function useGetPrivacyStatusQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<PrivacyStatusResponse>(
+    options?.skip ? undefined : { topic: "settings.privacy-status" },
+  );
+}

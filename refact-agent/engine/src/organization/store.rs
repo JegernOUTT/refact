@@ -147,6 +147,7 @@ impl Store {
         )?;
         before_commit()?;
         tx.commit()?;
+        crate::event_bus::work_topics::ORGANIZATION_CHANGED.bump();
         Ok(response)
     }
     pub fn taxonomy(
@@ -229,13 +230,15 @@ pub fn revision(conn: &Connection) -> Result<u64, Error> {
     Ok(conn.query_row("SELECT revision FROM meta WHERE id=1", [], |r| r.get(0))?)
 }
 pub fn assignment(conn: &Connection, item: &Item) -> Result<Assignment, Error> {
-    let body: Option<String> = conn
-        .query_row(
-            "SELECT body FROM assignments WHERE item=?1",
-            [item.key()],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let mut statement = conn.prepare_cached("SELECT body FROM assignments WHERE item=?1")?;
+    read_assignment(&mut statement, item)
+}
+
+pub(super) fn read_assignment(
+    statement: &mut rusqlite::Statement<'_>,
+    item: &Item,
+) -> Result<Assignment, Error> {
+    let body: Option<String> = statement.query_row([item.key()], |r| r.get(0)).optional()?;
     Ok(match body {
         Some(body) => serde_json::from_str(&body)?,
         None => Assignment::empty(item.clone()),

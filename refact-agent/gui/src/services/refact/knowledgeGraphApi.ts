@@ -1,6 +1,9 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import { useBusProjection } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
+import { isRecord } from "../../utils/isRecord";
 import type {
   KnowledgeGraphResponse,
   RelinkMemoriesResponse,
@@ -18,30 +21,24 @@ export const knowledgeGraphApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["KnowledgeGraph", "Memory"],
   endpoints: (builder) => ({
-    getKnowledgeGraph: builder.query<
-      KnowledgeGraphResponse,
-      { includeContent?: boolean } | undefined
-    >({
+    readMemory: builder.mutation<{ content: string }, { file_path: string }>({
       async queryFn(arg, api, _extraOptions, baseQuery) {
         const state = api.getState() as RootState;
-        const includeContent = arg?.includeContent ?? false;
-        const url = buildApiUrlFromState(state, "/v1/knowledge-graph", {
-          include_content: includeContent ? 1 : 0,
+        const result = await baseQuery({
+          url: buildApiUrlFromState(state, "/v1/knowledge/read-memory"),
+          method: "POST",
+          body: arg,
         });
-
-        const response = await baseQuery({ url });
-
-        if (response.error) {
-          return { error: response.error };
+        if (result.error) return { error: result.error };
+        if (!isRecord(result.data) || typeof result.data.content !== "string") {
+          return {
+            error: { status: "CUSTOM_ERROR", error: "Invalid memory response" },
+          };
         }
-
-        return { data: response.data as KnowledgeGraphResponse };
+        return { data: { content: result.data.content } };
       },
-      providesTags: ["KnowledgeGraph"],
     }),
-
     updateMemory: builder.mutation<
       SuccessResponse,
       {
@@ -69,15 +66,6 @@ export const knowledgeGraphApi = createApi({
 
         return { data: response.data as SuccessResponse };
       },
-      invalidatesTags: ["KnowledgeGraph", "Memory"],
-      async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
-        try {
-          await queryFulfilled;
-          dispatch(knowledgeGraphApi.util.invalidateTags(["KnowledgeGraph"]));
-        } catch {
-          // Error is handled by RTK Query
-        }
-      },
     }),
 
     deleteMemory: builder.mutation<
@@ -103,7 +91,6 @@ export const knowledgeGraphApi = createApi({
 
         return { data: response.data as SuccessResponse };
       },
-      invalidatesTags: ["KnowledgeGraph"],
     }),
 
     relinkMemories: builder.mutation<RelinkMemoriesResponse, undefined>({
@@ -122,14 +109,19 @@ export const knowledgeGraphApi = createApi({
 
         return { data: response.data as RelinkMemoriesResponse };
       },
-      invalidatesTags: ["KnowledgeGraph", "Memory"],
     }),
   }),
 });
 
 export const {
-  useGetKnowledgeGraphQuery,
   useUpdateMemoryMutation,
   useDeleteMemoryMutation,
   useRelinkMemoriesMutation,
 } = knowledgeGraphApi;
+
+export function useGetKnowledgeGraphQuery() {
+  const variant = encodeVariant("knowledge-graph", {});
+  return useBusProjection<KnowledgeGraphResponse>(
+    variant ? { topic: "codeintel.status", variant } : undefined,
+  );
+}

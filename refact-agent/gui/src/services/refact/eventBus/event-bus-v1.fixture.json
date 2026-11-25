@@ -1,0 +1,2678 @@
+{
+  "topics": [
+    {
+      "topic": "engine.identity",
+      "scope": "project",
+      "payload": "EngineIdentityPayload"
+    },
+    {
+      "topic": "worker.health",
+      "scope": "project",
+      "payload": "WorkerHealthPayload"
+    },
+    {
+      "topic": "workspace.roots",
+      "scope": "project",
+      "payload": "WorkspaceRootsPayload"
+    },
+    {
+      "topic": "workspace.indexing",
+      "scope": "project",
+      "payload": "ClientStatePayload<IndexingMetadata>"
+    },
+    {
+      "topic": "catalog.caps",
+      "scope": "project",
+      "payload": "ClientStatePayload<CapsMetadata>"
+    },
+    {
+      "topic": "catalog.modes",
+      "scope": "project",
+      "payload": "ClientStatePayload<ModesMetadata>"
+    },
+    {
+      "topic": "catalog.models",
+      "scope": "project",
+      "payload": "ModelsPayload"
+    },
+    {
+      "topic": "catalog.tools",
+      "scope": "project",
+      "payload": "ToolsPayload"
+    },
+    {
+      "topic": "catalog.commands",
+      "scope": "project",
+      "payload": "CommandsPayload"
+    },
+    {
+      "topic": "catalog.hooks",
+      "scope": "project",
+      "payload": "HooksPayload"
+    },
+    {
+      "topic": "catalog.customization",
+      "scope": "project",
+      "payload": "CustomizationPayload"
+    },
+    {
+      "topic": "settings.defaults",
+      "scope": "project",
+      "payload": "DefaultsPayload"
+    },
+    {
+      "topic": "settings.project-defaults",
+      "scope": "project",
+      "payload": "DefaultsPayload"
+    },
+    {
+      "topic": "settings.project-configs",
+      "scope": "project",
+      "payload": "ProjectConfigsPayload"
+    },
+    {
+      "topic": "settings.project-information",
+      "scope": "project",
+      "payload": "ProjectInformationPayload"
+    },
+    {
+      "topic": "settings.indexing",
+      "scope": "project",
+      "payload": "IndexingSettingsPayload"
+    },
+    {
+      "topic": "settings.skills",
+      "scope": "project",
+      "payload": "SkillsSettingsPayload"
+    },
+    {
+      "topic": "settings.coordination",
+      "scope": "project",
+      "payload": "CoordinationSettingsPayload"
+    },
+    {
+      "topic": "settings.browser",
+      "scope": "project",
+      "payload": "BrowserSettingsPayload"
+    },
+    {
+      "topic": "settings.web-search",
+      "scope": "project",
+      "payload": "WebSearchSettingsPayload"
+    },
+    {
+      "topic": "settings.privacy-policy",
+      "scope": "project",
+      "payload": "PrivacyPolicyPayload"
+    },
+    {
+      "topic": "settings.privacy-status",
+      "scope": "project",
+      "payload": "PrivacyStatusPayload"
+    },
+    {
+      "topic": "settings.trajectory",
+      "scope": "project",
+      "payload": "TrajectorySettingsPayload"
+    },
+    {
+      "topic": "setup.status",
+      "scope": "project",
+      "payload": "SetupStatusPayload"
+    },
+    {
+      "topic": "provider.catalog",
+      "scope": "project",
+      "payload": "ProviderCatalogPayload"
+    },
+    {
+      "topic": "provider.readiness",
+      "scope": "project",
+      "payload": "ProviderReadinessPayload"
+    },
+    {
+      "topic": "provider.quota",
+      "scope": "project",
+      "payload": "ProviderQuotasPayload"
+    },
+    {
+      "topic": "provider.account",
+      "scope": "project",
+      "payload": "ProviderAccountPayload"
+    },
+    {
+      "topic": "provider.oauth",
+      "scope": "project",
+      "payload": "ProviderOauthPayload"
+    },
+    {
+      "topic": "chat.thread",
+      "scope": "chat",
+      "payload": "ChatThreadPayload"
+    },
+    {
+      "topic": "chat.settings",
+      "scope": "chat",
+      "payload": "ChatSettingsPayload"
+    },
+    {
+      "topic": "chat.submission",
+      "scope": "chat",
+      "payload": "ChatSubmissionPayload"
+    },
+    {
+      "topic": "chat.persistence",
+      "scope": "chat",
+      "payload": "ChatPersistencePayload"
+    },
+    {
+      "topic": "chat.skills",
+      "scope": "chat",
+      "payload": "ChatSkillsPayload"
+    },
+    {
+      "topic": "history.list",
+      "scope": "project",
+      "payload": "HistoryListPayload"
+    },
+    {
+      "topic": "chat.activity",
+      "scope": "project",
+      "payload": "ChatActivityPayload"
+    },
+    {
+      "topic": "notifications",
+      "scope": "project",
+      "payload": "NotificationsPayload"
+    },
+    {
+      "topic": "agents.status",
+      "scope": "project",
+      "payload": "AgentsStatusPayload"
+    },
+    {
+      "topic": "tasks.list",
+      "scope": "project",
+      "payload": "TasksListPayload"
+    },
+    {
+      "topic": "task.detail",
+      "scope": "resource",
+      "payload": "TaskDetailPayload"
+    },
+    {
+      "topic": "task.board",
+      "scope": "resource",
+      "payload": "TaskBoardPayload"
+    },
+    {
+      "topic": "daemon.identity",
+      "scope": "daemon",
+      "payload": "DaemonIdentityPayload"
+    },
+    {
+      "topic": "daemon.projects",
+      "scope": "daemon",
+      "payload": "DaemonProjectsPayload"
+    },
+    {
+      "topic": "daemon.workers",
+      "scope": "daemon",
+      "payload": "DaemonWorkersPayload"
+    },
+    {
+      "topic": "daemon.events",
+      "scope": "daemon",
+      "payload": "DaemonEventsPayload"
+    },
+    {
+      "topic": "daemon.logs",
+      "scope": "daemon",
+      "payload": "DaemonLogsPayload"
+    },
+    {
+      "topic": "daemon.update",
+      "scope": "daemon",
+      "payload": "DaemonUpdatePayload"
+    },
+    {
+      "topic": "daemon.runtime",
+      "scope": "daemon",
+      "payload": "DaemonRuntimePayload"
+    },
+    {
+      "topic": "daemon.scheduler",
+      "scope": "daemon",
+      "payload": "DaemonSchedulerPayload"
+    },
+    {
+      "topic": "daemon.settings",
+      "scope": "daemon",
+      "payload": "DaemonSettingsPayload"
+    },
+    {
+      "topic": "daemon.live_chats",
+      "scope": "daemon",
+      "payload": "DaemonLiveChatsPayload"
+    },
+    {
+      "topic": "mcp.status",
+      "scope": "project"
+    },
+    {
+      "topic": "mcp.oauth",
+      "scope": "resource"
+    },
+    {
+      "topic": "mcp.interactions",
+      "scope": "project"
+    },
+    {
+      "topic": "integrations.catalog",
+      "scope": "project"
+    },
+    {
+      "topic": "task.documents",
+      "scope": "resource"
+    },
+    {
+      "topic": "task.memories",
+      "scope": "resource"
+    },
+    {
+      "topic": "task.goal",
+      "scope": "resource"
+    },
+    {
+      "topic": "jobs.status",
+      "scope": "chat_resource"
+    },
+    {
+      "topic": "exec.list",
+      "scope": "project"
+    },
+    {
+      "topic": "exec.process",
+      "scope": "resource"
+    },
+    {
+      "topic": "python.workspace",
+      "scope": "project"
+    },
+    {
+      "topic": "apps.catalog",
+      "scope": "project"
+    },
+    {
+      "topic": "apps.views",
+      "scope": "project"
+    },
+    {
+      "topic": "work.overview",
+      "scope": "project"
+    },
+    {
+      "topic": "work.causal",
+      "scope": "project"
+    },
+    {
+      "topic": "attention",
+      "scope": "project"
+    },
+    {
+      "topic": "workspace.files",
+      "scope": "project"
+    },
+    {
+      "topic": "workspace.git",
+      "scope": "project"
+    },
+    {
+      "topic": "workspace.worktrees",
+      "scope": "project"
+    },
+    {
+      "topic": "workspace.organization",
+      "scope": "project"
+    },
+    {
+      "topic": "codeintel.status",
+      "scope": "project"
+    },
+    {
+      "topic": "scheduler.automation",
+      "scope": "project"
+    },
+    {
+      "topic": "scheduler.cron",
+      "scope": "project"
+    },
+    {
+      "topic": "metrics.overview",
+      "scope": "project"
+    },
+    {
+      "topic": "review.status",
+      "scope": "resource"
+    },
+    {
+      "topic": "review.deliveries",
+      "scope": "resource"
+    },
+    {
+      "topic": "buddy.state",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.work",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.attention",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.decisions",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.approvals",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.supervision",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.editorial",
+      "scope": "project"
+    },
+    {
+      "topic": "buddy.operator",
+      "scope": "project"
+    },
+    {
+      "topic": "voice.status",
+      "scope": "project"
+    },
+    {
+      "topic": "voice.transcript",
+      "scope": "resource"
+    },
+    {
+      "topic": "browser.status",
+      "scope": "project"
+    },
+    {
+      "topic": "browser.frame",
+      "scope": "resource"
+    },
+    {
+      "topic": "browser.selection",
+      "scope": "resource"
+    },
+    {
+      "topic": "provider.oauth-attempt",
+      "scope": "resource"
+    },
+    {
+      "topic": "project.logs",
+      "scope": "project",
+      "payload": "DaemonLogsPayload"
+    }
+  ],
+  "records": [
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "hello",
+      "payload": {
+        "connection_id": "00000000-0000-4000-8000-000000000001",
+        "identity": {
+          "kind": "worker",
+          "instance_id": "worker-fixture",
+          "project_id": "project-fixture"
+        },
+        "heartbeat_interval_ms": 15000,
+        "heartbeat_deadline_ms": 45000
+      }
+    },
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "heartbeat",
+      "payload": {}
+    },
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "subscription_ack",
+      "payload": {
+        "request_id": 1,
+        "subscription_revision": 1
+      }
+    },
+    {
+      "v": 1,
+      "topic": "engine.identity",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "kind": "worker",
+        "instance_id": "worker-fixture",
+        "project_id": "project-fixture",
+        "version": "0.1.0"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "worker.health",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "state": "ready",
+        "instance_id": "worker-fixture"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.roots",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "workspace_roots": ["/fixture"],
+        "project_root": "/fixture"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.indexing",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "sections": {
+          "indexing": {
+            "counts": null,
+            "queued": 4,
+            "cross_file_edges": null,
+            "cross_file_ready": false,
+            "throughput_files_per_min": 0.0,
+            "eta_seconds": null,
+            "state": "indexing",
+            "parse_failures": null
+          }
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "catalog.caps",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "sections": {
+          "caps": {
+            "caps_version": 1,
+            "chat_models": {},
+            "chat_default_model": "",
+            "chat_model_2": "",
+            "task_planner_agent_model": "",
+            "chat_thinking_model": "",
+            "chat_light_model": "",
+            "chat_buddy_model": "",
+            "metadata": {
+              "features": []
+            }
+          }
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "catalog.modes",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "sections": {
+          "modes": {
+            "modes": []
+          }
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "catalog.modes",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "schema_version": 1,
+        "section": "modes",
+        "value": {
+          "modes": []
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.roots",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "3",
+      "subscription_revision": 1,
+      "type": "snapshot_begin",
+      "payload": {
+        "encoding": "base64-json",
+        "byte_length": 42,
+        "chunk_count": 2
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.roots",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "3",
+      "subscription_revision": 1,
+      "type": "snapshot_chunk",
+      "payload": {
+        "index": 0,
+        "data": "eyJ3b3Jrc3BhY2Vfcm9vdHMiOltdLA=="
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.roots",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "3",
+      "subscription_revision": 1,
+      "type": "snapshot_chunk",
+      "payload": {
+        "index": 1,
+        "data": "InByb2plY3Rfcm9vdCI6bnVsbH0="
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.roots",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "3",
+      "subscription_revision": 1,
+      "type": "snapshot_end",
+      "payload": {
+        "chunk_count": 2
+      }
+    },
+    {
+      "v": 1,
+      "topic": "chat.thread",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-fixture"
+      },
+      "epoch": "a",
+      "seq": "18446744073709551615",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "chat_id": "chat-fixture",
+        "seq": "18446744073709551615",
+        "type": "queue_updated",
+        "queue_size": 0,
+        "queued_items": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "chat.skills",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "skills_available": 1,
+        "skills_included": ["rust"],
+        "skills_enabled": true,
+        "active_skill": "rust"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "history.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "trajectories": [],
+        "pagination": {
+          "next_cursor": "opaque-fixture",
+          "has_more": true,
+          "total_count": 52
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "history.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "variant": "opaque-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "trajectories": [],
+        "pagination": {
+          "next_cursor": null,
+          "has_more": false,
+          "total_count": 52
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "history.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "deleted",
+        "id": "chat-fixture"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "tasks.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "type": "snapshot",
+        "seq": 6,
+        "tasks": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "tasks.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "task_deleted",
+        "seq": 7,
+        "task_id": "task-fixture"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "tasks.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "task_comments_changed",
+        "seq": 8,
+        "task_id": "task-fixture",
+        "card_id": "T-1"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "notifications",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "notifications": [
+          {
+            "type": "task_done",
+            "chat_id": "chat-fixture",
+            "tool_call_id": "call-fixture",
+            "summary": "Done"
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "notifications",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "ask_questions",
+        "chat_id": "chat-fixture",
+        "tool_call_id": "call-question",
+        "questions": [
+          {
+            "id": "q1",
+            "type": "yes_no",
+            "text": "Continue?"
+          }
+        ],
+        "asked_at_ms": 1
+      }
+    },
+    {
+      "v": 1,
+      "topic": "chat.activity",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "chats": [
+          {
+            "id": "chat-fixture",
+            "title": "Fixture",
+            "updated_at_ms": 1,
+            "session_state": "running",
+            "recovery_state": null,
+            "schedule_count": 1,
+            "paused_schedule_count": 0
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "provider.quota",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "quotas": [],
+        "truncated": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "provider.quota",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "unavailable",
+      "payload": {
+        "code": "unavailable"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "daemon.identity",
+      "scope": {
+        "kind": "daemon"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "kind": "daemon",
+        "instance_id": "daemon-fixture",
+        "version": "0.1.0"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "chat.thread",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-fixture"
+      },
+      "epoch": "b",
+      "seq": "0",
+      "subscription_revision": 2,
+      "type": "gap",
+      "payload": {
+        "reason": "epoch_changed"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "topic_error",
+      "payload": {
+        "topic": "chat.skills",
+        "scope": {
+          "kind": "project",
+          "project_id": "project-fixture",
+          "chat_id": "chat-fixture"
+        },
+        "code": "revoked"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "closing",
+      "payload": {
+        "code": "revoked"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "provider.catalog",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "providers": [
+          {
+            "name": "fixture",
+            "base_provider": "fixture",
+            "display_name": "Fixture",
+            "enabled": true,
+            "readonly": false,
+            "has_credentials": true,
+            "status": "connected",
+            "model_count": 1
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "provider.readiness",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "providers": [
+          {
+            "name": "fixture",
+            "base_provider": "fixture",
+            "enabled": true,
+            "has_credentials": true,
+            "status": "connected"
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "catalog.customization",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "system_prompts": {},
+        "toolbox_commands": {},
+        "code_lens": {}
+      }
+    },
+    {
+      "v": 1,
+      "topic": "_bus",
+      "type": "hello",
+      "payload": {
+        "connection_id": "00000000-0000-4000-8000-000000000002",
+        "identity": {
+          "kind": "daemon",
+          "instance_id": "daemon-fixture",
+          "project_id": "project-fixture",
+          "launch_nonce": "launch-fixture"
+        },
+        "heartbeat_interval_ms": 15000,
+        "heartbeat_deadline_ms": 45000
+      }
+    },
+    {
+      "v": 1,
+      "topic": "provider.oauth-attempt",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "00000000-0000-4000-8000-000000000017"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "phase": "pending"
+      }
+    },
+    {
+      "v": 1,
+      "topic": "integrations.catalog",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "integrations": [],
+        "project_configs": [],
+        "truncated": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "mcp.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "servers": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "mcp.oauth",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "auth_type": "oauth2_pkce",
+        "authenticated": false,
+        "expires_at": 0,
+        "needs_login": true,
+        "oauth_available": true
+      }
+    },
+    {
+      "v": 1,
+      "topic": "mcp.interactions",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "interactions": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "task.documents",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "task-a"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "documents": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "task.memories",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "task-a"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "revision": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "task.goal",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "task-a"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "goal": null
+      }
+    },
+    {
+      "v": 1,
+      "topic": "jobs.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-a",
+        "resource_id": "job-a"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "job_id": "job-a",
+        "chat_id": "chat-a",
+        "tool_call_id": "tool-a",
+        "tool_name": "python",
+        "model": "fixture",
+        "turn_id": "turn-a",
+        "status": "queued",
+        "revision": 1
+      }
+    },
+    {
+      "v": 1,
+      "topic": "python.workspace",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-a"
+      },
+      "epoch": "core-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "cells": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "apps.catalog",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "apps": [],
+        "diagnostics": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "apps.views",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "views": [],
+        "events": [],
+        "sources": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "work.overview",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "snapshot_id": "fixture-snapshot",
+        "seq": 0,
+        "project": "project-fixture",
+        "total": 0,
+        "returned": 0,
+        "truncated": false,
+        "generated_at_ms": 1,
+        "scope": "project",
+        "coverage": "complete",
+        "page_unit": "work",
+        "snapshot_observed_at_ms": 1,
+        "snapshot_stale": false,
+        "rows": [],
+        "roots": [],
+        "withheld_rows": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "work.causal",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "variant": "work-trace-eyJyb290Ijoicm9vdC1maXh0dXJlIn0"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "snapshot_id": "fixture-snapshot",
+        "seq": 0,
+        "project": "project-fixture",
+        "total": 0,
+        "returned": 0,
+        "truncated": false,
+        "generated_at_ms": 1,
+        "root": "root-fixture",
+        "events": [],
+        "complete": true,
+        "gaps": [],
+        "gap_count": 0,
+        "durable": true,
+        "replay": {
+          "root": "root-fixture",
+          "steps": 0,
+          "findings": [],
+          "finding_count": 0,
+          "reproduces_model_output": false,
+          "scope_note": "Coordination replay does not execute models."
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "attention",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "waiting": [],
+        "settled": [],
+        "outstanding": 0,
+        "cap": 8,
+        "batch_window_ms": 1000,
+        "default_timeout_secs": 60,
+        "silent_defaults": 0,
+        "generated_at_ms": 1
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.files",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "path": "/fixture",
+        "entries": [],
+        "truncated": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.git",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "roots": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.worktrees",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "list": {
+          "project_hash": "project-fixture",
+          "source_workspace_root": "/fixture",
+          "worktrees": []
+        },
+        "summary": {
+          "project_hash": "project-fixture",
+          "source_workspace_root": "/fixture",
+          "generated_at": "2026-01-01T00:00:00Z",
+          "summary": {
+            "total_registered": 0,
+            "total_discovered": 0,
+            "total": 0,
+            "clean": 0,
+            "dirty": 0,
+            "unknown": 0,
+            "stale": 0,
+            "conflicted": 0,
+            "shared": 0,
+            "abandoned_clean": 0,
+            "changed_files": 0,
+            "additions": 0,
+            "deletions": 0,
+            "missing_registry_paths": 0,
+            "unregistered_cache_dirs": 0,
+            "merged_branches": 0
+          },
+          "worktrees": [],
+          "cleanup_candidates": []
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "workspace.organization",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "variant": "org-assignments"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "revision": 0,
+        "assignments": [],
+        "truncated": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "codeintel.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "variant": "overview-e30"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "counts": {
+          "nodes": 0,
+          "edges": 0,
+          "files": 0
+        },
+        "index_state": {
+          "queued": 0,
+          "cross_file_edges": 0,
+          "cross_file_ready": true
+        },
+        "scc_count": 0,
+        "largest_scc": 0,
+        "component_count": 0,
+        "top_pagerank": [],
+        "top_betweenness": [],
+        "file_centrality": {
+          "top_pagerank": [],
+          "top_betweenness": []
+        },
+        "community_count": 0,
+        "dead_code_count": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "scheduler.automation",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "catalog_revision": 0,
+        "definitions": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "scheduler.cron",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": []
+    },
+    {
+      "v": 1,
+      "topic": "metrics.overview",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "snapshot_id": "fixture-snapshot",
+        "seq": 0,
+        "project": "project-fixture",
+        "total": 0,
+        "returned": 0,
+        "truncated": false,
+        "generated_at_ms": 1,
+        "entries": [],
+        "series_total": 0,
+        "explanations_total": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "review.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "chat-fixture",
+        "variant": "chat"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": null
+    },
+    {
+      "v": 1,
+      "topic": "review.deliveries",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "00000000-0000-4000-8000-000000000003"
+      },
+      "epoch": "b2-work-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": []
+    },
+    {
+      "v": 1,
+      "topic": "buddy.state",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "enabled": true,
+        "service": "ready",
+        "snapshot": {
+          "enabled": true,
+          "state": {
+            "identity": {
+              "name": "Flux",
+              "created_at": "2026-01-01T00:00:00+00:00",
+              "palette_index": 6
+            },
+            "progression": {
+              "stage": 0,
+              "stage_name": "Egg",
+              "level": 1,
+              "xp": 0,
+              "xp_next": 20
+            },
+            "skills": {
+              "unlocked": [],
+              "locked": [
+                "edit",
+                "search",
+                "debug",
+                "knowledge",
+                "browser",
+                "refactor",
+                "test",
+                "review",
+                "git",
+                "arch",
+                "plan",
+                "mem"
+              ]
+            },
+            "workflow_summaries": [],
+            "semantic": {
+              "mood": "Playful",
+              "focus": "helping",
+              "headline": "Ready to help and celebrate small wins",
+              "last_active": "2026-01-01T00:00:00+00:00"
+            },
+            "recent_activities": [],
+            "suggestion_state": [],
+            "pet": {
+              "needs": {
+                "hunger": 80,
+                "energy": 85,
+                "hygiene": 80,
+                "boredom": 15,
+                "affection": 75
+              },
+              "condition": {
+                "sleeping": false,
+                "hungry": false,
+                "sleepy": false,
+                "dirty": false,
+                "bored": false,
+                "lonely": false
+              },
+              "evolution": {
+                "care_score": 0,
+                "neglect_score": 0,
+                "open_seconds": 0,
+                "last_evolved_at": null
+              }
+            },
+            "personality": {
+              "archetype_id": "helper_sprite",
+              "archetype_label": "Helper Sprite",
+              "vibe": "Playful, quirky, helpful",
+              "summary": "An energetic helper who celebrates progress and nudges with warm humor.",
+              "prompt": "Playful, quirky, helpful. Think energetic pet meets curious assistant—gentle mischief, warm humor, celebration of small wins",
+              "traits": {
+                "playfulness": 76,
+                "chaos": 32,
+                "sociability": 71,
+                "curiosity": 68,
+                "resilience": 57
+              }
+            },
+            "onboarding": {
+              "greeted": false,
+              "tour_completed": false,
+              "first_launch_at": "2026-01-01T00:00:00+00:00",
+              "last_greeting_version": ""
+            },
+            "job_cooldowns": {},
+            "speech_rotation": {
+              "by_intent": {}
+            },
+            "active_quest": null,
+            "opportunities": [],
+            "dismissed_history": [],
+            "verdicts": [],
+            "muted_rules": [],
+            "speech_decisions": [],
+            "llm_spend": {
+              "day": "",
+              "llm_calls": 0,
+              "tokens_in": 0,
+              "tokens_out": 0
+            }
+          },
+          "settings": {
+            "enabled": true,
+            "auto_diagnostics": true,
+            "auto_issue_creation": false,
+            "personality_prompt": null,
+            "autonomous_chats_enabled": true,
+            "proactive_enabled": true,
+            "message_observation_enabled": true,
+            "chat_reactions_enabled": true,
+            "housekeeping_enabled": true,
+            "organization_enabled": true,
+            "humor_enabled": true,
+            "humor_level": "light",
+            "autonomy_level": "propose",
+            "quiet_mode": false,
+            "daily_digest_hour": 18,
+            "quiet_hours_mode": "auto",
+            "quiet_hours_start": 22,
+            "quiet_hours_end": 8,
+            "muted_intents": [],
+            "muted_chat_ids": [],
+            "daily_llm_token_budget": null,
+            "operator_enabled": true,
+            "observers": {
+              "task_health": true,
+              "trajectory_clutter": true,
+              "chat_pattern": true,
+              "customization_drift": true,
+              "memory_garden": true,
+              "mcp_auth": true,
+              "git_pressure": true,
+              "diagnostic_cluster": true,
+              "provider_health": true
+            }
+          },
+          "storage": {
+            "project_root": "/fixture",
+            "buddy_dir": "/fixture/.refact/buddy",
+            "settings_path": "/fixture/.refact/buddy/settings.json"
+          },
+          "recent_diagnostics": [],
+          "runtime_queue": [],
+          "now_playing": null,
+          "active_speech": null,
+          "pulse": {
+            "generated_at": null,
+            "tasks": {
+              "total": 0,
+              "stuck": 0,
+              "abandoned": 0,
+              "by_status": {},
+              "recent_stuck_alerts_1h": 0,
+              "recent_abandoned_alerts_24h": 0
+            },
+            "trajectories": {
+              "total": 0,
+              "untitled": 0,
+              "oldest_age_days": 0
+            },
+            "memory": {
+              "total": 0,
+              "orphan": 0,
+              "stale_conflicts": 0,
+              "duplicate_candidates": 0,
+              "merge_candidates": 0,
+              "archive_candidates": 0,
+              "review_candidates": 0,
+              "conflict_candidates": 0,
+              "pending_ops": 0,
+              "applied_ops": 0,
+              "failed_ops": 0
+            },
+            "providers": {
+              "defaults_ok": false,
+              "broken_refs": 0,
+              "quota_warnings": 0
+            },
+            "mcp": {
+              "total": 0,
+              "failing": 0,
+              "auth_expiring": 0
+            },
+            "customization": {
+              "modes": 0,
+              "skills": 0,
+              "commands": 0,
+              "subagents": 0,
+              "hooks": 0,
+              "competitor_import": {
+                "last_run_at": null,
+                "discovered_candidates": 0,
+                "created": 0,
+                "updated": 0,
+                "stale": 0,
+                "conflicts": 0,
+                "user_modified": 0,
+                "unsupported": 0,
+                "errors": 0,
+                "sources_seen": {},
+                "attention_items": 0,
+                "has_attention_items": false
+              }
+            },
+            "diagnostics": {
+              "last_hour": 0,
+              "top_error_types": []
+            },
+            "git": {
+              "uncommitted_files": 0,
+              "diff_lines_4h": 0,
+              "branches": 0
+            },
+            "worktrees": {
+              "total_registered": 0,
+              "total_discovered": 0,
+              "total": 0,
+              "clean": 0,
+              "dirty": 0,
+              "stale": 0,
+              "conflicted": 0,
+              "shared": 0,
+              "abandoned_clean": 0,
+              "changed_files": 0,
+              "additions": 0,
+              "deletions": 0,
+              "missing_registry_paths": 0,
+              "unregistered_cache_dirs": 0,
+              "merged_branches": 0,
+              "newest_age_hours": null,
+              "oldest_age_hours": null,
+              "disk_usage_bytes": null
+            },
+            "humor": null
+          },
+          "opportunities": [],
+          "active_drafts": [],
+          "chat_reaction_debug": {
+            "recent_attempts": [],
+            "counts_by_result": {}
+          }
+        },
+        "speech_decisions": [],
+        "activities": [],
+        "diagnostics": [],
+        "conversations": {
+          "entries": [],
+          "diagnostics": {
+            "invalid_json": 0,
+            "missing_id": 0,
+            "repaired_id_alias": 0,
+            "empty_conversation": 0,
+            "quarantined": 0
+          }
+        },
+        "receipts": {
+          "receipts": [],
+          "next_after": null,
+          "authority": "legacy"
+        },
+        "briefing": {
+          "briefing": null,
+          "authority": "legacy"
+        },
+        "opportunities": {
+          "opportunities": [],
+          "next_after": null,
+          "authority": "legacy"
+        },
+        "truncated": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.work",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "status": "ready",
+        "project_root": "/fixture",
+        "coverage": "loaded_native_sessions",
+        "truncated": false,
+        "next_cursor": null,
+        "sessions": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.attention",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "status": "ready",
+        "project_root": "/fixture",
+        "coverage": "loaded_native_sessions_and_registered_running_agents",
+        "truncated": false,
+        "engine_identity": "fixture-engine",
+        "partial": true,
+        "busy_chat_ids": [],
+        "rows": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.decisions",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "status": "ready",
+        "project_root": "/fixture",
+        "coverage": "loaded_native_sessions",
+        "truncated": false,
+        "questions": [],
+        "recent": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.approvals",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "status": "ready",
+        "project_root": "/fixture",
+        "coverage": "loaded_native_sessions",
+        "truncated": false,
+        "engine_identity": "fixture-engine",
+        "warnings": [],
+        "sessions": [],
+        "receipts": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.supervision",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "privileged": true,
+        "context": {
+          "schema_version": 1,
+          "features": {
+            "storage": true,
+            "actions": true,
+            "supervision": true,
+            "improvement": true,
+            "editorial": true
+          },
+          "project": {
+            "project_id": "ac8782a1358381b05b91fe1e203ea8917f4d62c2884efa9f9283df68cba263d2",
+            "canonical_root": "/workspace/project"
+          },
+          "worker": {
+            "worker_id": "engine-buddy-actor",
+            "engine_instance_id": "engine:4242:1795348023899",
+            "epoch": 1795348022029
+          },
+          "authenticated_owner": {
+            "source_kind": "external",
+            "source_id": "authenticated-user",
+            "source_version": "operator-http-v1"
+          }
+        },
+        "mandates": [
+          {
+            "mandate_id": "m-50",
+            "status": null
+          },
+          {
+            "mandate_id": "m-49",
+            "status": null
+          }
+        ],
+        "truncated": true
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.editorial",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "privileged": true,
+        "metrics": {
+          "generated": 0,
+          "eligible": 0,
+          "selected": 0,
+          "delivered": 0,
+          "skipped": 0
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.operator",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "schema_version": 1,
+        "revision": 1,
+        "status": {
+          "schema_version": 1,
+          "mode": "enabled",
+          "features": {
+            "storage": true,
+            "actions": true,
+            "supervision": true,
+            "improvement": true,
+            "editorial": true
+          },
+          "project": {
+            "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+            "canonical_root": "/workspace/project"
+          },
+          "worker": {
+            "worker_id": "engine-buddy-actor",
+            "engine_instance_id": "engine:4242:1795348023899",
+            "epoch": 1795348023899
+          }
+        },
+        "home": {
+          "needs_you": {
+            "schema_version": 1,
+            "project": {
+              "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+              "canonical_root": "/workspace/project"
+            },
+            "data": []
+          },
+          "delivered": {
+            "schema_version": 1,
+            "project": {
+              "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+              "canonical_root": "/workspace/project"
+            },
+            "data": [
+              {
+                "value": {
+                  "schema_version": 1,
+                  "id": "work:41c451d6ba013d119eaf99152560169f217aaf91c115af7d30e482de04ef9fa2",
+                  "project": {
+                    "project_id": "538286c3492bc7cfb3c06f93011e840fc7dbe26c6fa6a13860fe816c0c7d5fe4",
+                    "canonical_root": "/workspace/project"
+                  },
+                  "subject": {
+                    "resource_kind": "workflow",
+                    "resource_id": "code_review",
+                    "version": "workflow:code_review"
+                  },
+                  "kind": "assessment",
+                  "title": "Review finished",
+                  "state": "delivered",
+                  "native_sources": [],
+                  "current_artifact_id": "artifact:41c451d6ba013d119eaf99152560169f217aaf91c115af7d30e482de04ef9fa2",
+                  "current_artifact_revision": 1,
+                  "last_material_change_at": "2026-11-22T11:47:04.048943074+00:00",
+                  "severity": "unknown",
+                  "problem_summary": "Review finished",
+                  "scope": "Latest run of Code Review"
+                },
+                "revision": 1,
+                "change_seq": 1
+              }
+            ]
+          }
+        },
+        "home_failed": false,
+        "change_seq": 3,
+        "changes_floor": 3,
+        "recent_changes": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.state",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "schema_version": 1,
+        "revision": 2,
+        "event": {
+          "event_type": "Batch",
+          "events": [
+            {
+              "event_type": "DraftCreated",
+              "draft": {
+                "id": "00000000-0000-4000-8000-000000000003",
+                "kind": "skill",
+                "title": "A sample draft",
+                "created_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2026-01-01T02:00:00Z"
+              }
+            },
+            {
+              "event_type": "NavigationRequest",
+              "page": {
+                "type": "buddy"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "buddy.state",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "buddy-fixture",
+      "seq": "5",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "schema_version": 1,
+        "revision": 5,
+        "event": {
+          "event_type": "Batch",
+          "events": [
+            {
+              "event_type": "NavigationRequest",
+              "page": {
+                "type": "buddy"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "enabled": true,
+        "model_loaded": true,
+        "model_name": "base.en",
+        "is_downloading": false,
+        "download_progress": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "enabled": true,
+        "model_loaded": false,
+        "model_name": "base.en",
+        "is_downloading": true,
+        "download_progress": 37
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "a",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "enabled": false,
+        "model_loaded": false,
+        "model_name": "base.en",
+        "is_downloading": false,
+        "download_progress": 0
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.transcript",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "session-fixture"
+      },
+      "epoch": "a",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "session_id": "session-fixture",
+        "state": "active",
+        "text": "",
+        "is_final": false,
+        "duration_ms": 0,
+        "error": null
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.transcript",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "session-fixture"
+      },
+      "epoch": "a",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "session_id": "session-fixture",
+        "state": "active",
+        "text": "hello world",
+        "is_final": false,
+        "duration_ms": 2000,
+        "error": null
+      }
+    },
+    {
+      "v": 1,
+      "topic": "voice.transcript",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "session-fixture"
+      },
+      "epoch": "a",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "session_id": "session-fixture",
+        "state": "ended",
+        "text": "hello world there",
+        "is_final": true,
+        "duration_ms": 3500,
+        "error": null
+      }
+    },
+    {
+      "v": 1,
+      "topic": "exec.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "exec-list-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "processes": [
+          {
+            "process_id": "exec_example",
+            "status": "running",
+            "command_preview": "printf hello",
+            "created_at_ms": 1000,
+            "tty": true,
+            "service_name": null,
+            "exit_code": null,
+            "ended_at_ms": null
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "exec.list",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "chat_id": "chat-fixture"
+      },
+      "epoch": "exec-chat-list-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "processes": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "exec.process",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "exec_example",
+        "variant": "raw"
+      },
+      "epoch": "exec-process-fixture",
+      "seq": "0",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "process": {
+          "process_id": "exec_example",
+          "status": "running",
+          "command_preview": "printf hello",
+          "created_at_ms": 1000,
+          "tty": true,
+          "service_name": null,
+          "exit_code": null,
+          "ended_at_ms": null,
+          "command": "printf hello"
+        },
+        "output": {
+          "mode": "raw",
+          "start": 0,
+          "next": 5,
+          "chunks": [
+            {
+              "seq": 0,
+              "stream": "combined",
+              "text": "hello",
+              "offset": 5
+            }
+          ],
+          "truncated": false
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "exec.process",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "exec_example",
+        "variant": "raw"
+      },
+      "epoch": "exec-process-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "output",
+        "chunks": [
+          {
+            "seq": 5,
+            "stream": "combined",
+            "text": "\r\n",
+            "offset": 7
+          }
+        ],
+        "next": 7
+      }
+    },
+    {
+      "v": 1,
+      "topic": "exec.process",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "exec_example",
+        "variant": "raw"
+      },
+      "epoch": "exec-process-fixture",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "delta",
+      "payload": {
+        "type": "status",
+        "process": {
+          "process_id": "exec_example",
+          "status": "exited",
+          "command_preview": "printf hello",
+          "created_at_ms": 1000,
+          "tty": true,
+          "service_name": null,
+          "exit_code": 0,
+          "ended_at_ms": 1100
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "browser-status-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "project_id": "project-fixture",
+        "running": false,
+        "connected": false,
+        "tabs": []
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.frame",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "tab-fixture"
+      },
+      "epoch": "browser-frame-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "runtime_id": "runtime-fixture",
+        "tab_id": "tab-fixture",
+        "mime": "image/jpeg",
+        "width": 1,
+        "height": 1,
+        "url": "about:blank",
+        "title": "",
+        "viewport": {
+          "width": 1,
+          "height": 1,
+          "device_scale_factor": 1
+        },
+        "spatial_input": true,
+        "spatial_revision": "42",
+        "data": "/9j/2Q=="
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.frame",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "tab-fixture"
+      },
+      "epoch": "browser-frame-fixture",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "runtime_id": "runtime-fixture",
+        "tab_id": "tab-fixture",
+        "mime": "image/jpeg",
+        "width": 1,
+        "height": 1,
+        "url": "about:blank",
+        "title": "",
+        "viewport": {
+          "width": 1,
+          "height": 1,
+          "device_scale_factor": 1
+        },
+        "spatial_input": false,
+        "spatial_revision": "",
+        "data": "/9j/2Q=="
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.selection",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture",
+        "resource_id": "chat-fixture"
+      },
+      "epoch": "browser-selection-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "runtime_id": "runtime-fixture",
+        "tab_id": "tab-fixture",
+        "picker": {
+          "active": false,
+          "token": 7,
+          "picked": {
+            "selector": "button.save",
+            "innerText": "Save",
+            "bbox": {
+              "x": 10,
+              "y": 20,
+              "width": 80,
+              "height": 24
+            }
+          }
+        },
+        "annotations": {
+          "active": false,
+          "items": []
+        }
+      }
+    },
+    {
+      "v": 1,
+      "topic": "project.logs",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "project-log-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "lines": ["worker started"],
+        "retention_boundary": false
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "browser-input-fixture",
+      "seq": "1",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "project_id": "project-fixture",
+        "runtime_id": "runtime-fixture",
+        "running": true,
+        "connected": true,
+        "active_tab": "tab-fixture",
+        "tabs": [
+          {
+            "tab_id": "tab-fixture",
+            "url": "about:blank",
+            "title": "Local fixture",
+            "active": true,
+            "name": null,
+            "opened_by_chat": null,
+            "last_chat": null,
+            "last_used_ms": null,
+            "input": {
+              "state": "stalled",
+              "reason": "ack_timeout",
+              "pending_events": 1,
+              "oldest_pending_ms": 3000,
+              "revision": 4,
+              "connection_epoch": 7,
+              "last_error": null
+            }
+          }
+        ]
+      }
+    },
+    {
+      "v": 1,
+      "topic": "browser.status",
+      "scope": {
+        "kind": "project",
+        "project_id": "project-fixture"
+      },
+      "epoch": "browser-input-fixture",
+      "seq": "2",
+      "subscription_revision": 1,
+      "type": "snapshot",
+      "payload": {
+        "project_id": "project-fixture",
+        "runtime_id": "runtime-fixture",
+        "running": true,
+        "connected": true,
+        "active_tab": "tab-fixture",
+        "tabs": [
+          {
+            "tab_id": "tab-fixture",
+            "url": "about:blank",
+            "title": "Local fixture",
+            "active": true,
+            "name": null,
+            "opened_by_chat": null,
+            "last_chat": null,
+            "last_used_ms": null,
+            "input": {
+              "state": "ready",
+              "reason": null,
+              "pending_events": 0,
+              "oldest_pending_ms": null,
+              "revision": 5,
+              "connection_epoch": 7,
+              "last_error": null
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "controls": [
+    {
+      "connection_id": "00000000-0000-4000-8000-000000000001",
+      "request_id": 1,
+      "replace": [
+        {
+          "topic": "workspace.roots",
+          "scope": {
+            "kind": "project",
+            "project_id": "project-fixture"
+          }
+        },
+        {
+          "topic": "chat.thread",
+          "scope": {
+            "kind": "project",
+            "project_id": "project-fixture",
+            "chat_id": "chat-fixture"
+          },
+          "cursor": {
+            "epoch": "a",
+            "seq": "18446744073709551615"
+          }
+        }
+      ]
+    },
+    {
+      "connection_id": "00000000-0000-4000-8000-000000000001",
+      "request_id": 2,
+      "reset": [
+        {
+          "topic": "chat.thread",
+          "scope": {
+            "kind": "project",
+            "project_id": "project-fixture",
+            "chat_id": "chat-fixture"
+          }
+        }
+      ]
+    }
+  ],
+  "quota_refresh": {
+    "route": "/v1/providers/quotas/refresh",
+    "request": {
+      "provider_name": "fixture"
+    },
+    "status": 202,
+    "response": {
+      "accepted": true
+    }
+  }
+}

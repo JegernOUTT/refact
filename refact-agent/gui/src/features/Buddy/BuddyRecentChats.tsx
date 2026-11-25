@@ -1,17 +1,16 @@
 import React, { useCallback, useMemo } from "react";
 import { MessagesSquare, Plus } from "lucide-react";
 import { Button, SegmentedControl } from "../../components/ui";
-import { useAppDispatch } from "../../hooks";
+import { useAppDispatch, useAppSelector } from "../../hooks";
 import { push } from "../Pages/pagesSlice";
 import {
   openBuddyChat,
   newBuddyChatAction,
   openExistingBuddyChat,
 } from "../Chat/Thread";
-import {
-  useGetBuddyConversationsQuery,
-  useCreateBuddyConversationMutation,
-} from "../../services/refact/buddy";
+import { useCreateBuddyConversationMutation } from "../../services/refact/buddy";
+import { selectBuddyConversations } from "./buddySlice";
+import { useBuddyStateLoad } from "./bus/useBuddyStateBridge";
 import {
   BUDDY_TERMS,
   BUDDY_VERBS,
@@ -189,22 +188,14 @@ export const BuddyRecentChats: React.FC<BuddyRecentChatsProps> = ({
     compact ? undefined : VISIBLE_KEY,
     CHATS_PAGE_SIZE,
   );
-  const {
-    data: conversationsList,
-    isLoading,
-    isError,
-    error,
-    isFetching,
-    refetch,
-  } = useGetBuddyConversationsQuery(undefined, {
-    refetchOnMountOrArgChange: true,
-  });
-  const allConversations = conversationsList?.entries;
+  const { isLoading, error, isFetching, refetch } = useBuddyStateLoad();
+  const isError = error !== undefined;
+  const allConversations = useAppSelector(selectBuddyConversations);
   const [createConversation, { isLoading: isCreating }] =
     useCreateBuddyConversationMutation();
 
   const collapsed = useMemo(() => {
-    const visible = (allConversations ?? []).filter(
+    const visible = allConversations.filter(
       (entry) =>
         !isStaleEmptyPlaceholder(entry) && matchesFilter(entry, filter),
     );
@@ -308,7 +299,7 @@ export const BuddyRecentChats: React.FC<BuddyRecentChatsProps> = ({
           compact
           thing="chats"
           error={error}
-          onRetry={() => void refetch()}
+          onRetry={refetch}
           retrying={isFetching}
         />
       ) : collapsed.length === 0 ? (

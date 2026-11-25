@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ops::AsyncFn;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use tokio::sync::{Mutex as AMutex, MutexGuard};
 
@@ -134,16 +135,14 @@ pub(crate) async fn known_source(
 
 const SINK_SOURCE_CACHE: usize = 256;
 
-#[derive(Default)]
 struct SinkCache {
-    key: Option<(PathBuf, Vec<PathBuf>)>,
-    root: Option<PathBuf>,
-    rootless_owned: bool,
-    sources: HashMap<PathBuf, Option<PathBuf>>,
+    key: (PathBuf, Vec<PathBuf>),
+    root: OnceLock<(Option<PathBuf>, bool)>,
+    sources: StdMutex<HashMap<PathBuf, Option<PathBuf>>>,
 }
 
 #[derive(Default)]
-pub(crate) struct SinkAttribution(AMutex<SinkCache>);
+pub(crate) struct SinkAttribution(StdMutex<Option<Arc<SinkCache>>>);
 
 impl SinkAttribution {
     pub(crate) async fn admits(
@@ -162,37 +161,147 @@ impl SinkAttribution {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let mut cache = self.0.lock().await;
-        let key = (buddy_root.to_path_buf(), folders);
-        if cache.key.as_ref() != Some(&key) {
-            cache.root = canonical_dir(buddy_root).await;
-            cache.rootless_owned = match (key.1.as_slice(), cache.root.as_ref()) {
-                ([only], Some(root)) => canonical_dir(only).await.as_ref() == Some(root),
+        self.admits_source((buddy_root.to_path_buf(), folders), source, canonical_dir)
+            .await
+    }
+
+    async fn admits_source(
+        &self,
+        key: (PathBuf, Vec<PathBuf>),
+        source: KnownSource,
+        canonicalize: impl AsyncFn(&Path) -> Option<PathBuf>,
+    ) -> bool {
+        let cache = {
+            let mut current = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = current.as_ref().filter(|cache| cache.key == key) {
+                Arc::clone(cache)
+            } else {
+                let cache = Arc::new(SinkCache {
+                    key,
+                    root: OnceLock::new(),
+                    sources: StdMutex::new(HashMap::new()),
+                });
+                *current = Some(Arc::clone(&cache));
+                cache
+            }
+        };
+        let (root, rootless_owned) = if let Some(resolved) = cache.root.get() {
+            resolved
+        } else {
+            let root = canonicalize(&cache.key.0).await;
+            let rootless_owned = match (cache.key.1.as_slice(), root.as_ref()) {
+                ([only], Some(root)) => canonicalize(only).await.as_ref() == Some(root),
                 _ => false,
             };
-            cache.sources.clear();
-            cache.key = Some(key);
-        }
+            cache.root.get_or_init(|| (root, rootless_owned))
+        };
         match source {
             KnownSource::Unknown => false,
-            KnownSource::Rootless => cache.rootless_owned,
+            KnownSource::Rootless => *rootless_owned,
             KnownSource::Root(source) => {
-                let Some(root) = cache.root.clone() else {
+                let Some(root) = root.as_ref() else {
                     return false;
                 };
-                let canonical = match cache.sources.get(&source) {
-                    Some(canonical) => canonical.clone(),
-                    None => {
-                        let canonical = canonical_dir(&source).await;
-                        if cache.sources.len() >= SINK_SOURCE_CACHE {
-                            cache.sources.clear();
-                        }
-                        cache.sources.insert(source, canonical.clone());
-                        canonical
+                {
+                    let sources = cache.sources.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(canonical) = sources.get(&source) {
+                        return canonical.as_ref() == Some(root);
                     }
-                };
-                canonical == Some(root)
+                }
+                let canonical = canonicalize(&source).await;
+                let mut sources = cache.sources.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(published) = sources.get(&source) {
+                    return published.as_ref() == Some(root);
+                }
+                if sources.len() >= SINK_SOURCE_CACHE {
+                    sources.clear();
+                }
+                let owned = canonical.as_ref() == Some(root);
+                sources.insert(source, canonical);
+                owned
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    #[tokio::test]
+    async fn slow_sink_resolution_does_not_block_or_overwrite_a_new_scope() {
+        let attribution = SinkAttribution::default();
+        let old_key = (PathBuf::from("old"), vec![PathBuf::from("old")]);
+        let new_key = (PathBuf::from("new"), vec![PathBuf::from("new")]);
+        let started = Notify::new();
+        let release = Notify::new();
+        let old = attribution.admits_source(old_key, KnownSource::Rootless, async |_| {
+            started.notify_one();
+            release.notified().await;
+            None
+        });
+        tokio::pin!(old);
+        tokio::select! {
+            _ = started.notified() => {}
+            _ = &mut old => panic!("old scope did not wait for canonicalization"),
+        }
+
+        let new = attribution.admits_source(new_key.clone(), KnownSource::Rootless, async |p| {
+            Some(p.to_path_buf())
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(5), new)
+            .await
+            .unwrap());
+        release.notify_one();
+        assert!(!old.await);
+        assert!(
+            attribution
+                .admits_source(new_key, KnownSource::Rootless, async |_| {
+                    panic!("late old result displaced the new scope")
+                })
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_sink_source_does_not_block_another_attribution_in_the_same_scope() {
+        let attribution = SinkAttribution::default();
+        let root = PathBuf::from("root");
+        let key = (root.clone(), vec![root.clone()]);
+        assert!(
+            attribution
+                .admits_source(key.clone(), KnownSource::Rootless, async |p| {
+                    Some(p.to_path_buf())
+                })
+                .await
+        );
+
+        let started = Notify::new();
+        let release = Notify::new();
+        let slow = attribution.admits_source(
+            key.clone(),
+            KnownSource::Root(PathBuf::from("slow")),
+            async |_| {
+                started.notify_one();
+                release.notified().await;
+                None
+            },
+        );
+        tokio::pin!(slow);
+        tokio::select! {
+            _ = started.notified() => {}
+            _ = &mut slow => panic!("source did not wait for canonicalization"),
+        }
+
+        let live = attribution.admits_source(key, KnownSource::Root(root), async |p| {
+            Some(p.to_path_buf())
+        });
+        assert!(tokio::time::timeout(Duration::from_secs(5), live)
+            .await
+            .unwrap());
+        release.notify_one();
+        assert!(!slow.await);
     }
 }

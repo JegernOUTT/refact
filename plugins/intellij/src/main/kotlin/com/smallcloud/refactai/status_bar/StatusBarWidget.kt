@@ -1,6 +1,8 @@
 package com.smallcloud.refactai.status_bar
 
 import com.intellij.icons.AllIcons
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.diagnostic.Logger
@@ -16,6 +18,7 @@ import com.intellij.ui.AnimatedIcon
 import com.intellij.ui.JBColor
 import com.intellij.util.Consumer
 import com.intellij.util.concurrency.AppExecutorUtil
+import com.intellij.util.ui.JBUI
 import com.smallcloud.refactai.ExtraInfoChangedNotifier
 import com.smallcloud.refactai.RefactAIBundle
 import com.smallcloud.refactai.Resources.Icons.LOGO_RED_16x16
@@ -24,11 +27,13 @@ import com.smallcloud.refactai.io.ConnectionChangedNotifier
 import com.smallcloud.refactai.io.ConnectionStatus
 import com.smallcloud.refactai.io.InferenceGlobalContextChangedNotifier
 import com.smallcloud.refactai.listeners.SelectionChangedNotifier
+import com.smallcloud.refactai.lsp.IndexingClientState
+import com.smallcloud.refactai.lsp.IndexingRefreshResult
 import com.smallcloud.refactai.lsp.LSPProcessHolder
 import com.smallcloud.refactai.lsp.LSPProcessHolderChangedNotifier
-import com.smallcloud.refactai.lsp.RagStatus
 import com.smallcloud.refactai.notifications.emitRegular
 import com.smallcloud.refactai.notifications.emitWarning
+import java.awt.BorderLayout
 import java.awt.Color
 import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
@@ -37,14 +42,15 @@ import java.util.*
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicReference
 import javax.swing.Icon
+import javax.swing.JButton
 import javax.swing.JComponent
+import javax.swing.JPanel
 import com.smallcloud.refactai.io.InferenceGlobalContext.Companion.instance as InferenceGlobalContext
 
 data class StatusBarState(
-    val astLimitHit: Boolean = false,
     val codegraphLimitHit: Boolean = false,
     val codegraphWarning: String = "",
-    val lastRagStatus: RagStatus? = null
+    val indexing: IndexingClientState? = null
 )
 
 private fun escapeHtml(text: String): String {
@@ -54,20 +60,31 @@ private fun escapeHtml(text: String): String {
         .replace("\"", "&quot;")
 }
 
-internal fun statusBarStateFromRagStatus(ragStatus: RagStatus, codegraphFileLimit: Int): StatusBarState {
-    val codegraph = ragStatus.codegraph
-    val codegraphLimitHit = codegraph != null &&
-        codegraph.state != "turned_off" &&
-        codegraph.counts.files >= codegraphFileLimit.toLong()
+internal fun statusBarStateFromIndexing(status: IndexingClientState?, codegraphFileLimit: Int): StatusBarState {
+    val files = status?.counts?.files
     return StatusBarState(
-        astLimitHit = ragStatus.ast?.astMaxFilesHit == true,
-        codegraphLimitHit = codegraphLimitHit,
-        codegraphWarning = ragStatus.codegraphError.orEmpty(),
-        lastRagStatus = ragStatus
+        codegraphLimitHit = status?.state != "turned_off" && files != null && files >= codegraphFileLimit,
+        codegraphWarning = if (status?.state == "error") "CodeGraph indexing error" else "",
+        indexing = status,
     )
 }
 
+internal fun indexingTooltip(status: IndexingClientState?): String {
+    if (status == null) return "Indexing status unavailable"
+    if (status.state == "turned_off") return RefactAIBundle.message("statusBar.codegraphTurnedOff")
+    val counts = status.counts?.let {
+        RefactAIBundle.message("statusBar.codegraphStatus", it.files, it.nodes, it.edges, it.ftsDocs)
+    } ?: "CodeGraph counts not measured yet"
+    return listOf(
+        counts,
+        RefactAIBundle.message("statusBar.codegraphProgress", status.queued),
+        "Cross-file edges: ${status.crossFileEdges ?: "not measured yet"}",
+        "Files failed to parse: ${status.parseFailures ?: "not measured yet"}",
+    ).joinToString("<br>")
+}
+
 class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomStatusBarWidget, WidgetPresentation {
+    private var container: JComponent? = null
     private var component: StatusBarComponent? = null
     private var logger: Logger = Logger.getInstance(javaClass)
     private val spinIcon = AnimatedIcon.Default.INSTANCE
@@ -78,19 +95,21 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
 
     private val statusbarStateRef: AtomicReference<StatusBarState> = AtomicReference(StatusBarState())
     private var lspSyncTask: Future<*>? = null
+    private val cancelRefresh = AtomicReference<(() -> Unit)?>(null)
+    @Volatile
+    private var disposed = false
 
     override fun dispose() {
+        disposed = true
+        cancelRefresh.getAndSet(null)?.invoke()
         lspSyncTask?.cancel(true)
     }
 
-    private fun updateStatusBarStateAndUpdateStatusBarIfNeed(ragStatus: RagStatus) {
-        try {
-            val newState = statusBarStateFromRagStatus(ragStatus, InferenceGlobalContext.codegraphFileLimit)
-            statusbarStateRef.set(newState)
-            update(null)
-        } catch (e: Exception) {
-            logger.warn("Failed to update statusbar state", e)
+    private fun syncIndexingStatus(holder: LSPProcessHolder) {
+        synchronized(statusbarStateRef) {
+            statusbarStateRef.set(statusBarStateFromIndexing(holder.indexingStatus, InferenceGlobalContext.codegraphFileLimit))
         }
+        update(null)
     }
 
     init {
@@ -152,8 +171,8 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                     update(null)
                 }
 
-                override fun ragStatusChanged(ragStatus: RagStatus) {
-                    updateStatusBarStateAndUpdateStatusBarIfNeed(ragStatus)
+                override fun indexingStatusChanged(status: IndexingClientState?) {
+                    LSPProcessHolder.getInstance(project)?.let(::syncIndexingStatus)
                 }
             })
         lspSyncTask = AppExecutorUtil.getAppExecutorService().submit {
@@ -162,18 +181,7 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                 if (lsp.baseUrlOrNull() == null) {
                     lsp.ensureStartedAsync("statusbar-initial-sync")
                 }
-                var attempts = 0
-                while (!Thread.currentThread().isInterrupted && !project.isDisposed && attempts < 100) {
-                    val ragStatus = lsp.ragStatusCache
-                    if (ragStatus != null) {
-                        updateStatusBarStateAndUpdateStatusBarIfNeed(ragStatus)
-                        break
-                    }
-                    attempts++
-                    Thread.sleep(150)
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+                syncIndexingStatus(lsp)
             } catch (e: Exception) {
                 logger.error("Failed to update status bar", e)
             }
@@ -186,7 +194,7 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
 
     // Compatability implementation. DO NOT ADD @Override.
     override fun getComponent(): JComponent {
-        component?.let { return it }
+        container?.let { return it }
         val newComponent = StatusBarComponent()
         newComponent.icon = getIcon()
         newComponent.text = getText()
@@ -199,23 +207,47 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                 }
             })
         this.component = newComponent
-        return newComponent
+        val refreshButton = JButton(AllIcons.Actions.Refresh).apply {
+            accessibleContext.accessibleName = RefactAIBundle.message("statusBar.refreshIndexing")
+            toolTipText = RefactAIBundle.message("statusBar.refreshIndexingTooltip")
+            margin = JBUI.emptyInsets()
+            addActionListener { refreshIndexingStatus() }
+        }
+        return JPanel(BorderLayout()).apply {
+            isOpaque = false
+            add(newComponent, BorderLayout.CENTER)
+            add(refreshButton, BorderLayout.LINE_END)
+            container = this
+        }
+    }
+
+    private fun refreshIndexingStatus() {
+        if (disposed || project.isDisposed) return
+        val cancel = LSPProcessHolder.getInstance(project).refreshIndexingStatus(::reportIndexingRefresh) ?: return
+        cancelRefresh.set(cancel)
+        if (disposed || project.isDisposed) cancelRefresh.getAndSet(null)?.invoke()
+    }
+
+    private fun reportIndexingRefresh(result: IndexingRefreshResult) {
+        cancelRefresh.set(null)
+        if (disposed || project.isDisposed) return
+        val message = when (result) {
+            IndexingRefreshResult.CHECKED -> RefactAIBundle.message("statusBar.refreshIndexingChecked")
+            IndexingRefreshResult.UNAVAILABLE -> RefactAIBundle.message("statusBar.refreshIndexingUnavailable")
+            IndexingRefreshResult.FAILED -> RefactAIBundle.message("statusBar.refreshIndexingFailed")
+        }
+        val type = if (result == IndexingRefreshResult.CHECKED) NotificationType.INFORMATION else NotificationType.WARNING
+        NotificationGroupManager.getInstance().getNotificationGroup("Refact AI Notification Group")
+            .createNotification(titleStr, message, type).notify(project)
     }
 
     private fun getIcon(): Icon {
         val state = statusbarStateRef.get()
-        if (state.astLimitHit || state.codegraphLimitHit) {
+        if (state.codegraphLimitHit) {
             return AllIcons.Debugger.ThreadStates.Socket
         }
 
-        val lastRagStatus = state.lastRagStatus
-        if (lastRagStatus != null) {
-            if (lastRagStatus.ast != null && !listOf("done", "idle").contains(lastRagStatus.ast.state)
-                || lastRagStatus.codegraph != null && lastRagStatus.codegraph.state == "indexing"
-            ) {
-                return spinIcon
-            }
-        }
+        if (state.indexing?.state == "indexing") return spinIcon
 
         return when (InferenceGlobalContext.status) {
             ConnectionStatus.DISCONNECTED -> AllIcons.Debugger.ThreadStates.Socket
@@ -237,7 +269,7 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
             return escapeHtml(state.codegraphWarning)
         }
 
-        if (state.astLimitHit || state.codegraphLimitHit) {
+        if (state.codegraphLimitHit) {
             return RefactAIBundle.message("statusBar.tooltipClickToMakeChanges")
         }
 
@@ -255,41 +287,15 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
             lsp.ensureStartedAsync("statusbar-tooltip")
             return titleStr
         }
-        var msg = RefactAIBundle.message("statusBar.communicatingWith", escapeHtml(lsp.attempingToReach()))
-
-        val lastRagStatus = state.lastRagStatus
-        var ragStatusMsg = ""
-        if (lastRagStatus != null) {
-            ragStatusMsg += if (lastRagStatus.ast != null) {
-                "${RefactAIBundle.message("statusBar.astStatus", lastRagStatus.ast.astIndexFilesTotal, 
-                    lastRagStatus.ast.astIndexSymbolsTotal)}<br><br>"
-
-            } else {
-                "${RefactAIBundle.message("statusBar.astTurnedOff")}<br><br>"
-            }
-            ragStatusMsg += if (lastRagStatus.codegraph != null && lastRagStatus.codegraph.state != "turned_off") {
-                RefactAIBundle.message("statusBar.codegraphStatus",
-                    lastRagStatus.codegraph.counts.files,
-                    lastRagStatus.codegraph.counts.nodes,
-                    lastRagStatus.codegraph.counts.edges,
-                    lastRagStatus.codegraph.counts.ftsDocs)
-            } else {
-                RefactAIBundle.message("statusBar.codegraphTurnedOff")
-            }
-            ragStatusMsg = ragStatusMsg.trim()
-        }
-        if (ragStatusMsg.isNotEmpty()) {
-            msg += "<br><br>$ragStatusMsg"
-        }
-
-        return msg
+        val msg = RefactAIBundle.message("statusBar.communicatingWith", escapeHtml(lsp.attempingToReach()))
+        return "$msg<br><br>${indexingTooltip(state.indexing)}"
     }
 
     override fun getClickConsumer(): Consumer<MouseEvent> {
         return Consumer { e: MouseEvent ->
             if (!e.isPopupTrigger && MouseEvent.BUTTON1 == e.button) {
                 val state = statusbarStateRef.get()
-                if (state.astLimitHit || state.codegraphLimitHit) {
+                if (state.codegraphLimitHit) {
                     emitWarning(project, RefactAIBundle.message("statusBar.notificationIndexLimitMsg"))
                     return@Consumer
                 }
@@ -301,7 +307,6 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
     fun getBackgroundColor(): Color {
         val state = statusbarStateRef.get()
         if (state.codegraphWarning.isNotEmpty()
-            || state.astLimitHit
             || state.codegraphLimitHit
             || InferenceGlobalContext.status == ConnectionStatus.ERROR
         ) {
@@ -314,32 +319,12 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
     private fun getText(): String {
         val state = statusbarStateRef.get()
 
-        if (state.astLimitHit) {
-            return RefactAIBundle.message("statusBar.tooltipIfAstLimitHit")
-        }
         if (state.codegraphLimitHit) {
             return RefactAIBundle.message("statusBar.tooltipIfCodegraphLimitHit")
         }
-
-        val lastRagStatus = state.lastRagStatus
-        if (lastRagStatus != null) {
-            if (lastRagStatus.ast != null && !listOf("done", "idle").contains(lastRagStatus.ast.state)) {
-                when (lastRagStatus.ast.state) {
-                    "parsing" -> {
-                        val astParsedQty = lastRagStatus.ast.filesTotal - lastRagStatus.ast.filesUnparsed
-                        return RefactAIBundle.message("statusBar.astProgress", astParsedQty, lastRagStatus.ast.filesTotal)
-                    }
-                    "indexing" -> {
-                        return RefactAIBundle.message("statusBar.astIndexing")
-                    }
-                    "starting" -> {
-                        return RefactAIBundle.message("statusBar.astStarting")
-                    }
-                }
-            }
-            if (lastRagStatus.codegraph != null && lastRagStatus.codegraph.state == "indexing") {
-                return RefactAIBundle.message("statusBar.codegraphProgress", lastRagStatus.codegraph.queued)
-            }
+        val indexing = state.indexing
+        if (indexing?.state == "indexing") {
+            return RefactAIBundle.message("statusBar.codegraphProgress", indexing.queued)
         }
         return "Refact.ai"
     }
@@ -347,6 +332,7 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
     private fun update(newMsg: String?) {
         AppExecutorUtil.getAppExecutorService().submit {
             try {
+                val indexing = statusbarStateRef.get()
                 val icon = getIcon()
                 val tooltip = getTooltipText()
                 val text = getText()
@@ -354,7 +340,7 @@ class SMCStatusBarWidget(project: Project) : EditorBasedWidget(project), CustomS
                 ApplicationManager.getApplication()
                     .invokeLater(
                         {
-                            if (project.isDisposed || myStatusBar == null) {
+                            if (project.isDisposed || myStatusBar == null || indexing !== statusbarStateRef.get()) {
                                 return@invokeLater
                             }
                             val comp = component ?: return@invokeLater

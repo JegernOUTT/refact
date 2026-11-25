@@ -1,5 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io;
 use std::path::Path;
+
+use sha2::{Digest, Sha256};
 
 use crate::config_store;
 use crate::identity::provider_identity_from_yaml;
@@ -78,28 +81,151 @@ pub fn create_provider(name: &str) -> Option<Box<dyn ProviderTrait>> {
 
 pub struct ProviderRegistry {
     providers: Vec<Box<dyn ProviderTrait>>,
+    revision: u64,
+    caps_revision: u64,
+    instance_revisions: HashMap<String, u64>,
+    instance_caps_revisions: HashMap<String, u64>,
+    disk_digests: HashMap<String, [u8; 32]>,
+    oauth_file_transactions: HashMap<String, std::sync::Weak<()>>,
+    auth_epochs: HashMap<String, u64>,
+    changes: tokio::sync::watch::Sender<u64>,
+    quota_observed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+fn same_oauth_settings(current: &dyn ProviderTrait, next: &dyn ProviderTrait) -> bool {
+    if current.base_provider_name() != next.base_provider_name() {
+        return false;
+    }
+    macro_rules! same_tokens {
+        ($ty:ty) => {
+            if let Some(current) = current.as_any().downcast_ref::<$ty>() {
+                return next
+                    .as_any()
+                    .downcast_ref::<$ty>()
+                    .is_some_and(|next| current.oauth_tokens == next.oauth_tokens);
+            }
+        };
+    }
+    same_tokens!(OpenAICodexProvider);
+    same_tokens!(XAIOAuthProvider);
+    same_tokens!(GoogleAntigravityProvider);
+    if let Some(current) = current.as_any().downcast_ref::<ClaudeCodeProvider>() {
+        return next
+            .as_any()
+            .downcast_ref::<ClaudeCodeProvider>()
+            .is_some_and(|next| {
+                current.oauth_mode().is_some()
+                    && current.oauth_mode() == next.oauth_mode()
+                    && current.transport.base_url == next.transport.base_url
+                    && current.transport.oauth_workspace_id == next.transport.oauth_workspace_id
+                    && claude_oauth_tokens_match(current, next)
+            });
+    }
+    false
+}
+
+fn claude_oauth_tokens_match(current: &ClaudeCodeProvider, next: &ClaudeCodeProvider) -> bool {
+    let mode = current.oauth_mode();
+    let mut current = current.active_oauth_tokens().clone();
+    let mut next = next.active_oauth_tokens().clone();
+    current.oauth_mode = current.oauth_mode.or_else(|| mode.clone());
+    next.oauth_mode = next.oauth_mode.or(mode);
+    current == next
+}
+
+pub fn same_claude_oauth_identity(current: &ClaudeCodeProvider, next: &ClaudeCodeProvider) -> bool {
+    let (old, new) = (current.active_oauth_tokens(), next.active_oauth_tokens());
+    let mode = current.oauth_mode();
+    mode.is_some()
+        && next.oauth_mode() == mode
+        && old
+            .oauth_mode
+            .as_ref()
+            .is_none_or(|saved| Some(saved) == mode.as_ref())
+        && new
+            .oauth_mode
+            .as_ref()
+            .is_none_or(|saved| Some(saved) == mode.as_ref())
+        && current.transport.base_url == next.transport.base_url
+        && current.transport.oauth_workspace_id == next.transport.oauth_workspace_id
+        && !old.access_token.is_empty()
+        && !new.access_token.is_empty()
+        && old.workspace_id == new.workspace_id
+        && (old.workspace_id.as_ref().is_some_and(|id| !id.is_empty())
+            || (!old.refresh_token.is_empty() && old.refresh_token == new.refresh_token))
+}
+
+pub fn same_claude_settings_except_active_oauth(
+    current: &ClaudeCodeProvider,
+    next: &ClaudeCodeProvider,
+) -> bool {
+    let mut next = next.clone();
+    next.set_active_oauth_tokens(current.active_oauth_tokens().clone());
+    let mut current = current.clone();
+    current.set_active_oauth_tokens(current.active_oauth_tokens().clone());
+    serde_yaml::to_value(current)
+        .ok()
+        .zip(serde_yaml::to_value(next).ok())
+        .is_some_and(|(disk, live)| disk == live)
 }
 
 impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: Vec::new(),
+            revision: 0,
+            caps_revision: 0,
+            instance_revisions: HashMap::new(),
+            instance_caps_revisions: HashMap::new(),
+            disk_digests: HashMap::new(),
+            oauth_file_transactions: HashMap::new(),
+            auth_epochs: HashMap::new(),
+            changes: tokio::sync::watch::channel(0).0,
+            quota_observed: Default::default(),
         }
     }
 
-    pub fn add(&mut self, provider: Box<dyn ProviderTrait>) {
+    pub fn add(&mut self, mut provider: Box<dyn ProviderTrait>) {
         let name = provider.name().to_string();
-        if self.has_instance(&name) {
-            self.remove(&name);
+        let index = self
+            .providers
+            .iter()
+            .position(|current| current.name() == name);
+        let same_auth = index.is_some_and(|index| {
+            same_oauth_settings(self.providers[index].as_ref(), provider.as_ref())
+        });
+        self.revision = self.revision.wrapping_add(1);
+        self.caps_revision = self.revision;
+        if !same_auth {
+            self.auth_epochs.insert(name.clone(), self.revision);
         }
-        self.providers.push(provider);
+        self.instance_caps_revisions
+            .insert(name.clone(), self.revision);
+        self.instance_revisions.insert(name, self.revision);
+        if let Some(provider) = provider.as_any_mut().downcast_mut::<XAIOAuthProvider>() {
+            provider.notify_quota_observed(self.quota_observed.clone());
+        }
+        if let Some(index) = index {
+            self.providers[index] = provider;
+        } else {
+            self.providers.push(provider);
+        }
+        self.changes.send_replace(self.revision);
     }
 
     pub fn remove(&mut self, instance_id: &str) -> Option<Box<dyn ProviderTrait>> {
-        self.providers
+        let index = self
+            .providers
             .iter()
-            .position(|provider| provider.name() == instance_id)
-            .map(|index| self.providers.remove(index))
+            .position(|provider| provider.name() == instance_id)?;
+        self.revision = self.revision.wrapping_add(1);
+        self.caps_revision = self.revision;
+        self.instance_revisions.remove(instance_id);
+        self.instance_caps_revisions.remove(instance_id);
+        self.oauth_file_transactions.remove(instance_id);
+        self.auth_epochs.remove(instance_id);
+        self.changes.send_replace(self.revision);
+        Some(self.providers.remove(index))
     }
 
     pub fn has_instance(&self, instance_id: &str) -> bool {
@@ -124,12 +250,246 @@ impl ProviderRegistry {
     }
 
     pub fn get_mut(&mut self, name: &str) -> Option<&mut Box<dyn ProviderTrait>> {
-        self.providers.iter_mut().find(|p| p.name() == name)
+        let provider = self.providers.iter_mut().find(|p| p.name() == name)?;
+        self.revision = self.revision.wrapping_add(1);
+        self.caps_revision = self.revision;
+        self.instance_caps_revisions
+            .insert(name.to_owned(), self.revision);
+        self.instance_revisions
+            .insert(name.to_owned(), self.revision);
+        self.changes.send_replace(self.revision);
+        Some(provider)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&str, &dyn ProviderTrait)> {
         self.providers.iter().map(|p| (p.name(), p.as_ref()))
     }
+
+    pub fn get_mut_for_oauth_rotation(
+        &mut self,
+        name: &str,
+    ) -> Option<&mut Box<dyn ProviderTrait>> {
+        let provider = self.providers.iter_mut().find(|p| p.name() == name)?;
+        self.revision = self.revision.wrapping_add(1);
+        self.instance_revisions
+            .insert(name.to_owned(), self.revision);
+        self.changes.send_replace(self.revision);
+        Some(provider)
+    }
+
+    pub fn subscribe_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn quota_observed(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.quota_observed.clone()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn caps_revision(&self) -> u64 {
+        self.caps_revision
+    }
+
+    pub fn instance_caps_revision(&self, id: &str) -> Option<u64> {
+        self.instance_caps_revisions.get(id).copied()
+    }
+
+    pub fn record_disk_digest(&mut self, id: &str, digest: [u8; 32]) {
+        self.disk_digests.insert(id.to_owned(), digest);
+    }
+
+    pub fn begin_oauth_file_transaction(&mut self, id: &str) -> std::sync::Arc<()> {
+        let transaction = std::sync::Arc::new(());
+        self.oauth_file_transactions
+            .insert(id.to_owned(), std::sync::Arc::downgrade(&transaction));
+        transaction
+    }
+
+    pub fn instance_revisions(&self) -> &HashMap<String, u64> {
+        &self.instance_revisions
+    }
+
+    pub fn disk_instance_ids(&self) -> impl Iterator<Item = &String> {
+        self.disk_digests.keys()
+    }
+
+    pub fn auth_epoch(&self, id: &str) -> Option<u64> {
+        self.auth_epochs.get(id).copied()
+    }
+
+    pub fn advance_auth_epoch(&mut self, id: &str) {
+        if let Some(epoch) = self.auth_epochs.get_mut(id) {
+            self.revision = self.revision.wrapping_add(1);
+            self.caps_revision = self.revision;
+            *epoch = self.revision;
+            self.instance_caps_revisions
+                .insert(id.to_owned(), self.revision);
+            self.instance_revisions.insert(id.to_owned(), self.revision);
+            self.changes.send_replace(self.revision);
+        }
+    }
+
+    pub fn acknowledge_oauth_rotation(
+        &mut self,
+        id: &str,
+        previous: [u8; 32],
+        written: [u8; 32],
+    ) -> bool {
+        if self.disk_digests.get(id) != Some(&previous) {
+            return false;
+        }
+        self.record_disk_digest(id, written);
+        true
+    }
+
+    pub fn reconcile_disk(
+        &mut self,
+        observed: LocalProviderConfig,
+        observed_revision: u64,
+        expected: &HashMap<String, u64>,
+    ) -> Option<bool> {
+        let updating = |id: &String, digest: &[u8; 32]| {
+            self.disk_digests.get(id) != Some(digest) || !self.has_instance(id)
+        };
+        let conflicted = |id: &str| {
+            self.oauth_file_transactions
+                .get(id)
+                .is_some_and(|transaction| transaction.strong_count() != 0)
+                || match (self.instance_revisions.get(id), expected.get(id)) {
+                    (None, None) => self.revision != observed_revision,
+                    (current, previous) => current != previous,
+                }
+        };
+        if observed.providers.iter().any(|(id, candidate)| {
+            candidate
+                .as_ref()
+                .is_some_and(|(digest, _)| updating(id, digest))
+                && conflicted(id)
+        }) || observed
+            .deleted
+            .iter()
+            .any(|id| self.has_instance(id) && conflicted(id))
+        {
+            return None;
+        }
+        let mut changed = false;
+        for (id, candidate) in observed.providers {
+            let Some((digest, provider)) = candidate else {
+                continue;
+            };
+            if self.disk_digests.get(&id) == Some(&digest) && self.has_instance(&id) {
+                continue;
+            }
+            let mut visible_change = true;
+            if let Some(tokens) = self.get(&id).and_then(|current| {
+                if current.display_name() != provider.display_name() {
+                    return None;
+                }
+                let current = current.as_any().downcast_ref::<ClaudeCodeProvider>()?;
+                let next = provider.as_any().downcast_ref::<ClaudeCodeProvider>()?;
+                (same_claude_oauth_identity(current, next)
+                    && same_claude_settings_except_active_oauth(current, next))
+                .then(|| {
+                    (
+                        next.active_oauth_tokens().clone(),
+                        current.active_oauth_tokens().is_expired()
+                            != next.active_oauth_tokens().is_expired(),
+                    )
+                })
+            }) {
+                let (tokens, visibility_changed) = tokens;
+                let entry = if visibility_changed {
+                    self.get_mut(&id)
+                } else {
+                    self.get_mut_for_oauth_rotation(&id)
+                };
+                let current = entry
+                    .and_then(|current| current.as_any_mut().downcast_mut::<ClaudeCodeProvider>())
+                    .expect("Claude provider checked immediately before mutation");
+                current.set_active_oauth_tokens(tokens);
+                visible_change = visibility_changed;
+            } else {
+                self.add(provider);
+            }
+            self.record_disk_digest(&id, digest);
+            changed |= visible_change;
+        }
+        for id in observed.deleted {
+            self.disk_digests.remove(&id);
+            changed |= self.remove(&id).is_some();
+        }
+        Some(changed)
+    }
+}
+
+pub struct LocalProviderConfig {
+    providers: HashMap<String, Option<([u8; 32], Box<dyn ProviderTrait>)>>,
+    deleted: Vec<String>,
+    pub defaults: io::Result<Option<String>>,
+}
+
+pub fn local_provider_config(
+    mut files: BTreeMap<String, io::Result<String>>,
+    known: &[String],
+) -> LocalProviderConfig {
+    let defaults = files.remove("defaults.yaml").transpose();
+    let mut providers = HashMap::new();
+    for (name, content) in files {
+        let Some(id) = Path::new(&name).file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        if crate::identity::validate_provider_instance_id(id).is_err() {
+            continue;
+        }
+        if providers.get(id).is_some_and(Option::is_some) {
+            continue;
+        }
+        let candidate = match content {
+            Ok(content) => local_provider(id, &content)
+                .ok()
+                .map(|provider| (Sha256::digest(content).into(), provider)),
+            Err(_) => None,
+        };
+        providers.insert(id.to_owned(), candidate);
+    }
+    let deleted = known
+        .iter()
+        .filter(|id| !providers.contains_key(*id))
+        .cloned()
+        .collect();
+    LocalProviderConfig {
+        providers,
+        deleted,
+        defaults,
+    }
+}
+
+fn local_provider(id: &str, content: &str) -> Result<Box<dyn ProviderTrait>, String> {
+    let mut yaml = serde_yaml::from_str(content).map_err(|_| "Invalid provider YAML")?;
+    let identity = provider_identity_from_yaml(id, &yaml)?;
+    if yaml.get("credential").is_some()
+        && !matches!(identity.base_provider.as_str(), "custom" | "litellm")
+    {
+        return Err("Unsupported provider credential".to_owned());
+    }
+    crate::config_store::strip_legacy_litellm_fields(id, &mut yaml);
+    let mut provider = create_provider(&identity.base_provider).ok_or("Unknown provider kind")?;
+    provider.provider_settings_apply(yaml)?;
+    if identity.wrap_instance {
+        provider = match identity.display_name {
+            Some(display_name) => Box::new(ProviderInstance::new(
+                identity.instance_id,
+                identity.base_provider,
+                display_name,
+                provider,
+            )),
+            None => Box::new(ProviderInstance::from_inner(identity.instance_id, provider)),
+        };
+    }
+    Ok(provider)
 }
 
 impl Default for ProviderRegistry {
@@ -260,6 +620,9 @@ pub async fn load_providers_from_config(
             };
         }
 
+        registry
+            .disk_digests
+            .insert(provider.name().to_owned(), Sha256::digest(content).into());
         registry.add(provider);
     }
 
@@ -310,6 +673,24 @@ mod tests {
         load_providers_from_config(temp.path(), &reqwest::Client::new())
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn oauth_settings_re_add_preserves_epoch_until_authentication_changes() {
+        let mut registry = ProviderRegistry::new();
+        let mut provider = OpenAICodexProvider::default();
+        provider.oauth_tokens.access_token = "first".into();
+        provider.oauth_tokens.chatgpt_account_id = "workspace-a".into();
+        registry.add(Box::new(provider.clone()));
+        let epoch = registry.auth_epoch("openai_codex").unwrap();
+        let caps_revision = registry.caps_revision();
+        provider.enabled_models.push("model".into());
+        registry.add(Box::new(provider.clone()));
+        assert_eq!(registry.auth_epoch("openai_codex"), Some(epoch));
+        assert_ne!(registry.caps_revision(), caps_revision);
+        provider.oauth_tokens.chatgpt_account_id = "workspace-b".into();
+        registry.add(Box::new(provider));
+        assert_ne!(registry.auth_epoch("openai_codex"), Some(epoch));
     }
 
     #[tokio::test]

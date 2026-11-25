@@ -67,10 +67,6 @@ pub(crate) enum WorkflowProposal {
         description: Option<String>,
         body: String,
     },
-    IsolatedCandidateCheckpoint {
-        worktree_id: String,
-        chat_id: String,
-    },
     /// Names one memory lifecycle operation the engine itself already produced and stored.
     /// The model cannot author the operation, its targets, or its payload.
     MemoryLifecycleSelection { op_id: String },
@@ -176,14 +172,7 @@ impl ProposedCustomizationKind {
 /// from prose into a prepared action.
 /// This instruction is deliberately declarative: the fenced object remains an untrusted proposal
 /// until the engine validates, previews, attaches, and receives an explicit user grant.
-///
-/// `native_candidate` is the id of an isolated worktree the engine has already found registered
-/// to this exact report chat. It is never minted here: when there is none, the candidate
-/// vocabulary is simply not offered and the deliverable stays an honest read-only assessment.
-pub(crate) fn local_proposal_protocol_instruction(
-    workflow_id: &str,
-    native_candidate: Option<&str>,
-) -> Option<String> {
+pub(crate) fn local_proposal_protocol_instruction(workflow_id: &str) -> Option<String> {
     use refact_buddy_core::autonomous_workflows::{workflow_action_family, WorkflowActionFamily};
 
     let preamble = "If and only if your assessment supports it, end your response with exactly one fenced JSON object and no prose inside or after that fence:\n";
@@ -195,14 +184,6 @@ pub(crate) fn local_proposal_protocol_instruction(
             "```\n",
             "Schema: family must be markdown_extension; kind is skill or command; name is 1-80 ASCII letters, digits, _ or -; description is optional and at most 500 chars; body is non-empty and at most 2500 chars."
         ).to_string(),
-        WorkflowActionFamily::IsolatedCandidateCheckpoint => {
-            // Only emitted when the caller has already found a native, run-bound isolated
-            // checkout. Parsing it is still insufficient: attachment repeats that lookup.
-            let worktree_id = native_candidate?;
-            format!(
-                "```json\n{{\"family\":\"isolated_candidate_checkpoint\",\"worktree_id\":\"{worktree_id}\",\"chat_id\":\"this_report_chat_id\"}}\n```\nA native isolated candidate is already registered to this exact report chat. Use only worktree id {worktree_id} and this report chat id. This creates no worktree, edits nothing, and does not checkpoint, merge, or land."
-            )
-        }
         WorkflowActionFamily::MemoryLifecycle => concat!(
             "```json\n",
             "{\"family\":\"memory_lifecycle_selection\",\"op_id\":\"existing_engine_operation_id\"}\n",
@@ -227,7 +208,8 @@ pub(crate) fn local_proposal_protocol_instruction(
             "```\n",
             "Schema: kind is modes or subagents; id must name a customization file that already exists in this project; description is human-readable text only. Tools, models, permissions, and confirmation settings cannot be reached through this vocabulary."
         ).to_string(),
-        WorkflowActionFamily::SavedEvidenceOnly { .. } => return None,
+        WorkflowActionFamily::IsolatedCandidateAssessment
+        | WorkflowActionFamily::SavedEvidenceOnly { .. } => return None,
     };
     Some(format!("{preamble}{body}{epilogue}"))
 }
@@ -286,13 +268,6 @@ pub(crate) fn parse_local_proposal(workflow_id: &str, report: &str) -> Option<Wo
         {
             Some(proposal)
         }
-        (
-            WorkflowActionFamily::IsolatedCandidateCheckpoint,
-            WorkflowProposal::IsolatedCandidateCheckpoint {
-                worktree_id,
-                chat_id,
-            },
-        ) if valid_identifier(worktree_id, 128) && valid_identifier(chat_id, 128) => Some(proposal),
         (
             WorkflowActionFamily::MemoryLifecycle,
             WorkflowProposal::MemoryLifecycleSelection {
@@ -513,78 +488,6 @@ pub(crate) async fn attach_local_proposal(
                     can_execute: true,
                     can_verify: true,
                     can_recover: true,
-                    can_cancel: false,
-                },
-            };
-            attach_prepared_proposal_action(
-                app,
-                runtime,
-                work,
-                artifact_id,
-                artifact_revision,
-                spec,
-            )
-            .await
-        }
-        WorkflowProposal::IsolatedCandidateCheckpoint {
-            worktree_id,
-            chat_id,
-        } => {
-            // An engine-minted binding (native supervision admission) is the production path:
-            // the candidate belongs to the supervised worker chat, not to this report chat.
-            // Without a binding the only remaining origin is a report chat that itself owns
-            // the isolated checkout; that path never links a foreign chat.
-            let candidate = match NativeCandidateBinding::load(runtime, source_run_id).await? {
-                Some(binding) => {
-                    if binding.run_id != source_run_id || binding.workflow_id != workflow_id {
-                        return Err("candidate binding does not belong to this workflow run".into());
-                    }
-                    bound_candidate(app.clone(), runtime, &binding, &worktree_id, &chat_id).await?
-                }
-                None => {
-                    if chat_id != source_run_id {
-                        return Err("candidate chat is not this report run".into());
-                    }
-                    native_bound_candidate(app.clone(), runtime, source_run_id, &worktree_id)
-                        .await?
-                }
-            };
-            let draft = super::resources::project_code::ProjectCodeDraft {
-                project: project.clone(),
-                worktree_id: candidate.id.clone(),
-                chat_id,
-            };
-            let version = candidate.version;
-            let reference = proposal_reference(
-                &artifact_id,
-                artifact_revision,
-                &artifact.value.body,
-                &draft,
-            )?;
-            persist_draft(runtime, reference.clone(), draft)
-                .await
-                .map_err(|e| format!("{e:?}"))?;
-            let spec = ActionSpec {
-                schema_version: 1,
-                action_id: reference.clone(),
-                kind: "checkpoint_isolated_candidate".into(),
-                adapter: "project_code".into(),
-                project: project.clone(),
-                resource: ResourceRef {
-                    resource_kind: "worktree".into(),
-                    resource_id: candidate.id,
-                    version: version.clone(),
-                },
-                expected_version: version,
-                parameter_ref: Some(reference),
-                availability: ActionAvailability::Available,
-                confirmation: ConfirmationClass::UserConfirmationRequired,
-                authority_class: AuthorityClass::Mutating,
-                capabilities: ActionCapabilities {
-                    can_preview: true,
-                    can_execute: true,
-                    can_verify: true,
-                    can_recover: false,
                     can_cancel: false,
                 },
             };
@@ -952,89 +855,6 @@ fn current_default_model(
         .map(str::to_string)
 }
 
-struct NativeCandidate {
-    id: String,
-    version: String,
-}
-
-async fn bound_candidate(
-    app: crate::app_state::AppState,
-    runtime: &super::outcome_runtime::OutcomeRuntime,
-    binding: &NativeCandidateBinding,
-    proposed_worktree_id: &str,
-    proposed_chat_id: &str,
-) -> Result<NativeCandidate, String> {
-    if binding.worktree_id != proposed_worktree_id || binding.candidate_chat_id != proposed_chat_id
-    {
-        return Err("proposal does not name the engine-bound candidate".into());
-    }
-    super::supervision::validate_candidate_assessment(&app, runtime, binding).await?;
-    Ok(NativeCandidate {
-        id: binding.worktree_id.clone(),
-        version: binding.candidate_version.clone(),
-    })
-}
-
-async fn native_bound_candidate(
-    app: crate::app_state::AppState,
-    runtime: &super::outcome_runtime::OutcomeRuntime,
-    source_run_id: &str,
-    proposed_worktree_id: &str,
-) -> Result<NativeCandidate, String> {
-    let thread_worktree =
-        if let Some(session) = app.chat.sessions.read().await.get(source_run_id).cloned() {
-            let session = session.lock().await;
-            (session.chat_id == source_run_id)
-                .then(|| session.thread.worktree.clone())
-                .flatten()
-        } else {
-            crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), source_run_id)
-                .await
-                .and_then(|loaded| {
-                    (loaded.thread.id == source_run_id)
-                        .then_some(loaded.thread.worktree)
-                        .flatten()
-                })
-        }
-        .ok_or("native report chat has no bound isolated worktree")?;
-    if thread_worktree.id != proposed_worktree_id
-        || thread_worktree.source_workspace_root.to_string_lossy()
-            != runtime.project().canonical_root
-    {
-        return Err("proposed worktree is not the report chat's project-bound candidate".into());
-    }
-    let service = crate::worktrees::service::WorktreeService::new_async(
-        app.paths.cache_dir.clone(),
-        runtime.project().canonical_root.clone().into(),
-    )
-    .await
-    .map_err(|e| e.to_string())?;
-    let view = service
-        .get_worktree(proposed_worktree_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if view.meta.id != thread_worktree.id
-        || view.meta.root != thread_worktree.root
-        || view.meta.source_workspace_root != thread_worktree.source_workspace_root
-        || !view
-            .references
-            .iter()
-            .any(|reference| reference.chat_id.as_deref() == Some(source_run_id))
-    {
-        return Err("registered worktree no longer belongs exactly to this report chat".into());
-    }
-    let version = super::resources::project_code::registered_candidate_version(
-        &service,
-        proposed_worktree_id,
-    )
-    .await
-    .map_err(|e| format!("{e:?}"))?;
-    Ok(NativeCandidate {
-        id: proposed_worktree_id.to_string(),
-        version,
-    })
-}
-
 fn proposal_reference<T: serde::Serialize>(
     artifact_id: &str,
     artifact_revision: u32,
@@ -1385,7 +1205,6 @@ fn resource_action_label(adapter: &str, kind: &str) -> &'static str {
         ("project_customization_file", "customization_file_apply") => {
             "the proposed project setup change"
         }
-        ("project_code", "checkpoint_isolated_candidate") => "the reviewed code change",
         _ => "the proposed resource change",
     }
 }
@@ -1434,10 +1253,8 @@ pub(crate) fn workflow_next_action(workflow_id: &str) -> WorkflowNextAction {
         | DOCS_GARDENER_WORKFLOW_ID
         | ARCHITECTURE_DRIFT_WORKFLOW_ID
         | SECURITY_WHISPERER_WORKFLOW_ID
-        | DEPENDENCY_RADAR_WORKFLOW_ID => RegisteredResource {
-            adapter: "project_code",
-            kind: "checkpoint_isolated_candidate",
-            needs_from_reader: "opening the existing isolated worktree owned by this report and reviewing its current changes",
+        | DEPENDENCY_RADAR_WORKFLOW_ID => ReadOnlyAssessment {
+            why: "review any existing isolated candidate in its worktree; this report does not authorize landing",
         },
         BUDDY_DAILY_DIGEST_WORKFLOW_ID
         | BUDDY_FRIDAY_RETRO_WORKFLOW_ID
@@ -1816,109 +1633,6 @@ mod tests {
         fx.runtime.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn registered_candidate_proposal_attaches_only_to_native_origin_without_checkpointing() {
-        let fx = ProposalFixture::new().await;
-        for args in [
-            vec!["init", "-b", "main"],
-            vec!["config", "user.name", "Fixture"],
-            vec!["config", "user.email", "fixture@example.invalid"],
-        ] {
-            assert!(std::process::Command::new("git")
-                .args(args)
-                .current_dir(&fx.root)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        }
-        std::fs::write(fx.root.join("source.txt"), "initial\n").unwrap();
-        for args in [vec!["add", "source.txt"], vec!["commit", "-m", "fixture"]] {
-            assert!(std::process::Command::new("git")
-                .args(args)
-                .current_dir(&fx.root)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        }
-        let owner = crate::worktrees::service::WorktreeService::new(
-            fx.app.paths.cache_dir.clone(),
-            fx.root.clone(),
-        )
-        .unwrap();
-        let created = owner
-            .create_worktree(crate::worktrees::types::CreateWorktreeRequest {
-                branch: Some("refact/chat/proposal-fixture".into()),
-                chat_id: Some("candidate-run".into()),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let meta = created.worktree.meta;
-        let mut session = crate::chat::types::ChatSession::new("candidate-run".into());
-        session.thread.worktree = Some(meta.clone());
-        fx.app.chat.sessions.write().await.insert(
-            "candidate-run".into(),
-            std::sync::Arc::new(tokio::sync::Mutex::new(session)),
-        );
-        std::fs::write(meta.root.join("source.txt"), "candidate\n").unwrap();
-        let registry_before = std::fs::read(owner.registry_path()).unwrap();
-        let head = crate::worktrees::git::head_rev(&meta.root).unwrap();
-        let report = serde_json::json!({"family":"isolated_candidate_checkpoint","worktree_id":meta.id,"chat_id":"candidate-run"}).to_string();
-        let work = fx
-            .publish(
-                DEPENDENCY_RADAR_WORKFLOW_ID,
-                "candidate-run",
-                &report,
-                vec![],
-            )
-            .await;
-        let hash = fx
-            .attach(DEPENDENCY_RADAR_WORKFLOW_ID, "candidate-run", &report, work)
-            .await
-            .unwrap();
-        let prepared = fx.prepared(&hash, "project_code").await;
-        assert_eq!(
-            std::fs::read(owner.registry_path()).unwrap(),
-            registry_before
-        );
-        assert_eq!(crate::worktrees::git::head_rev(&meta.root).unwrap(), head);
-        assert_eq!(
-            std::fs::read(meta.root.join("source.txt")).unwrap(),
-            b"candidate\n"
-        );
-        let foreign = fx
-            .publish(
-                DEPENDENCY_RADAR_WORKFLOW_ID,
-                "foreign-candidate",
-                &report,
-                vec![],
-            )
-            .await;
-        assert!(fx
-            .attach(
-                DEPENDENCY_RADAR_WORKFLOW_ID,
-                "foreign-candidate",
-                &report,
-                foreign
-            )
-            .await
-            .is_err());
-        std::fs::write(meta.root.join("source.txt"), "changed after preview\n").unwrap();
-        assert!(crate::buddy::resource_execution::registered_catalog(
-            fx.app.clone(),
-            &fx.runtime,
-            &prepared.spec
-        )
-        .await
-        .unwrap()
-        .preview(&prepared.spec)
-        .await
-        .is_err());
-        fx.runtime.shutdown().await;
-    }
-
     fn grounded() -> SourceCheck {
         SourceCheck {
             scope: "Observed local manifest paths only".into(),
@@ -2048,7 +1762,7 @@ mod tests {
 
     #[test]
     fn skill_author_protocol_is_canonical_and_accepts_only_its_final_fenced_proposal() {
-        let instruction = local_proposal_protocol_instruction(BUDDY_SKILL_AUTHOR_WORKFLOW_ID, None)
+        let instruction = local_proposal_protocol_instruction(BUDDY_SKILL_AUTHOR_WORKFLOW_ID)
             .expect("skill author protocol");
         assert!(instruction.contains("```json\n"));
         assert!(instruction.contains("\"family\":\"markdown_extension\""));
@@ -2057,17 +1771,6 @@ mod tests {
         assert!(instruction.contains("\"description\""));
         assert!(instruction.contains("\"body\""));
         assert!(instruction.contains("grants no authority"));
-        // The candidate vocabulary exists only when the engine already found a registration.
-        assert!(local_proposal_protocol_instruction(DEPENDENCY_RADAR_WORKFLOW_ID, None).is_none());
-        let checkpoint_instruction = local_proposal_protocol_instruction(
-            DEPENDENCY_RADAR_WORKFLOW_ID,
-            Some("native_candidate"),
-        )
-        .unwrap();
-        assert!(checkpoint_instruction.contains("isolated_candidate_checkpoint"));
-        assert!(checkpoint_instruction.contains("creates no worktree"));
-        assert!(checkpoint_instruction.contains("native_candidate"));
-
         let report = concat!(
             "Observed a repeatable workflow gap.\n\n```json\n",
             "{\"family\":\"markdown_extension\",\"kind\":\"skill\",\"name\":\"safe_skill\",\"description\":\"Safe local draft\",\"body\":\"Use retained evidence only.\"}\n",
@@ -2083,17 +1786,19 @@ mod tests {
             &(report.to_string() + "\nApplied it already.")
         )
         .is_none());
+    }
 
-        let checkpoint = r#"{"family":"isolated_candidate_checkpoint","worktree_id":"native_candidate","chat_id":"proposal_run"}"#;
-        assert!(matches!(
-            parse_local_proposal(DEPENDENCY_RADAR_WORKFLOW_ID, checkpoint),
-            Some(WorkflowProposal::IsolatedCandidateCheckpoint { .. })
-        ));
-        assert!(parse_local_proposal(BUDDY_SKILL_AUTHOR_WORKFLOW_ID, checkpoint).is_none());
-        assert!(parse_local_proposal(
-            DEPENDENCY_RADAR_WORKFLOW_ID,
-            r#"{"family":"isolated_candidate_checkpoint","worktree_id":"foreign/candidate","chat_id":"proposal_run"}"#
-        ).is_none());
+    #[test]
+    fn old_candidate_checkpoint_proposal_cannot_prepare_a_mutating_action() {
+        let legacy = r#"{"family":"isolated_candidate_checkpoint","worktree_id":"native_candidate","chat_id":"proposal_run"}"#;
+        assert!(parse_local_proposal(DEPENDENCY_RADAR_WORKFLOW_ID, legacy).is_none());
+        assert!(local_proposal_protocol_instruction(DEPENDENCY_RADAR_WORKFLOW_ID).is_none());
+        assert_eq!(
+            workflow_deliverable_contract(DEPENDENCY_RADAR_WORKFLOW_ID)
+                .unwrap()
+                .action_ids,
+            &[CHECK_SAVED_EVIDENCE_ACTION_ID],
+        );
     }
 
     /// Every family with a registered action offers exactly its own vocabulary, and a report
@@ -2124,7 +1829,7 @@ mod tests {
             ),
         ];
         for (workflow_id, report, vocabulary) in cases {
-            let instruction = local_proposal_protocol_instruction(workflow_id, None)
+            let instruction = local_proposal_protocol_instruction(workflow_id)
                 .unwrap_or_else(|| panic!("{workflow_id} has no protocol"));
             assert!(instruction.contains(vocabulary), "{workflow_id}");
             assert!(instruction.contains("grants no authority"), "{workflow_id}");
@@ -2147,15 +1852,11 @@ mod tests {
         for workflow in AUTONOMOUS_BUDDY_WORKFLOWS {
             if matches!(
                 workflow_action_family(workflow.id),
-                WorkflowActionFamily::SavedEvidenceOnly { .. }
+                WorkflowActionFamily::IsolatedCandidateAssessment
+                | WorkflowActionFamily::SavedEvidenceOnly { .. }
             ) {
                 assert!(
-                    local_proposal_protocol_instruction(workflow.id, None).is_none(),
-                    "{}",
-                    workflow.id
-                );
-                assert!(
-                    local_proposal_protocol_instruction(workflow.id, Some("candidate")).is_none(),
+                    local_proposal_protocol_instruction(workflow.id).is_none(),
                     "{}",
                     workflow.id
                 );

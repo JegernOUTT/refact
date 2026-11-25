@@ -1,12 +1,10 @@
 use super::*;
 use std::sync::Arc;
 
-use axum::body::Body;
-use axum::http::Request;
+use hyper::StatusCode;
 use crate::scheduler::CronStore;
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tower::ServiceExt;
 
 async fn fixture() -> (tempfile::TempDir, AppState) {
     let root = crate::test_paths::tempdir();
@@ -41,19 +39,10 @@ fn cold_file(directory: &Path, id: &str, mode: &str, link_type: Option<&str>, re
 }
 
 async fn request(app: AppState) -> (StatusCode, Value) {
-    let response = super::super::chats_routes()
-        .with_state(app)
-        .oneshot(
-            Request::builder()
-                .uri("/chats/activity")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-    (status, serde_json::from_slice(&body).unwrap())
+    match activity(app).await {
+        Ok(value) => (StatusCode::OK, serde_json::to_value(value).unwrap()),
+        Err(detail) => (StatusCode::INTERNAL_SERVER_ERROR, json!({"detail": detail})),
+    }
 }
 
 fn job(id: &str, chat_id: &str, trigger: Trigger) -> Job {
@@ -420,4 +409,205 @@ async fn activity_missing_storage_is_read_only_and_symlink_storage_is_rejected()
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names, vec![std::ffi::OsString::from("external.json")]);
+}
+
+async fn connect_activity(app: &AppState) -> watch::Receiver<Option<Snapshot>> {
+    let root = active_root(app.gcx.clone()).await.unwrap();
+    subscribe(app, &root)
+}
+
+async fn next_chats(rx: &mut watch::Receiver<Option<Snapshot>>) -> Value {
+    let snapshot = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = rx.borrow_and_update().clone();
+            if let Some(snapshot) = current { break snapshot.unwrap(); }
+            rx.changed().await.unwrap();
+        }
+    }).await.unwrap();
+    serde_json::to_value(&*snapshot).unwrap()
+}
+
+async fn next_changed_chats(rx: &mut watch::Receiver<Option<Snapshot>>) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), rx.changed()).await.unwrap().unwrap();
+    next_chats(rx).await
+}
+
+#[tokio::test]
+async fn activity_shutdown_closes_the_idle_feed_and_refuses_new_subscriptions() {
+    let (_root, app) = fixture().await;
+    let mut snapshots = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut snapshots).await, json!({"chats": []}));
+    app.chat.sessions.1.activity.close();
+    assert!(tokio::time::timeout(Duration::from_secs(5), snapshots.changed()).await.unwrap().is_err());
+    assert!(connect_activity(&app).await.changed().await.is_err());
+}
+
+#[tokio::test]
+async fn activity_stream_shares_cache_and_never_waits_for_session_locks() {
+    let (root, app) = fixture().await;
+    let mut session = ChatSession::new("running".into());
+    session.work_project_root = Some(root.path().to_path_buf());
+    session.runtime.state = SessionState::Generating;
+    let session = Arc::new(Mutex::new(session));
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("running".into(), session.clone());
+    let mut busy = session.lock().await;
+    let mut a = connect_activity(&app).await;
+    assert_eq!(
+        next_chats(&mut a).await["chats"][0]["session_state"],
+        "generating"
+    );
+    let worker_id = || {
+        app.chat
+            .sessions
+            .1
+            .activity
+            .worker
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .task
+            .id()
+    };
+    let first_worker = worker_id();
+    let mut b = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut b).await["chats"][0]["id"], "running");
+    assert_eq!(worker_id(), first_worker);
+
+    busy.runtime.state = SessionState::Idle;
+    busy.runtime.recovery = Some(recovery(RecoveryState::Waiting));
+    busy.increment_version();
+    for body in [&mut a, &mut b] {
+        let snapshot = next_changed_chats(body).await;
+        assert_eq!(snapshot["chats"][0]["session_state"], "idle");
+        assert_eq!(snapshot["chats"][0]["recovery_state"], "waiting");
+    }
+    busy.runtime.recovery = None;
+    busy.increment_version();
+    assert_eq!(next_changed_chats(&mut a).await, json!({"chats": []}));
+    let mut reconnect = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut reconnect).await, json!({"chats": []}));
+}
+
+#[tokio::test]
+async fn activity_stream_resets_on_project_change_even_without_data_changes() {
+    let (root, app) = fixture().await;
+    let other = crate::test_paths::tempdir();
+    let mut session = ChatSession::new("first".into());
+    session.work_project_root = Some(root.path().to_path_buf());
+    session.runtime.state = SessionState::Generating;
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert("first".into(), Arc::new(Mutex::new(session)));
+    let mut body = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut body).await["chats"][0]["id"], "first");
+    *app.gcx.documents_state.workspace_folders.lock().unwrap() = vec![other.path().to_path_buf()];
+    app.chat.sessions.1.activity.project_changed();
+    assert!(tokio::time::timeout(Duration::from_secs(5), body.changed()).await.unwrap().is_err());
+    let mut new = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut new).await, json!({"chats": []}));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn activity_stream_tracks_cold_job_creation_pause_and_deletion() {
+    let (root, app) = fixture().await;
+    persist(&app, &ChatSession::new("scheduled-cold".into())).await;
+    let mut body = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut body).await, json!({"chats": []}));
+    let store = crate::scheduler::JsonFileCronStore::new(root.path()).unwrap();
+    let mut job = job(
+        "activity-cold-job",
+        "scheduled-cold",
+        Trigger::Once {
+            at_ms: 100,
+        },
+    );
+    store.add(job.clone()).await.unwrap();
+    let added = next_changed_chats(&mut body).await;
+    assert_eq!(added["chats"][0]["id"], "scheduled-cold");
+    assert_eq!(added["chats"][0]["schedule_count"], 1);
+    assert_eq!(added["chats"][0]["paused_schedule_count"], 0);
+    assert!(!added.to_string().contains("secret"));
+    job.enabled = false;
+    assert!(store.replace(job.clone()).await.unwrap());
+    let paused = next_changed_chats(&mut body).await;
+    assert_eq!(paused["chats"][0]["paused_schedule_count"], 1);
+    assert!(store.remove(&job.id).await.unwrap());
+    assert_eq!(next_changed_chats(&mut body).await, json!({"chats": []}));
+}
+
+#[tokio::test]
+async fn activity_stream_pushes_in_memory_scheduling_changes_without_trajectory_io() {
+    let (root, app) = fixture().await;
+    let id = format!("session-activity-{}", uuid::Uuid::new_v4());
+    let mut session = ChatSession::new(id.clone());
+    session.work_project_root = Some(root.path().to_path_buf());
+    app.chat
+        .sessions
+        .write()
+        .await
+        .insert(id.clone(), Arc::new(Mutex::new(session)));
+    let mut body = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut body).await, json!({"chats": []}));
+    let store = session_cron_store();
+    let job = job(
+        &id,
+        &id,
+        Trigger::Once {
+            at_ms: 100,
+        },
+    );
+    store.add(job).await.unwrap();
+    let result = next_changed_chats(&mut body).await;
+    assert!(store.remove(&id).await.unwrap());
+    assert_eq!(result["chats"][0]["id"], json!(id));
+    assert_eq!(result["chats"][0]["session_state"], "idle");
+    assert_eq!(result["chats"][0]["schedule_count"], 1);
+    assert_eq!(next_changed_chats(&mut body).await, json!({"chats": []}));
+    assert!(!root.path().join(".refact").exists());
+}
+
+#[tokio::test]
+async fn activity_stream_observes_new_and_removed_cold_recovery() {
+    let (root, app) = fixture().await;
+    let mut body = connect_activity(&app).await;
+    assert_eq!(next_chats(&mut body).await, json!({"chats": []}));
+    let directory = root.path().join(".refact/trajectories");
+    cold_file(
+        &directory,
+        "external",
+        "agent",
+        None,
+        serde_json::to_value(recovery(RecoveryState::Waiting)).unwrap(),
+    );
+    assert_eq!(next_changed_chats(&mut body).await["chats"][0]["id"], "external");
+    std::fs::remove_file(directory.join("external.json")).unwrap();
+    assert_eq!(next_changed_chats(&mut body).await, json!({"chats": []}));
+}
+
+#[test]
+fn activity_disk_events_have_narrow_relevance() {
+    let root = Path::new("project");
+    let journal = Path::new("private/scope/runtime.sqlite");
+    for unrelated in [
+        "project/debug.log",
+        "project/.refact/logs/event.json",
+        "project/.refact/tasks/task/logs/event.json",
+        "project/.refact/trajectories/index.json",
+        "project/.refact/trajectories/index.journal.jsonl",
+        "private/sibling/runtime.sqlite",
+    ] {
+        assert!(path_change(root, journal, Path::new(unrelated), EventKind::Any).is_none());
+    }
+    assert!(matches!(
+        path_change(root, journal, journal, EventKind::Any),
+        Some(SourceChange::Schedule)
+    ));
 }

@@ -2,10 +2,15 @@
 //! Native writers and callers must use the same mutation scope. Cross-process/native
 //! rollout remains closed until all writers participate; this is not a filesystem CAS.
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 static MUTATION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(target_os = "linux")]
+tokio::task_local! { static HELD: Arc<tokio::sync::MutexGuard<'static, ()>>; }
+#[cfg(not(target_os = "linux"))]
 tokio::task_local! { static HELD: (); }
 
 pub async fn with_trajectory_mutation_lock<F: std::future::Future>(future: F) -> F::Output {
@@ -13,7 +18,60 @@ pub async fn with_trajectory_mutation_lock<F: std::future::Future>(future: F) ->
         return future.await;
     }
     let _guard = MUTATION.lock().await;
-    HELD.scope((), future).await
+    #[cfg(target_os = "linux")]
+    let scoped = HELD.scope(Arc::new(_guard), future);
+    #[cfg(not(target_os = "linux"))]
+    let scoped = HELD.scope((), future);
+    scoped.await
+}
+
+pub(super) fn try_with_trajectory_mutation_lock<T>(commit: impl FnOnce() -> T) -> Option<T> {
+    if HELD.try_with(|_| ()).is_ok() {
+        return Some(commit());
+    }
+    let _guard = MUTATION.try_lock().ok()?;
+    Some(commit())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+tokio::task_local! {
+    static TEST_PAUSE_SNAPSHOT_RENAME: std::cell::Cell<Option<(
+        tokio::sync::oneshot::Sender<()>, std::sync::mpsc::Receiver<()>,
+    )>>;
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn rename_ordinary_trajectory_snapshot(
+    tmp: &Path,
+    dest: &Path,
+) -> Result<(), String> {
+    let guard = HELD
+        .try_with(Arc::clone)
+        .map_err(|_| "Ordinary trajectory snapshot rename requires the mutation lock")?;
+    let tmp = tmp.to_path_buf();
+    let dest = dest.to_path_buf();
+    #[cfg(test)]
+    let pause = TEST_PAUSE_SNAPSHOT_RENAME
+        .try_with(std::cell::Cell::take)
+        .ok()
+        .flatten();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some((entered, release)) = pause {
+            entered
+                .send(())
+                .map_err(|_| std::io::Error::other("snapshot rename observer dropped"))?;
+            release
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .map_err(std::io::Error::other)?;
+        }
+        let result = std::fs::rename(tmp, dest);
+        drop(guard);
+        result
+    })
+    .await
+    .map_err(|error| format!("Failed to rename: {error}"))?
+    .map_err(|error| format!("Failed to rename: {error}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,6 +284,100 @@ pub fn recover(root: &Path, identity: &ArchiveIdentity) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_ordinary_snapshot_retains_mutation_lock_through_rename() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let bound = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("chat.json");
+        let tmp = dir.path().join("chat.tmp");
+        std::fs::write(&dest, b"previous snapshot").unwrap();
+        std::fs::write(&tmp, b"replacement snapshot").unwrap();
+
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        let owner = Arc::new(std::sync::OnceLock::new());
+        let writer = tokio::spawn({
+            let tmp = tmp.clone();
+            let dest = dest.clone();
+            let owner = owner.clone();
+            async move {
+                with_trajectory_mutation_lock(async move {
+                    owner.set(HELD.with(Arc::downgrade)).unwrap();
+                    TEST_PAUSE_SNAPSHOT_RENAME
+                        .scope(
+                            std::cell::Cell::new(Some((entered, release))),
+                            with_trajectory_mutation_lock(rename_ordinary_trajectory_snapshot(
+                                &tmp, &dest,
+                            )),
+                        )
+                        .await
+                })
+                .await
+            }
+        });
+
+        let ready = timeout(bound, ready).await;
+        writer.abort();
+        let joined = timeout(bound, writer).await;
+        ready.unwrap().unwrap();
+        assert!(joined.unwrap().unwrap_err().is_cancelled());
+        assert_ne!(owner.get().unwrap().strong_count(), 0);
+        let independent = try_with_trajectory_mutation_lock::<()>(|| panic!("mutation callback ran"));
+        assert!(independent.is_none());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous snapshot");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"replacement snapshot");
+
+        resume.send(()).unwrap();
+        timeout(
+            bound,
+            with_trajectory_mutation_lock(async {
+                assert_eq!(owner.get().unwrap().strong_count(), 0);
+                assert_eq!(std::fs::read(&dest).unwrap(), b"replacement snapshot");
+                assert_eq!(
+                    std::fs::symlink_metadata(&tmp).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound,
+                );
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn failed_ordinary_snapshot_rename_releases_mutation_lock() {
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let bound = Duration::from_secs(10);
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("chat.json");
+        let tmp = dir.path().join("chat.tmp");
+        let retained = dest.join("retained.txt");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(&retained, b"previous contents").unwrap();
+        std::fs::write(&tmp, b"replacement snapshot").unwrap();
+
+        let error = timeout(
+            bound,
+            with_trajectory_mutation_lock(rename_ordinary_trajectory_snapshot(&tmp, &dest)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.starts_with("Failed to rename:"));
+        timeout(bound, with_trajectory_mutation_lock(async {}))
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&retained).unwrap(), b"previous contents");
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"replacement snapshot");
+    }
+
     #[tokio::test]
     async fn archive_coordination_blocks_native_publish_without_sleep() {
         use std::future::Future;

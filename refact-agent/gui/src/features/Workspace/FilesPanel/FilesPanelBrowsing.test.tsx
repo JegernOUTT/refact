@@ -1,9 +1,16 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished } from "vitest";
 
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import { act } from "react-dom/test-utils";
 import { render, screen, waitFor } from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
 import { FilesPanel } from "./FilesPanel";
+import { variantParams, workspaceBusFixture } from "./workspaceBusFixture";
 
 const tree = (path: string, entries: unknown[]) => ({
   path,
@@ -17,15 +24,50 @@ const file = (path: string) => ({
   size: 4,
 });
 
+let busStore: AppStore | undefined;
+
+function renderExplorer(entries: unknown[]) {
+  const treePaths: string[] = [];
+  const bus = workspaceBusFixture(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic !== "workspace.files" || kind !== "tree") return undefined;
+    const path = params.get("path") ?? "";
+    treePaths.push(path);
+    return tree(path, entries);
+  });
+  server.use(...bus.handlers);
+  onTestFinished(() => bus.close());
+  const view = render(<FilesPanel />, {
+    preloadedState: {
+      config: {
+        host: "web",
+        lspPort: 8123,
+        lspUrl: "http://127.0.0.1:8123",
+        themeProps: {},
+      },
+      current_project: { name: "worktree", workspaceRoots: ["/worktree"] },
+    },
+  });
+  busStore = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return { ...view, treePaths };
+}
+
 describe("explicit folder browsing", () => {
+  afterEach(() => {
+    act(() => {
+      busStore?.dispatch(stopEventBus());
+    });
+    busStore = undefined;
+  });
+
   it("validates folder paths and navigates to the parent without changing workspace roots", async () => {
     const requests: string[] = [];
     server.use(
       http.get("*/v1/privacy/policy", () =>
         HttpResponse.json({ policy: { zones: [] }, destinations: [] }),
-      ),
-      http.get("*/v1/files/tree", () =>
-        HttpResponse.json(tree("/worktree", [])),
       ),
       http.post("*/v1/files/browse", async ({ request }) => {
         const { path } = (await request.json()) as { path: string };
@@ -33,11 +75,7 @@ describe("explicit folder browsing", () => {
         return HttpResponse.json(tree(path, []));
       }),
     );
-    const { user, store } = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "worktree", workspaceRoots: ["/worktree"] },
-      },
-    });
+    const { user, store } = renderExplorer([]);
     await user.click(screen.getByRole("button", { name: "More options" }));
     await user.click(screen.getByRole("menuitem", { name: "Browse folder…" }));
     const input = screen.getByRole("textbox", { name: "Absolute file path" });
@@ -69,14 +107,9 @@ describe("explicit folder browsing", () => {
       http.get("*/v1/privacy/policy", () =>
         HttpResponse.json({ policy: { zones: [] }, destinations: [] }),
       ),
-      http.get("*/v1/files/tree", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        requests.push(`GET:${path}`);
-        return HttpResponse.json(tree(path, [file("/worktree/current.txt")]));
-      }),
       http.post("*/v1/files/browse", async ({ request }) => {
         const { path } = (await request.json()) as { path: string };
-        requests.push(`POST:${path}`);
+        requests.push(path);
         return HttpResponse.json(
           tree(
             path,
@@ -87,11 +120,9 @@ describe("explicit folder browsing", () => {
         );
       }),
     );
-    const { user, store } = render(<FilesPanel />, {
-      preloadedState: {
-        current_project: { name: "worktree", workspaceRoots: ["/worktree"] },
-      },
-    });
+    const { user, store, treePaths } = renderExplorer([
+      file("/worktree/current.txt"),
+    ]);
     expect(
       await screen.findByRole("treeitem", { name: "current.txt" }),
     ).toBeVisible();
@@ -110,9 +141,8 @@ describe("explicit folder browsing", () => {
       path: "/outside/notes.txt",
       manual: true,
     });
-    expect(requests).toContain("POST:/");
-    expect(requests).toContain("POST:/outside");
-    expect(requests).not.toContain("GET:/outside");
+    expect(requests).toEqual(["/", "/outside"]);
+    expect(treePaths).toEqual(["/worktree"]);
     expect(store.getState().current_project.workspaceRoots).toEqual([
       "/worktree",
     ]);

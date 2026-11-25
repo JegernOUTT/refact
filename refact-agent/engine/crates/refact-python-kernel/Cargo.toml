@@ -8,6 +8,7 @@ default = []
 typecheck = ["dep:monty-type-checking"]
 
 [dependencies]
+base64.workspace = true
 refact-files = { path = "../refact-files" }
 refact-privacy = { path = "../refact-privacy" }
 refact-worktrees = { path = "../refact-worktrees" }

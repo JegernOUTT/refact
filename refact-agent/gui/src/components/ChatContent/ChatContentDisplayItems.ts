@@ -635,7 +635,9 @@ function hasItems(value: readonly unknown[] | null | undefined): boolean {
   return Array.isArray(value) && value.length > 0;
 }
 
-export function hasThinkingText(message: AssistantMessage): boolean {
+export function hasThinkingText(
+  message: Pick<AssistantMessage, "thinking_blocks">,
+): boolean {
   return (message.thinking_blocks ?? []).some(
     (block) =>
       Boolean(block.thinking?.trim()) ||
@@ -660,15 +662,20 @@ function isEmptyAssistant(message: AssistantMessage): boolean {
   );
 }
 
+export function isActivateSkillOnly(
+  toolCalls: readonly { function: { name?: string } }[],
+): boolean {
+  return (
+    toolCalls.length > 0 &&
+    toolCalls.every((tc) => isToolName(tc.function.name, "activate_skill"))
+  );
+}
+
 function isHiddenActivateSkillOnlyAssistant(
   message: AssistantMessage,
 ): boolean {
   const toolCalls = message.tool_calls ?? [];
-  return (
-    toolCalls.length > 0 &&
-    toolCalls.every((tc) => isToolName(tc.function.name, "activate_skill")) &&
-    !assistantHasVisibleContent(message)
-  );
+  return isActivateSkillOnly(toolCalls) && !assistantHasVisibleContent(message);
 }
 
 function assistantDisplayClass(
@@ -732,7 +739,6 @@ function hasDiffChunks(diffs: DiffMessage[]): boolean {
 }
 
 function isEmptyUserMessage(message: UserMessage): boolean {
-  if (hasItems(message.checkpoints)) return false;
   if (typeof message.content === "string") return isBlankText(message.content);
   return !hasItems(message.content);
 }

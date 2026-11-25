@@ -90,8 +90,11 @@ test("sending from Buddy posts only a user message to the companion chat", async
         .filter((command) => command.chatId === "buddy-fixture")
         .map((command) => command.type),
     );
-  await expect.poll(companionCommands).toContain("user_message");
-  expect(await companionCommands()).toEqual(["user_message"]);
+  await expect.poll(companionCommands).toContain("user_message_versioned");
+  expect(await companionCommands()).toEqual([
+    "open_chat",
+    "user_message_versioned",
+  ]);
 });
 
 test("needs-you rows open the source chat and keep the popover open", async ({

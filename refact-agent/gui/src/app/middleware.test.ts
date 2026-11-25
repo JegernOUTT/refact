@@ -2,6 +2,7 @@ import { waitFor } from "@testing-library/react";
 import type { UnknownAction } from "@reduxjs/toolkit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setUpStore, type RootState } from "./store";
+import { setError } from "../features/Errors/errorsSlice";
 import { chatReducer } from "../features/Chat/Thread/reducer";
 import {
   closeThread,
@@ -43,7 +44,6 @@ import type { ChatEventEnvelope } from "../services/refact/chatSubscription";
 import { http, HttpResponse } from "msw";
 import { server } from "../utils/mockServer";
 import { filesApi } from "../services/refact/files";
-import { gitReadApi } from "../services/refact/gitRead";
 import { applyLiveFileUpdate } from "../features/Workspace/FilesPanel";
 import {
   sessionAdded,
@@ -624,145 +624,6 @@ describe("workspace routing middleware", () => {
         authoritative: true,
       });
     });
-  });
-
-  it("coalesces accepted diff refreshes for loaded tree parents and the active Git root", async () => {
-    const root = "/workspace";
-    const parent = `${root}/src`;
-    let treeRequests = 0;
-    let gitRequests = 0;
-    server.use(
-      http.get("*/v1/files/tree", ({ request }) => {
-        if (new URL(request.url).searchParams.get("path") === parent) {
-          treeRequests += 1;
-        }
-        return HttpResponse.json({
-          path: parent,
-          entries: [],
-          truncated: false,
-        });
-      }),
-      http.get("*/v1/files/read", ({ request }) => {
-        const path = new URL(request.url).searchParams.get("path") ?? "";
-        return HttpResponse.json({
-          path,
-          content: "content\n",
-          language: "typescript",
-          size: 8,
-          truncated: false,
-          line_start: null,
-          line_end: null,
-          mtime_ms: 1,
-        });
-      }),
-      http.get("*/v1/git/status", () => {
-        gitRequests += 1;
-        return HttpResponse.json({
-          roots: [
-            {
-              root,
-              branch: "main",
-              head_detached: false,
-              ahead: 0,
-              behind: 0,
-              staged: [],
-              unstaged: [],
-              untracked_included: true,
-            },
-          ],
-        });
-      }),
-    );
-    const store = setUpStore({
-      config: { host: "web", lspPort: 8001, themeProps: {} },
-      current_project: { name: "workspace", workspaceRoots: [root] },
-      chat: makeChatState("chat-a", ["chat-a"]),
-      workspace: {
-        tabs: [chatSurface("chat-a")],
-        activeTabId: chatSurface("chat-a"),
-        groups: {},
-      },
-      filesPanel: {
-        expandedDirectories: [parent],
-        selectedPath: null,
-        showIgnored: false,
-        viewerTarget: null,
-        viewerTargets: {},
-        liveUpdatesByChat: {},
-        player: {
-          chatId: null,
-          steps: [],
-          index: 0,
-          status: "idle",
-          speed: 1,
-        },
-      },
-      gitPanel: {
-        contexts: {
-          "chat:chat-a": { activeRoot: root, selectedFile: null },
-        },
-      },
-    });
-    const treeRequest = store.dispatch(
-      filesApi.endpoints.getFilesTree.initiate(parent),
-    );
-    const gitRequest = store.dispatch(
-      gitReadApi.endpoints.getGitStatus.initiate([root]),
-    );
-    await waitFor(() => {
-      expect(treeRequests).toBe(1);
-      expect(gitRequests).toBe(1);
-    });
-
-    const dispatchDiff = (seq: string, path: string, fileAction: string) =>
-      store.dispatch(
-        applyChatEvent({
-          chat_id: "chat-a",
-          seq,
-          type: "message_added",
-          index: Number(seq),
-          message: {
-            role: "diff",
-            tool_call_id: `edit-${seq}`,
-            content: [
-              {
-                file_name: path,
-                file_action: fileAction,
-                line1: 1,
-                line2: 1,
-                lines_remove: "",
-                lines_add: "content\n",
-              },
-            ],
-          },
-        }),
-      );
-
-    dispatchDiff("1", `${parent}/created.ts`, "add");
-    await waitFor(() => {
-      expect(treeRequests).toBe(2);
-      expect(gitRequests).toBe(2);
-    });
-
-    dispatchDiff("2", `${parent}/created.ts`, "remove");
-    await waitFor(() => {
-      expect(treeRequests).toBe(3);
-      expect(gitRequests).toBe(3);
-    });
-
-    dispatchDiff("3", `${parent}/one.ts`, "edit");
-    dispatchDiff("4", `${parent}/two.ts`, "edit");
-    dispatchDiff("5", `${parent}/three.ts`, "edit");
-    await waitFor(() => {
-      expect(treeRequests).toBe(4);
-      expect(gitRequests).toBe(4);
-    });
-    await new Promise((resolve) => setTimeout(resolve, 350));
-    expect(treeRequests).toBe(4);
-    expect(gitRequests).toBe(4);
-
-    treeRequest.unsubscribe();
-    gitRequest.unsubscribe();
   });
 
   it("keeps the latest revision when rereads finish out of order", async () => {
@@ -1543,7 +1404,13 @@ describe("context limit middleware", () => {
       chat: {
         current_thread_id: THREAD_ID,
         open_thread_ids: [THREAD_ID],
-        threads: { [THREAD_ID]: makeThread(THREAD_ID) },
+        threads: {
+          [THREAD_ID]: {
+            ...makeThread(THREAD_ID),
+            settings_revision: "r0",
+            settings_last_observed_revision: "r0",
+          },
+        },
         system_prompt: {},
         tool_use: "explore" as const,
         sse_refresh_requested: null,
@@ -1556,10 +1423,11 @@ describe("context limit middleware", () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     const body = JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)) as {
       type?: string;
-      patch?: Record<string, unknown>;
+      mutation?: { expected_revision: string; patch: Record<string, unknown> };
     };
-    expect(body.type).toBe("set_params");
-    expect(body.patch).toEqual({ auto_compression_cap: expected });
+    expect(body.type).toBe("set_params_versioned");
+    expect(body.mutation?.expected_revision).toBe("r0");
+    expect(body.mutation?.patch).toEqual({ auto_compression_cap: expected });
   });
 
   it.each([1000000, null])(
@@ -1570,7 +1438,11 @@ describe("context limit middleware", () => {
         .fn<typeof fetch>()
         .mockResolvedValue(new Response(null, { status: 200 }));
       vi.stubGlobal("fetch", fetchMock);
-      const thread = makeThread(THREAD_ID);
+      const thread = {
+        ...makeThread(THREAD_ID),
+        settings_revision: "r0",
+        settings_last_observed_revision: "r0",
+      };
       thread.thread.context_tokens_cap = 200000;
       thread.thread.auto_compression_cap = 180000;
 
@@ -1597,11 +1469,15 @@ describe("context limit middleware", () => {
       expect(init).toBeDefined();
       const body = JSON.parse(String(init?.body)) as {
         type?: string;
-        patch?: Record<string, unknown>;
+        mutation?: {
+          expected_revision: string;
+          patch: Record<string, unknown>;
+        };
       };
 
-      expect(body.type).toBe("set_params");
-      expect(body.patch).toEqual({ context_tokens_cap: value });
+      expect(body.type).toBe("set_params_versioned");
+      expect(body.mutation?.expected_revision).toBe("r0");
+      expect(body.mutation?.patch).toEqual({ context_tokens_cap: value });
       expect(fetchMock.mock.calls[0]?.[0]).toContain(
         `/chats/${THREAD_ID}/commands`,
       );
@@ -1622,7 +1498,11 @@ describe("context limit middleware", () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(null, { status: 200 }));
-    const thread = makeThread(THREAD_ID);
+    const thread = {
+      ...makeThread(THREAD_ID),
+      settings_revision: "r0",
+      settings_last_observed_revision: "r0",
+    };
     thread.thread.model = "old-model";
     thread.thread.modelMaximumContextTokens = 8192;
     thread.thread.currentMaximumContextTokens = 8192;
@@ -1655,11 +1535,12 @@ describe("context limit middleware", () => {
     expect(init).toBeDefined();
     const body = JSON.parse(String(init?.body)) as {
       type?: string;
-      patch?: Record<string, unknown>;
+      mutation?: { expected_revision: string; patch: Record<string, unknown> };
     };
 
-    expect(body.type).toBe("set_params");
-    expect(body.patch).toEqual({
+    expect(body.type).toBe("set_params_versioned");
+    expect(body.mutation?.expected_revision).toBe("r0");
+    expect(body.mutation?.patch).toEqual({
       model: "new-model",
     });
     expect(
@@ -1672,7 +1553,11 @@ describe("context limit middleware", () => {
     const fetchMock = vi
       .fn<typeof fetch>()
       .mockResolvedValue(new Response(null, { status: 200 }));
-    const thread = makeThread(THREAD_ID);
+    const thread = {
+      ...makeThread(THREAD_ID),
+      settings_revision: "r0",
+      settings_last_observed_revision: "r0",
+    };
     thread.thread.modelMaximumContextTokens = 128000;
     thread.thread.currentMaximumContextTokens = 128000;
     vi.stubGlobal("fetch", fetchMock);
@@ -1742,29 +1627,12 @@ describe("providers rejection middleware", () => {
     };
   }
 
-  const providersFetchRejected = rejection(
-    "executeQuery",
-    "getConfiguredProviders",
-    undefined,
-    "boom",
-  );
   const providerUpdateRejected = rejection(
     "executeMutation",
     "updateProvider",
     { providerName: "openai", settings: {} },
     "boom",
   );
-
-  it("uses fetch-specific fallback text for a getConfiguredProviders rejection", () => {
-    const store = makeStore();
-
-    store.dispatch(providersFetchRejected);
-
-    expect(store.getState().error.capsProviders.message).toBe(
-      "fetching providers from lsp",
-    );
-    expect(store.getState().error.message).toBeNull();
-  });
 
   it("keeps the mutation fallback text for an updateProvider rejection", () => {
     const store = makeStore();
@@ -1778,11 +1646,16 @@ describe("providers rejection middleware", () => {
   it("does not let a stored caps/providers error swallow a route rejection", () => {
     const store = makeStore();
 
-    store.dispatch(providersFetchRejected);
+    store.dispatch(
+      setError({
+        message: "provider catalog unavailable",
+        source: "caps_providers",
+      }),
+    );
     store.dispatch(providerUpdateRejected);
 
     expect(store.getState().error.capsProviders.message).toBe(
-      "fetching providers from lsp",
+      "provider catalog unavailable",
     );
     expect(store.getState().error.message).toBe("provider update error.");
   });

@@ -1,6 +1,5 @@
 package com.smallcloud.refactai.lsp
 
-import com.google.gson.Gson
 import com.google.gson.JsonObject
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
@@ -8,12 +7,29 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
+import com.intellij.openapi.util.Disposer
 import com.intellij.util.concurrency.AppExecutorUtil
 import com.intellij.util.messages.MessageBus
 import com.intellij.util.messages.Topic
 import com.smallcloud.refactai.Resources
+import com.smallcloud.refactai.eventbus.BusClock
+import com.smallcloud.refactai.eventbus.BusEndpoint
+import com.smallcloud.refactai.eventbus.BusFailure
+import com.smallcloud.refactai.eventbus.BusLifecycle
+import com.smallcloud.refactai.eventbus.BusLost
+import com.smallcloud.refactai.eventbus.BusNotification
+import com.smallcloud.refactai.eventbus.BusOwner
+import com.smallcloud.refactai.eventbus.BusOwnerOptions
+import com.smallcloud.refactai.eventbus.BusTransport
+import com.smallcloud.refactai.eventbus.ControlRecord
+import com.smallcloud.refactai.eventbus.EngineIdentity
+import com.smallcloud.refactai.eventbus.HttpBusTransport
+import com.smallcloud.refactai.eventbus.NativeBusState
+import com.smallcloud.refactai.eventbus.SystemBusClock
+import com.smallcloud.refactai.eventbus.ViewRelay
+import com.smallcloud.refactai.eventbus.WorkerHealth
+import com.smallcloud.refactai.eventbus.WorkerState
 import com.smallcloud.refactai.getThisPlugin
-import com.smallcloud.refactai.io.ConnectionStatus
 import com.smallcloud.refactai.io.InferenceGlobalContextChangedNotifier
 import com.smallcloud.refactai.notifications.emitError
 import com.smallcloud.refactai.notifications.emitWarning
@@ -22,8 +38,14 @@ import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -33,7 +55,7 @@ interface LSPProcessHolderChangedNotifier {
     fun capabilitiesChanged(newCaps: LSPCapabilities) {}
     fun lspIsActive(isActive: Boolean) {}
     fun backendConnectionStatusChanged(newStatus: LSPBackendConnectionStatus) {}
-    fun ragStatusChanged(ragStatus: RagStatus) {}
+    fun indexingStatusChanged(status: IndexingClientState?) {}
 
     companion object {
         val TOPIC = Topic.create(
@@ -79,31 +101,58 @@ private data class BinaryResolutionFailure(
 
 private data class KnownDaemonPort(val generation: Long, val port: Int)
 
-private const val WORKER_HEALTH_FAILURE_THRESHOLD = 3
 private const val STARTUP_RETRY_BASE_MS = 1_000L
 private const val STARTUP_RETRY_MAX_MS = 30_000L
 private const val WORKSPACE_BUSY_RETRY_BASE_MS = 5_000L
 private const val WORKSPACE_BUSY_RETRY_MAX_MS = 60_000L
+private const val CUSTOMIZATION_WAIT_MS = 10_000L
+
+enum class IndexingRefreshResult { CHECKED, UNAVAILABLE, FAILED }
 
 open class LSPProcessHolder(val project: Project) : Disposable {
     @Volatile
     private var isDisposed = false
     private var lastConfig: LSPConfig? = null
     private val messageBus: MessageBus = ApplicationManager.getApplication().messageBus
+    @Volatile
     private var isWorking_ = false
-    private val healthCheckerScheduler = AppExecutorUtil.createBoundedScheduledExecutorService(
-        "SMCLSPHealthCheckerScheduler", 1
-    )
-    var ragStatusCache: RagStatus? = null
-    private val ragStatusCheckerScheduler = AppExecutorUtil.createBoundedScheduledExecutorService(
-        "SMCLSPRagStatusCheckerScheduler", 1
-    )
+    @Volatile
+    var indexingStatus: IndexingClientState? = null
+        private set
+    @Volatile
+    private var createdBusExecutor: Executor? = null
+    private val busStarted = AtomicBoolean(false)
+    @Volatile
+    private var busGeneration = -1L
+    @Volatile
+    private var busAttachment: DaemonProject? = null
+    private val notificationListeners = CopyOnWriteArrayList<(BusNotification) -> Unit>()
+    private val customizationWaiters = CopyOnWriteArrayList<CompletableFuture<JsonObject>>()
+    private val startupRetry = AtomicReference<ScheduledFuture<*>?>(null)
+    private val bus: BusOwner by lazy {
+        val executor = busExecutor().also { createdBusExecutor = it }
+        BusOwner(busTransport(), BusWatcher(), BusOwnerOptions(log = { logger.debug(it) }), executor, busClock())
+    }
+    private val nativeState: NativeBusState by lazy { NativeBusState(bus, NativeSink()) { logger.debug(it) } }
+
+    protected open fun runOnUiThread(block: () -> Unit) {
+        ApplicationManager.getApplication().invokeLater(block, com.intellij.openapi.application.ModalityState.any())
+    }
+
+    protected open fun busExecutor(): Executor = AppExecutorUtil.createBoundedApplicationPoolExecutor("RefactEventBus", 1)
+
+    protected open fun busTransport(): BusTransport = HttpBusTransport(AppExecutorUtil.getAppExecutorService())
+
+    protected open fun busClock(): BusClock = SystemBusClock(AppExecutorUtil.getAppScheduledExecutorService())
+
     private val lifecycleScheduler = AppExecutorUtil.createBoundedScheduledExecutorService(
         "SMCLSPLifecycleScheduler", 1
     )
     private val lifecycleWorkerRunning = AtomicBoolean(false)
     private val lifecycleStartRequested = AtomicBoolean(false)
     private val lifecycleRestartRequested = AtomicBoolean(false)
+    private val lifecycleRecovery = AtomicReference<Pair<Long, DaemonProject?>?>(null)
+    private val recoveryAttempted = AtomicBoolean(false)
     private val lifecycleReason = AtomicReference("initial")
     private val processStartLock = Any()
     @Volatile
@@ -111,13 +160,9 @@ open class LSPProcessHolder(val project: Project) : Disposable {
     @Volatile
     private var startupInProgress = false
     @Volatile
-    private var nextHealthCheckAtMs = 0L
-    @Volatile
-    private var healthBackoffMs = 1_000L
+    private var retryBackoffMs = 1_000L
     @Volatile
     private var binaryResolutionFailure: BinaryResolutionFailure? = null
-    @Volatile
-    private var consecutiveWorkerHealthFailures = 0
     @Volatile
     private var backendConnectionStatus: LSPBackendConnectionStatus = LSPBackendConnectionStatus.CONNECTING
     @Volatile
@@ -152,6 +197,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         set(newValue) {
             if (isWorking_ == newValue) return
             isWorking_ = newValue
+            if (!newValue) stopEventBus()
             if (!project.isDisposed) {
                 project.messageBus.syncPublisher(LSPProcessHolderChangedNotifier.TOPIC).lspIsActive(newValue)
             }
@@ -199,6 +245,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
 
     private fun invalidateDaemonIdentity() {
         daemonIdentityGeneration.incrementAndGet()
+        stopEventBus()
         knownDaemonPort = null
         versions.set(initialRuntimeVersions())
         workerVersionIdentity = null
@@ -254,7 +301,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         setBackendConnectionStatus(LSPBackendConnectionStatus.FAILED)
     }
 
-    private fun startupRetryHeld(nowMs: Long = healthNowMs()): Boolean {
+    private fun startupRetryHeld(nowMs: Long = clockMs()): Boolean {
         val retryAfterMs = startupRetryAfterMs ?: return false
         if (nowMs >= retryAfterMs) return false
         logger.debug("Holding LSP startup retry until $retryAfterMs")
@@ -267,9 +314,9 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         val cap = if (busy) WORKSPACE_BUSY_RETRY_MAX_MS else STARTUP_RETRY_MAX_MS
         val delayMs = (base shl startupFailureCount.coerceIn(0, 6)).coerceAtMost(cap)
         startupFailureCount += 1
-        val retryAfterMs = healthNowMs() + delayMs
+        val retryAfterMs = clockMs() + delayMs
         startupRetryAfterMs = retryAfterMs
-        nextHealthCheckAtMs = maxOf(nextHealthCheckAtMs, retryAfterMs)
+        scheduleStartupRetry(delayMs)
         publishFailed(issue)
     }
 
@@ -330,35 +377,38 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         return isDisposed || project.isDisposed
     }
 
-    private fun retrySuppressedByBinaryResolutionFailure(nowMs: Long = healthNowMs()): Boolean {
+    private fun retrySuppressedByBinaryResolutionFailure(nowMs: Long = clockMs()): Boolean {
         val failure = binaryResolutionFailure ?: return false
         if (nowMs >= failure.retryAfterMs) return false
         logger.debug("Suppressing binary resolution retry until ${failure.retryAfterMs}; failedAt=${failure.failedAtMs}: ${failure.message}")
         setBackendConnectionStatus(LSPBackendConnectionStatus.FAILED)
-        nextHealthCheckAtMs = maxOf(nextHealthCheckAtMs, failure.retryAfterMs)
         return true
     }
 
     private fun recordBinaryResolutionFailure(message: String) {
-        val nowMs = healthNowMs()
-        val retryAfterMs = nowMs + healthBackoffMs
-        binaryResolutionFailure = BinaryResolutionFailure(message, nowMs, retryAfterMs)
-        nextHealthCheckAtMs = retryAfterMs
-        healthBackoffMs = (healthBackoffMs * 2).coerceAtMost(30_000L)
+        val nowMs = clockMs()
+        val delayMs = retryBackoffMs
+        binaryResolutionFailure = BinaryResolutionFailure(message, nowMs, nowMs + delayMs)
+        retryBackoffMs = (retryBackoffMs * 2).coerceAtMost(30_000L)
+        scheduleStartupRetry(delayMs)
         publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.ENGINE_RESOLUTION))
+    }
+
+    /** One-shot retry of a failed attach at the end of its hold; there is no periodic health loop. */
+    protected open fun scheduleStartupRetry(delayMs: Long) {
+        if (isDisposed || project.isDisposed) return
+        val task = try {
+            lifecycleScheduler.schedule({
+                if (!shouldAbortLifecycleWork()) ensureStartedAsync("startup-retry")
+            }, delayMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+            return
+        }
+        startupRetry.getAndSet(task)?.cancel(false)
     }
 
     private fun clearBinaryResolutionFailure() {
         binaryResolutionFailure = null
-    }
-
-    private fun resetWorkerHealthFailures() {
-        consecutiveWorkerHealthFailures = 0
-    }
-
-    private fun workerHealthFailureThresholdReached(): Boolean {
-        consecutiveWorkerHealthFailures += 1
-        return consecutiveWorkerHealthFailures >= WORKER_HEALTH_FAILURE_THRESHOLD
     }
 
     private fun requestLifecycleWork(reason: String, restart: Boolean) {
@@ -370,7 +420,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
 
             if (restart) {
                 clearBinaryResolutionFailure()
-                resetWorkerHealthFailures()
+                recoveryAttempted.set(false)
                 invalidateDaemonIdentity()
                 setBackendConnectionStatus(LSPBackendConnectionStatus.CONNECTING)
             } else if (retrySuppressedByBinaryResolutionFailure() || startupRetryHeld()) {
@@ -411,9 +461,11 @@ open class LSPProcessHolder(val project: Project) : Disposable {
     private fun runLifecycleWorker() {
         try {
             while (!isDisposed && !project.isDisposed) {
+                lifecycleRecovery.getAndSet(null)?.let { (generation, attachment) -> recoverWorkerNow(generation, attachment) }
                 val shouldRestart = lifecycleRestartRequested.getAndSet(false)
                 val shouldStart = lifecycleStartRequested.getAndSet(false)
                 if (!shouldRestart && !shouldStart) {
+                    if (lifecycleRecovery.get() != null) continue
                     break
                 }
 
@@ -429,7 +481,9 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             logger.warn("Exception during lifecycle worker: ${e.message}")
         } finally {
             lifecycleWorkerRunning.set(false)
-            if (!isDisposed && !project.isDisposed && (lifecycleStartRequested.get() || lifecycleRestartRequested.get())) {
+            if (!isDisposed && !project.isDisposed &&
+                (lifecycleStartRequested.get() || lifecycleRestartRequested.get() || lifecycleRecovery.get() != null)
+            ) {
                 scheduleLifecycleWorkerIfNeeded()
             }
         }
@@ -473,7 +527,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
     }
 
     fun hasPendingLifecycleWork(): Boolean {
-        return lifecycleStartRequested.get() || lifecycleRestartRequested.get() || lifecycleWorkerRunning.get()
+        return lifecycleStartRequested.get() || lifecycleRestartRequested.get() || lifecycleRecovery.get() != null || lifecycleWorkerRunning.get()
     }
 
     fun ensureStartedIfNeeded(reason: String = "external-request") {
@@ -531,53 +585,6 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             })
 
         Runtime.getRuntime().addShutdownHook(exitThread)
-
-        healthCheckerScheduler.scheduleWithFixedDelay({
-            try {
-                runHealthCheckOnce()
-            } catch (e: RejectedExecutionException) {
-                if (e.message?.contains("Already shutdown") == true) {
-                    logger.info("Ignoring RejectedExecutionException during health check: ${e.message}")
-                } else {
-                    logger.warn("Unexpected RejectedExecutionException during health check: ${e.message}")
-                }
-            } catch (e: Exception) {
-                logger.warn("Exception during health check: ${e.message}")
-            }
-        }, 1, 1, TimeUnit.SECONDS)
-        ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 1000, TimeUnit.MILLISECONDS)
-    }
-
-    protected open fun runHealthCheckOnce() {
-        if (isDisposed || project.isDisposed) {
-            logger.info("Skipping health check for disposed LSPProcessHolder or project")
-            return
-        }
-
-        if (lastConfig == null || startupInProgress) return
-        if (healthNowMs() < nextHealthCheckAtMs) return
-        if (attachedProject == null || !isWorking) {
-            val retryingBinaryResolutionFailure = binaryResolutionFailure != null
-            ensureStartedAsync("health-check-daemon-detached-or-unready")
-            if (!retryingBinaryResolutionFailure) {
-                deferHealthRetry()
-            }
-            return
-        }
-        if (!probeAttachedWorker()) {
-            if (!workerHealthFailureThresholdReached()) {
-                logger.warn("LSP health probe failed; waiting for consecutive failure threshold")
-                return
-            }
-            logger.warn("LSP health probe failed repeatedly; restarting attached worker")
-            clearAttachedProjectState(preserveConfig = true, detach = true)
-            publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK))
-            ensureStartedAsync("health-check-worker-unreachable")
-            deferHealthRetry()
-            return
-        }
-        resetWorkerHealthFailures()
-        resetHealthBackoff()
     }
 
     open fun settingsChanged(reason: String = "settings-changed") {
@@ -628,6 +635,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         ) {
             attachedIdentityGeneration = generation
             setBackendConnectionStatus(LSPBackendConnectionStatus.READY)
+            attachedProject?.let { attachBus(generation, it) }
             return
         }
 
@@ -696,12 +704,12 @@ open class LSPProcessHolder(val project: Project) : Disposable {
                 return
             }
             stage = LSPStartupStage.LSP_ATTACH
+            stopEventBus()
             prepareWorkerVersionIdentity(openedProject)
             attachedProject = openedProject
             attachedIdentityGeneration = generation
             attachedConfiguredPort = configuredPort
             isWorking = true
-            refreshAttachedWorkerState()
             if (attachedProject !== openedProject || !isWorking) return
             if (identityIsStale(generation)) {
                 discardStaleAttachment(openedProject)
@@ -719,10 +727,10 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             }
             if (attachedProject !== openedProject || !isWorking) return
             setBackendConnectionStatus(LSPBackendConnectionStatus.READY)
+            attachBus(generation, openedProject)
             clearBinaryResolutionFailure()
             clearStartupRetryHold()
-            resetWorkerHealthFailures()
-            resetHealthBackoff()
+            resetRetryBackoff()
             logger.info("LSP daemon attach finished in ${System.currentTimeMillis() - startedAt}ms (working=$isWorking)")
         } catch (e: Exception) {
             logger.warn("LSP daemon attach failed: ${e.message}", e)
@@ -806,22 +814,6 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         return RESOLVED_ENGINE_VERSION ?: Resources.version
     }
 
-    protected open fun refreshAttachedWorkerState() {
-        val generation = daemonIdentityGeneration.get()
-        val attachment = attachedProject
-        val info = getBuildInfo()
-        if (!versionOwnerIsCurrent(generation, attachment)) return
-        buildInfo = info
-        versions.updateAndGet { it.copy(worker = workerVersionObservation(info)) }
-        logger.warn("LSP binary build info $buildInfo")
-        val caps = getCaps()
-        if (!versionOwnerIsCurrent(generation, attachment)) return
-        capabilities = caps
-        val customization = fetchCustomizationFromServer()
-        if (!versionOwnerIsCurrent(generation, attachment)) return
-        customization?.also { customizationCache = it }
-    }
-
     private fun prepareWorkerVersionIdentity(openedProject: DaemonProject) {
         val identity = openedProject.projectId to openedProject.baseUrl
         if (workerVersionIdentity != null && workerVersionIdentity != identity) {
@@ -834,27 +826,36 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         lspProjectInitialize(this, project)
     }
 
+    /** The latest customization the engine published on the bus, waiting (bounded) for the first one. */
     open fun fetchCustomization(): JsonObject? {
         logIfBlockingOperationOnEdt("fetchCustomization")
         customizationCache?.let { return it }
         if (baseUrlOrNull() == null) {
             ensureStartedIfNeeded("fetch-customization")
         }
-        val server = fetchCustomizationFromServer()
-        customizationCache = server
-        return server
+        return awaitCustomization()
     }
 
     fun getCachedCustomization(): JsonObject? {
         return customizationCache
     }
 
-    private fun shouldWakeAndRetry(error: Throwable?): Boolean {
-        return isRecoverableHttpStatus(error)
-    }
-
-    protected open fun sleepBeforeWakeRetry(attempt: Int) {
-        Thread.sleep((attempt * 100L).coerceAtMost(300L))
+    private fun awaitCustomization(): JsonObject? {
+        val waiter = CompletableFuture<JsonObject>()
+        customizationWaiters.add(waiter)
+        try {
+            customizationCache?.let { return it }
+            return waiter.get(CUSTOMIZATION_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            return null
+        } catch (_: java.util.concurrent.ExecutionException) {
+            return null
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            return null
+        } finally {
+            customizationWaiters.remove(waiter)
+        }
     }
 
     fun wakeWorkerForRetry(reason: String): Boolean {
@@ -895,6 +896,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
                 discardStaleAttachment(openedProject)
                 return false
             }
+            stopEventBus()
             prepareWorkerVersionIdentity(openedProject)
             attachedProject = openedProject
             attachedIdentityGeneration = generation
@@ -902,7 +904,6 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             stage = LSPStartupStage.LSP_ATTACH
             lastConfig = config
             isWorking = true
-            refreshAttachedWorkerState()
             if (attachedProject !== openedProject || !isWorking) return false
             if (identityIsStale(generation)) {
                 discardStaleAttachment(openedProject)
@@ -915,10 +916,10 @@ open class LSPProcessHolder(val project: Project) : Disposable {
             }
             if (attachedProject !== openedProject || !isWorking) return false
             setBackendConnectionStatus(LSPBackendConnectionStatus.READY)
+            attachBus(generation, openedProject)
             clearBinaryResolutionFailure()
             clearStartupRetryHold()
-            resetWorkerHealthFailures()
-            resetHealthBackoff()
+            resetRetryBackoff()
             true
         } catch (e: Exception) {
             logger.warn("LSP wake retry failed: ${e.message}")
@@ -932,81 +933,160 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         }
     }
 
-    private fun <T> withWakeRetry(reason: String, block: () -> T?): T? {
-        repeat(3) { attempt ->
-            try {
-                return block()
-            } catch (e: Exception) {
-                logger.warn("LSP $reason error ${e.message}")
-                if (attempt < 2 && shouldWakeAndRetry(e)) {
-                    if (!wakeWorkerForRetry("$reason-${attempt + 1}")) return null
-                    sleepBeforeWakeRetry(attempt + 1)
-                } else {
-                    return null
-                }
+    /** Explicit Refresh: a targeted resync of the indexing projection; nothing is requested from the index. */
+    internal fun refreshIndexingStatus(report: (IndexingRefreshResult) -> Unit): (() -> Unit)? {
+        if (shouldAbortLifecycleWork()) return null
+        val cancelled = AtomicBoolean(false)
+        val generation = busGeneration
+        val attachment = busAttachment
+        val deliver = { result: IndexingRefreshResult ->
+            runOnUiThread {
+                val superseded = busGeneration != generation || busAttachment !== attachment
+                if (!cancelled.get() && !superseded) report(result)
             }
         }
-        return null
-    }
-
-    private fun fetchCustomizationFromServer(): JsonObject? {
-        return withWakeRetry("customization-http") {
-            val baseUrl = baseUrlOrNull() ?: return@withWakeRetry null
-            val config = InferenceGlobalContext.connection.get(baseUrl.resolve("v1/customization"), dataReceiveEnded = {
-                InferenceGlobalContext.status = ConnectionStatus.CONNECTED
-                InferenceGlobalContext.lastErrorMsg = null
-            }, errorDataReceived = {}, failedDataReceiveEnded = {
-                InferenceGlobalContext.status = ConnectionStatus.ERROR
-                if (it != null) {
-                    InferenceGlobalContext.lastErrorMsg = it.message
-                }
-            }).join().get()
-            Gson().fromJson(config as String, JsonObject::class.java)
+        if (!busStarted.get() || !backendReady()) {
+            deliver(IndexingRefreshResult.UNAVAILABLE)
+            return { cancelled.set(true) }
         }
+        nativeState.refreshIndexing(deliver)
+        return { cancelled.set(true) }
     }
 
-    private fun lspRagStatusSync() {
-        try {
-            if (ragStatusCheckerScheduler.isShutdown || ragStatusCheckerScheduler.isTerminated || project.isDisposed || isDisposed) {
-                return
-            }
-            if (!isWorking) {
-                ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 5000, TimeUnit.MILLISECONDS)
-                return
-            }
-            val ragStatus = getRagStatus()
-            if (ragStatus == null) {
-                ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 5000, TimeUnit.MILLISECONDS)
-                return
-            }
-            if (ragStatus != ragStatusCache) {
-                ragStatusCache = ragStatus
-                project.messageBus.syncPublisher(LSPProcessHolderChangedNotifier.TOPIC).ragStatusChanged(ragStatusCache!!)
-            }
+    /** The project's single event-bus feed; its state arrives asynchronously and never gates readiness. */
+    private fun attachBus(generation: Long, attachment: DaemonProject) {
+        if (busAttachment === attachment && busGeneration == generation && bus.status() != com.smallcloud.refactai.eventbus.BusState.FAILED &&
+            bus.status() != com.smallcloud.refactai.eventbus.BusState.IDLE
+        ) return
+        busGeneration = generation
+        busAttachment = attachment
+        busStarted.set(true)
+        nativeState
+        bus.attach(BusEndpoint.project(attachment.baseUrl, attachment.daemon.authToken))
+    }
 
-            if (ragStatus.ast != null && ragStatus.ast.astMaxFilesHit) {
-                ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 5000, TimeUnit.MILLISECONDS)
-                return
-            }
+    private fun stopEventBus() {
+        if (!busStarted.get()) return
+        busGeneration = -1L
+        busAttachment = null
+        customizationCache = null
+        bus.detach()
+        nativeState.detached()
+    }
 
-            if ((ragStatus.ast != null && listOf("starting", "parsing", "indexing").contains(ragStatus.ast.state))
-                || (ragStatus.codegraph != null && ragStatus.codegraph.state == "indexing")
-            ) {
-                ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 700, TimeUnit.MILLISECONDS)
+    /** Opens one embedded page's view of the project bus; the page never opens a feed of its own. */
+    fun openBusView(post: (String) -> Boolean, name: String = "webview"): ViewRelay {
+        nativeState
+        return ViewRelay(bus, post, { logger.debug(it) }, name)
+    }
+
+    fun addNotificationListener(parent: Disposable, listener: (BusNotification) -> Unit) {
+        notificationListeners.add(listener)
+        Disposer.register(parent, Disposable { notificationListeners.remove(listener) })
+    }
+
+    /** One automatic recovery per failure episode: a feed that never came up after it stays visibly failed. */
+    private fun recoverUnhealthyWorker(generation: Long, attachment: DaemonProject?) {
+        if (!recoveryAttempted.compareAndSet(false, true)) {
+            if (versionOwnerIsCurrent(generation, attachment)) {
+                logger.warn("Attached worker is still unhealthy after a recovery; not restarting it again")
+                publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK))
+            }
+            return
+        }
+        lifecycleRecovery.set(generation to attachment)
+        scheduleLifecycleWorkerIfNeeded()
+    }
+
+    /** Runs on the lifecycle worker, so it is serialized with every other attach and restart. */
+    private fun recoverWorkerNow(generation: Long, attachment: DaemonProject?) {
+        if (!versionOwnerIsCurrent(generation, attachment)) return
+        logger.warn("Attached worker is unhealthy; restarting")
+        clearAttachedProjectState(preserveConfig = true, detach = true)
+        publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK))
+        lifecycleReason.set("event-bus-worker-unhealthy")
+        lifecycleStartRequested.set(true)
+    }
+
+    /** Liveness is the bus connection itself: a lost feed retries on its own, an abandoned one restarts the worker. */
+    private inner class BusWatcher : BusLifecycle {
+        override fun connected(hello: ControlRecord.Hello) {
+            if (versionOwnerIsCurrent(busGeneration, busAttachment)) recoveryAttempted.set(false)
+        }
+
+        override fun lost(event: BusLost) {
+            if (!versionOwnerIsCurrent(busGeneration, busAttachment)) return
+            logger.info("Event bus connection lost: ${event.reason}")
+            versions.updateAndGet { it.lastObserved() }
+            nativeState.connectionLost()
+        }
+
+        override fun failed(failure: BusFailure) {
+            val generation = busGeneration
+            val attachment = busAttachment
+            if (!versionOwnerIsCurrent(generation, attachment)) return
+            logger.warn("Event bus failed: ${failure.kind} ${failure.detail}")
+            nativeState.connectionLost()
+            if (failure.authorityClosing) {
+                publishFailed(LSPConnectionIssue(LSPConnectionIssueCode.ENGINE_START_FAILED, stage = LSPStartupStage.HEALTH_CHECK))
             } else {
-                ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 5000, TimeUnit.MILLISECONDS)
+                recoverUnhealthyWorker(generation, attachment)
             }
-        } catch (_: Exception) {
-            try {
-                if (!ragStatusCheckerScheduler.isShutdown && !ragStatusCheckerScheduler.isTerminated) {
-                    ragStatusCheckerScheduler.schedule({ lspRagStatusSync() }, 5000, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private inner class NativeSink : NativeBusState.Sink {
+        private fun current() = versionOwnerIsCurrent(busGeneration, busAttachment)
+
+        override fun identity(value: EngineIdentity?) {
+            if (value == null || !current()) return
+            val info = JsonObject().also { it.addProperty("version", value.version) }.toString()
+            buildInfo = info
+            versions.updateAndGet { it.copy(worker = workerVersionObservation(info)) }
+            logger.info("LSP engine identity $info")
+        }
+
+        override fun health(value: WorkerHealth?) {
+            if (value?.state == WorkerState.OFFLINE && current()) recoverUnhealthyWorker(busGeneration, busAttachment)
+        }
+
+        override fun indexing(value: IndexingClientState?) {
+            if (value != null && !current()) return
+            indexingStatus = value
+            if (!isDisposed && !project.isDisposed) {
+                project.messageBus.syncPublisher(LSPProcessHolderChangedNotifier.TOPIC).indexingStatusChanged(value)
+            }
+        }
+
+        override fun caps(value: LSPCapabilities?) {
+            if (value != null && !current()) return
+            capabilities = value ?: LSPCapabilities()
+        }
+
+        override fun customization(value: JsonObject?) {
+            if (value == null) {
+                customizationCache = null
+                return
+            }
+            if (!current()) return
+            customizationCache = value
+            customizationWaiters.forEach { it.complete(value) }
+        }
+
+        override fun notification(event: BusNotification) {
+            if (!current()) return
+            notificationListeners.forEach { listener ->
+                try {
+                    listener(event)
+                } catch (e: Exception) {
+                    logger.warn("Bus notification listener failed: ${e.message}")
                 }
-            } catch (_: Exception) {
             }
         }
     }
 
     private fun closeAttachedProject() {
+        stopEventBus()
         val projectToClose = attachedProject ?: return
         try {
             daemonClient.detachProject(projectToClose)
@@ -1026,14 +1106,7 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         }
     }
 
-    protected open fun probeAttachedWorker(): Boolean {
-        val base = baseUrlOrNull() ?: return false
-        return runCatching {
-            InferenceGlobalContext.connection.get(base.resolve("v1/build_info")).join().get()
-        }.isSuccess
-    }
-
-    protected open fun healthNowMs(): Long {
+    protected open fun clockMs(): Long {
         return TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - monotonicOriginNanos)
     }
 
@@ -1054,22 +1127,14 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         return lastBinaryResolutionErrorMessage()
     }
 
-    private fun resetHealthBackoff() {
-        healthBackoffMs = 1_000L
-        nextHealthCheckAtMs = 0L
-    }
-
-    private fun deferHealthRetry() {
-        nextHealthCheckAtMs = healthNowMs() + healthBackoffMs
-        healthBackoffMs = (healthBackoffMs * 2).coerceAtMost(30_000L)
+    private fun resetRetryBackoff() {
+        retryBackoffMs = 1_000L
     }
 
     protected fun resetBinaryResolutionFailureForSettingsChange() {
         clearBinaryResolutionFailure()
         clearStartupRetryHold()
-        resetWorkerHealthFailures()
-        nextHealthCheckAtMs = 0L
-        healthBackoffMs = 1_000L
+        retryBackoffMs = 1_000L
     }
 
     private fun terminate(
@@ -1088,33 +1153,19 @@ open class LSPProcessHolder(val project: Project) : Disposable {
         isDisposed = true
 
         try {
-            ragStatusCheckerScheduler.shutdown()
             closeAttachedProject()
             terminate()
-            healthCheckerScheduler.shutdown()
+            startupRetry.getAndSet(null)?.cancel(false)
+            if (busStarted.get()) {
+                nativeState.dispose()
+                bus.dispose()
+            }
+            (createdBusExecutor as? ExecutorService)?.shutdown()
             lifecycleScheduler.shutdown()
             Runtime.getRuntime().removeShutdownHook(exitThread)
         } catch (e: Exception) {
             logger.warn("Exception during LSPProcessHolder disposal: ${e.message}")
         }
-    }
-
-    protected open fun getBuildInfo(): String {
-        logIfBlockingOperationOnEdt("getBuildInfo")
-        val generation = daemonIdentityGeneration.get()
-        val attachment = attachedProject
-        return withWakeRetry("build-info") {
-            if (!versionOwnerIsCurrent(generation, attachment)) return@withWakeRetry null
-            InferenceGlobalContext.connection.get(url.resolve("v1/build_info"), dataReceiveEnded = {
-                InferenceGlobalContext.status = ConnectionStatus.CONNECTED
-                InferenceGlobalContext.lastErrorMsg = null
-            }, errorDataReceived = {}, failedDataReceiveEnded = {
-                InferenceGlobalContext.status = ConnectionStatus.ERROR
-                if (it != null) {
-                    InferenceGlobalContext.lastErrorMsg = it.message
-                }
-            }).get().get() as String
-        } ?: ""
     }
 
     open val url: URI
@@ -1126,41 +1177,6 @@ open class LSPProcessHolder(val project: Project) : Disposable {
     open fun baseUrlOrNull(): URI? {
         if (!isWorking) return null
         return attachedProject?.baseUrl
-    }
-
-    open fun getCaps(): LSPCapabilities {
-        logIfBlockingOperationOnEdt("getCaps")
-        return withWakeRetry("caps") {
-            val out = InferenceGlobalContext.connection.get(url.resolve("v1/caps"), dataReceiveEnded = {
-                InferenceGlobalContext.status = ConnectionStatus.CONNECTED
-                InferenceGlobalContext.lastErrorMsg = null
-            }, errorDataReceived = {}, failedDataReceiveEnded = {
-                if (it != null) {
-                    InferenceGlobalContext.lastErrorMsg = it.message
-                }
-            }).get().get() as String
-            Gson().fromJson(out, LSPCapabilities::class.java)
-        } ?: LSPCapabilities()
-    }
-
-    fun getRagStatus(): RagStatus? {
-        logIfBlockingOperationOnEdt("getRagStatus")
-        return withWakeRetry("rag-status") {
-            val out = InferenceGlobalContext.connection.get(url.resolve("v1/rag-status"),
-                requestProperties = mapOf("redirect" to "follow", "cache" to "no-cache", "referrer" to "no-referrer"),
-                dataReceiveEnded = {
-                    InferenceGlobalContext.status = ConnectionStatus.CONNECTED
-                    InferenceGlobalContext.lastErrorMsg = null
-                },
-                errorDataReceived = {},
-                failedDataReceiveEnded = {
-                    InferenceGlobalContext.status = ConnectionStatus.ERROR
-                    if (it != null) {
-                        InferenceGlobalContext.lastErrorMsg = it.message
-                    }
-                }).get().get() as String
-            Gson().fromJson(out, RagStatus::class.java)
-        }
     }
 
     fun attempingToReach(): String {

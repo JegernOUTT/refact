@@ -100,6 +100,13 @@ pub struct IndexReadiness {
     pub parse_failure_paths: Vec<String>,
 }
 
+pub struct IndexingProjectionStats {
+    pub counts: Counts,
+    pub cross_file_edges: i64,
+    pub dirty_paths: i64,
+    pub parse_failures: i64,
+}
+
 pub const DB_UNAVAILABLE_ERROR: &str = "codegraph database is unavailable";
 
 fn unavailable_error() -> String {
@@ -131,6 +138,7 @@ pub struct CodeGraphService {
     db_path: PathBuf,
     initial_index_done: AtomicBool,
     graph_generation: AtomicU64,
+    generation_changes: tokio::sync::watch::Sender<u64>,
     analytics_cache: AMutex<Option<Arc<CachedGraphAnalytics>>>,
     scoped_analytics_cache: AMutex<ScopedAnalyticsCache>,
     analytics_rebuild_count: AtomicUsize,
@@ -359,6 +367,7 @@ impl CodeGraphService {
             db_path,
             initial_index_done: AtomicBool::new(false),
             graph_generation: AtomicU64::new(0),
+            generation_changes: tokio::sync::watch::channel(0).0,
             analytics_cache: AMutex::new(None),
             scoped_analytics_cache: AMutex::new(ScopedAnalyticsCache {
                 entries: VecDeque::new(),
@@ -385,6 +394,7 @@ impl CodeGraphService {
             db_path: PathBuf::from(":memory:"),
             initial_index_done: AtomicBool::new(true),
             graph_generation: AtomicU64::new(0),
+            generation_changes: tokio::sync::watch::channel(0).0,
             analytics_cache: AMutex::new(None),
             scoped_analytics_cache: AMutex::new(ScopedAnalyticsCache {
                 entries: VecDeque::new(),
@@ -401,7 +411,9 @@ impl CodeGraphService {
     }
 
     pub fn mark_initial_index_done(&self) {
-        self.initial_index_done.store(true, Ordering::Relaxed);
+        if !self.initial_index_done.swap(true, Ordering::AcqRel) {
+            self.notify_generation_change();
+        }
     }
 
     pub fn is_initial_index_done(&self) -> bool {
@@ -483,7 +495,7 @@ impl CodeGraphService {
             .files_per_min(Instant::now())
     }
 
-    pub async fn wait_for_enqueue(&self) {
+    pub async fn wait_for_index_work(&self) {
         self.queue_notify.notified().await;
     }
 
@@ -589,6 +601,7 @@ impl CodeGraphService {
                 drop(writer);
                 self.store_available.store(false, Ordering::Release);
                 self.store_generation.fetch_add(1, Ordering::AcqRel);
+                self.notify_generation_change();
                 DatabaseRecovery::Failed(format!("{DB_UNAVAILABLE_ERROR}: {err}"))
             }
         }
@@ -606,8 +619,17 @@ impl CodeGraphService {
         self.graph_generation.load(Ordering::Acquire)
     }
 
+    pub fn generation_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.generation_changes.subscribe()
+    }
+
+    fn notify_generation_change(&self) {
+        self.generation_changes.send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
     fn bump_graph_generation(&self) {
         self.graph_generation.fetch_add(1, Ordering::AcqRel);
+        self.notify_generation_change();
     }
 
     #[cfg(test)]
@@ -685,6 +707,7 @@ impl CodeGraphService {
             .await?;
         if changed {
             self.bump_graph_generation();
+            self.queue_notify.notify_one();
         }
         Ok(())
     }
@@ -705,6 +728,18 @@ impl CodeGraphService {
 
     pub async fn has_dirty_usage_paths(&self) -> Result<bool, String> {
         self.with_read_store(|store| store.has_dirty_paths()).await
+    }
+
+    pub async fn indexing_projection_stats(&self) -> Result<IndexingProjectionStats, String> {
+        self.with_read_store(|store| {
+            Ok(IndexingProjectionStats {
+                counts: store.counts()?,
+                cross_file_edges: store.cross_file_edge_count()?,
+                dirty_paths: store.dirty_path_count()? as i64,
+                parse_failures: store.parse_failure_count()?,
+            })
+        })
+        .await
     }
 
     pub async fn index_readiness(&self) -> Result<IndexReadiness, String> {
@@ -1341,9 +1376,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_for_enqueue_wakes_after_new_pending_path() {
+    async fn wait_for_index_work_wakes_after_removing_indexed_path_without_enqueue() {
         let service = CodeGraphService::open_in_memory().unwrap();
-        let notified = service.wait_for_enqueue();
+        service.index_file("src/broken.rs", "fn broken( { ; ) } !!!\n", "rust").await.unwrap();
+        assert_eq!(service.parse_failure_count().await.unwrap(), 1);
+        let work = service.wait_for_index_work();
+        tokio::pin!(work);
+        tokio::select! {
+            biased;
+            _ = &mut work => panic!("no index work pending"),
+            _ = std::future::ready(()) => {}
+        }
+        service.remove_path("src/broken.rs").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut work => {}
+            _ = std::future::ready(()) => panic!("deletion did not notify the indexer"),
+        }
+        assert_eq!(service.queue_len(), 0);
+        assert_eq!(service.parse_failure_count().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wait_for_index_work_wakes_after_new_pending_path() {
+        let service = CodeGraphService::open_in_memory().unwrap();
+        let notified = service.wait_for_index_work();
 
         service.enqueue_files(&["src/a.rs".to_string()]);
 

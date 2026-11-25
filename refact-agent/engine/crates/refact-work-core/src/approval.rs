@@ -80,6 +80,7 @@ struct Entry {
 pub struct ApprovalRegistry {
     entries: Arc<Mutex<HashMap<String, Entry>>>,
     notify: Arc<Notify>,
+    revisions: tokio::sync::watch::Sender<()>,
     max_pending: Option<usize>,
 }
 
@@ -88,6 +89,7 @@ impl ApprovalRegistry {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            revisions: tokio::sync::watch::channel(()).0,
             max_pending: Some(max_pending),
         }
     }
@@ -96,6 +98,7 @@ impl ApprovalRegistry {
         Self {
             entries: Arc::new(Mutex::new(HashMap::new())),
             notify: Arc::new(Notify::new()),
+            revisions: tokio::sync::watch::channel(()).0,
             max_pending: None,
         }
     }
@@ -105,6 +108,10 @@ impl ApprovalRegistry {
     fn capacity(&self) -> usize {
         self.max_pending
             .unwrap_or_else(|| crate::coordination_settings().max_pending_approvals)
+    }
+
+    pub fn subscribe_revisions(&self) -> tokio::sync::watch::Receiver<()> {
+        self.revisions.subscribe()
     }
 
     pub fn register(&self, pending: PendingApproval, now: u64) -> Result<(), ApprovalError> {
@@ -147,6 +154,7 @@ impl ApprovalRegistry {
                 consumed: false,
             },
         );
+        self.revisions.send_replace(());
         Ok(())
     }
 
@@ -181,6 +189,7 @@ impl ApprovalRegistry {
             wrapper_tool_call_id: wrapper_tool_call_id.to_owned(),
             consumed: false,
         });
+        self.revisions.send_replace(());
         Ok(())
     }
 
@@ -204,6 +213,7 @@ impl ApprovalRegistry {
             return Err(ApprovalError::Consumed);
         }
         grant.consumed = true;
+        self.revisions.send_replace(());
         Ok(())
     }
 
@@ -297,6 +307,7 @@ impl ApprovalRegistry {
             None
         };
         entry.user_once = None;
+        self.revisions.send_replace(());
         self.notify.notify_waiters();
         Ok(wanted)
     }
@@ -322,6 +333,7 @@ impl ApprovalRegistry {
         }
         entry.decision = Some(ApprovalDecision::Cancelled);
         entry.user_once = None;
+        self.revisions.send_replace(());
         self.notify.notify_waiters();
         Ok(())
     }
@@ -399,6 +411,7 @@ impl ApprovalRegistry {
             return Err(ApprovalError::Consumed);
         }
         entry.consumed = true;
+        self.revisions.send_replace(());
         Ok(entry.pending.clone())
     }
 
@@ -461,8 +474,10 @@ impl ApprovalRegistry {
     }
 
     fn expire_locked(&self, entries: &mut HashMap<String, Entry>, now: u64) {
+        let mut changed = false;
         for entry in entries.values_mut() {
             if entry.pending.expires_at <= now {
+                changed |= entry.decision != Some(ApprovalDecision::Expired);
                 entry.decision = Some(ApprovalDecision::Expired);
                 entry.denial_reason = None;
                 entry.user_once = None;
@@ -475,12 +490,14 @@ impl ApprovalRegistry {
             .collect();
         let purge_count = expired.len().saturating_sub(self.capacity());
         if purge_count > 0 {
+            changed = true;
             expired.sort_unstable();
             for (_, id) in expired.into_iter().take(purge_count) {
                 entries.remove(&id);
             }
             self.notify.notify_waiters();
         }
+        if changed { self.revisions.send_replace(()); }
     }
 }
 
@@ -510,6 +527,27 @@ mod user_grant_tests {
             )
             .unwrap();
         registry
+    }
+
+    #[test]
+    fn registry_watch_observes_register_cancel_and_expire() {
+        let registry = registry();
+        let mut revisions = registry.subscribe_revisions();
+        let mut pending = registry.get("parent", "request", 0).unwrap();
+        pending.id = "other".into();
+        pending.tool_call_id = "other-tool".into();
+        assert!(!revisions.has_changed().unwrap());
+        registry.register(pending, 0).unwrap();
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        registry.cancel("parent", 2, "other", 1).unwrap();
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        registry.expire(100);
+        assert!(revisions.has_changed().unwrap());
+        revisions.borrow_and_update();
+        registry.expire(100);
+        assert!(!revisions.has_changed().unwrap());
     }
 
     #[test]

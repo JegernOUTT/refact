@@ -1,8 +1,8 @@
+import { composerRenderer } from "../ChatForm/composerBusFixture";
 import { describe, it, expect, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import {
   createDefaultChatState,
-  render,
   screen,
   waitFor,
   within,
@@ -14,6 +14,8 @@ import { TrajectoryButton } from "./TrajectoryButton";
 vi.mock("../Portal/Portal", () => ({
   Portal: ({ children }: { children: JSX.Element }) => children,
 }));
+
+const renderWithCatalog = composerRenderer({ modes: [] });
 
 describe("TrajectoryButton", () => {
   it("previews and applies compression while waiting and rejects actions once streaming", async () => {
@@ -36,9 +38,12 @@ describe("TrajectoryButton", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     chat.threads[chatId].waiting_for_response = true;
-    const { user, store } = render(<TrajectoryButton chatId={chatId} />, {
-      preloadedState: { chat },
-    });
+    const { user, store } = renderWithCatalog(
+      <TrajectoryButton chatId={chatId} />,
+      {
+        preloadedState: { chat },
+      },
+    );
 
     await user.click(screen.getByTestId("trajectory-button"));
     const popover = screen.getByRole("dialog");
@@ -114,7 +119,7 @@ describe("TrajectoryButton", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     chat.threads[chatId].waiting_for_response = true;
-    const { user, store } = render(
+    const { user, store } = renderWithCatalog(
       <TrajectoryButton chatId={chatId} initialTab="llm-compress" />,
       {
         preloadedState: {

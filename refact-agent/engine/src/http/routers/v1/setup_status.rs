@@ -1,26 +1,14 @@
 use axum::response::Result;
 use axum::extract::State;
-use serde::Serialize;
 use std::path::PathBuf;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
 use crate::files_correction::get_project_dirs;
 
-#[derive(Serialize)]
-pub struct SetupStatusResponse {
-    pub configured: bool,
-    pub reasons: Vec<String>,
-    pub detail: SetupStatusDetail,
-}
-
-#[derive(Serialize)]
-pub struct SetupStatusDetail {
-    pub project_root: Option<String>,
-    pub has_agents_md: bool,
-    pub has_knowledge: bool,
-    pub has_trajectories: bool,
-}
+pub use refact_runtime_api::event_bus::payload::{
+    SetupStatusDetail, SetupStatusPayload as SetupStatusResponse,
+};
 
 fn first_project_root(project_dirs: &[PathBuf]) -> Option<PathBuf> {
     project_dirs.first().cloned()

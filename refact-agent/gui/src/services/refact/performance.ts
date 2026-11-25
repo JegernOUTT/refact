@@ -1,4 +1,5 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import { useBusProjection } from "./eventBus/store";
 
 import type { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
@@ -133,22 +134,6 @@ export const performanceApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getCoordinationSettings: builder.query<
-      CoordinationSettingsResponse,
-      CoordinationSettingsScope
-    >({
-      queryFn: async (scope, api, _extraOptions, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            "/v1/coordination-settings",
-          ),
-          params: { scope },
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as CoordinationSettingsResponse };
-      },
-    }),
     saveCoordinationSettings: builder.mutation<
       CoordinationSettingsResponse,
       { scope: CoordinationSettingsScope; config: TrajectorySettingsConfig }
@@ -165,19 +150,6 @@ export const performanceApi = createApi({
         });
         if (result.error) return { error: result.error };
         return { data: result.data as CoordinationSettingsResponse };
-      },
-    }),
-    getPerformanceTelemetry: builder.query<
-      PerformanceTelemetryResponse,
-      undefined
-    >({
-      queryFn: async (_arg, api, _extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/performance/telemetry"),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as PerformanceTelemetryResponse };
       },
     }),
     setPerformanceTelemetryEnabled: builder.mutation<
@@ -209,18 +181,6 @@ export const performanceApi = createApi({
         return { data: result.data as PerformanceTelemetryResetResponse };
       },
     }),
-    getTrajectorySettings: builder.query<TrajectorySettingsResponse, undefined>(
-      {
-        queryFn: async (_arg, api, _extraOptions, baseQuery) => {
-          const state = api.getState() as RootState;
-          const result = await baseQuery({
-            url: buildApiUrlFromState(state, "/v1/trajectory-settings"),
-          });
-          if (result.error) return { error: result.error };
-          return { data: result.data as TrajectorySettingsResponse };
-        },
-      },
-    ),
     saveTrajectorySettings: builder.mutation<
       TrajectorySettingsResponse,
       TrajectorySettingsConfig
@@ -240,11 +200,48 @@ export const performanceApi = createApi({
 });
 
 export const {
-  useGetCoordinationSettingsQuery,
   useSaveCoordinationSettingsMutation,
-  useGetTrajectorySettingsQuery,
-  useGetPerformanceTelemetryQuery,
   useResetPerformanceTelemetryMutation,
   useSaveTrajectorySettingsMutation,
   useSetPerformanceTelemetryEnabledMutation,
 } = performanceApi;
+
+export function useGetCoordinationSettingsQuery(
+  scope: CoordinationSettingsScope,
+) {
+  const query = useBusProjection<
+    Partial<
+      Record<CoordinationSettingsScope, CoordinationSettingsResponse | null>
+    >
+  >({ topic: "settings.coordination" });
+  const data = query.data?.[scope] ?? undefined;
+  const error =
+    query.error ??
+    (query.isSuccess && !data
+      ? { message: "Settings for this scope are unavailable" }
+      : undefined);
+  return {
+    ...query,
+    data,
+    currentData: data,
+    error,
+    isSuccess: data !== undefined,
+    isError: error !== undefined,
+  };
+}
+
+export function useGetTrajectorySettingsQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<TrajectorySettingsResponse>(
+    options?.skip ? undefined : { topic: "settings.trajectory" },
+  );
+}
+
+export function useGetPerformanceTelemetryQuery() {
+  return useBusProjection<PerformanceTelemetryResponse>({
+    topic: "metrics.overview",
+    variant: "telemetry",
+  });
+}

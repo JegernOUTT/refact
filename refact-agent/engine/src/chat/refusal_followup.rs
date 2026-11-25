@@ -34,7 +34,7 @@ fn safe_boundary(session: &ChatSession) -> bool {
 }
 
 pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, id: &str) {
-    let (thread, source_version, input, abort) = {
+    let (thread, source_version, input, abort, cancellation, revision_changed) = {
         let mut session = session_arc.lock().await;
         let Ok(Some(mut receipt)) = receipts::find(&session, id) else {
             return;
@@ -65,7 +65,6 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
             receipt.version = session.trajectory_version;
             receipts::replace(&mut session, receipt);
             drop(session);
-            let _ = super::trajectories::flush_trajectory_for_session(app, session_arc).await;
             return;
         }
         if receipt.source_user_id
@@ -84,7 +83,6 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
             receipt.version = session.trajectory_version;
             receipts::replace(&mut session, receipt);
             drop(session);
-            let _ = super::trajectories::flush_trajectory_for_session(app, session_arc).await;
             return;
         }
         if !safe_boundary(&session) {
@@ -103,7 +101,6 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
             receipt.version = session.trajectory_version;
             receipts::replace(&mut session, receipt);
             drop(session);
-            let _ = super::trajectories::flush_trajectory_for_session(app, session_arc).await;
             return;
         }
         // Deliberately use visible request text only: no tool arguments, hidden reasoning,
@@ -146,15 +143,10 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
             session.trajectory_version,
             input,
             session.abort_flag.clone(),
+            session.execution_cancellation.clone(),
+            session.state_changed.clone(),
         )
     };
-    // A durable dispatch marker precedes any model dispatch. A crash here is unknown, not retry.
-    if super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-        .await
-        .is_err()
-    {
-        return;
-    }
     let config = crate::subchat::resolve_subchat_config_with_parent(
         app.gcx.clone(),
         "refusal_followup",
@@ -198,11 +190,27 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
         if !still_current {
             Err("Refusal source superseded before dispatch".into())
         } else {
+            config.abort_token = Some(cancellation.child_token());
+            let superseded = async {
+                loop {
+                    let changed = revision_changed.notified();
+                    tokio::pin!(changed);
+                    changed.as_mut().enable();
+                    {
+                        let session = session_arc.lock().await;
+                        if session.trajectory_version != source_version || !safe_boundary(&session) {
+                            return;
+                        }
+                    }
+                    changed.await;
+                }
+            };
             tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err("Refusal acknowledgement cancelled".into()),
+                _ = app.gcx.shutdown.cancelled() => Err("Refusal acknowledgement cancelled".into()),
+                _ = superseded => Err("Refusal source superseded".into()),
                 result = crate::subchat::run_subchat(app.gcx.clone(), vec![input.clone()], config) => result,
-                _ = async { while !app.gcx.shutdown_flag.load(Ordering::Relaxed) && !abort.load(Ordering::SeqCst) {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }} => Err("Refusal acknowledgement cancelled".into()),
             }
         }
     } else {
@@ -251,7 +259,10 @@ pub async fn after_refusal(app: AppState, session_arc: Arc<Mutex<ChatSession>>, 
         receipt.version = session.trajectory_version;
         receipts::replace(&mut session, receipt);
     }
-    let _ = super::trajectories::flush_trajectory_for_session(app, session_arc).await;
+}
+
+pub fn schedule(app: AppState, session_arc: Arc<Mutex<ChatSession>>) {
+    tokio::spawn(drain_pending(app, session_arc));
 }
 
 pub async fn drain_pending(app: AppState, session_arc: Arc<Mutex<ChatSession>>) {

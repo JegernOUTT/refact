@@ -5,11 +5,10 @@ import { useAppSelector } from "../../hooks/useAppSelector";
 import { hideBrowserTabsForChat } from "../../features/Workspace";
 import {
   selectBrowserShowInProgress,
-  selectChatBrowserViewTabIds,
   selectChatHasUsableBrowserView,
 } from "../../features/Browser/browserViews";
 import { useProjectBrowserTabActions } from "../../features/Browser/useProjectBrowserTabActions";
-import { browserApi } from "../../services/refact/browser";
+import { useProjectBrowserProjection } from "../../features/Browser/useProjectBrowserStatus";
 import { ComposerTrigger, KitTooltip } from "../ComposerKit";
 import styles from "./BrowserToggleButton.module.css";
 
@@ -24,10 +23,7 @@ export const BrowserToggleButton = forwardRef<
 >(({ chatId, disabled }, ref) => {
   const dispatch = useAppDispatch();
   const errorId = useId();
-  const hasViews = useAppSelector(
-    (state) => selectChatBrowserViewTabIds(state, chatId).length > 0,
-  );
-  browserApi.useProjectBrowserStatusQuery(undefined, { skip: !hasViews });
+  useProjectBrowserProjection();
   const shown = useAppSelector((state) =>
     selectChatHasUsableBrowserView(state, chatId),
   );

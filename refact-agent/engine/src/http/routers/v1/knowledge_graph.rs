@@ -1,13 +1,80 @@
-use axum::extract::State;
-use axum::extract::Query;
-use axum::response::Result;
-use hyper::{Body, Response, StatusCode};
-use serde::Serialize;
-use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use serde::Deserialize;
+use tokio::io::AsyncReadExt;
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
+use crate::files_in_workspace::check_file_privacy_for_send;
+
+use serde::Serialize;
+
 use crate::knowledge_graph::build_knowledge_graph;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadMemoryRequest {
+    file_path: PathBuf,
+}
+
+pub async fn read_memory(
+    State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(request): Json<ReadMemoryRequest>,
+) -> Result<Json<serde_json::Value>, ScratchError> {
+    let forbidden = || ScratchError::new(StatusCode::FORBIDDEN, "Memory read refused".into());
+    if !super::work::protected_origin_allowed(&headers)
+        || headers.contains_key("x-refact-observation")
+        || super::work::authorize(&app, &headers, peer.map(|peer| peer.0)).is_err()
+    {
+        return Err(forbidden());
+    }
+
+    let missing = || ScratchError::new(StatusCode::NOT_FOUND, "Memory not found".into());
+    let mut roots: Vec<_> = crate::files_correction::get_project_dirs(app.gcx.clone())
+        .await
+        .into_iter()
+        .map(|root| root.join(crate::file_filter::KNOWLEDGE_FOLDER_NAME))
+        .collect();
+    roots.push(crate::memories::get_global_knowledge_dir(app.gcx.clone()).await);
+    let root = roots
+        .iter()
+        .find(|root| request.file_path.starts_with(root))
+        .ok_or_else(missing)?;
+    let path = super::knowledge_ops::validate_knowledge_path(&request.file_path, root).await?;
+    for candidate in [&request.file_path, &path] {
+        check_file_privacy_for_send(app.gcx.clone(), candidate)
+            .await
+            .map_err(|_| forbidden())?;
+    }
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let mut text = String::new();
+    tokio::fs::File::open(&path)
+        .await
+        .map_err(|_| missing())?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .await
+        .map_err(|_| {
+            ScratchError::new(
+                StatusCode::BAD_REQUEST,
+                "Memory could not be read as text".into(),
+            )
+        })?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err(ScratchError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Memory is too large".into(),
+        ));
+    }
+    let (_, content_start) = crate::knowledge_graph::KnowledgeFrontmatter::parse(&text);
+    Ok(Json(serde_json::json!({"content": &text[content_start..]})))
+}
 
 fn normalize_tag(tag: &str) -> String {
     tag.to_lowercase().trim().to_string()
@@ -56,33 +123,6 @@ pub(crate) struct KnowledgeGraphJson {
     nodes: Vec<KgNodeJson>,
     edges: Vec<KgEdgeJson>,
     stats: KgStatsJson,
-}
-
-pub async fn handle_v1_knowledge_graph(
-    Query(params): Query<HashMap<String, String>>,
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let include_content = params
-        .get("include_content")
-        .and_then(|v| v.parse::<u8>().ok())
-        .map(|v| v != 0)
-        .unwrap_or(false);
-
-    let response = knowledge_graph_json(gcx, include_content).await;
-
-    let json_string = serde_json::to_string_pretty(&response).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("JSON serialization error: {}", e),
-        )
-    })?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(json_string))
-        .unwrap())
 }
 
 pub(crate) async fn knowledge_graph_json(

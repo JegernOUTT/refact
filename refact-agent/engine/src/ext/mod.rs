@@ -4,6 +4,7 @@ pub mod extensions_marketplace;
 pub mod hooks;
 #[cfg(test)]
 mod hooks_cache_key_tests;
+pub(crate) mod hooks_catalog;
 pub mod hooks_runner;
 pub mod operator_service;
 pub mod plugins;

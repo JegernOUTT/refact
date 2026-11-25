@@ -542,695 +542,727 @@ function parseRecord<T>(
   };
 }
 
-export const buddyOperatorApi = buddyApi.injectEndpoints({
-  endpoints: (builder) => ({
-    recoverBuddyPublication: builder.mutation<
-      PendingPublication[],
-      PublicationRecoveryArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (args.endpoint_identity !== buddyOperatorIdentity(state))
-          return invalidResponse(new Error("Operator connection changed"));
-        const path =
-          "/v1/buddy/operator/pending-publications" +
-          (args.run_id ? `/${encodeURIComponent(args.run_id)}/retry` : "");
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, path),
-          method: "POST",
-          body: { project: args.project, worker: args.worker },
-        });
-        if (result.error) return { error: result.error };
-        try {
-          if (
-            args.endpoint_identity !==
-            buddyOperatorIdentity(api.getState() as BuddyOperatorState)
-          )
-            throw new Error("Operator connection changed");
-          const parsed = parseEnvelope(
-            result.data,
-            parsePendingPublications,
-            args.project.project_id,
-          );
-          if (parsed.project.canonical_root !== args.project.canonical_root)
-            throw new Error("Publication project changed");
-          return { data: parsed.data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-      invalidatesTags: ["BuddySnapshot"],
-    }),
-    getBuddyOperatorStatus: builder.query<OperatorStatus, string>({
-      queryFn: async (identity, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (identity !== buddyOperatorIdentity(state))
-          return invalidResponse(new Error("Operator connection changed"));
-        const result = await baseQuery(
-          buildApiUrlFromState(state, "/v1/buddy/operator/status"),
+export function parseOperatorWorkPage(
+  value: unknown,
+  expectedProjectId?: string,
+): OperatorPage<OperatorRecord<WorkItem>[]> {
+  return parseEnvelope(
+    value,
+    (data) => {
+      if (!Array.isArray(data))
+        throw new InvalidOperatorContract(
+          "operator work data must be an array",
         );
-        if (result.error) return { error: result.error };
-        try {
-          if (
-            identity !==
-            buddyOperatorIdentity(api.getState() as BuddyOperatorState)
-          )
-            throw new Error("Operator connection changed");
-          return { data: parseOperatorStatus(result.data) };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    reopenBuddyOperator: builder.mutation<OperatorStatus, string>({
-      queryFn: async (identity, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (identity !== buddyOperatorIdentity(state))
-          return invalidResponse(new Error("Operator connection changed"));
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/buddy/operator/reopen"),
-          method: "POST",
-        });
-        if (result.error) return { error: result.error };
-        try {
-          if (
-            identity !==
-            buddyOperatorIdentity(api.getState() as BuddyOperatorState)
-          )
-            throw new Error("Operator connection changed");
-          return { data: parseOperatorStatus(result.data) };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyLegacyDraftWork: builder.query<
-      OperatorPage<OperatorRecord<WorkItem>>,
-      OperatorDetailArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (args.endpoint_identity !== buddyOperatorIdentity(state))
-          return invalidResponse(new Error("Operator connection changed"));
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            state,
-            `${pathWithId("/v1/buddy/operator/legacy-drafts", args.id)}/work`,
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => parseRecord(value, parseWorkItem),
-            args.project_id,
-          );
-          if (
-            data.data.value.subject.resource_kind !== "legacy_draft" ||
-            data.data.value.subject.resource_id !== args.id
-          )
-            throw new Error("Legacy proposal identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyWorkOutcomes: builder.query<
-      OperatorPage<OperatorRecord<RunOutcome>[]>,
-      OperatorDetailArgs & { cursor?: number }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            api.getState() as BuddyOperatorState,
-            `${pathWithId("/v1/buddy/work", args.id)}/outcomes`,
-            { project_id: args.project_id, cursor: args.cursor, limit: 20 },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => {
-              if (!Array.isArray(value))
-                throw new InvalidOperatorContract("invalid work run history");
-              return value.map((row) => parseRecord(row, parseRunOutcome));
-            },
-            args.project_id,
-          );
-          if (data.data.some((row) => row.value.work_id !== args.id))
-            throw new InvalidOperatorContract(
-              "work run history identity mismatch",
-            );
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyWorkSnooze: builder.query<
-      OperatorPage<WorkSnooze | null>,
-      WorkAttentionArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            api.getState() as BuddyOperatorState,
-            `${pathWithId("/v1/buddy/work", args.id)}/snooze`,
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => parseWorkSnooze(value, args),
-            args.project_id,
-          );
-          if (data.project.canonical_root !== args.canonical_root)
-            throw new InvalidOperatorContract("work snooze project mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    snoozeBuddyWork: builder.mutation<
-      OperatorPage<WorkSnooze | null>,
-      WorkAttentionArgs & {
-        artifact_id: string;
-        artifact_revision: number;
-        minutes: number | null;
-      }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (args.endpoint_identity !== buddyOperatorIdentity(state))
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Project connection changed; reload the report.",
-            },
-          };
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `${pathWithId("/v1/buddy/work", args.id)}/snooze`,
-          ),
-          method: "POST",
-          body: {
-            project_id: args.project_id,
-            canonical_root: args.canonical_root,
-            artifact_id: args.artifact_id,
-            artifact_revision: args.artifact_revision,
-            minutes: args.minutes,
-          },
-        });
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => parseWorkSnooze(value, args),
-            args.project_id,
-          );
-          if (
-            data.project.canonical_root !== args.canonical_root ||
-            (args.minutes === null ? data.data !== null : data.data === null) ||
-            (data.data &&
-              (data.data.artifact_id !== args.artifact_id ||
-                data.data.artifact_revision !== args.artifact_revision))
-          )
-            throw new InvalidOperatorContract(
-              "work snooze acknowledgment mismatch",
-            );
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyRunOutcome: builder.query<
-      OperatorPage<OperatorRecord<RunOutcome>>,
-      OperatorDetailArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            api.getState() as BuddyOperatorState,
-            pathWithId("/v1/buddy/outcomes", args.id),
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => parseRecord(value, parseRunOutcome),
-            args.project_id,
-          );
-          if (data.data.value.run_id !== args.id)
-            throw new InvalidOperatorContract("run identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyArtifactHistory: builder.query<
-      OperatorPage<OperatorRecord<ArtifactRevision>[]>,
-      OperatorDetailArgs & { cursor?: number }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            api.getState() as BuddyOperatorState,
-            `${pathWithId("/v1/buddy/artifacts", args.id)}/revisions`,
-            { project_id: args.project_id, cursor: args.cursor, limit: 20 },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => {
-              if (!Array.isArray(value))
-                throw new InvalidOperatorContract("invalid report history");
-              return value.map((record) =>
-                parseRecord(record, parseArtifactRevision),
-              );
-            },
-            args.project_id,
-          );
-          if (data.data.some((record) => record.value.artifact_id !== args.id))
-            throw new InvalidOperatorContract(
-              "artifact history identity mismatch",
-            );
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyWorkReadState: builder.query<
-      OperatorPage<ReadState | null>,
-      OperatorDetailArgs & { project_id: string; canonical_root: string }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            state,
-            `${pathWithId("/v1/buddy/work", args.id)}/read`,
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => (value === null ? null : parseReadState(value)),
-            args.project_id,
-          );
-          if (
-            data.project.canonical_root !== args.canonical_root ||
-            (data.data &&
-              (data.data.work_id !== args.id ||
-                data.data.project.project_id !== args.project_id ||
-                data.data.project.canonical_root !== args.canonical_root))
-          )
-            throw new InvalidOperatorContract("read-state identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    markBuddyWorkRead: builder.mutation<
-      OperatorPage<ReadState>,
-      OperatorDetailArgs & {
-        project_id: string;
-        canonical_root: string;
-        artifact_id: string;
-        artifact_revision: number;
-      }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (args.endpoint_identity !== buddyOperatorIdentity(state)) {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Project connection changed; reload the report.",
-            },
-          };
-        }
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `${pathWithId("/v1/buddy/work", args.id)}/read`,
-          ),
-          method: "POST",
-          body: {
-            project_id: args.project_id,
-            artifact_id: args.artifact_id,
-            artifact_revision: args.artifact_revision,
-          },
-        });
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            parseReadState,
-            args.project_id,
-          );
-          if (
-            data.project.canonical_root !== args.canonical_root ||
-            data.data.project.project_id !== args.project_id ||
-            data.data.project.canonical_root !== args.canonical_root ||
-            data.data.work_id !== args.id ||
-            data.data.artifact_id !== args.artifact_id ||
-            data.data.last_read_revision !== args.artifact_revision
-          )
-            throw new InvalidOperatorContract("read-state identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyDeskActions: builder.query<
-      OperatorPage<DeskAction[]>,
-      OperatorDetailArgs & { project_id: string }
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            state,
-            `${pathWithId("/v1/buddy/work", args.id)}/actions`,
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (data) => {
-              if (!Array.isArray(data))
-                throw new InvalidOperatorContract("invalid Desk actions list");
-              return data.map((value) =>
-                parseDeskAction(value, args.project_id, args.id),
-              );
-            },
-            args.project_id,
-          );
-          if (
-            data.data.some(
-              (action) =>
-                action.spec.project.canonical_root !==
-                data.project.canonical_root,
+      return data.map((item) => parseRecord(item, parseWorkItem));
+    },
+    expectedProjectId,
+  );
+}
+
+export const buddyOperatorWorkTag = (id: string) => ({
+  type: "BuddyOperatorWork" as const,
+  id,
+});
+
+export const buddyOperatorApi = buddyApi
+  .enhanceEndpoints({ addTagTypes: ["BuddyOperatorWork"] })
+  .injectEndpoints({
+    endpoints: (builder) => ({
+      recoverBuddyPublication: builder.mutation<
+        PendingPublication[],
+        PublicationRecoveryArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          if (args.endpoint_identity !== buddyOperatorIdentity(state))
+            return invalidResponse(new Error("Operator connection changed"));
+          const path =
+            "/v1/buddy/operator/pending-publications" +
+            (args.run_id ? `/${encodeURIComponent(args.run_id)}/retry` : "");
+          const result = await baseQuery({
+            url: buildApiUrlFromState(state, path),
+            method: "POST",
+            body: { project: args.project, worker: args.worker },
+          });
+          if (result.error) return { error: result.error };
+          try {
+            if (
+              args.endpoint_identity !==
+              buddyOperatorIdentity(api.getState() as BuddyOperatorState)
             )
-          ) {
-            throw new InvalidOperatorContract("Desk action project mismatch");
+              throw new Error("Operator connection changed");
+            const parsed = parseEnvelope(
+              result.data,
+              parsePendingPublications,
+              args.project.project_id,
+            );
+            if (parsed.project.canonical_root !== args.project.canonical_root)
+              throw new Error("Publication project changed");
+            return { data: parsed.data };
+          } catch (error) {
+            return invalidResponse(error);
           }
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyDeskActionsBatch: builder.query<
-      OperatorPage<DeskActionBatchEntry[]>,
-      DeskActionBatchArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(state, "/v1/buddy/work/actions", {
-            project_id: args.project_id,
-            ids: args.ids.join(","),
-          }),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => {
-              if (!Array.isArray(value))
-                throw new InvalidOperatorContract("invalid Desk actions batch");
-              const seen = new Set<string>();
-              return value.map((entry) => {
-                if (!entry || typeof entry !== "object" || Array.isArray(entry))
-                  throw new InvalidOperatorContract(
-                    "invalid Desk actions entry",
-                  );
-                const row = entry as Record<string, unknown>;
-                if (
-                  Object.keys(row).length !== 3 ||
-                  Object.keys(row).some(
-                    (key) => !["work_id", "actions", "error"].includes(key),
-                  ) ||
-                  typeof row.work_id !== "string" ||
-                  !args.ids.includes(row.work_id) ||
-                  seen.has(row.work_id) ||
-                  !Array.isArray(row.actions) ||
-                  (row.error !== null && typeof row.error !== "string")
-                )
-                  throw new InvalidOperatorContract(
-                    "invalid Desk actions entry",
-                  );
-                const workId = row.work_id;
-                const actions = row.actions;
-                const entryError = row.error;
-                seen.add(workId);
-                return {
-                  work_id: workId,
-                  actions: actions.map((action) =>
-                    parseDeskAction(action, args.project_id, workId),
-                  ),
-                  error: entryError,
-                };
-              });
-            },
-            args.project_id,
+        },
+      }),
+      reopenBuddyOperator: builder.mutation<OperatorStatus, string>({
+        queryFn: async (identity, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          if (identity !== buddyOperatorIdentity(state))
+            return invalidResponse(new Error("Operator connection changed"));
+          const result = await baseQuery({
+            url: buildApiUrlFromState(state, "/v1/buddy/operator/reopen"),
+            method: "POST",
+          });
+          if (result.error) return { error: result.error };
+          try {
+            if (
+              identity !==
+              buddyOperatorIdentity(api.getState() as BuddyOperatorState)
+            )
+              throw new Error("Operator connection changed");
+            return { data: parseOperatorStatus(result.data) };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+      }),
+      getBuddyLegacyDraftWork: builder.query<
+        OperatorPage<OperatorRecord<WorkItem>>,
+        OperatorDetailArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          if (args.endpoint_identity !== buddyOperatorIdentity(state))
+            return invalidResponse(new Error("Operator connection changed"));
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              state,
+              `${pathWithId("/v1/buddy/operator/legacy-drafts", args.id)}/work`,
+              { project_id: args.project_id },
+            ),
           );
-          if (
-            data.data.some((entry) =>
-              entry.actions.some(
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => parseRecord(value, parseWorkItem),
+              args.project_id,
+            );
+            if (
+              data.data.value.subject.resource_kind !== "legacy_draft" ||
+              data.data.value.subject.resource_id !== args.id
+            )
+              throw new Error("Legacy proposal identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (result) => [
+          buddyOperatorWorkTag(result?.data.value.id ?? "LIST"),
+        ],
+      }),
+      getBuddyWorkOutcomes: builder.query<
+        OperatorPage<OperatorRecord<RunOutcome>[]>,
+        OperatorDetailArgs & { cursor?: number }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              api.getState() as BuddyOperatorState,
+              `${pathWithId("/v1/buddy/work", args.id)}/outcomes`,
+              { project_id: args.project_id, cursor: args.cursor, limit: 20 },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => {
+                if (!Array.isArray(value))
+                  throw new InvalidOperatorContract("invalid work run history");
+                return value.map((row) => parseRecord(row, parseRunOutcome));
+              },
+              args.project_id,
+            );
+            if (data.data.some((row) => row.value.work_id !== args.id))
+              throw new InvalidOperatorContract(
+                "work run history identity mismatch",
+              );
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag(args.id),
+        ],
+      }),
+      getBuddyWorkSnooze: builder.query<
+        OperatorPage<WorkSnooze | null>,
+        WorkAttentionArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              api.getState() as BuddyOperatorState,
+              `${pathWithId("/v1/buddy/work", args.id)}/snooze`,
+              { project_id: args.project_id },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => parseWorkSnooze(value, args),
+              args.project_id,
+            );
+            if (data.project.canonical_root !== args.canonical_root)
+              throw new InvalidOperatorContract("work snooze project mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag(args.id),
+        ],
+      }),
+      snoozeBuddyWork: builder.mutation<
+        OperatorPage<WorkSnooze | null>,
+        WorkAttentionArgs & {
+          artifact_id: string;
+          artifact_revision: number;
+          minutes: number | null;
+        }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          if (args.endpoint_identity !== buddyOperatorIdentity(state))
+            return {
+              error: {
+                status: "CUSTOM_ERROR",
+                error: "Project connection changed; reload the report.",
+              },
+            };
+          const result = await baseQuery({
+            url: buildApiUrlFromState(
+              state,
+              `${pathWithId("/v1/buddy/work", args.id)}/snooze`,
+            ),
+            method: "POST",
+            body: {
+              project_id: args.project_id,
+              canonical_root: args.canonical_root,
+              artifact_id: args.artifact_id,
+              artifact_revision: args.artifact_revision,
+              minutes: args.minutes,
+            },
+          });
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => parseWorkSnooze(value, args),
+              args.project_id,
+            );
+            if (
+              data.project.canonical_root !== args.canonical_root ||
+              (args.minutes === null
+                ? data.data !== null
+                : data.data === null) ||
+              (data.data &&
+                (data.data.artifact_id !== args.artifact_id ||
+                  data.data.artifact_revision !== args.artifact_revision))
+            )
+              throw new InvalidOperatorContract(
+                "work snooze acknowledgment mismatch",
+              );
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+      }),
+      getBuddyRunOutcome: builder.query<
+        OperatorPage<OperatorRecord<RunOutcome>>,
+        OperatorDetailArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              api.getState() as BuddyOperatorState,
+              pathWithId("/v1/buddy/outcomes", args.id),
+              { project_id: args.project_id },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => parseRecord(value, parseRunOutcome),
+              args.project_id,
+            );
+            if (data.data.value.run_id !== args.id)
+              throw new InvalidOperatorContract("run identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (result) => [
+          buddyOperatorWorkTag(result?.data.value.work_id ?? "LIST"),
+        ],
+      }),
+      getBuddyArtifactHistory: builder.query<
+        OperatorPage<OperatorRecord<ArtifactRevision>[]>,
+        OperatorDetailArgs & { cursor?: number }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              api.getState() as BuddyOperatorState,
+              `${pathWithId("/v1/buddy/artifacts", args.id)}/revisions`,
+              { project_id: args.project_id, cursor: args.cursor, limit: 20 },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => {
+                if (!Array.isArray(value))
+                  throw new InvalidOperatorContract("invalid report history");
+                return value.map((record) =>
+                  parseRecord(record, parseArtifactRevision),
+                );
+              },
+              args.project_id,
+            );
+            if (
+              data.data.some((record) => record.value.artifact_id !== args.id)
+            )
+              throw new InvalidOperatorContract(
+                "artifact history identity mismatch",
+              );
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: [buddyOperatorWorkTag("LIST")],
+      }),
+      getBuddyWorkReadState: builder.query<
+        OperatorPage<ReadState | null>,
+        OperatorDetailArgs & { project_id: string; canonical_root: string }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              state,
+              `${pathWithId("/v1/buddy/work", args.id)}/read`,
+              { project_id: args.project_id },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => (value === null ? null : parseReadState(value)),
+              args.project_id,
+            );
+            if (
+              data.project.canonical_root !== args.canonical_root ||
+              (data.data &&
+                (data.data.work_id !== args.id ||
+                  data.data.project.project_id !== args.project_id ||
+                  data.data.project.canonical_root !== args.canonical_root))
+            )
+              throw new InvalidOperatorContract("read-state identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag(args.id),
+        ],
+      }),
+      markBuddyWorkRead: builder.mutation<
+        OperatorPage<ReadState>,
+        OperatorDetailArgs & {
+          project_id: string;
+          canonical_root: string;
+          artifact_id: string;
+          artifact_revision: number;
+        }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          if (args.endpoint_identity !== buddyOperatorIdentity(state)) {
+            return {
+              error: {
+                status: "CUSTOM_ERROR",
+                error: "Project connection changed; reload the report.",
+              },
+            };
+          }
+          const result = await baseQuery({
+            url: buildApiUrlFromState(
+              state,
+              `${pathWithId("/v1/buddy/work", args.id)}/read`,
+            ),
+            method: "POST",
+            body: {
+              project_id: args.project_id,
+              artifact_id: args.artifact_id,
+              artifact_revision: args.artifact_revision,
+            },
+          });
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              parseReadState,
+              args.project_id,
+            );
+            if (
+              data.project.canonical_root !== args.canonical_root ||
+              data.data.project.project_id !== args.project_id ||
+              data.data.project.canonical_root !== args.canonical_root ||
+              data.data.work_id !== args.id ||
+              data.data.artifact_id !== args.artifact_id ||
+              data.data.last_read_revision !== args.artifact_revision
+            )
+              throw new InvalidOperatorContract("read-state identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+      }),
+      getBuddyDeskActions: builder.query<
+        OperatorPage<DeskAction[]>,
+        OperatorDetailArgs & { project_id: string }
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              state,
+              `${pathWithId("/v1/buddy/work", args.id)}/actions`,
+              { project_id: args.project_id },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (data) => {
+                if (!Array.isArray(data))
+                  throw new InvalidOperatorContract(
+                    "invalid Desk actions list",
+                  );
+                return data.map((value) =>
+                  parseDeskAction(value, args.project_id, args.id),
+                );
+              },
+              args.project_id,
+            );
+            if (
+              data.data.some(
                 (action) =>
                   action.spec.project.canonical_root !==
                   data.project.canonical_root,
-              ),
-            )
-          )
-            throw new InvalidOperatorContract("Desk action project mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-      serializeQueryArgs: ({ endpointName, queryArgs }) =>
-        !Array.isArray(queryArgs.ids)
-          ? endpointName
-          : `${endpointName}:${JSON.stringify({
-              endpoint_identity: queryArgs.endpoint_identity,
-              project_id: queryArgs.project_id,
-              ids: [...queryArgs.ids].sort(),
-            })}`,
-      providesTags: ["BuddyDeskActions"],
-    }),
-    executeBuddyDeskAction: builder.mutation<
-      OperatorPage<OperatorRecord<ActionExecution>>,
-      DeskActionExecuteArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        if (
-          args.endpoint_identity !== undefined &&
-          args.endpoint_identity !== buddyOperatorIdentity(state)
-        ) {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Project connection changed; reload the action.",
-            },
-          };
-        }
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `${pathWithId(
-              "/v1/buddy/work",
-              args.id,
-            )}/actions/${encodeURIComponent(args.action_id)}/execute`,
-          ),
-          method: "POST",
-          body: {
-            project_id: args.project_id,
-            work_revision: args.work_revision,
-            artifact_id: args.artifact_id,
-            artifact_revision: args.artifact_revision,
-            spec_hash: args.spec_hash,
-            idempotency_key: args.idempotency_key,
-          },
-        });
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (value) => parseRecord(value, parseActionExecution),
-            args.project_id,
-          );
-          if (
-            data.data.value.action_id !== args.action_id ||
-            data.project.canonical_root !== args.canonical_root ||
-            data.data.value.spec_hash !== args.spec_hash ||
-            data.data.value.idempotency_key !== args.idempotency_key
-          ) {
-            throw new InvalidOperatorContract(
-              "Desk execution identity mismatch",
-            );
+              )
+            ) {
+              throw new InvalidOperatorContract("Desk action project mismatch");
+            }
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
           }
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-      invalidatesTags: ["BuddySnapshot", "BuddyDeskActions"],
-    }),
-    getBuddyOperatorWork: builder.query<
-      OperatorPage<OperatorRecord<WorkItem>[]>,
-      WorkListArgs | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(state, "/v1/buddy/work", {
-            project_id: args?.project_id,
-            cursor: args?.cursor,
-            limit: args?.limit,
-            view: args?.view,
-            search: args?.search,
-            attention: args?.attention,
-          }),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          return {
-            data: parseEnvelope(
+        },
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag(args.id),
+        ],
+      }),
+      getBuddyDeskActionsBatch: builder.query<
+        OperatorPage<DeskActionBatchEntry[]>,
+        DeskActionBatchArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(state, "/v1/buddy/work/actions", {
+              project_id: args.project_id,
+              ids: args.ids.join(","),
+            }),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
               result.data,
-              (data) => {
-                if (!Array.isArray(data)) {
+              (value) => {
+                if (!Array.isArray(value))
                   throw new InvalidOperatorContract(
-                    "operator work data must be an array",
+                    "invalid Desk actions batch",
                   );
-                }
-                return data.map((item) => parseRecord(item, parseWorkItem));
+                const seen = new Set<string>();
+                return value.map((entry) => {
+                  if (
+                    !entry ||
+                    typeof entry !== "object" ||
+                    Array.isArray(entry)
+                  )
+                    throw new InvalidOperatorContract(
+                      "invalid Desk actions entry",
+                    );
+                  const row = entry as Record<string, unknown>;
+                  if (
+                    Object.keys(row).length !== 3 ||
+                    Object.keys(row).some(
+                      (key) => !["work_id", "actions", "error"].includes(key),
+                    ) ||
+                    typeof row.work_id !== "string" ||
+                    !args.ids.includes(row.work_id) ||
+                    seen.has(row.work_id) ||
+                    !Array.isArray(row.actions) ||
+                    (row.error !== null && typeof row.error !== "string")
+                  )
+                    throw new InvalidOperatorContract(
+                      "invalid Desk actions entry",
+                    );
+                  const workId = row.work_id;
+                  const actions = row.actions;
+                  const entryError = row.error;
+                  seen.add(workId);
+                  return {
+                    work_id: workId,
+                    actions: actions.map((action) =>
+                      parseDeskAction(action, args.project_id, workId),
+                    ),
+                    error: entryError,
+                  };
+                });
               },
-              args?.project_id,
-            ),
-          };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-      providesTags: ["BuddySnapshot"],
-    }),
-    getBuddyOperatorWorkItem: builder.query<
-      OperatorPage<OperatorRecord<WorkItem>>,
-      OperatorDetailArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(state, pathWithId("/v1/buddy/work", args.id), {
-            project_id: args.project_id,
-          }),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (data) => parseRecord(data, parseWorkItem),
-            args.project_id,
-          );
-          if (data.data.value.id !== args.id)
-            throw new InvalidOperatorContract("work identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyOperatorArtifact: builder.query<
-      OperatorPage<OperatorRecord<ArtifactRevision>>,
-      ArtifactDetailArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            state,
-            pathWithId("/v1/buddy/artifacts", args.id),
-            { project_id: args.project_id, revision: args.revision },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (data) => parseRecord(data, parseArtifactRevision),
-            args.project_id,
-          );
+              args.project_id,
+            );
+            if (
+              data.data.some((entry) =>
+                entry.actions.some(
+                  (action) =>
+                    action.spec.project.canonical_root !==
+                    data.project.canonical_root,
+                ),
+              )
+            )
+              throw new InvalidOperatorContract("Desk action project mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        serializeQueryArgs: ({ endpointName, queryArgs }) =>
+          !Array.isArray(queryArgs.ids)
+            ? endpointName
+            : `${endpointName}:${JSON.stringify({
+                endpoint_identity: queryArgs.endpoint_identity,
+                project_id: queryArgs.project_id,
+                ids: [...queryArgs.ids].sort(),
+              })}`,
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag("LIST"),
+          ...args.ids.map(buddyOperatorWorkTag),
+        ],
+      }),
+      executeBuddyDeskAction: builder.mutation<
+        OperatorPage<OperatorRecord<ActionExecution>>,
+        DeskActionExecuteArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
           if (
-            data.data.value.artifact_id !== args.id ||
-            (args.revision !== undefined &&
-              data.data.value.revision !== args.revision)
-          )
-            throw new InvalidOperatorContract("artifact identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
-    }),
-    getBuddyOperatorExecution: builder.query<
-      OperatorPage<OperatorRecord<ActionExecution>>,
-      OperatorDetailArgs
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as BuddyOperatorState;
-        const result = await baseQuery(
-          buildApiUrlFromState(
-            state,
-            pathWithId("/v1/buddy/executions", args.id),
-            { project_id: args.project_id },
-          ),
-        );
-        if (result.error) return { error: result.error };
-        try {
-          const data = parseEnvelope(
-            result.data,
-            (data) => parseRecord(data, parseActionExecution),
-            args.project_id,
+            args.endpoint_identity !== undefined &&
+            args.endpoint_identity !== buddyOperatorIdentity(state)
+          ) {
+            return {
+              error: {
+                status: "CUSTOM_ERROR",
+                error: "Project connection changed; reload the action.",
+              },
+            };
+          }
+          const result = await baseQuery({
+            url: buildApiUrlFromState(
+              state,
+              `${pathWithId(
+                "/v1/buddy/work",
+                args.id,
+              )}/actions/${encodeURIComponent(args.action_id)}/execute`,
+            ),
+            method: "POST",
+            body: {
+              project_id: args.project_id,
+              work_revision: args.work_revision,
+              artifact_id: args.artifact_id,
+              artifact_revision: args.artifact_revision,
+              spec_hash: args.spec_hash,
+              idempotency_key: args.idempotency_key,
+            },
+          });
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (value) => parseRecord(value, parseActionExecution),
+              args.project_id,
+            );
+            if (
+              data.data.value.action_id !== args.action_id ||
+              data.project.canonical_root !== args.canonical_root ||
+              data.data.value.spec_hash !== args.spec_hash ||
+              data.data.value.idempotency_key !== args.idempotency_key
+            ) {
+              throw new InvalidOperatorContract(
+                "Desk execution identity mismatch",
+              );
+            }
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+      }),
+      getBuddyOperatorWork: builder.query<
+        OperatorPage<OperatorRecord<WorkItem>[]>,
+        WorkListArgs | undefined
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(state, "/v1/buddy/work", {
+              project_id: args?.project_id,
+              cursor: args?.cursor,
+              limit: args?.limit,
+              view: args?.view,
+              search: args?.search,
+              attention: args?.attention,
+            }),
           );
-          if (data.data.value.execution_id !== args.id)
-            throw new InvalidOperatorContract("execution identity mismatch");
-          return { data };
-        } catch (error) {
-          return invalidResponse(error);
-        }
-      },
+          if (result.error) return { error: result.error };
+          try {
+            return {
+              data: parseOperatorWorkPage(result.data, args?.project_id),
+            };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (result) => [
+          buddyOperatorWorkTag("LIST"),
+          ...(result?.data.map((row) => buddyOperatorWorkTag(row.value.id)) ??
+            []),
+        ],
+      }),
+      getBuddyOperatorWorkItem: builder.query<
+        OperatorPage<OperatorRecord<WorkItem>>,
+        OperatorDetailArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(state, pathWithId("/v1/buddy/work", args.id), {
+              project_id: args.project_id,
+            }),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (data) => parseRecord(data, parseWorkItem),
+              args.project_id,
+            );
+            if (data.data.value.id !== args.id)
+              throw new InvalidOperatorContract("work identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: (_result, _error, args) => [
+          buddyOperatorWorkTag(args.id),
+        ],
+      }),
+      getBuddyOperatorArtifact: builder.query<
+        OperatorPage<OperatorRecord<ArtifactRevision>>,
+        ArtifactDetailArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              state,
+              pathWithId("/v1/buddy/artifacts", args.id),
+              { project_id: args.project_id, revision: args.revision },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (data) => parseRecord(data, parseArtifactRevision),
+              args.project_id,
+            );
+            if (
+              data.data.value.artifact_id !== args.id ||
+              (args.revision !== undefined &&
+                data.data.value.revision !== args.revision)
+            )
+              throw new InvalidOperatorContract("artifact identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: [buddyOperatorWorkTag("LIST")],
+      }),
+      getBuddyOperatorExecution: builder.query<
+        OperatorPage<OperatorRecord<ActionExecution>>,
+        OperatorDetailArgs
+      >({
+        queryFn: async (args, api, _opts, baseQuery) => {
+          const state = api.getState() as BuddyOperatorState;
+          const result = await baseQuery(
+            buildApiUrlFromState(
+              state,
+              pathWithId("/v1/buddy/executions", args.id),
+              { project_id: args.project_id },
+            ),
+          );
+          if (result.error) return { error: result.error };
+          try {
+            const data = parseEnvelope(
+              result.data,
+              (data) => parseRecord(data, parseActionExecution),
+              args.project_id,
+            );
+            if (data.data.value.execution_id !== args.id)
+              throw new InvalidOperatorContract("execution identity mismatch");
+            return { data };
+          } catch (error) {
+            return invalidResponse(error);
+          }
+        },
+        providesTags: [buddyOperatorWorkTag("LIST")],
+      }),
     }),
-  }),
-});
+  });
 
 export const {
   useRecoverBuddyPublicationMutation,
   useGetBuddyLegacyDraftWorkQuery,
-  useGetBuddyOperatorStatusQuery,
   useReopenBuddyOperatorMutation,
   useGetBuddyWorkOutcomesQuery,
   useGetBuddyWorkSnoozeQuery,

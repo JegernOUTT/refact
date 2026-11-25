@@ -13,6 +13,7 @@ pub struct WriteRevocation {
     marker: tempfile::NamedTempFile,
     revoked: AtomicBool,
     delivery: AtomicU8,
+    failed: tokio::sync::Notify,
     worker_kill: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
@@ -29,6 +30,7 @@ impl WriteRevocation {
             marker,
             revoked: AtomicBool::new(false),
             delivery: AtomicU8::new(0),
+            failed: tokio::sync::Notify::new(),
             worker_kill: None,
         })
     }
@@ -50,12 +52,19 @@ impl WriteRevocation {
         let result = write_revoked(self.marker.as_file());
         if result.is_err() {
             self.delivery.fetch_or(DELIVERY_FAILED, Ordering::AcqRel);
+            self.failed.notify_one();
         }
         result
     }
 
     pub fn delivery_failed(&self) -> bool {
         self.delivery.load(Ordering::Acquire) & DELIVERY_FAILED != 0
+    }
+
+    pub async fn wait_for_delivery_failure(&self) {
+        if !self.delivery_failed() {
+            self.failed.notified().await;
+        }
     }
 
     pub fn is_revoked(&self) -> bool {

@@ -12,6 +12,12 @@ import {
 } from "../buddySlice";
 import { push } from "../../Pages/pagesSlice";
 import { BuddyHome } from "../BuddyHome";
+import { useBuddyStateBridge } from "../bus/useBuddyStateBridge";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "./buddyStateBusFixture";
 import { setCurrentProjectInfo } from "../../Chat/currentProject";
 import {
   readBuddyPersistentState,
@@ -21,6 +27,7 @@ import {
 
 import {
   CONFIG_STATE,
+  makeConversation,
   makeSettings,
   makeHomeSnapshot as makeSnapshot,
   installBuddyHomeHandlers,
@@ -57,12 +64,22 @@ describe("BuddyHome", () => {
     resetBuddyPersistentState();
   });
 
-  it("renders every section of the legacy Buddy home from store and RTK Query data", async () => {
+  it("renders every section of the legacy Buddy home from the bus and RTK Query data", async () => {
     installBuddyHomeHandlers();
-    const store = setUpStore({ ...CONFIG_STATE });
-    store.dispatch(setBuddySnapshot(makeSnapshot()));
+    const store = setUpStore({
+      config: withBuddyWebConfig(CONFIG_STATE.config),
+    });
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot(), {
+        conversations: { entries: [makeConversation()], diagnostics: null },
+      }),
+    ]);
+    function BuddyHomeWithBridge() {
+      useBuddyStateBridge(true);
+      return <BuddyHome />;
+    }
 
-    const { user } = render(<BuddyHome />, { store });
+    const { user } = render(<BuddyHomeWithBridge />, { store });
 
     expect(await screen.findByTestId("buddy-home-content")).toBeInTheDocument();
     expect(

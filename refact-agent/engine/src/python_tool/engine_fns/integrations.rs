@@ -319,7 +319,7 @@ async fn visible_interactions(
 ) -> Vec<crate::integrations::mcp::mcp_interactions::MCPInteractionInfo> {
     let model = model(ctx).await;
     let mut visible = Vec::new();
-    for info in crate::integrations::mcp::mcp_interactions::list_mcp_interactions().await {
+    for info in crate::integrations::mcp::mcp_interactions::list_mcp_interactions(&ctx.app.gcx).await {
         if crate::tools::tools_list::mcp_config_allowed_for_model(
             ctx.app.gcx.clone(),
             &model,
@@ -562,6 +562,7 @@ fn respond<'a>(
         let action = args["action"].as_str().unwrap_or_default().to_string();
         let server = info.map(|i| i.server_name).unwrap_or_default();
         respond_mcp_interaction(
+            &ctx.app.gcx,
             id,
             MCPInteractionResponse {
                 action: action.clone(),

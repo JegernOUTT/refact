@@ -1,15 +1,15 @@
-import { organizationTestHandlers } from "../features/Dashboard/organizationTestHandlers";
 import { http, HttpResponse } from "msw";
-import { QueryStatus } from "@reduxjs/toolkit/query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "../utils/test-utils";
 import { emptyTasks, server } from "../utils/mockServer";
 import { Dashboard } from "../features/Dashboard/Dashboard";
 import { useSidebarSubscription } from "../hooks/useSidebarSubscription";
 import { updateConfig } from "../features/Config/configSlice";
-import { tasksApi, type TaskMeta } from "../services/refact/tasks";
+import { type TaskMeta } from "../services/refact/tasks";
 import type { ChatHistoryItem } from "../features/History/historySlice";
-import type { RootState } from "../app/store";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import { coreBusFixture } from "./coreBusFixture";
+import { inactiveBuddyStateFrame } from "../features/Buddy/__tests__/inactiveBuddyStateFrame";
 
 const CONFIG_STATE = {
   config: {
@@ -121,76 +121,6 @@ function historyWith(chats: ChatHistoryItem[]) {
   return { ...SETTLED_HISTORY, chats: byId };
 }
 
-function fulfilledTasksApiState(tasks: TaskMeta[]) {
-  return {
-    queries: {
-      "listTasks(undefined)": {
-        status: QueryStatus.fulfilled,
-        endpointName: "listTasks",
-        error: undefined,
-        originalArgs: undefined,
-        requestId: "test",
-        startedTimeStamp: Date.now(),
-        data: tasks,
-        fulfilledTimeStamp: Date.now(),
-      },
-    },
-    mutations: {},
-    provided: {
-      Tasks: {},
-      Board: {},
-      TaskTrajectories: {},
-    },
-    subscriptions: {},
-    config: {
-      online: true,
-      focused: true,
-      middlewareRegistered: true,
-      refetchOnFocus: false,
-      refetchOnReconnect: false,
-      refetchOnMountOrArgChange: false,
-      keepUnusedDataFor: 60,
-      reducerPath: tasksApi.reducerPath,
-      invalidationBehavior: "delayed" as const,
-    },
-  } as unknown as RootState["tasksApi"];
-}
-
-function envelope(seq: number, event: Record<string, unknown>) {
-  return {
-    protocol_version: 2,
-    seq,
-    subscription_id: "test-sidebar",
-    event,
-  };
-}
-
-function sectionSnapshot(
-  seq: number,
-  section: "workspace" | "chats" | "tasks" | "buddy",
-  snapshot: Record<string, unknown>,
-) {
-  return envelope(seq, {
-    type: "section_snapshot",
-    section,
-    status: "ready",
-    snapshot,
-  });
-}
-
-function sidebarSseStream(events: unknown[]): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  return new ReadableStream({
-    start(controller) {
-      for (const event of events) {
-        controller.enqueue(
-          encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-        );
-      }
-    },
-  });
-}
-
 function DashboardWithSidebarSubscription() {
   useSidebarSubscription();
   return <Dashboard />;
@@ -259,7 +189,7 @@ describe("Dashboard progressive sidebar readiness", () => {
           makeChat({ id: "chat-ready", title: "Ready workspace chat" }),
         ]),
         sidebar: READY_SIDEBAR,
-        [tasksApi.reducerPath]: fulfilledTasksApiState([task]),
+        tasksUI: { openTasks: [], list: [task] },
       },
     });
 
@@ -272,7 +202,7 @@ describe("Dashboard progressive sidebar readiness", () => {
     ).toBeGreaterThan(0);
   });
 
-  it("fetches tasks when the dashboard is ready without SSE data", async () => {
+  it("does not fetch tasks when the bus projection is empty", async () => {
     const listHandler = vi.fn(() => HttpResponse.json([task]));
     server.use(http.get("*/v1/tasks", listHandler));
 
@@ -284,38 +214,38 @@ describe("Dashboard progressive sidebar readiness", () => {
       },
     });
 
-    expect(
-      (await screen.findAllByRole("button", { name: /Progressive task/ }))
-        .length,
-    ).toBeGreaterThan(0);
-    await waitFor(() => {
-      expect(listHandler).toHaveBeenCalled();
-    });
+    await waitFor(() =>
+      expect(screen.getByText("Nothing here yet.")).toBeInTheDocument(),
+    );
+    expect(listHandler).not.toHaveBeenCalled();
   });
 
   it("settles from predefined backend workspace snapshots", async () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation((key) =>
       key === "refact-trajectories-migrated" ? "true" : null,
     );
-    server.use(
-      http.get(
-        "*/v1/sidebar/subscribe",
-        () =>
-          new HttpResponse(
-            sidebarSseStream([
-              sectionSnapshot(0, "workspace", {
-                workspace_roots: ["/workspace/predefined-refact"],
-              }),
-              sectionSnapshot(1, "chats", {
-                trajectories: [predefinedChat],
-              }),
-              sectionSnapshot(2, "tasks", { tasks: [predefinedTask] }),
-              sectionSnapshot(3, "buddy", { buddy: null }),
-            ]),
-            { headers: { "Content-Type": "text/event-stream" } },
-          ),
-      ),
-    );
+    const bus = coreBusFixture([
+      {
+        topic: "workspace.roots",
+        payload: {
+          workspace_roots: ["/workspace/predefined-refact"],
+          project_root: null,
+        },
+      },
+      {
+        topic: "history.list",
+        payload: {
+          trajectories: [predefinedChat],
+          pagination: { next_cursor: null, has_more: false, total_count: 1 },
+        },
+      },
+      {
+        topic: "tasks.list",
+        payload: { type: "snapshot", seq: 0, tasks: [predefinedTask] },
+      },
+      inactiveBuddyStateFrame,
+    ]);
+    server.use(...bus.handlers);
 
     const { store } = render(<DashboardWithSidebarSubscription />, {
       preloadedState: {
@@ -327,24 +257,38 @@ describe("Dashboard progressive sidebar readiness", () => {
       },
     });
 
-    await screen.findAllByRole("button", { name: /Predefined workspace task/ });
+    store.dispatch(startEventBus());
+    try {
+      await screen.findAllByRole("button", {
+        name: /Predefined workspace task/,
+      });
 
-    expect(store.getState().current_project).toEqual({
-      name: "predefined-refact",
-      workspaceRoots: ["/workspace/predefined-refact"],
-    });
-    expect(store.getState().sidebar.sections).toMatchObject({
-      workspace: { status: "ready" },
-      chats: { status: "ready" },
-      tasks: { status: "ready" },
-      buddy: { status: "ready" },
-    });
-    expect(store.getState().history.chats["chat-predefined"].title).toBe(
-      "Predefined workspace chat",
-    );
-    expect(
-      screen.queryByRole("status", { name: "Loading" }),
-    ).not.toBeInTheDocument();
+      expect(store.getState().current_project).toEqual({
+        name: "predefined-refact",
+        workspaceRoots: ["/workspace/predefined-refact"],
+      });
+      await waitFor(() =>
+        expect(store.getState().sidebar.sections).toMatchObject({
+          workspace: { status: "ready" },
+          chats: { status: "ready" },
+          tasks: { status: "ready" },
+        }),
+      );
+      await waitFor(() => {
+        expect(store.getState().buddy.loaded).toBe(true);
+        expect(store.getState().buddy.stateProjection?.body.enabled).toBe(
+          false,
+        );
+      });
+      expect(store.getState().history.chats["chat-predefined"].title).toBe(
+        "Predefined workspace chat",
+      );
+      expect(
+        screen.queryByRole("status", { name: "Loading" }),
+      ).not.toBeInTheDocument();
+    } finally {
+      store.dispatch(stopEventBus());
+    }
   });
 
   it("keeps sidebar readiness after duplicate config with unchanged lsp port", async () => {
@@ -438,7 +382,7 @@ describe("Dashboard progressive sidebar readiness", () => {
             buddy: { status: "ready", error: null },
           },
         },
-        [tasksApi.reducerPath]: fulfilledTasksApiState([task]),
+        tasksUI: { openTasks: [], list: [task] },
       },
     });
 
@@ -563,5 +507,3 @@ describe("Dashboard stream row deletion", () => {
     ).toBeGreaterThan(0);
   });
 });
-
-beforeEach(() => server.use(...organizationTestHandlers));

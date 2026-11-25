@@ -28,7 +28,7 @@ import {
   isReviewConflict,
   isAnchor,
   reviewErrorMessage,
-  useGetReviewCandidateFilesQuery,
+  reviewApi,
   useMutateReviewMutation,
   useReportReviewSelectionMutation,
   useResolveAnchorMutation,
@@ -84,7 +84,12 @@ import {
   viewedCandidateId,
   type ReviewTab,
 } from "./viewState";
-import { useReviewReadOnly } from "./readOnly";
+import {
+  useReviewAuthority,
+  useReviewCacheArgs,
+  useReviewReadOnly,
+  useReviewReadSubscription,
+} from "./readOnly";
 import styles from "./Review.module.css";
 
 type Selection = { pane: PaneId; range: LineRange } | null;
@@ -198,10 +203,23 @@ export function ReviewCanvas({
   });
   // The polled review lists changed and referenced files; browsing unchanged ones loads the rest.
   const browsedId = viewedCandidateId(loaded, view);
-  const everyFile = useGetReviewCandidateFilesQuery(
-    { reviewId: loaded.id, candidateId: browsedId ?? "" },
-    { skip: !view.showUnchanged || !browsedId },
-  ).data;
+  const fileListQueryArgs = useMemo(
+    () => ({ reviewId: loaded.id, candidateId: browsedId ?? "" }),
+    [loaded.id, browsedId],
+  );
+  const fileListArgs = useReviewCacheArgs(fileListQueryArgs);
+  const fileList = reviewApi.endpoints.getReviewCandidateFiles;
+  const showUnchanged = view.showUnchanged && browsedId !== null;
+  const { currentData: everyFile, error: fileListError } =
+    fileList.useQueryState(fileListArgs, {
+      skip: !showUnchanged || fileListArgs.cacheOwner === undefined,
+    });
+  useReviewReadSubscription(
+    fileList,
+    fileListArgs,
+    showUnchanged,
+    fileListError,
+  );
   const review = useMemo(
     () =>
       everyFile
@@ -215,7 +233,8 @@ export function ReviewCanvas({
     [loaded, everyFile, browsedId],
   );
   const readOnly = useReviewReadOnly();
-  const remote = useReviewRemote(review.id, active);
+  const pin = useReviewAuthority();
+  const remote = useReviewRemote(review.id);
   const stackHeader = useContext(StackHeaderContext);
   const [documentTarget, setDocumentTarget] = useState<{
     target: DocumentTarget;
@@ -263,6 +282,7 @@ export function ReviewCanvas({
   const [mutateReview, mutateState] = useMutateReviewMutation();
   const [reportSelection] = useReportReviewSelectionMutation();
   const [loadHandoff] = useLazyGetReviewHandoffQuery();
+  const handoffArgs = useReviewCacheArgs({ reviewId: review.id });
 
   const candidateId = viewedCandidateId(review, view);
   const candidate = findCandidate(review, candidateId);
@@ -437,6 +457,7 @@ export function ReviewCanvas({
   useEffect(() => {
     if (!viewedId || !active || readOnly) return;
     const timer = window.setTimeout(() => {
+      if (!pin()) return;
       void reportSelection({
         reviewId: review.id,
         candidate_id: selectionSource?.candidateId ?? viewedId,
@@ -454,6 +475,7 @@ export function ReviewCanvas({
     viewedId,
     active,
     readOnly,
+    pin,
     path,
     selection,
     selectionSource,
@@ -654,8 +676,9 @@ export function ReviewCanvas({
   const anchorSelection = async (
     selected = selection,
   ): Promise<Anchor | null> => {
+    const current = pin();
     const source = selected && panes ? panes[selected.pane] : null;
-    if (!selected || !source || !path) return null;
+    if (!current || !selected || !source || !path) return null;
     setActionError(null);
     const result = await resolveAnchor({
       reviewId: review.id,
@@ -665,6 +688,7 @@ export function ReviewCanvas({
       start_line: selected.range.startLine,
       end_line: selected.range.endLine,
     });
+    if (!current()) return null;
     if ("error" in result) {
       setActionError(reviewErrorMessage(result.error));
       return null;
@@ -732,9 +756,10 @@ export function ReviewCanvas({
   });
 
   const applyReattach = async () => {
-    if (!reattach || readOnly) return;
+    const current = pin();
+    if (!reattach || !current) return;
     const anchor = await anchorSelection();
-    if (!anchor) return;
+    if (!anchor || !current()) return;
     const operation = reattachOperation(review, reattach, anchor);
     if (!operation) {
       setActionError("That item no longer exists.");
@@ -935,17 +960,26 @@ export function ReviewCanvas({
                         }}
                         onSources={() => dispatch({ type: "toggle_sources" })}
                         onWorkers={() => dispatch({ type: "toggle_activity" })}
-                        onSyncPr={
-                          remote.pullRequest ? remote.syncNow : undefined
-                        }
+                        onSyncPr={readOnly ? undefined : remote.syncNow}
                         handoff={
                           <ReviewHandoff
+                            key={handoffArgs.cacheOwner}
                             reviewId={review.id}
                             revision={review.revision}
                             disabled={readOnly}
-                            load={() =>
-                              loadHandoff({ reviewId: review.id }).unwrap()
-                            }
+                            load={async () => {
+                              const current = pin();
+                              if (
+                                !current ||
+                                handoffArgs.cacheOwner === undefined
+                              )
+                                throw new Error("Review is no longer current.");
+                              const result =
+                                await loadHandoff(handoffArgs).unwrap();
+                              if (!current())
+                                throw new Error("Review is no longer current.");
+                              return result;
+                            }}
                           />
                         }
                       />

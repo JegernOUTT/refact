@@ -377,21 +377,6 @@ export const ModeForm: React.FC<ModeFormProps> = ({ config, onPatch }) => {
                 }
               />
             </Field>
-            <Field label="Checkpoints">
-              <FieldSwitch
-                checked={
-                  typeof threadDefaults.checkpoints_enabled === "boolean"
-                    ? threadDefaults.checkpoints_enabled
-                    : false
-                }
-                onChange={(checked) =>
-                  patch(
-                    ["thread_defaults", "checkpoints_enabled"],
-                    checked || undefined,
-                  )
-                }
-              />
-            </Field>
             <Field label="Auto Approve Editing">
               <FieldSwitch
                 checked={

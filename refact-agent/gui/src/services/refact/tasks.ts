@@ -1,11 +1,19 @@
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import { RootState } from "../../app/store";
+import { useMemo } from "react";
+import type { AppStore, RootState } from "../../app/store";
 import {
   buildApiUrl,
   buildApiUrlFromState,
   type EngineApiConfig,
 } from "./apiUrl";
 import type { GoalSnapshot } from "./types";
+import {
+  requestBusTopicReset,
+  selectBusProjection,
+  subscribeToBus,
+  useBusProjection,
+  type ProjectInterest,
+} from "./eventBus/store";
 import { isRecord } from "../../utils/isRecord";
 
 export interface TaskMeta {
@@ -614,14 +622,6 @@ export function boardOwnerRequests(config: EngineApiConfig, taskId: string) {
   };
 }
 
-export interface ReadyCardsResult {
-  ready: string[];
-  blocked: string[];
-  in_progress: string[];
-  completed: string[];
-  failed: string[];
-}
-
 export interface TrajectoryInfo {
   id: string;
   title: string;
@@ -633,6 +633,168 @@ export interface TrajectoryInfo {
   parent_id?: string;
   waiting_for_card_ids?: string[];
 }
+
+export interface TaskDetailProjection {
+  meta: TaskMeta;
+  board_summary: unknown;
+  planner_trajectories: TrajectoryInfo[];
+  agent_trajectories: TrajectoryInfo[];
+}
+
+export const taskDetailInterest = (taskId: string) => ({
+  topic: "task.detail",
+  resource_id: taskId,
+});
+export const taskBoardInterest = (taskId: string) => ({
+  topic: "task.board",
+  resource_id: taskId,
+});
+
+function readTaskDetail(
+  value: unknown,
+  taskId: string,
+): TaskDetailProjection | undefined {
+  if (
+    !isRecord(value) ||
+    !isRecord(value.meta) ||
+    value.meta.id !== taskId ||
+    !Array.isArray(value.planner_trajectories) ||
+    !Array.isArray(value.agent_trajectories)
+  )
+    return undefined;
+  return value as unknown as TaskDetailProjection;
+}
+
+export function selectTaskDetail(state: RootState, taskId: string) {
+  return readTaskDetail(
+    selectBusProjection(state, taskDetailInterest(taskId)),
+    taskId,
+  );
+}
+
+export function selectTaskBoard(state: RootState, taskId: string) {
+  return (
+    normalizeTaskBoard(selectBusProjection(state, taskBoardInterest(taskId))) ??
+    undefined
+  );
+}
+
+export function useTaskDetail(taskId: string) {
+  const projection = useBusProjection<unknown>(taskDetailInterest(taskId));
+  const data = readTaskDetail(projection.data, taskId);
+  const error =
+    projection.error ??
+    (projection.data !== undefined && !data
+      ? { message: "Invalid task details" }
+      : undefined);
+  return { ...projection, data, error, isError: error !== undefined };
+}
+
+export function useTaskBoard(taskId: string) {
+  const projection = useBusProjection<unknown>(taskBoardInterest(taskId));
+  const data = useMemo(
+    () => normalizeTaskBoard(projection.data) ?? undefined,
+    [projection.data],
+  );
+  const error =
+    projection.error ??
+    (projection.data !== undefined && !data
+      ? { message: "Invalid task board" }
+      : undefined);
+  return { ...projection, data, error, isError: error !== undefined };
+}
+
+export function useTaskGoal(taskId: string) {
+  return useBusProjection<{ goal: GoalSnapshot | null }>({
+    topic: "task.goal",
+    resource_id: taskId,
+  });
+}
+
+export function waitForTaskProjection<T>(
+  store: AppStore,
+  interest: ProjectInterest,
+  decode: (value: unknown) => T | undefined,
+  { signal, refresh = false }: { signal?: AbortSignal; refresh?: boolean } = {},
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const lifecycle: { settled: boolean; unsubscribe?: () => void } = {
+      settled: false,
+    };
+    let accepting = !refresh;
+    const finish = (result: T | Error, failed: boolean) => {
+      if (lifecycle.settled) return;
+      lifecycle.settled = true;
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", abort);
+      lifecycle.unsubscribe?.();
+      if (failed) reject(result);
+      else resolve(result as T);
+    };
+    const abort = () => finish(new Error("Request cancelled."), true);
+    const deadline = setTimeout(
+      () => finish(new Error(`Timed out waiting for ${interest.topic}.`), true),
+      10_000,
+    );
+    if (signal?.aborted) {
+      abort();
+      return;
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+    const unsubscribe = store.dispatch(
+      subscribeToBus(interest, (frame) => {
+        if (!accepting || (refresh && frame.type === "delta")) return;
+        if (frame.type === "unavailable") {
+          const code = isRecord(frame.payload) ? frame.payload.code : undefined;
+          finish(
+            new Error(
+              code === "not_found"
+                ? "Task is no longer available."
+                : `Event bus topic unavailable: ${interest.topic}.`,
+            ),
+            true,
+          );
+          return;
+        }
+        const value = decode(frame.payload);
+        if (value !== undefined) finish(value, false);
+        else finish(new Error(`Invalid ${interest.topic} state.`), true);
+      }),
+    );
+    lifecycle.unsubscribe = unsubscribe;
+    if (lifecycle.settled) unsubscribe();
+    else if (refresh)
+      queueMicrotask(() => {
+        if (lifecycle.settled) return;
+        accepting = true;
+        store.dispatch(requestBusTopicReset(interest));
+      });
+  });
+}
+
+export const waitForTaskDetail = (
+  store: AppStore,
+  taskId: string,
+  options?: Parameters<typeof waitForTaskProjection>[3],
+) =>
+  waitForTaskProjection(
+    store,
+    taskDetailInterest(taskId),
+    (value) => readTaskDetail(value, taskId),
+    options,
+  );
+
+export const waitForTaskBoard = (
+  store: AppStore,
+  taskId: string,
+  options?: Parameters<typeof waitForTaskProjection>[3],
+) =>
+  waitForTaskProjection(
+    store,
+    taskBoardInterest(taskId),
+    (value) => normalizeTaskBoard(value) ?? undefined,
+    options,
+  );
 
 export interface CreatePlannerChatResult {
   chat_id: string;
@@ -652,20 +814,7 @@ export const tasksApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["Tasks", "Board", "TaskTrajectories", "TaskGoal"],
   endpoints: (builder) => ({
-    listTasks: builder.query<TaskMeta[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/tasks"),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as TaskMeta[] };
-      },
-      providesTags: ["Tasks"],
-    }),
-
     createTask: builder.mutation<TaskMeta, CreateTaskRequest>({
       queryFn: async (args, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -677,42 +826,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskMeta };
       },
-      invalidatesTags: ["Tasks"],
-    }),
-
-    getTask: builder.query<TaskMeta, string>({
-      queryFn: async (taskId, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/tasks/${encodeURIComponent(taskId)}`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        const response = result.data as { meta: TaskMeta };
-        return { data: response.meta };
-      },
-      providesTags: (_result, _error, taskId) => [
-        { type: "Tasks", id: taskId },
-      ],
-    }),
-
-    getTaskGoal: builder.query<GoalSnapshot | null, string>({
-      queryFn: async (taskId, api, _opts, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            api.getState() as RootState,
-            `/v1/tasks/${encodeURIComponent(taskId)}/goal`,
-            { include_history: "true" },
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as GoalSnapshot | null };
-      },
-      providesTags: (_result, _error, taskId) => [
-        { type: "TaskGoal", id: taskId },
-      ],
     }),
 
     deleteTask: builder.mutation<{ deleted: boolean }, string>({
@@ -728,14 +841,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: { deleted: true } };
       },
-      invalidatesTags: (_result, _error, taskId) => [
-        "Tasks",
-        { type: "Tasks", id: taskId },
-        { type: "Board", id: taskId },
-        { type: "TaskGoal", id: taskId },
-        { type: "TaskTrajectories", id: `${taskId}/planner` },
-        { type: "TaskTrajectories", id: `${taskId}/agents` },
-      ],
     }),
 
     updateTaskStatus: builder.mutation<
@@ -755,27 +860,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskMeta };
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "Tasks", id: taskId },
-        "Tasks",
-      ],
-    }),
-
-    getBoard: builder.query<TaskBoard, string>({
-      queryFn: async (taskId, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/tasks/${encodeURIComponent(taskId)}/board`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return boardResponse(result.data);
-      },
-      providesTags: (_result, _error, taskId) => [
-        { type: "Board", id: taskId },
-      ],
     }),
 
     patchBoard: builder.mutation<
@@ -795,45 +879,6 @@ export const tasksApi = createApi({
         });
         if (result.error) return { error: result.error };
         return boardResponse(result.data);
-      },
-      invalidatesTags: (result, _error, { taskId }) =>
-        result
-          ? [
-              { type: "Board", id: taskId },
-              { type: "Tasks", id: taskId },
-              "Tasks",
-            ]
-          : [],
-    }),
-
-    getReadyCards: builder.query<ReadyCardsResult, string>({
-      queryFn: async (taskId, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/tasks/${encodeURIComponent(taskId)}/board/ready`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as ReadyCardsResult };
-      },
-    }),
-
-    getOrchestratorInstructions: builder.query<string, string>({
-      queryFn: async (taskId, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/tasks/${encodeURIComponent(taskId)}/planner-instructions`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        const payload = result.data as { content?: unknown };
-        return {
-          data: typeof payload.content === "string" ? payload.content : "",
-        };
       },
     }),
 
@@ -856,28 +901,6 @@ export const tasksApi = createApi({
       },
     }),
 
-    listTaskTrajectories: builder.query<
-      TrajectoryInfo[],
-      { taskId: string; role: string }
-    >({
-      queryFn: async ({ taskId, role }, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(
-            state,
-            `/v1/tasks/${encodeURIComponent(
-              taskId,
-            )}/trajectories/${encodeURIComponent(role)}`,
-          ),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as TrajectoryInfo[] };
-      },
-      providesTags: (_result, _error, { taskId, role }) => [
-        { type: "TaskTrajectories", id: `${taskId}/${role}` },
-      ],
-    }),
-
     createPlannerChat: builder.mutation<
       CreatePlannerChatResult,
       { taskId: string; mode?: string }
@@ -895,10 +918,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as CreatePlannerChatResult };
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "TaskTrajectories", id: `${taskId}/planner` },
-        { type: "TaskGoal", id: taskId },
-      ],
     }),
 
     deletePlannerChat: builder.mutation<
@@ -919,16 +938,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as { deleted: boolean } };
       },
-      invalidatesTags: (result, _error, { taskId }) =>
-        result?.deleted
-          ? [
-              { type: "TaskTrajectories", id: `${taskId}/planner` },
-              { type: "Board", id: taskId },
-              { type: "Tasks", id: taskId },
-              { type: "TaskGoal", id: taskId },
-              "Tasks",
-            ]
-          : [],
     }),
 
     createPlannerChatFromTransition: builder.mutation<
@@ -978,9 +987,6 @@ export const tasksApi = createApi({
           },
         };
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "TaskTrajectories", id: `${taskId}/planner` },
-      ],
     }),
 
     addCardComment: builder.mutation<
@@ -1024,9 +1030,6 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return boardResponse(result.data);
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "Board", id: taskId },
-      ],
     }),
 
     updateTaskMeta: builder.mutation<
@@ -1060,28 +1063,17 @@ export const tasksApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as TaskMeta };
       },
-      invalidatesTags: (_result, _error, { taskId }) => [
-        { type: "Tasks", id: taskId },
-        "Tasks",
-      ],
     }),
   }),
 });
 
 export const {
-  useListTasksQuery,
   useCreateTaskMutation,
-  useGetTaskQuery,
-  useGetTaskGoalQuery,
   useDeleteTaskMutation,
   useUpdateTaskStatusMutation,
   useUpdateTaskMetaMutation,
-  useGetBoardQuery,
   usePatchBoardMutation,
-  useGetReadyCardsQuery,
-  useGetOrchestratorInstructionsQuery,
   useSetOrchestratorInstructionsMutation,
-  useListTaskTrajectoriesQuery,
   useCreatePlannerChatMutation,
   useDeletePlannerChatMutation,
   useCreatePlannerChatFromTransitionMutation,

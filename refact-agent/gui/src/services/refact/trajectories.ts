@@ -6,6 +6,7 @@ import type { WorktreeMeta } from "./worktrees";
 import { buildApiUrlFromState, getEngineEndpointIdentity } from "./apiUrl";
 
 export type TrajectoryMeta = {
+  persistence_pending?: boolean;
   id: string;
   title: string;
   created_at: string;
@@ -70,6 +71,7 @@ export type TrajectoryNavigationMetadata = Pick<
   Pick<ChatThread, "parent_id" | "link_type" | "root_chat_id" | "task_meta">;
 
 export type TrajectoryEvent = {
+  persistence_pending?: boolean;
   type: "created" | "updated" | "deleted";
   id: string;
   updated_at?: string;
@@ -131,8 +133,6 @@ export type ChatActivityResponse = {
   chats: ChatActivity[];
 };
 
-export type ChatActivityArgs = { identity: string };
-
 type ChatActivityIdentityState = {
   config: Parameters<typeof getEngineEndpointIdentity>[0] & {
     apiKey?: string | null;
@@ -163,16 +163,6 @@ export const chatActivityIdentity = (
     connection: connectionToken(state.config),
   });
 
-const connectionChanged = () => ({
-  error: { status: "CUSTOM_ERROR" as const, error: "Connection changed" },
-});
-
-export type TrajectoriesListParams = {
-  limit?: number;
-  cursor?: string;
-  displayableOnly?: boolean;
-};
-
 export function chatThreadToTrajectoryData(
   thread: ChatThread,
   createdAt?: string,
@@ -199,6 +189,10 @@ export function chatThreadToTrajectoryData(
 }
 
 export function trajectoryDataToChatThread(data: TrajectoryData): ChatThread {
+  const { boost_reasoning } = data;
+  if (boost_reasoning !== undefined && typeof boost_reasoning !== "boolean") {
+    throw new Error("Invalid trajectory boost_reasoning: expected a boolean");
+  }
   return {
     id: data.id,
     title: data.title,
@@ -207,7 +201,7 @@ export function trajectoryDataToChatThread(data: TrajectoryData): ChatThread {
     tool_use: data.tool_use as ChatThread["tool_use"],
     messages: data.messages,
     worktree: data.worktree,
-    boost_reasoning: data.boost_reasoning ?? false,
+    boost_reasoning,
     context_tokens_cap: data.context_tokens_cap,
     auto_compression_cap: data.auto_compression_cap,
     include_project_info: data.include_project_info ?? true,
@@ -233,64 +227,6 @@ export const trajectoriesApi = createApi({
   }),
   tagTypes: ["Trajectory"],
   endpoints: (builder) => ({
-    listTrajectoriesFirstPage: builder.query<TrajectoryMeta[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const params = new URLSearchParams({ displayable_only: "true" });
-        const url = buildApiUrlFromState(state, "/v1/trajectories", params);
-        const result = await baseQuery({ url });
-        if (result.error) return { error: result.error };
-        const response = result.data as PaginatedTrajectories;
-        return { data: response.items };
-      },
-      providesTags: ["Trajectory"],
-    }),
-    listTrajectoriesPaginated: builder.query<
-      PaginatedTrajectories,
-      TrajectoriesListParams | undefined
-    >({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const params = new URLSearchParams();
-        if (args?.limit) params.set("limit", String(args.limit));
-        if (args?.cursor) params.set("cursor", args.cursor);
-        if (args?.displayableOnly) params.set("displayable_only", "true");
-        const url = buildApiUrlFromState(state, "/v1/trajectories", params);
-        const result = await baseQuery({ url });
-        if (result.error) return { error: result.error };
-        return { data: result.data as PaginatedTrajectories };
-      },
-      providesTags: ["Trajectory"],
-    }),
-    listAllTrajectories: builder.query<TrajectoryMeta[], undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const params = new URLSearchParams({ displayable_only: "true" });
-        const url = buildApiUrlFromState(state, "/v1/trajectories/all", params);
-        const result = await baseQuery({ url });
-        if (result.error) return { error: result.error };
-        return { data: result.data as TrajectoryMeta[] };
-      },
-      providesTags: ["Trajectory"],
-    }),
-    listChatActivity: builder.query<ChatActivity[], ChatActivityArgs>({
-      queryFn: async (args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        if (chatActivityIdentity(state) !== args.identity) {
-          return connectionChanged();
-        }
-        const url = buildApiUrlFromState(state, "/v1/chats/activity");
-        const result = await baseQuery({ url });
-        if (
-          chatActivityIdentity(api.getState() as RootState) !== args.identity
-        ) {
-          return connectionChanged();
-        }
-        if (result.error) return { error: result.error };
-        const response = result.data as ChatActivityResponse;
-        return { data: response.chats };
-      },
-    }),
     getTrajectoryMetadata: builder.query<TrajectoryNavigationMetadata, string>({
       queryFn: async (id, api, _opts, baseQuery) => {
         const state = api.getState() as RootState;
@@ -373,11 +309,6 @@ export const trajectoriesApi = createApi({
 });
 
 export const {
-  useListTrajectoriesFirstPageQuery,
-  useListTrajectoriesPaginatedQuery,
-  useListAllTrajectoriesQuery,
-  useListChatActivityQuery,
-  useGetTrajectoryQuery,
   useGetTrajectoryPathQuery,
   useLazyGetTrajectoryQuery,
   useSaveTrajectoryMutation,

@@ -3,7 +3,6 @@ import { Flex, Text } from "@radix-ui/themes";
 import * as HoverCard from "@radix-ui/react-hover-card";
 import { BarChart3, Copy, GitBranch, Trash2 } from "lucide-react";
 import { Usage } from "../../services/refact";
-import { Checkpoint } from "../../features/Checkpoints/types";
 import { formatNumberToFixed } from "../../utils/formatNumberToFixed";
 import {
   calculateUsageInputTokens,
@@ -11,7 +10,6 @@ import {
   getCacheReadTokens,
 } from "../../utils/calculateUsageInputTokens";
 import { formatUsd } from "../../utils/getMetering";
-import { CheckpointButton } from "../../features/Checkpoints";
 import { Portal } from "../Portal";
 import { Icon, IconButton, Tooltip } from "../ui";
 import styles from "./MessageFooter.module.css";
@@ -24,8 +22,6 @@ type MessageFooterProps = {
   onBranch?: (messageId: string) => void;
   onDelete?: (messageId: string) => void;
   usage?: Usage | null;
-  checkpoints?: Checkpoint[] | null;
-  messageIndex?: number;
   overlay?: boolean;
 };
 
@@ -59,8 +55,6 @@ export const MessageFooter: React.FC<MessageFooterProps> = ({
   onBranch,
   onDelete,
   usage,
-  checkpoints,
-  messageIndex,
   overlay = false,
 }) => {
   const contentRef = useRef<HTMLDivElement>(null);
@@ -124,14 +118,6 @@ export const MessageFooter: React.FC<MessageFooterProps> = ({
       data-overlay={overlay}
     >
       <div className={styles.footerContent} ref={contentRef}>
-        {checkpoints &&
-          checkpoints.length > 0 &&
-          messageIndex !== undefined && (
-            <CheckpointButton
-              checkpoints={checkpoints}
-              messageIndex={messageIndex}
-            />
-          )}
         {onCopy && (
           <Tooltip delayDuration={150}>
             <Tooltip.Trigger asChild>

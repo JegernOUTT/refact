@@ -15,6 +15,9 @@ import { useAttachedFiles, useCheckboxes } from "./useCheckBoxes";
 import { ideAttachFileToChat } from "../../hooks/useEventBusForApp";
 import { server } from "../../utils/mockServer";
 
+const WINDOW =
+  "12345678123442348223123456789abc.12345678123442348223123456789abc";
+
 function InputProbe({ label }: { label: string }) {
   const [value] = useInputValue(() => undefined);
   return <div data-testid={label}>{value}</div>;
@@ -40,6 +43,8 @@ describe("useInputValue", () => {
     const chat = createDefaultChatState();
     const currentId = chat.current_thread_id;
     const runtime = chat.threads[currentId];
+    runtime.settings_revision = "buddy-fixture-revision";
+    runtime.admission_window = WINDOW;
     chat.threads.buddy = {
       ...runtime,
       thread: {
@@ -55,8 +60,16 @@ describe("useInputValue", () => {
     const command = vi.fn();
     server.use(
       http.post("*/v1/chats/:id/commands", async ({ params, request }) => {
-        command(String(params.id), await request.json());
-        return HttpResponse.json({ status: "queued" });
+        const body = (await request.json()) as { client_request_id: string };
+        command(String(params.id), body);
+        return HttpResponse.json(
+          {
+            status: "queued",
+            client_request_id: body.client_request_id,
+            settings_revision: "buddy-fixture-revision",
+          },
+          { status: 202 },
+        );
       }),
     );
     const view = render(
@@ -98,7 +111,10 @@ describe("useInputValue", () => {
     await waitFor(() =>
       expect(command).toHaveBeenCalledWith(
         currentId,
-        expect.objectContaining({ type: "user_message" }),
+        expect.objectContaining({
+          type: "user_message_versioned",
+          settings: { revision: "buddy-fixture-revision" },
+        }),
       ),
     );
     postMessage(setInputValue({ value: "IDE draft", send_immediately: true }));

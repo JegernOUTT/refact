@@ -14,9 +14,22 @@ use crate::global_context::GlobalContext;
 use crate::knowledge_index::{build_knowledge_index, knowledge_index_watcher_background_task};
 
 pub async fn wait_for_shutdown(gcx: Arc<GlobalContext>) {
-    while !gcx.shutdown_flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    gcx.shutdown.cancelled().await;
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn shutdown_wait_observes_notification_and_late_subscription_without_advancing_clock() {
+    let gcx = crate::global_context::tests::make_test_gcx().await;
+    let started = tokio::time::Instant::now();
+    let wait = wait_for_shutdown(gcx.clone());
+    tokio::pin!(wait);
+    assert!(futures::poll!(&mut wait).is_pending());
+    gcx.request_shutdown();
+    wait.await;
+    wait_for_shutdown(gcx.clone()).await;
+    assert!(gcx.shutdown_flag.load(Ordering::SeqCst));
+    assert_eq!(tokio::time::Instant::now(), started);
 }
 
 async fn cache_maintenance_background_task(
@@ -188,6 +201,9 @@ pub async fn start_full_soak_background_tasks(gcx: Arc<GlobalContext>) -> Backgr
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
+            tokio::spawn(crate::http::routers::v1::client_state::refresh::run(
+                gcx.clone(),
+            )),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
                 gcx.clone(),
             )),
@@ -285,6 +301,9 @@ pub async fn start_background_tasks(
     let mut bg = BackgroundTasksHolder::with_gcx(
         gcx.clone(),
         vec![
+            tokio::spawn(crate::http::routers::v1::client_state::refresh::run(
+                gcx.clone(),
+            )),
             tokio::spawn(crate::files_in_workspace::files_in_workspace_init_task(
                 gcx.clone(),
             )),
@@ -294,9 +313,6 @@ pub async fn start_background_tasks(
             tokio::spawn(
                 crate::integrations::sessions::remove_expired_sessions_background_task(gcx.clone()),
             ),
-            tokio::spawn(crate::git::cleanup::git_shadow_cleanup_background_task(
-                gcx.clone(),
-            )),
             tokio::spawn(crate::knowledge_graph::knowledge_cleanup_background_task(
                 gcx.clone(),
             )),
@@ -362,6 +378,7 @@ pub async fn start_background_tasks(
                 gcx_for_knowledge_index
                     .knowledge_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::event_bus::insight_topics::KNOWLEDGE_CHANGED.bump();
                 tracing::info!("knowledge_index: built");
                 knowledge_index_watcher_background_task(gcx_for_knowledge_index).await;
             }),

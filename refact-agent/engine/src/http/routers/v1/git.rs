@@ -1,4 +1,3 @@
-use chrono::{Utc, DateTime};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -9,18 +8,10 @@ use hyper::Body;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::call_validation::ChatMeta;
-use crate::files_correction::{deserialize_path, serialize_path};
 use crate::app_state::AppState;
-use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::git::FileChange;
 use crate::git::operations::{get_configured_author_email_and_name, stage_changes};
-use crate::git::checkpoints::{
-    preview_changes_for_workspace_checkpoint, preview_changes_for_workspace_checkpoint_for_root,
-    restore_workspace_checkpoint, restore_workspace_checkpoint_for_root, Checkpoint,
-};
-use crate::worktrees::types::WorktreeMeta;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct GitCommitPost {
@@ -43,66 +34,6 @@ pub struct GitError {
     pub error_message: String,
     pub project_name: String,
     pub project_path: Url,
-}
-
-#[derive(Serialize, Deserialize, Debug)]
-pub struct CheckpointsPost {
-    pub checkpoints: Vec<Checkpoint>,
-    pub meta: ChatMeta,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct CheckpointsPreviewResponse {
-    pub reverted_changes: Vec<WorkspaceChanges>,
-    pub checkpoints_for_undo: Vec<Checkpoint>,
-    #[serde(serialize_with = "serialize_datetime_utc")]
-    pub reverted_to: DateTime<Utc>,
-    pub error_log: Vec<String>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct CheckpointsRestoreResponse {
-    pub success: bool,
-    pub error_log: Vec<String>,
-}
-
-fn serialize_datetime_utc<S: serde::Serializer>(
-    dt: &DateTime<Utc>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-}
-
-pub(crate) async fn checkpoint_worktree_for_meta(
-    gcx: Arc<GlobalContext>,
-    meta: &ChatMeta,
-) -> Option<WorktreeMeta> {
-    if let Some(worktree) = &meta.worktree {
-        return Some(worktree.clone());
-    }
-    if meta.chat_id.is_empty() {
-        return None;
-    }
-    let sessions = { gcx.chat_sessions.clone() };
-    let session_arc = {
-        let sessions_read = sessions.read().await;
-        sessions_read.get(&meta.chat_id).cloned()
-    };
-    if let Some(session_arc) = session_arc {
-        let session = session_arc.lock().await;
-        return session.thread.worktree.clone();
-    }
-    None
-}
-
-#[derive(Serialize, Deserialize, Debug, Default)]
-pub struct WorkspaceChanges {
-    #[serde(
-        serialize_with = "serialize_path",
-        deserialize_with = "deserialize_path"
-    )]
-    pub workspace_folder: PathBuf,
-    pub files_changed: Vec<FileChange>,
 }
 
 fn decode_legacy_project_path(project_path: &Url) -> Result<PathBuf, ScratchError> {
@@ -270,125 +201,6 @@ pub async fn handle_v1_git_commit(
         .unwrap())
 }
 
-pub async fn handle_v1_checkpoints_preview(
-    State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let post = serde_json::from_slice::<CheckpointsPost>(&body_bytes).map_err(|e| {
-        ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON problem: {}", e),
-        )
-    })?;
-
-    if post.checkpoints.is_empty() {
-        return Err(ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "No checkpoints to restore".to_string(),
-        ));
-    }
-    if post.checkpoints.len() > 1 {
-        return Err(ScratchError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "Multiple checkpoints to restore not implemented yet".to_string(),
-        ));
-    }
-
-    let checkpoint = post.checkpoints.first().unwrap();
-    let worktree = checkpoint_worktree_for_meta(gcx.clone(), &post.meta).await;
-    let preview_result = if let Some(worktree) = worktree.as_ref() {
-        preview_changes_for_workspace_checkpoint_for_root(
-            gcx.clone(),
-            &worktree.root,
-            checkpoint,
-            &post.meta.chat_id,
-        )
-        .await
-    } else {
-        preview_changes_for_workspace_checkpoint(gcx.clone(), checkpoint, &post.meta.chat_id).await
-    };
-
-    let response = match preview_result {
-        Ok((files_changed, reverted_to, checkpoint_for_undo)) => CheckpointsPreviewResponse {
-            reverted_changes: vec![WorkspaceChanges {
-                workspace_folder: checkpoint.workspace_folder.clone(),
-                files_changed,
-            }],
-            checkpoints_for_undo: vec![checkpoint_for_undo],
-            reverted_to,
-            error_log: vec![],
-        },
-        Err(e) => CheckpointsPreviewResponse {
-            error_log: vec![e],
-            ..Default::default()
-        },
-    };
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(serde_json::to_string(&response).unwrap()))
-        .unwrap())
-}
-
-pub async fn handle_v1_checkpoints_restore(
-    State(app): State<AppState>,
-    body_bytes: hyper::body::Bytes,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let post = serde_json::from_slice::<CheckpointsPost>(&body_bytes).map_err(|e| {
-        ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            format!("JSON problem: {}", e),
-        )
-    })?;
-
-    if post.checkpoints.is_empty() {
-        return Err(ScratchError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "No checkpoints to restore".to_string(),
-        ));
-    }
-    if post.checkpoints.len() > 1 {
-        return Err(ScratchError::new(
-            StatusCode::NOT_IMPLEMENTED,
-            "Multiple checkpoints to restore not implemented yet".to_string(),
-        ));
-    }
-
-    let checkpoint = post.checkpoints.first().unwrap();
-    let worktree = checkpoint_worktree_for_meta(gcx.clone(), &post.meta).await;
-    let restore_result = if let Some(worktree) = worktree.as_ref() {
-        restore_workspace_checkpoint_for_root(
-            gcx.clone(),
-            &worktree.root,
-            checkpoint,
-            &post.meta.chat_id,
-        )
-        .await
-    } else {
-        restore_workspace_checkpoint(gcx.clone(), checkpoint, &post.meta.chat_id).await
-    };
-
-    let response = match restore_result {
-        Ok(_) => CheckpointsRestoreResponse {
-            success: true,
-            error_log: vec![],
-        },
-        Err(e) => CheckpointsRestoreResponse {
-            error_log: vec![e],
-            ..Default::default()
-        },
-    };
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(serde_json::to_string(&response).unwrap()))
-        .unwrap())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,6 +210,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use tower::ServiceExt;
+    use crate::global_context::GlobalContext;
 
     fn init_repo() -> (tempfile::TempDir, Repository) {
         let dir = tempfile::tempdir().unwrap();
@@ -470,6 +283,28 @@ mod tests {
             .unwrap()
             .extend(project_field.as_object().unwrap().clone());
         body
+    }
+
+    #[tokio::test]
+    async fn workspace_checkpoint_routes_are_not_registered() {
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let app = crate::app_state::AppState::from_gcx(gcx).await;
+        let router = crate::http::routers::make_refact_http_server(app);
+        for path in ["/v1/checkpoints-preview", "/v1/checkpoints-restore"] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     #[tokio::test]

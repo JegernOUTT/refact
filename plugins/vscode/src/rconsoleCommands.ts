@@ -360,6 +360,5 @@ export async function register_commands(): Promise<void> {
 }
 
 export async function ensure_toolbox_config() {
-    if (global.toolbox_config) { return global.toolbox_config; }
-    return global.rust_binary_blob?.fetch_toolbox_config();
+    return global.toolbox_config;
 }

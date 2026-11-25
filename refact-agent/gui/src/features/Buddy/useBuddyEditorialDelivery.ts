@@ -1,14 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useAppSelector } from "../../hooks";
 import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
 import {
-  useClaimBuddyEditorialMutation,
+  useClaimBuddyEditorial,
   useFeedbackBuddyEditorialMutation,
   type EditorialFeedback,
 } from "../../services/refact/buddyEditorial";
 
-import { useGetBuddySupervisionContextQuery } from "../../services/refact/buddySupervision";
+import { useBuddySupervisionProjection } from "../../services/refact/buddySupervision";
 
 export function requiresEditorialClaim(value: unknown): boolean {
   return (
@@ -27,132 +27,120 @@ export function useBuddyEditorialDelivery<T extends { id: string }>(
 ) {
   const identity = useAppSelector(buddyOperatorIdentity);
   const visible = useIsDocumentVisible();
-  const contextQuery = useGetBuddySupervisionContextQuery(
-    { endpoint_identity: identity },
-    {
-      skip:
-        !requiresEditorialClaim(candidate) || surface === "avatar" || !enabled,
-      pollingInterval: visible ? 5000 : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-    },
+  const gated = requiresEditorialClaim(candidate);
+  const contextQuery = useBuddySupervisionProjection(
+    !gated || surface === "avatar" || !enabled,
   );
-  const context =
-    Boolean(contextQuery.error) || contextQuery.isFetching
-      ? undefined
-      : contextQuery.currentData;
+  const observation = contextQuery.currentData?.body;
+  const context = observation?.privileged ? observation.context : undefined;
   const project = context?.project;
   const worker = context?.worker;
-  const [claim] = useClaimBuddyEditorialMutation();
+  const claim = useClaimBuddyEditorial();
   const [feedback] = useFeedbackBuddyEditorialMutation();
-  const key = JSON.stringify([identity, candidate, surface, project, worker]);
-  const current = useRef(key);
-  current.current = key;
+  const key = gated
+    ? JSON.stringify([identity, candidate, surface, project, worker])
+    : null;
+  const activation = useMemo(() => ({ key }), [key]);
+  const current = useRef<typeof activation | null>(null);
+  const eligible =
+    gated &&
+    visible &&
+    enabled &&
+    surface === "panel" &&
+    !contextQuery.isError &&
+    !contextQuery.isFetching &&
+    context?.features.editorial === true;
+  useLayoutEffect(() => {
+    current.current = eligible ? activation : null;
+    return () => {
+      current.current = null;
+    };
+  }, [activation, eligible]);
   // Never evict uncertain claims: eviction would silently enable replay. At the
   // session cap, withhold new deliveries until this surface is remounted.
-  const pending = useRef(
-    new Map<string, { key: string; request: Promise<boolean> }>(),
-  );
-  const claimKey = JSON.stringify([identity, candidate?.id, project, worker]);
-  const [delivered, setDelivered] = useState<string | null>(null);
+  const attempted = useRef(new Set<string>());
+  const candidateId = candidate?.id;
+  const claimKey = JSON.stringify([identity, candidateId, project, worker]);
+  const [delivered, setDelivered] = useState<{
+    activation: typeof activation;
+    speech: { id: string; text: string };
+  } | null>(null);
   const [feedbackState, setFeedbackState] = useState<{
-    key: string;
+    activation: typeof activation;
     text: string;
   } | null>(null);
   const feedbackLock = useRef(false);
-  const gated = requiresEditorialClaim(candidate);
   useEffect(() => {
-    if (
-      !candidate ||
-      !gated ||
-      !visible ||
-      !enabled ||
-      surface === "avatar" ||
-      !project ||
-      !worker ||
-      !context.features.editorial
-    )
+    if (!eligible || !candidateId || !project || !worker) return;
+    if (attempted.current.has(claimKey) || attempted.current.size >= 128)
       return;
-    let active = true;
-    let entry = pending.current.get(claimKey);
-    if (!entry) {
-      if (pending.current.size >= 128) return;
-      const request = claim({
-        endpoint_identity: identity,
-        project,
-        worker,
-        speech_id: candidate.id,
-        surface: "panel",
-      }).unwrap();
-      entry = { key, request };
-      pending.current.set(claimKey, entry);
-    }
-    if (entry.key !== key) return;
-    void entry.request
-      .then((claimed) => {
-        if (active && current.current === key && claimed) setDelivered(key);
+    attempted.current.add(claimKey);
+    void claim({
+      endpoint_identity: identity,
+      project,
+      worker,
+      speech_id: candidateId,
+      surface: "panel",
+    })
+      .unwrap()
+      .then((result) => {
+        if (
+          current.current === activation &&
+          typeof result !== "boolean" &&
+          result.claimed
+        )
+          setDelivered({
+            activation,
+            speech: { id: candidateId, text: result.text },
+          });
       })
       .catch(() => {
         /* Fail closed; never retry an uncertain delivery automatically. */
       });
-    return () => {
-      active = false;
-    };
   }, [
-    candidate,
+    activation,
+    candidateId,
     claim,
     claimKey,
-    enabled,
-    gated,
+    eligible,
     identity,
-    key,
-    surface,
-    visible,
     project,
     worker,
-    context?.features.editorial,
   ]);
+  const claimedSpeech =
+    eligible && delivered?.activation === activation ? delivered.speech : null;
   const speech =
-    !enabled || !visible
-      ? null
-      : gated
-        ? surface === "panel" &&
-          context?.features.editorial &&
-          delivered === key
-          ? candidate
-          : null
-        : candidate;
+    !enabled || !visible ? null : gated ? claimedSpeech : candidate;
   const sendFeedback = async (choice: EditorialFeedback) => {
     if (
-      !speech ||
-      !gated ||
-      delivered !== key ||
+      !claimedSpeech ||
+      current.current !== activation ||
       feedbackLock.current ||
       !project ||
       !worker
     )
       return;
     feedbackLock.current = true;
-    setFeedbackState({ key, text: "Sending feedback…" });
+    setFeedbackState({ activation, text: "Sending feedback…" });
     try {
       const recorded = await feedback({
         endpoint_identity: identity,
         project,
         worker,
-        speech_id: speech.id,
+        speech_id: claimedSpeech.id,
         feedback: choice,
       }).unwrap();
-      if (current.current === key)
+      if (current.current === activation)
         setFeedbackState({
-          key,
+          activation,
           text: recorded
             ? "Feedback recorded. Permissions unchanged."
             : "Feedback not recorded.",
         });
     } catch {
-      if (current.current === key)
+      if (current.current === activation)
         setFeedbackState({
-          key,
+          activation,
           text: "Feedback unconfirmed. Permissions unchanged.",
         });
     } finally {
@@ -161,8 +149,10 @@ export function useBuddyEditorialDelivery<T extends { id: string }>(
   };
   return {
     speech,
-    canFeedback: !!speech && gated && delivered === key,
+    claimedSpeech,
+    canFeedback: claimedSpeech !== null,
     sendFeedback,
-    feedbackStatus: feedbackState?.key === key ? feedbackState.text : null,
+    feedbackStatus:
+      feedbackState?.activation === activation ? feedbackState.text : null,
   };
 }

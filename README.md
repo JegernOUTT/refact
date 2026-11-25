@@ -74,7 +74,7 @@ plugin manager.
 > [!WARNING]
 > The resident **daemon** is an early preview and may be buggy or change without notice. The IDE plugins (VS Code/JetBrains) and core engine are the stable surfaces. Please report issues.
 
-Refact is a local-first agentic coding engine shipped as a standalone `refact` binary. Start it once and a resident daemon keeps the control plane warm: one daemon supervises project workers, serves the in-browser GUI, exposes LSP/HTTP for editor clients, and gives autonomous tool-using agents the same concrete surfaces you use every day — files, shells, browser automation, AST search, patches, checkpoints, integrations, and verification loops. It is not just an IDE sidebar: the task planner can break big work into cards, launch fleets of task agents in isolated git worktrees, and let Buddy keep a nosy little watch over project memory, diagnostics, docs, dependencies, and opportunities without handing your repo to a hosted control plane.
+Refact is a local-first agentic coding engine shipped as a standalone `refact` binary. Start it once and a resident daemon keeps the control plane warm: one daemon supervises project workers, serves the in-browser GUI, exposes LSP/HTTP for editor clients, and gives autonomous tool-using agents the same concrete surfaces you use every day — files, shells, browser automation, AST search, patches, integrations, and verification loops. It is not just an IDE sidebar: the task planner can break big work into cards, launch fleets of task agents in isolated git worktrees, and let Buddy keep a nosy little watch over project memory, diagnostics, docs, dependencies, and opportunities without handing your repo to a hosted control plane.
 
 What makes Refact different is ownership. You bring the models and keys, choose hosted or local providers, wire MCP, skills, hooks, and subagents into your own workflows, and keep every byte of project state under `<project>/.refact/` where it can be inspected, backed up, deleted, or versioned on your terms. The same daemon-backed stack is steerable and hackable from any client: modes are YAML, plans are durable, memory is project-scoped, and the Rust engine serves a browser-reachable UI from your machine — powerful enough for multi-agent coding runs, transparent enough to debug when the gremlin gets spicy.
 
@@ -217,7 +217,7 @@ Refact is BYOK all the way down: hosted frontier APIs, local runtimes, self-host
 One `refact` binary becomes the whole control room. Running `refact` (the same as `refact ui`) opens the in-browser GUI and starts or reuses a resident local daemon; the daemon supervises a warm worker per opened project, serves the in-browser GUI, and gives IDE plugins a shared backend instead of asking every client to boot its own engine.
 
 - The daemon owns the control plane: `/daemon/v1/*` handles status, workers, projects, logs, events, shutdown, and health checks, while `/p/{id}/v1/*` proxies each registered project's worker API.
-- Project workers run the Rust engine surfaces you already expect — Axum HTTP, tower-lsp, chat commands, caps, tools, checkpoints, SSE snapshots, background indexers, provider routing, and exec runtime.
+- Project workers run the Rust engine surfaces you already expect — Axum HTTP, tower-lsp, chat commands, caps, tools, SSE snapshots, background indexers, provider routing, and exec runtime.
 - Browser GUI, VS Code, and JetBrains are all thin clients to the same resident daemon. The UI you choose changes the shell around the agent, not the sessions, tools, memory, or project state underneath.
 - `refact projects open .` registers the current workspace and starts its worker; `refact ps`, `refact status`, `refact logs`, `refact events`, and `refact doctor` inspect the same local runtime.
 - `refact daemon --foreground` is available for debugging or service supervision, while normal `refact`/`refact ui` usage auto-starts the daemon when needed.
@@ -226,7 +226,9 @@ One `refact` binary becomes the whole control room. Running `refact` (the same a
 
 → Deep dive: [Architecture](https://github.com/JegernOUTT/refact/wiki/Architecture), [GUI Architecture](https://github.com/JegernOUTT/refact/wiki/GUI-Architecture)
 
-**Also included:** browser automation via [Chrome integrations](https://github.com/JegernOUTT/refact/wiki/Integrations-Chrome) and [Checkpoints &amp; Git](https://github.com/JegernOUTT/refact/wiki/Checkpoints-and-Git).
+**Also included:** browser automation via [Chrome integrations](https://github.com/JegernOUTT/refact/wiki/Integrations-Chrome).
+
+Git workspace checkpoints and their Undo action are no longer available. Existing chats remain readable, and the removal does not delete historical checkpoints or repositories. Use Git or your editor’s local history for workspace rollback; ordinary worktree operations are unchanged.
 
 ## Quickstart & install
 
@@ -263,7 +265,7 @@ Refact now has one user-facing binary with a resident daemon behind it:
 
 - `refact` and `refact ui` are the primary interactive entrypoints. They open the in-browser GUI and start or reuse the local daemon.
 - `refact daemon` is the resident control plane. It supervises project workers, logs, events, project registration, health checks, and browser/IDE attachment.
-- The project worker, also called the engine, is the per-project backend. It runs chat, tools, LSP/HTTP, indexing, checkpoints, scheduler work, and SSE streams; normal users usually do not start it directly.
+- The project worker, also called the engine, is the per-project backend. It runs chat, tools, LSP/HTTP, indexing, scheduler work, and SSE streams; normal users usually do not start it directly.
 - The browser GUI, VS Code, and JetBrains all attach to the same daemon-managed project, so they share the same sessions, tools, memory, and project state.
 
 Fastest start from a repo:

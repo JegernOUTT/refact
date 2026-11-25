@@ -260,6 +260,12 @@ impl LlmWireAdapter for OpenAiResponsesAdapter {
         let json: Value = serde_json::from_str(trimmed)
             .map_err(|e| StreamParseError::MalformedChunk(format!("json parse: {e}")))?;
 
+        Self::parse_stream_event(&json)
+    }
+}
+
+impl OpenAiResponsesAdapter {
+    pub fn parse_stream_event(json: &Value) -> Result<Vec<LlmStreamDelta>, StreamParseError> {
         let event_type = json.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let mut deltas = Vec::new();
 

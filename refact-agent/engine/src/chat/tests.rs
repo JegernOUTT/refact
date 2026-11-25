@@ -85,26 +85,25 @@ mod tests {
 
     #[test]
     fn background_agent_updated_roundtrips() {
-        let event = ChatEvent::BackgroundAgentUpdated {
+        let envelope = EventEnvelope {
             chat_id: "parent-chat".to_string(),
             seq: 11,
-            agent: background_agent_summary(),
+            event: ChatEvent::BackgroundAgentUpdated {
+                agent: background_agent_summary(),
+            },
         };
-        let json = serde_json::to_string(&event).unwrap();
+        let json = serde_json::to_string(&envelope).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value["type"], "background_agent_updated");
         assert_eq!(value["agent"]["agentId"], "bgagent-1");
+        assert_eq!(value["seq"], "11");
 
-        let parsed: ChatEvent = serde_json::from_str(&json).unwrap();
-        match parsed {
-            ChatEvent::BackgroundAgentUpdated {
-                chat_id,
-                seq,
-                agent,
-            } => {
-                assert_eq!(chat_id, "parent-chat");
-                assert_eq!(seq, 11);
-                assert_eq!(agent, background_agent_summary());
+        let parsed: EventEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.chat_id, "parent-chat");
+        assert_eq!(parsed.seq, 11);
+        match parsed.event {
+            ChatEvent::BackgroundAgentUpdated { agent } => {
+                assert_eq!(agent, background_agent_summary())
             }
             _ => panic!("Expected BackgroundAgentUpdated"),
         }
@@ -239,7 +238,6 @@ mod tests {
                 m.insert("custom_field".to_string(), json!("custom_value"));
                 m
             },
-            checkpoints: vec![],
             output_filter: None,
             summarized_range: None,
             summarization_tier: None,

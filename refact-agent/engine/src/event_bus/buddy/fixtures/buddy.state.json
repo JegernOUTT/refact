@@ -1,0 +1,318 @@
+{
+  "snapshot": {
+    "schema_version": 1,
+    "revision": 1,
+    "enabled": true,
+    "service": "ready",
+    "snapshot": {
+      "enabled": true,
+      "state": {
+        "identity": {
+          "name": "Flux",
+          "created_at": "2026-01-01T00:00:00+00:00",
+          "palette_index": 6
+        },
+        "progression": {
+          "stage": 0,
+          "stage_name": "Egg",
+          "level": 1,
+          "xp": 0,
+          "xp_next": 20
+        },
+        "skills": {
+          "unlocked": [],
+          "locked": [
+            "edit",
+            "search",
+            "debug",
+            "knowledge",
+            "browser",
+            "refactor",
+            "test",
+            "review",
+            "git",
+            "arch",
+            "plan",
+            "mem"
+          ]
+        },
+        "workflow_summaries": [],
+        "semantic": {
+          "mood": "Playful",
+          "focus": "helping",
+          "headline": "Ready to help and celebrate small wins",
+          "last_active": "2026-01-01T00:00:00+00:00"
+        },
+        "recent_activities": [],
+        "suggestion_state": [],
+        "pet": {
+          "needs": {
+            "hunger": 80,
+            "energy": 85,
+            "hygiene": 80,
+            "boredom": 15,
+            "affection": 75
+          },
+          "condition": {
+            "sleeping": false,
+            "hungry": false,
+            "sleepy": false,
+            "dirty": false,
+            "bored": false,
+            "lonely": false
+          },
+          "evolution": {
+            "care_score": 0,
+            "neglect_score": 0,
+            "open_seconds": 0,
+            "last_evolved_at": null
+          }
+        },
+        "personality": {
+          "archetype_id": "helper_sprite",
+          "archetype_label": "Helper Sprite",
+          "vibe": "Playful, quirky, helpful",
+          "summary": "An energetic helper who celebrates progress and nudges with warm humor.",
+          "prompt": "Playful, quirky, helpful. Think energetic pet meets curious assistant—gentle mischief, warm humor, celebration of small wins",
+          "traits": {
+            "playfulness": 76,
+            "chaos": 32,
+            "sociability": 71,
+            "curiosity": 68,
+            "resilience": 57
+          }
+        },
+        "onboarding": {
+          "greeted": false,
+          "tour_completed": false,
+          "first_launch_at": "2026-01-01T00:00:00+00:00",
+          "last_greeting_version": ""
+        },
+        "job_cooldowns": {},
+        "speech_rotation": {
+          "by_intent": {}
+        },
+        "active_quest": null,
+        "opportunities": [],
+        "dismissed_history": [],
+        "verdicts": [],
+        "muted_rules": [],
+        "speech_decisions": [],
+        "llm_spend": {
+          "day": "",
+          "llm_calls": 0,
+          "tokens_in": 0,
+          "tokens_out": 0
+        }
+      },
+      "settings": {
+        "enabled": true,
+        "auto_diagnostics": true,
+        "auto_issue_creation": false,
+        "personality_prompt": null,
+        "autonomous_chats_enabled": true,
+        "proactive_enabled": true,
+        "message_observation_enabled": true,
+        "chat_reactions_enabled": true,
+        "housekeeping_enabled": true,
+        "organization_enabled": true,
+        "humor_enabled": true,
+        "humor_level": "light",
+        "autonomy_level": "propose",
+        "quiet_mode": false,
+        "daily_digest_hour": 18,
+        "quiet_hours_mode": "auto",
+        "quiet_hours_start": 22,
+        "quiet_hours_end": 8,
+        "muted_intents": [],
+        "muted_chat_ids": [],
+        "daily_llm_token_budget": null,
+        "operator_enabled": true,
+        "observers": {
+          "task_health": true,
+          "trajectory_clutter": true,
+          "chat_pattern": true,
+          "customization_drift": true,
+          "memory_garden": true,
+          "mcp_auth": true,
+          "git_pressure": true,
+          "diagnostic_cluster": true,
+          "provider_health": true
+        }
+      },
+      "storage": {
+        "project_root": "/fixture",
+        "buddy_dir": "/fixture/.refact/buddy",
+        "settings_path": "/fixture/.refact/buddy/settings.json"
+      },
+      "recent_diagnostics": [],
+      "runtime_queue": [],
+      "now_playing": null,
+      "active_speech": null,
+      "pulse": {
+        "generated_at": null,
+        "tasks": {
+          "total": 0,
+          "stuck": 0,
+          "abandoned": 0,
+          "by_status": {},
+          "recent_stuck_alerts_1h": 0,
+          "recent_abandoned_alerts_24h": 0
+        },
+        "trajectories": {
+          "total": 0,
+          "untitled": 0,
+          "oldest_age_days": 0
+        },
+        "memory": {
+          "total": 0,
+          "orphan": 0,
+          "stale_conflicts": 0,
+          "duplicate_candidates": 0,
+          "merge_candidates": 0,
+          "archive_candidates": 0,
+          "review_candidates": 0,
+          "conflict_candidates": 0,
+          "pending_ops": 0,
+          "applied_ops": 0,
+          "failed_ops": 0
+        },
+        "providers": {
+          "defaults_ok": false,
+          "broken_refs": 0,
+          "quota_warnings": 0
+        },
+        "mcp": {
+          "total": 0,
+          "failing": 0,
+          "auth_expiring": 0
+        },
+        "customization": {
+          "modes": 0,
+          "skills": 0,
+          "commands": 0,
+          "subagents": 0,
+          "hooks": 0,
+          "competitor_import": {
+            "last_run_at": null,
+            "discovered_candidates": 0,
+            "created": 0,
+            "updated": 0,
+            "stale": 0,
+            "conflicts": 0,
+            "user_modified": 0,
+            "unsupported": 0,
+            "errors": 0,
+            "sources_seen": {},
+            "attention_items": 0,
+            "has_attention_items": false
+          }
+        },
+        "diagnostics": {
+          "last_hour": 0,
+          "top_error_types": []
+        },
+        "git": {
+          "uncommitted_files": 0,
+          "diff_lines_4h": 0,
+          "branches": 0
+        },
+        "worktrees": {
+          "total_registered": 0,
+          "total_discovered": 0,
+          "total": 0,
+          "clean": 0,
+          "dirty": 0,
+          "stale": 0,
+          "conflicted": 0,
+          "shared": 0,
+          "abandoned_clean": 0,
+          "changed_files": 0,
+          "additions": 0,
+          "deletions": 0,
+          "missing_registry_paths": 0,
+          "unregistered_cache_dirs": 0,
+          "merged_branches": 0,
+          "newest_age_hours": null,
+          "oldest_age_hours": null,
+          "disk_usage_bytes": null
+        },
+        "humor": null
+      },
+      "opportunities": [],
+      "active_drafts": [],
+      "chat_reaction_debug": {
+        "recent_attempts": [],
+        "counts_by_result": {}
+      }
+    },
+    "speech_decisions": [],
+    "activities": [],
+    "diagnostics": [],
+    "conversations": {
+      "entries": [],
+      "diagnostics": {
+        "invalid_json": 0,
+        "missing_id": 0,
+        "repaired_id_alias": 0,
+        "empty_conversation": 0,
+        "quarantined": 0
+      }
+    },
+    "receipts": {
+      "receipts": [],
+      "next_after": null,
+      "authority": "legacy"
+    },
+    "briefing": {
+      "briefing": null,
+      "authority": "legacy"
+    },
+    "opportunities": {
+      "opportunities": [],
+      "next_after": null,
+      "authority": "legacy"
+    },
+    "truncated": false
+  },
+  "delta": {
+    "schema_version": 1,
+    "revision": 2,
+    "event": {
+      "event_type": "Batch",
+      "events": [
+        {
+          "event_type": "DraftCreated",
+          "draft": {
+            "id": "00000000-0000-4000-8000-000000000003",
+            "kind": "skill",
+            "title": "A sample draft",
+            "created_at": "2026-01-01T00:00:00Z",
+            "expires_at": "2026-01-01T02:00:00Z"
+          }
+        },
+        {
+          "event_type": "NavigationRequest",
+          "page": {
+            "type": "buddy"
+          }
+        }
+      ]
+    }
+  },
+  "mixed_delta": {
+    "schema_version": 1,
+    "revision": 5,
+    "event": {
+      "event_type": "Batch",
+      "events": [
+        {
+          "event_type": "NavigationRequest",
+          "page": {
+            "type": "buddy"
+          }
+        }
+      ]
+    }
+  }
+}

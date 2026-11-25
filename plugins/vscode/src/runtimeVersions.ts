@@ -29,14 +29,6 @@ export function emptyRuntimeVersions(pluginVersion: unknown): RuntimeVersions {
     return { plugin: version ? observedVersion("plugin", version) : null, requestedVersion: version, selected: null, installed: null, staged: null, daemon: null, worker: null };
 }
 
-export function workerBuildObservation(value: unknown): RuntimeVersionObservation | null {
-    if (!value || typeof value !== "object" || Array.isArray(value)) { return null; }
-    const info = value as { version?: unknown; commit?: unknown };
-    const version = cleanString(info.version);
-    const commit = cleanString(info.commit);
-    return version || commit ? observedVersion("worker", version, commit) : null;
-}
-
 export function lastObserved(value: RuntimeVersionObservation | null | undefined): RuntimeVersionObservation | null {
     return value ? { ...value, state: "last_observed" } : null;
 }

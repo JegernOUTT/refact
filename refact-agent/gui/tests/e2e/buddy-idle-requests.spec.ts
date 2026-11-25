@@ -1,7 +1,18 @@
 import { expect, test, type Page } from "@playwright/test";
+import {
+  configureBuddyFixtureBus,
+  nativeBuddyBodies,
+} from "./buddy-event-bus-fixture";
 
 const ROUTE = "/tests/e2e/route-showcase.html?route=buddy&operator=enabled";
 const project = { project_id: "showcase", canonical_root: "/workspace/refact" };
+const workKey = {
+  topic: "buddy.work",
+  scope: { kind: "project", project_id: project.project_id },
+};
+const workBody = nativeBuddyBodies(project.canonical_root, "showcase-engine")[
+  "buddy.work"
+];
 const rows = Array.from({ length: 8 }, (_, index) => ({
   value: {
     schema_version: 1,
@@ -24,91 +35,43 @@ const rows = Array.from({ length: 8 }, (_, index) => ({
   change_seq: 1,
 }));
 
-type RequestRecord = { path: string; search: string; phase: string };
+const retiredBuddyGet =
+  /^\/v1\/buddy(?:\/(?:settings|activities|conversations|diagnostics|briefing|speech-decisions|pulse|opportunities|receipts|native-work|attention|approvals\/current|approvals\/[^/]+\/outcomes\/[^/]+|decisions\/current|decisions\/questions\/[^/]+\/[^/]+))?$/;
+
+type RequestRecord = { method: string; path: string; search: string };
 
 function envelope(data: unknown) {
   return { schema_version: 1, project, data, next_cursor: null };
 }
 
-async function openDesk(
-  page: Page,
-  requests: RequestRecord[],
-  getPhase: () => string,
-) {
+async function openDesk(page: Page, requests: RequestRecord[]) {
+  await configureBuddyFixtureBus(page);
   await page.route("**/*", async (route) => {
-    const url = new URL(route.request().url());
-    if (url.pathname.startsWith("/v1/buddy/"))
-      requests.push({
-        path: url.pathname,
-        search: url.search,
-        phase: getPhase(),
+    const request = route.request();
+    const { pathname, search } = new URL(request.url());
+    if (!pathname.startsWith("/v1/")) return route.continue();
+    const method = request.method();
+    if (pathname.startsWith("/v1/buddy"))
+      requests.push({ method, path: pathname, search });
+    if (method === "GET" && retiredBuddyGet.test(pathname)) {
+      return route.fulfill({
+        status: 410,
+        json: { detail: "Retired Buddy GET" },
       });
-    if (url.pathname === "/v1/buddy/work") {
-      await route.fulfill({ json: envelope(rows) });
-      return;
     }
-    if (url.pathname === "/v1/buddy/work/actions") {
-      const ids = url.searchParams.get("ids")?.split(",") ?? [];
-      await route.fulfill({
+    if (pathname === "/v1/buddy/work")
+      return route.fulfill({ json: envelope(rows) });
+    if (pathname === "/v1/buddy/work/actions") {
+      const ids = new URLSearchParams(search).get("ids")?.split(",") ?? [];
+      return route.fulfill({
         json: envelope(
           ids.map((work_id) => ({ work_id, actions: [], error: null })),
         ),
       });
-      return;
     }
-    if (/^\/v1\/buddy\/work\/[^/]+\/actions$/.test(url.pathname))
+    if (/^\/v1\/buddy\/work\/[^/]+\/actions$/.test(pathname))
       return route.fulfill({ json: envelope([]) });
-    if (url.pathname === "/v1/buddy/decisions/current")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: project.canonical_root,
-          coverage: "loaded_native_sessions",
-          truncated: false,
-          questions: [],
-        },
-      });
-    if (url.pathname === "/v1/buddy/native-work")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: project.canonical_root,
-          coverage: "loaded_native_sessions",
-          next_cursor: null,
-          sessions: [],
-        },
-      });
-    if (url.pathname === "/v1/buddy/approvals/current")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: project.canonical_root,
-          engine_identity: "showcase-engine",
-          coverage: "loaded_native_sessions",
-          truncated: false,
-          warnings: [],
-          sessions: [],
-        },
-      });
-    if (url.pathname === "/v1/buddy/supervision/context")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project: null,
-          worker: null,
-          authenticated_owner: null,
-          features: {
-            storage: false,
-            actions: false,
-            supervision: false,
-            improvement: false,
-            editorial: false,
-          },
-        },
-      });
-    if (url.pathname.startsWith("/v1/"))
-      return route.fulfill({ status: 503, json: { detail: "fixture only" } });
-    return route.continue();
+    return route.fulfill({ status: 503, json: { detail: "fixture only" } });
   });
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(ROUTE);
@@ -119,48 +82,43 @@ async function openDesk(
   ).toHaveCount(rows.length);
 }
 
+async function setVisibility(page: Page, hidden: boolean) {
+  await page.evaluate((hidden) => {
+    Object.defineProperties(document, {
+      visibilityState: {
+        configurable: true,
+        get: () => (hidden ? "hidden" : "visible"),
+      },
+      hidden: { configurable: true, get: () => hidden },
+    });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
+
 test.describe("Buddy idle request behavior", () => {
-  test("loads row actions once and pauses native-work polling while hidden", async ({
+  test("loads row actions once and resets only background work on explicit refresh", async ({
     page,
   }) => {
     await page.clock.install();
-    let phase = "setup";
     const requests: RequestRecord[] = [];
-    await openDesk(page, requests, () => phase);
+    await openDesk(page, requests);
     const batchActionRequests = () =>
       requests.filter(({ path }) => path === "/v1/buddy/work/actions");
     const perRowActionRequests = () =>
       requests.filter(({ path }) =>
         /^\/v1\/buddy\/work\/[^/]+\/actions$/.test(path),
       );
-    const nativeWorkRequests = (name: string) =>
-      requests.filter(
-        ({ path, phase: requestPhase }) =>
-          path === "/v1/buddy/native-work" && requestPhase === name,
-      );
-    expect(batchActionRequests()).toHaveLength(1);
-    expect(perRowActionRequests()).toHaveLength(0);
+    await expect.poll(() => batchActionRequests().length).toBe(1);
     const batchUrl = new URLSearchParams(batchActionRequests()[0].search);
     expect([...batchUrl.keys()].sort()).toEqual(["ids", "project_id"]);
     expect(batchUrl.get("project_id")).toBe("showcase");
     expect(batchUrl.get("ids")).toBe(
       rows.map(({ value }) => value.id).join(","),
     );
-    expect(nativeWorkRequests("setup").length).toBeGreaterThan(0);
+    expect(perRowActionRequests()).toHaveLength(0);
 
-    phase = "visible";
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        get: () => "visible",
-      });
-      Object.defineProperty(document, "hidden", {
-        configurable: true,
-        get: () => false,
-      });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
-    });
+    await setVisibility(page, false);
     await page.getByRole("tab", { name: "Home", exact: true }).click();
     const summary = page.getByRole("button", { name: /Background work/ });
     await summary.click();
@@ -168,63 +126,89 @@ test.describe("Buddy idle request behavior", () => {
     await expect(
       page.getByText("No background work in open chats."),
     ).toBeVisible();
-    let visibleCount = nativeWorkRequests("visible").length;
-    for (let interval = 0; interval < 2; interval += 1) {
-      await page.clock.runFor(5000);
-      await expect
-        .poll(() => nativeWorkRequests("visible").length)
-        .toBeGreaterThan(visibleCount);
-      visibleCount = nativeWorkRequests("visible").length;
-    }
-    expect(visibleCount).toBeGreaterThanOrEqual(2);
-    expect(batchActionRequests()).toHaveLength(1);
-    expect(perRowActionRequests()).toHaveLength(0);
-
-    phase = "hidden";
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        get: () => "hidden",
-      });
-      Object.defineProperty(document, "hidden", {
-        configurable: true,
-        get: () => true,
-      });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
+    await page.waitForFunction(
+      () =>
+        window.buddyFixtureBus?.controls.some(
+          ({ replace }) => replace?.some(({ topic }) => topic === "buddy.work"),
+        ),
+    );
+    const baseline = async () => ({
+      routes: requests.length,
+      fixture: await page.evaluate(() => ({
+        bus: window.buddyFixtureBus!.controls.length,
+        streamOpens: (
+          window as unknown as { __routeShowcaseRequests: RequestRecord[] }
+        ).__routeShowcaseRequests.filter(
+          ({ path, method }) => path === "/v1/event-bus" && method === "GET",
+        ).length,
+        buddy: (
+          window as unknown as { __routeShowcaseRequests: RequestRecord[] }
+        ).__routeShowcaseRequests.filter(({ path }) =>
+          path.startsWith("/v1/buddy"),
+        ),
+      })),
     });
-    await page.waitForTimeout(250);
-    const hiddenBaseline = requests.filter(
-      ({ path }) => path === "/v1/buddy/native-work",
-    ).length;
-    for (let interval = 0; interval < 3; interval += 1) {
-      await page.clock.runFor(5000);
-      await page.waitForTimeout(250);
-      expect(
-        requests.filter(({ path }) => path === "/v1/buddy/native-work"),
-      ).toHaveLength(hiddenBaseline);
+    const settled = await baseline();
+    expect(settled.fixture.streamOpens).toBe(1);
+    for (const hidden of [false, true, false]) {
+      await setVisibility(page, hidden);
+      // Fire any overdue timer without simulating every animation frame.
+      await page.clock.fastForward(15_000);
+      expect(await baseline()).toEqual(settled);
     }
-    expect(nativeWorkRequests("hidden")).toHaveLength(0);
-    expect(batchActionRequests()).toHaveLength(1);
-    expect(perRowActionRequests()).toHaveLength(0);
 
-    phase = "resumed";
-    await page.evaluate(() => {
-      Object.defineProperty(document, "visibilityState", {
-        configurable: true,
-        get: () => "visible",
-      });
-      Object.defineProperty(document, "hidden", {
-        configurable: true,
-        get: () => false,
-      });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("visibilitychange"));
+    await page.evaluate(
+      (body) => {
+        window.buddyFixtureBus!.bodies["buddy.work"] = body;
+      },
+      {
+        ...workBody,
+        sessions: [
+          {
+            chat_id: "refresh-worker",
+            title: "Refreshed background task",
+            model: "fixture-model",
+            state: "generating",
+            persistence_pending: false,
+            goal: null,
+            agents: [],
+            agents_truncated: false,
+            pending_questions: 0,
+            approval_count: 0,
+            browser_decision_pending: false,
+            error: null,
+          },
+        ],
+      },
+    );
+    const refreshed = page.getByText("Refreshed background task", {
+      exact: true,
     });
-    await expect
-      .poll(() => nativeWorkRequests("resumed").length)
-      .toBeGreaterThanOrEqual(1);
+    await expect(refreshed).toHaveCount(0);
+    await page.getByRole("button", { name: "Refresh background work" }).click();
+    await expect(refreshed).toBeVisible();
+    await expect(
+      page.getByText("No background work in open chats."),
+    ).toHaveCount(0);
+    await page.clock.fastForward(5000);
+
+    const controls = await page.evaluate(
+      () => window.buddyFixtureBus!.controls,
+    );
+    expect(controls.slice(settled.fixture.bus)).toEqual([
+      expect.objectContaining({ reset: [workKey] }),
+    ]);
+    expect(controls.at(-1)?.replace).toBeUndefined();
+    const final = await baseline();
+    expect(final.routes).toBe(settled.routes);
+    expect(final.fixture.streamOpens).toBe(1);
+    expect(final.fixture.buddy).toEqual(settled.fixture.buddy);
     expect(batchActionRequests()).toHaveLength(1);
     expect(perRowActionRequests()).toHaveLength(0);
+    expect(
+      [...requests, ...final.fixture.buddy].filter(
+        ({ method, path }) => method === "GET" && retiredBuddyGet.test(path),
+      ),
+    ).toEqual([]);
   });
 });

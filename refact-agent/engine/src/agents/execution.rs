@@ -132,6 +132,7 @@ fn park_in_place(state: &mut Shared) -> Result<ParkOutcome, AdmissionError> {
 }
 
 pub struct RunExecution {
+    cancellation: tokio_util::sync::CancellationToken,
     inner: Arc<Inner>,
     admission_generation: u64,
 }
@@ -140,6 +141,7 @@ impl RunExecution {
     pub fn new(permit: Permit) -> Self {
         Self {
             admission_generation: permit.id().0,
+            cancellation: tokio_util::sync::CancellationToken::new(),
             inner: Arc::new(Inner {
                 state: Mutex::new(Shared {
                     slot: Slot::Running(permit),
@@ -200,6 +202,7 @@ impl RunExecution {
                 }
             }
         }
+        self.cancellation.cancel();
         self.inner.wake();
     }
 
@@ -217,7 +220,24 @@ impl RunExecution {
                 Slot::Acquiring | Slot::Gone => {}
             }
         }
+        self.cancellation.cancel();
         self.inner.wake();
+    }
+
+    pub(crate) async fn operations_drained(&self) {
+        loop {
+            let changed = self.inner.notify.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.active_operations() == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    pub async fn cancelled(&self) {
+        self.cancellation.cancelled().await;
     }
 
     pub async fn park(&self) -> Result<(), AdmissionError> {

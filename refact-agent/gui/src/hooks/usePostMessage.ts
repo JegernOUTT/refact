@@ -12,7 +12,7 @@ let acquireVsCodeApi: Window["acquireVsCodeApi"];
 const webPostMessage = (message: Record<string, unknown>) =>
   window.postMessage(message, "*");
 
-function setUpPostMessage() {
+export function getHostPostMessage() {
   if (window.acquireVsCodeApi) {
     if (acquireVsCodeApi !== window.acquireVsCodeApi || !postMessage) {
       acquireVsCodeApi = window.acquireVsCodeApi;
@@ -26,5 +26,5 @@ function setUpPostMessage() {
 }
 
 export const usePostMessage = () => {
-  return setUpPostMessage();
+  return getHostPostMessage();
 };

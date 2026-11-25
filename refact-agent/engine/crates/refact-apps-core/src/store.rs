@@ -4,7 +4,7 @@ use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap},
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::{Path},
     sync::Arc,
@@ -343,15 +343,18 @@ fn listing_projected<T>(
     Ok((output, projections))
 }
 fn identity(root: &Dir, slug: &str) -> AppResult<Uuid> {
+    identity_and_active(root, slug).map(|(id, _)| id)
+}
+fn identity_and_active(root: &Dir, slug: &str) -> AppResult<(Uuid, Option<String>)> {
     slug_ok(slug)?;
     let dir = child(root, slug, false)?;
     if let Some(revision) = active(&dir)? {
-        return Ok(load_revision(&dir, &revision)?.manifest.app_id);
+        return Ok((load_revision(&dir, &revision)?.manifest.app_id, Some(revision)));
     }
     if let Ok(bytes) = read(&dir, MANIFEST, MAX_FILE_BYTES) {
         if let Ok(manifest) = serde_json::from_slice::<AppManifest>(&bytes) {
             manifest.validate()?;
-            return Ok(manifest.app_id);
+            return Ok((manifest.app_id, None));
         }
     }
     Err("no valid app identity".into())
@@ -477,6 +480,38 @@ impl AppStore {
                 found = Some(app);
             }
             found.ok_or("app not found".into())
+        })
+        .await
+    }
+    /// Run a nonblocking view cut under the existing store transaction.
+    pub async fn with_active_app_revisions<T: Send + 'static>(
+        &self,
+        ids: BTreeSet<Uuid>,
+        cut: impl FnOnce(&BTreeMap<Uuid, String>) -> T + Send + 'static,
+    ) -> AppResult<T> {
+        if ids.is_empty() {
+            return Ok(cut(&BTreeMap::new()));
+        }
+        self.transaction(move |root| {
+            let mut seen = BTreeSet::new();
+            let mut revisions = BTreeMap::new();
+            for entry in root.entries().map_err(err)? {
+                let slug = entry.map_err(err)?.file_name().to_string_lossy().into_owned();
+                if slug.starts_with('.') {
+                    continue;
+                }
+                let Ok((id, active)) = identity_and_active(root, &slug) else {
+                    continue;
+                };
+                if ids.contains(&id) {
+                    if !seen.insert(id) {
+                        revisions.remove(&id);
+                    } else if let Some(revision) = active {
+                        revisions.insert(id, revision);
+                    }
+                }
+            }
+            Ok(cut(&revisions))
         })
         .await
     }

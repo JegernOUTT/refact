@@ -1,14 +1,25 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { within } from "@testing-library/react";
 import { http, HttpResponse } from "msw";
-import { act } from "react-dom/test-utils";
-import { render, screen, waitFor } from "../../../utils/test-utils";
+import { useEffect, type ComponentProps } from "react";
+import {
+  createDefaultChatState,
+  render,
+  screen,
+  waitFor,
+} from "../../../utils/test-utils";
 import { server } from "../../../utils/mockServer";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
+import { setUpStore, type AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { DocumentsPanel } from "./DocumentsPanel";
 import { DocumentEditor } from "./DocumentEditor";
 import { taskDocumentsApi } from "../../../services/refact/taskDocumentsApi";
 import type {
-  TaskDocumentListResponse,
+  TaskDocumentsSnapshot,
   TaskDocumentDetail,
 } from "../../../services/refact/taskDocumentsApi";
 
@@ -18,12 +29,13 @@ const CONFIG_STATE = {
   config: {
     apiKey: "test",
     lspPort: 8001,
+    dev: true,
     themeProps: {},
     host: "web" as const,
   },
 };
 
-const listResponse: TaskDocumentListResponse = {
+const listResponse: TaskDocumentsSnapshot = {
   task_id: "task-1",
   documents: [
     {
@@ -71,9 +83,58 @@ const historicalDetailResponse: TaskDocumentDetail = {
   updated_at: "2026-05-21T10:00:00Z",
 };
 
-function mockDocuments(response: TaskDocumentListResponse = listResponse) {
+let bus: ReturnType<typeof coreBusFixture> | undefined;
+let busStore: AppStore | undefined;
+
+function documentsFrame(response: TaskDocumentsSnapshot) {
+  return {
+    topic: "task.documents" as const,
+    resource_id: response.task_id,
+    payload: response,
+  };
+}
+
+function pushDocumentVersion(document: TaskDocumentDetail) {
+  const { content: _content, ...summary } = document;
+  bus?.push({
+    ...documentsFrame({
+      ...listResponse,
+      documents: listResponse.documents.map((doc) =>
+        doc.slug === summary.slug ? summary : doc,
+      ),
+    }),
+    type: "delta",
+  });
+}
+
+function renderDocuments(taskId = "task-1") {
+  const store = setUpStore({ chat: createDefaultChatState(), ...CONFIG_STATE });
+  busStore = store;
+  store.dispatch(startEventBus());
+  return render(<DocumentsPanel taskId={taskId} />, { store });
+}
+
+function TestEditor(props: ComponentProps<typeof DocumentEditor>) {
+  const [readDocument] =
+    taskDocumentsApi.endpoints.getTaskDocument.useLazyQuery();
+  const { taskId, slug, open } = props;
+  useEffect(() => {
+    if (open && slug) void readDocument({ taskId, slug });
+  }, [open, readDocument, slug, taskId]);
+  return <DocumentEditor {...props} />;
+}
+
+afterEach(() => {
+  busStore?.dispatch(stopEventBus());
+  bus?.close();
+  busStore = undefined;
+  bus = undefined;
+});
+
+function mockDocuments(response: TaskDocumentsSnapshot = listResponse) {
+  bus = coreBusFixture([documentsFrame(response)]);
   server.use(
-    http.get("*/v1/task/:taskId/documents", () => HttpResponse.json(response)),
+    ...bus.handlers,
     http.get("*/v1/task/:taskId/documents/:slug", ({ request, params }) => {
       const slug = String(params.slug);
       const version = new URL(request.url).searchParams.get("version");
@@ -108,9 +169,7 @@ describe("DocumentsPanel", () => {
       }),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByText("Initial Plan"));
@@ -120,6 +179,174 @@ describe("DocumentsPanel", () => {
         screen.getByText("This is the initial plan content."),
       ).toBeInTheDocument();
     });
+  });
+
+  it("updates scoped summaries without rereading open content or history", async () => {
+    mockDocuments();
+    let current = detailResponse;
+    let historyVersions = [1];
+    const listReads = vi.fn(() => new HttpResponse(null, { status: 405 }));
+    const contentReads = vi.fn(({ request }: { request: Request }) =>
+      HttpResponse.json(
+        new URL(request.url).searchParams.has("version")
+          ? historicalDetailResponse
+          : current,
+      ),
+    );
+    const historyReads = vi.fn(() =>
+      HttpResponse.json({
+        task_id: "task-1",
+        slug: current.slug,
+        history: historyVersions.map((version) => ({
+          version,
+          updated_at: current.updated_at,
+          author_role: "planner",
+          size_bytes: 15,
+        })),
+      }),
+    );
+    server.use(
+      http.get("*/v1/task/:taskId/documents", listReads),
+      http.get("*/v1/task/:taskId/documents/:slug", contentReads),
+      http.get("*/v1/task/:taskId/documents/:slug/history", historyReads),
+      http.post("*/v1/task/:taskId/documents/:slug/pin", () =>
+        HttpResponse.json(current),
+      ),
+    );
+    const { user } = renderDocuments();
+    const row = await screen.findByTestId("document-row-initial-plan");
+    expect(
+      bus?.controls.some(
+        (control) =>
+          control.replace?.some(
+            ({ topic, scope }) =>
+              topic === "task.documents" &&
+              scope.kind === "project" &&
+              scope.resource_id === "task-1",
+          ),
+      ),
+    ).toBe(true);
+    expect(listReads).not.toHaveBeenCalled();
+    expect(contentReads).not.toHaveBeenCalled();
+    expect(historyReads).not.toHaveBeenCalled();
+
+    await user.click(within(row).getByText("Initial Plan"));
+    await within(row).findByText("This is the initial plan content.");
+    await user.click(within(row).getByRole("button", { name: "Unpin" }));
+    await waitFor(() =>
+      expect(within(row).getByRole("button", { name: "Unpin" })).toBeEnabled(),
+    );
+    expect(contentReads).toHaveBeenCalledTimes(1);
+    expect(historyReads).not.toHaveBeenCalled();
+
+    await user.click(within(row).getByRole("button", { name: "History" }));
+    await user.click(await screen.findByRole("button", { name: /^v1/ }));
+    await screen.findByText("This is the historical content.");
+    pushDocumentVersion({
+      ...listResponse.documents[1],
+      version: 2,
+      content: "Another document's content",
+    });
+    await within(
+      await screen.findByTestId("document-row-api-design"),
+    ).findByText("v2");
+    expect(
+      screen.queryByText("Document history has changed."),
+    ).not.toBeInTheDocument();
+    expect(
+      within(row).queryByText("A newer document version is available."),
+    ).not.toBeInTheDocument();
+
+    current = { ...current, version: 4, content: "New document body" };
+    historyVersions = [1, 3];
+    pushDocumentVersion(current);
+    await screen.findByText("Document history has changed.");
+    expect(
+      within(row).getByText("A newer document version is available."),
+    ).toBeInTheDocument();
+    expect(contentReads).toHaveBeenCalledTimes(2);
+    expect(historyReads).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("This is the historical content.")).toBeVisible();
+
+    await user.click(screen.getByRole("button", { name: "Reload history" }));
+    await screen.findByRole("button", { name: /^v3/ });
+    expect(historyReads).toHaveBeenCalledTimes(2);
+    expect(contentReads).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("This is the historical content.")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Close" }));
+    await user.click(
+      within(row).getByRole("button", { name: "Reload content" }),
+    );
+    await within(row).findByText("New document body");
+    expect(
+      within(row).queryByText("A newer document version is available."),
+    ).not.toBeInTheDocument();
+    expect(contentReads).toHaveBeenCalledTimes(3);
+    expect(listReads).not.toHaveBeenCalled();
+  });
+
+  it("does not reopen document reads when switching tasks", async () => {
+    mockDocuments();
+    bus = coreBusFixture([
+      documentsFrame(listResponse),
+      documentsFrame({
+        task_id: "task-2",
+        documents: [{ ...listResponse.documents[0], name: "Task Two Plan" }],
+      }),
+    ]);
+    const contentReads = vi.fn(() => HttpResponse.json(detailResponse));
+    server.use(
+      ...bus.handlers,
+      http.get("*/v1/task/:taskId/documents/:slug", contentReads),
+    );
+    const { user, rerender } = renderDocuments();
+    await user.click(await screen.findByText("Initial Plan"));
+    await screen.findByText("This is the initial plan content.");
+    rerender(<DocumentsPanel taskId="task-2" />);
+    await screen.findByText("Task Two Plan");
+    expect(contentReads).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByText("This is the initial plan content."),
+    ).not.toBeInTheDocument();
+  });
+
+  it("hides open history when access to that task’s documents is revoked", async () => {
+    mockDocuments();
+    const historyReads = vi.fn(() =>
+      HttpResponse.json({
+        task_id: "task-1",
+        slug: "initial-plan",
+        history: [],
+      }),
+    );
+    server.use(
+      http.get("*/v1/task/:taskId/documents/:slug/history", historyReads),
+    );
+    const { user } = renderDocuments();
+    const row = await screen.findByTestId("document-row-initial-plan");
+    await user.click(within(row).getByRole("button", { name: "History" }));
+    await screen.findByText("No history available.");
+    bus?.send({
+      v: 1,
+      topic: "_bus",
+      type: "topic_error",
+      payload: {
+        topic: "task.documents",
+        scope: {
+          kind: "project",
+          project_id: "project-test",
+          resource_id: "task-1",
+        },
+        code: "revoked",
+      },
+    });
+    await screen.findByText("Failed to load documents.");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId("document-row-initial-plan"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "New" })).toBeDisabled();
+    expect(historyReads).toHaveBeenCalledTimes(1);
   });
 
   it("clicking pin icon toggles pinned state", async () => {
@@ -138,9 +365,7 @@ describe("DocumentsPanel", () => {
       ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     const row = screen.getByTestId("document-row-initial-plan");
@@ -154,9 +379,7 @@ describe("DocumentsPanel", () => {
   it("clicking new opens editor in create mode", async () => {
     mockDocuments();
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     await user.click(screen.getByRole("button", { name: /New/i }));
@@ -181,9 +404,7 @@ describe("DocumentsPanel", () => {
       }),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     await user.click(screen.getByRole("button", { name: /New/i }));
@@ -224,9 +445,7 @@ describe("DocumentsPanel", () => {
       }),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     const row = screen.getByTestId("document-row-initial-plan");
@@ -271,9 +490,7 @@ describe("DocumentsPanel", () => {
       ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     const row = screen.getByTestId("document-row-initial-plan");
@@ -310,9 +527,7 @@ describe("DocumentsPanel", () => {
         return HttpResponse.json(current);
       }),
     );
-    const { user, store } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "Edit" }));
     await waitFor(() =>
@@ -326,14 +541,16 @@ describe("DocumentsPanel", () => {
     expect(updates).toEqual([]);
 
     current = { ...detailResponse, version: 4, content: "External change" };
-    await act(async () => {
-      await store.dispatch(
-        taskDocumentsApi.endpoints.getTaskDocument.initiate(
-          { taskId: "task-1", slug: "initial-plan" },
-          { forceRefetch: true, subscribe: false },
-        ),
-      );
+    bus?.push({
+      ...documentsFrame({ task_id: "task-other", documents: [] }),
+      type: "delta",
     });
+    expect(
+      screen.queryByText(/This document changed on the server/),
+    ).not.toBeInTheDocument();
+    pushDocumentVersion(current);
+    await screen.findByText(/This document changed on the server/);
+    expect(reads).toHaveBeenCalledTimes(initialReads);
     expect(screen.getByLabelText("Content")).toHaveValue("Human draft");
     expect(screen.getByRole("checkbox", { name: "Pinned" })).not.toBeChecked();
     expect(
@@ -343,6 +560,15 @@ describe("DocumentsPanel", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(updates).toEqual([]);
 
+    await user.click(
+      screen.getByRole("button", { name: "Refresh server copy" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Reload server copy" }),
+      ).toBeEnabled(),
+    );
+    expect(reads).toHaveBeenCalledTimes(initialReads + 1);
     await user.click(
       screen.getByRole("button", { name: "Reload server copy" }),
     );
@@ -402,7 +628,7 @@ describe("DocumentsPanel", () => {
       http.post("*/v1/task/:taskId/documents", posts),
     );
     const { user } = render(
-      <DocumentEditor
+      <TestEditor
         taskId="task-1"
         slug="initial-plan"
         mode="edit"
@@ -484,9 +710,7 @@ describe("DocumentsPanel", () => {
         HttpResponse.json(current),
       ),
     );
-    const { user, store } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "Edit" }));
     await waitFor(() =>
@@ -498,14 +722,10 @@ describe("DocumentsPanel", () => {
       content: "Clean refresh",
       pinned: false,
     };
-    await act(async () => {
-      await store.dispatch(
-        taskDocumentsApi.endpoints.getTaskDocument.initiate(
-          { taskId: "task-1", slug: "initial-plan" },
-          { forceRefetch: true, subscribe: false },
-        ),
-      );
-    });
+    pushDocumentVersion(current);
+    await user.click(
+      await screen.findByRole("button", { name: "Refresh server copy" }),
+    );
     await waitFor(() =>
       expect(screen.getByLabelText("Content")).toHaveValue("Clean refresh"),
     );
@@ -521,14 +741,15 @@ describe("DocumentsPanel", () => {
       content: "New server copy",
       pinned: true,
     };
-    await act(async () => {
-      await store.dispatch(
-        taskDocumentsApi.endpoints.getTaskDocument.initiate(
-          { taskId: "task-1", slug: "initial-plan" },
-          { forceRefetch: true, subscribe: false },
-        ),
-      );
-    });
+    pushDocumentVersion(current);
+    await user.click(
+      await screen.findByRole("button", { name: "Refresh server copy" }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Reload server copy" }),
+      ).toBeEnabled(),
+    );
     await user.click(
       screen.getByRole("button", { name: "Reload server copy" }),
     );
@@ -558,7 +779,7 @@ describe("DocumentsPanel", () => {
     );
     const onOpenChange = vi.fn();
     const editor = (taskId: string, slug: string, open = true) => (
-      <DocumentEditor
+      <TestEditor
         taskId={taskId}
         slug={slug}
         mode="edit"
@@ -626,9 +847,7 @@ describe("DocumentsPanel", () => {
         return HttpResponse.json({ error: "fail" }, { status: 500 });
       }),
     );
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "Edit" }));
     expect(
@@ -677,9 +896,7 @@ describe("DocumentsPanel", () => {
       }),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     const row = screen.getByTestId("document-row-initial-plan");
@@ -726,9 +943,7 @@ describe("DocumentsPanel", () => {
       }),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "History" }));
@@ -757,9 +972,7 @@ describe("DocumentsPanel", () => {
       ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "History" }));
@@ -789,9 +1002,7 @@ describe("DocumentsPanel", () => {
       ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "History" }));
@@ -837,9 +1048,7 @@ describe("DocumentsPanel", () => {
       ],
     });
 
-    render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    renderDocuments();
 
     await screen.findByText("Initial Plan");
 
@@ -859,9 +1068,7 @@ describe("DocumentsPanel", () => {
   it("kind filter narrows visible documents", async () => {
     mockDocuments();
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     expect(screen.getByText("API Design")).toBeInTheDocument();
@@ -875,7 +1082,7 @@ describe("DocumentsPanel", () => {
     });
   });
 
-  it("pin_success_does_not_leave_stale_optimistic_override", async () => {
+  it("lets the bus determine pin state after a successful request", async () => {
     mockDocuments({
       task_id: "task-1",
       documents: [
@@ -907,47 +1114,35 @@ describe("DocumentsPanel", () => {
           relevant_cards: [],
         }),
       ),
-      http.get("*/v1/task/:taskId/documents", () =>
-        HttpResponse.json({
-          task_id: "task-1",
-          documents: [
-            {
-              slug: "api-design",
-              name: "API Design",
-              kind: "design",
-              pinned: false,
-              version: 1,
-              updated_at: "2026-05-24T10:00:00Z",
-              created_at: "2026-05-24T10:00:00Z",
-              author_role: "planner",
-              relevant_cards: [],
-            },
-          ],
-        }),
-      ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("API Design");
     const row = screen.getByTestId("document-row-api-design");
     await user.click(within(row).getByRole("button", { name: "Pin" }));
 
-    await waitFor(() => {
-      expect(
-        within(row).getByRole("button", { name: "Pin" }),
-      ).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(row).getByRole("button", { name: "Pin" })).toBeEnabled(),
+    );
+    bus?.push({
+      ...documentsFrame({
+        task_id: "task-1",
+        documents: listResponse.documents
+          .filter((doc) => doc.slug === "api-design")
+          .map((doc) => ({ ...doc, pinned: true, version: 2 })),
+      }),
+      type: "delta",
     });
+    expect(
+      await within(row).findByRole("button", { name: "Unpin" }),
+    ).toBeEnabled();
   });
 
   it("editor save disabled until slug name and content are valid", async () => {
     mockDocuments();
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     await user.click(screen.getByRole("button", { name: /New/i }));
@@ -972,9 +1167,7 @@ describe("DocumentsPanel", () => {
   it("editor shows error for invalid slug format", async () => {
     mockDocuments();
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("Initial Plan");
     await user.click(screen.getByRole("button", { name: /New/i }));
@@ -1022,9 +1215,7 @@ describe("DocumentsPanel", () => {
       ),
     );
 
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
 
     await screen.findByText("API Design");
 
@@ -1059,9 +1250,7 @@ describe("DocumentsPanel", () => {
         return HttpResponse.json({ error: "fail" }, { status: 500 });
       }),
     );
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "Delete" }));
     expect(deletes).toEqual([]);
@@ -1113,9 +1302,7 @@ describe("DocumentsPanel", () => {
           : HttpResponse.json(historicalDetailResponse),
       ),
     );
-    const { user } = render(<DocumentsPanel taskId="task-1" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderDocuments();
     const row = await screen.findByTestId("document-row-initial-plan");
     await user.click(within(row).getByRole("button", { name: "History" }));
     expect(

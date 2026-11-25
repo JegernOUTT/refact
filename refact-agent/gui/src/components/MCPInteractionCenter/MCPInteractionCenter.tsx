@@ -1,102 +1,154 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 import { Bot, ClipboardList } from "lucide-react";
 
 import {
-  useListMcpInteractionsQuery,
+  useGetMcpInteractionDetailMutation,
+  useMcpInteractions,
   useRespondMcpInteractionMutation,
-  type MCPInteraction,
+  type MCPInteractionSummary,
   type MCPInteractionAction,
 } from "../../services/refact/mcpInteractions";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
+import { useIntegrationScope } from "../../hooks/useGetIntegrationDataByPathQuery";
 import { useOpenUrl } from "../../hooks/useOpenUrl";
 import { useAppSelector } from "../../hooks/useAppSelector";
-import { hasUsableEngineEndpoint } from "../../services/refact/apiUrl";
 import { Badge, Button, Dialog, Flex, Icon, Surface, Text } from "../ui";
 import { ElicitationForm } from "./ElicitationForm";
 import styles from "./MCPInteractionCenter.module.css";
 
-function formatRemaining(timeoutAtMs: number, nowMs: number) {
-  const remainingSeconds = Math.max(0, Math.ceil((timeoutAtMs - nowMs) / 1000));
-  const minutes = Math.floor(remainingSeconds / 60);
-  const seconds = remainingSeconds % 60;
-  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
-}
-
-function useNow(ticking: boolean) {
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!ticking) return;
-
-    const interval = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(interval);
-  }, [ticking]);
-
-  return now;
-}
-
-function getInteractionLabel(interaction: MCPInteraction) {
+function getInteractionLabel(interaction: MCPInteractionSummary) {
   return interaction.kind === "elicitation"
     ? "Server needs your input"
     : "Server requests AI sampling";
 }
 
 export function MCPInteractionCenter() {
-  const visible = useIsDocumentVisible();
-  const ready = useAppSelector((state) =>
-    hasUsableEngineEndpoint(state.config),
+  const scope = useIntegrationScope();
+  const identity = useAppSelector((state) => state.eventBus.identity);
+  const status = useAppSelector((state) => state.eventBus.status);
+  const { data, isError } = useMcpInteractions(scope !== null);
+  const requests = data?.interactions.filter(
+    (entry) => entry.timeout_at_ms > Date.now(),
   );
-  const { data } = useListMcpInteractionsQuery(undefined, {
-    skip: !ready,
-    pollingInterval: visible ? 3000 : 0,
-  });
+  const pending = requests?.[0];
+  if (
+    scope === null ||
+    isError ||
+    status === "reconnecting" ||
+    !requests ||
+    !pending
+  )
+    return null;
+  return (
+    <PendingMcpInteraction
+      key={JSON.stringify([
+        scope,
+        identity?.project_id,
+        identity?.instance_id,
+        pending.id,
+        pending.created_at_ms,
+      ])}
+      scope={scope}
+      pending={pending}
+      count={requests.length}
+    />
+  );
+}
+
+function PendingMcpInteraction({
+  scope,
+  pending,
+  count,
+}: {
+  scope: number;
+  pending: MCPInteractionSummary;
+  count: number;
+}) {
+  const [loadDetail, { data, isLoading: isLoadingDetail, isError, reset }] =
+    useGetMcpInteractionDetailMutation();
   const [respond, { isLoading }] = useRespondMcpInteractionMutation();
   const openUrl = useOpenUrl();
+  const [reviewing, setReviewing] = useState(false);
   const [openedUrlId, setOpenedUrlId] = useState<string | null>(null);
+  const [responded, setResponded] = useState(false);
+  const [responseError, setResponseError] = useState(false);
+  const [expired, setExpired] = useState(false);
+  const interaction =
+    data?.id === pending.id && data.kind === pending.kind ? data : undefined;
 
-  const interactions = ready ? data?.interactions ?? [] : [];
-  const interaction = interactions.at(0);
-  const now = useNow(interactions.length > 0);
+  const canAct = () => {
+    if (Date.now() < pending.timeout_at_ms) return true;
+    reset();
+    setExpired(true);
+    return false;
+  };
 
-  useEffect(() => {
-    setOpenedUrlId(null);
-  }, [interaction?.id]);
+  const respondToInteraction = async (
+    action: MCPInteractionAction,
+    content?: Record<string, unknown>,
+  ) => {
+    if (isLoading || responded || !canAct()) return;
+    setResponseError(false);
+    try {
+      await respond({ id: pending.id, action, content, scope }).unwrap();
+      setResponded(true);
+    } catch {
+      setResponseError(true);
+    }
+  };
 
-  const respondToInteraction = useCallback(
-    async (action: MCPInteractionAction, content?: Record<string, unknown>) => {
-      if (!ready || !interaction) return;
-
-      try {
-        await respond({ id: interaction.id, action, content }).unwrap();
-      } catch {
-        // Expired or handled elsewhere: polling will remove it.
-      } finally {
-        setOpenedUrlId(null);
-      }
-    },
-    [ready, interaction, respond],
-  );
-
-  const handleOpenUrl = useCallback(() => {
-    if (!ready || !interaction?.url) return;
+  const handleOpenUrl = () => {
+    if (!interaction?.url || !canAct()) return;
     openUrl(interaction.url);
     setOpenedUrlId(interaction.id);
-  }, [ready, interaction, openUrl]);
+  };
 
-  const title = useMemo(() => {
-    if (!interaction) return "MCP interaction";
-    return `${interaction.server_name}: ${getInteractionLabel(interaction)}`;
-  }, [interaction]);
+  if (responded) return null;
 
-  if (!interaction) return null;
+  const label = getInteractionLabel(pending);
+  const title = interaction ? `${interaction.server_name}: ${label}` : label;
+  const requestDetail = () => {
+    if (canAct()) void loadDetail({ id: pending.id, scope });
+  };
 
-  const label = getInteractionLabel(interaction);
+  if (expired)
+    return (
+      <Text role="status" size="2">
+        This MCP request expired.
+      </Text>
+    );
+
+  if (!reviewing) {
+    return (
+      <Surface variant="glass" radius="card">
+        <Flex align="center" justify="between" gap="2" wrap="wrap">
+          <Text role="status" size="2">
+            {count > 1 ? `${label} (${count} pending)` : label}
+          </Text>
+          <Button
+            type="button"
+            size="sm"
+            variant="soft"
+            onClick={() => {
+              setReviewing(true);
+              requestDetail();
+            }}
+          >
+            Review request
+          </Button>
+        </Flex>
+      </Surface>
+    );
+  }
 
   return (
     <Dialog
       open={true}
       onOpenChange={(open) => {
-        if (!open) void respondToInteraction("decline");
+        if (open || isLoading) return;
+        reset();
+        setOpenedUrlId(null);
+        setResponseError(false);
+        setReviewing(false);
       }}
     >
       <Dialog.Content maxWidth="min(92vw, 560px)">
@@ -104,26 +156,28 @@ export function MCPInteractionCenter() {
           <Flex align="start" gap="3">
             <Surface className={styles.iconWrap} variant="glass" radius="pill">
               <Icon
-                icon={interaction.kind === "elicitation" ? ClipboardList : Bot}
+                icon={pending.kind === "elicitation" ? ClipboardList : Bot}
                 tone="accent"
                 size="lg"
               />
             </Surface>
             <Flex direction="column" gap="1">
               <Dialog.Title className={styles.title}>{title}</Dialog.Title>
-              <Text as="p" color="gray" size="2">
-                {label}
-              </Text>
+              {interaction && (
+                <Text as="p" color="gray" size="2">
+                  {label}
+                </Text>
+              )}
             </Flex>
           </Flex>
           <Flex align="center" gap="2">
-            {interactions.length > 1 ? (
+            {count > 1 ? (
               <Badge tone="accent" variant="glass">
-                1 of {interactions.length}
+                1 of {count}
               </Badge>
             ) : null}
-            <Badge tone="muted" variant="outline" aria-label="Time remaining">
-              {formatRemaining(interaction.timeout_at_ms, now)}
+            <Badge tone="muted" variant="outline">
+              Expires {new Date(pending.timeout_at_ms).toLocaleTimeString()}
             </Badge>
           </Flex>
         </Flex>
@@ -132,7 +186,43 @@ export function MCPInteractionCenter() {
           Model Context Protocol server interaction
         </Dialog.Description>
 
-        {interaction.kind === "elicitation" && interaction.requested_schema ? (
+        {responseError && (
+          <Text role="alert" color="red">
+            Could not respond to this MCP request. It may have expired.
+          </Text>
+        )}
+
+        {!interaction && (
+          <Flex direction="column" gap="3">
+            {(isError || data) && (
+              <Text role="alert" color="red">
+                Could not load the MCP request. It may have expired.
+              </Text>
+            )}
+            <Flex className={styles.actions} gap="2" justify="end" wrap="wrap">
+              <Button
+                type="button"
+                variant="ghost"
+                disabled={isLoading}
+                onClick={() => void respondToInteraction("decline")}
+              >
+                Decline
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                disabled={isLoadingDetail || isLoading}
+                onClick={requestDetail}
+              >
+                {isLoadingDetail
+                  ? "Loading request..."
+                  : "Retry loading request"}
+              </Button>
+            </Flex>
+          </Flex>
+        )}
+
+        {interaction?.kind === "elicitation" && interaction.requested_schema ? (
           <Flex direction="column" gap="3">
             {interaction.message ? (
               <Text as="p" className={styles.message}>
@@ -152,7 +242,7 @@ export function MCPInteractionCenter() {
           </Flex>
         ) : null}
 
-        {interaction.kind === "elicitation" &&
+        {interaction?.kind === "elicitation" &&
         interaction.url &&
         !interaction.requested_schema ? (
           <Flex direction="column" gap="3">
@@ -213,7 +303,7 @@ export function MCPInteractionCenter() {
           </Flex>
         ) : null}
 
-        {interaction.kind === "sampling_approval" ? (
+        {interaction?.kind === "sampling_approval" ? (
           <Flex direction="column" gap="3">
             <Text as="p" className={styles.message}>
               The server wants to run an AI completion through your configured

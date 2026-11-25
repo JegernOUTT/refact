@@ -5,6 +5,18 @@ use crate::chat::task_agent_monitor::tests::setup_monitor_case;
 use crate::chat::types::SessionState;
 use crate::tasks::storage;
 
+async fn observe_board_change(
+    app: &crate::app_state::AppState,
+    root: &std::path::Path,
+    task_id: &str,
+    ready: impl Fn(Option<&crate::tasks::types::TaskBoard>) -> bool,
+) {
+    let root = dunce::canonicalize(root).unwrap();
+    let path = root.join(".refact/tasks").join(task_id).join("board.yaml");
+    crate::event_bus::work_topics::paths_changed(&notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any)).add_path(path));
+    app.gcx.task_card_states.wait_execution_board(&app.gcx.config_dir, &root, task_id, ready).await;
+}
+
 #[tokio::test]
 async fn card_leaving_doing_is_sealed_after_the_next_commit() {
     let (_workspace, app, task_id, chat_id, _session, _planner) =
@@ -53,9 +65,10 @@ async fn card_leaving_doing_is_sealed_after_the_next_commit() {
 
 #[tokio::test]
 async fn another_worker_commit_cannot_leave_a_stale_seal_or_owner() {
-    let (_workspace, app, task_id, chat_id, _session, _planner) =
+    let (workspace, app, task_id, chat_id, _session, _planner) =
         setup_monitor_case("done", SessionState::Idle, Duration::ZERO, vec![]).await;
     assert!(is_sealed(&app, &chat_id).await);
+    crate::event_bus::work_topics::start_board_changes(&app.gcx);
     let other = crate::global_context::tests::make_test_gcx().await;
     *other.documents_state.workspace_folders.lock().unwrap() = app
         .gcx
@@ -70,6 +83,7 @@ async fn another_worker_commit_cannot_leave_a_stale_seal_or_owner() {
     })
     .await
     .unwrap();
+    observe_board_change(&app, workspace.path(), &task_id, |board| board.and_then(|board| board.get_card("T-1")).is_some_and(|card| card.column == "doing")).await;
     assert!(!is_sealed(&app, &chat_id).await);
     storage::update_board_atomic(other.clone(), &task_id, |board| {
         board.get_card_mut("T-1").unwrap().agent_chat_id = Some("other-worker-owner".into());
@@ -77,6 +91,7 @@ async fn another_worker_commit_cannot_leave_a_stale_seal_or_owner() {
     })
     .await
     .unwrap();
+    observe_board_change(&app, workspace.path(), &task_id, |board| board.and_then(|board| board.get_card("T-1")).is_some_and(|card| card.agent_chat_id.as_deref() == Some("other-worker-owner"))).await;
     assert!(is_sealed(&app, &chat_id).await);
     storage::update_board_atomic(other, &task_id, |board| {
         board.get_card_mut("T-1").unwrap().agent_chat_id = Some(chat_id.clone());
@@ -84,12 +99,13 @@ async fn another_worker_commit_cannot_leave_a_stale_seal_or_owner() {
     })
     .await
     .unwrap();
+    observe_board_change(&app, workspace.path(), &task_id, |board| board.and_then(|board| board.get_card("T-1")).is_some_and(|card| card.agent_chat_id.as_deref() == Some(chat_id.as_str()))).await;
     assert!(!is_sealed(&app, &chat_id).await);
 }
 
 #[tokio::test]
 async fn rejected_commit_and_read_failure_never_publish_a_seal() {
-    let (_workspace, app, task_id, chat_id, _session, _planner) =
+    let (workspace, app, task_id, chat_id, _session, _planner) =
         setup_monitor_case("doing", SessionState::Idle, Duration::ZERO, vec![]).await;
     let mut board = storage::load_board(app.gcx.clone(), &task_id)
         .await
@@ -114,5 +130,7 @@ async fn rejected_commit_and_read_failure_never_publish_a_seal() {
     tokio::fs::write(dir.join("board.yaml"), "cards: [invalid")
         .await
         .unwrap();
-    assert!(!is_sealed(&app, &chat_id).await);
+    crate::event_bus::work_topics::start_board_changes(&app.gcx);
+    observe_board_change(&app, workspace.path(), &task_id, |board| board.is_none()).await;
+    assert!(matches!(seal_reason(&app, &chat_id).await, Some(SealReason::TaskAuthorityUnavailable { task_id: id }) if id == task_id));
 }

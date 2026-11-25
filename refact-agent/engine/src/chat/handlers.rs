@@ -15,19 +15,27 @@ use tokio_util::task::AbortOnDropHandle;
 use crate::app_state::AppState;
 use crate::call_validation::ChatMessage;
 use crate::custom_error::ScratchError;
+use crate::http::routers::v1::buddy_native_approvals::native_engine_identity;
 
 use super::content::{validate_content_with_attachments, validate_context_files};
 use super::perf_diagnostics::{self, PerfComponent, PerfOutcome};
 use super::queue::process_command_queue;
 use super::queue::{
-    add_mode_switch_event_and_plan_if_changed, resolve_worktree_setparams_update,
-    worktree_activation_message, worktree_disabled_message,
+    resolve_worktree_setparams_update, worktree_activation_message, worktree_disabled_message,
 };
 use super::session::{get_or_create_session_with_trajectory, snapshot_with_agents_mode};
 use super::trajectories::validate_trajectory_id;
-use super::trajectory_ops::sanitize_messages_for_model_switch;
 use super::types::*;
-use crate::yaml_configs::customization_registry::{get_mode_config, map_legacy_mode_to_id};
+
+#[path = "instant_settings.rs"]
+pub(crate) mod instant_settings;
+
+#[cfg(test)]
+mod open_chat_tests;
+#[cfg(test)]
+mod required_send_tests;
+#[cfg(test)]
+mod stop_tests;
 
 #[derive(serde::Deserialize)]
 pub struct QueuePriorityPatch {
@@ -51,6 +59,14 @@ struct SnapshotBootstrap {
 struct SnapshotChunks {
     messages: std::vec::IntoIter<ChatMessage>,
     lengths: Vec<usize>,
+}
+
+#[derive(Serialize)]
+struct SubscriptionSnapshotEnvelope {
+    #[serde(flatten)]
+    envelope: EventEnvelope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine_instance_id: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -214,6 +230,7 @@ async fn serialize_snapshot_bootstrap(
     seq: u64,
     event: ChatEvent,
     messages: Option<Vec<ChatMessage>>,
+    engine_instance_id: Option<&'static str>,
 ) -> SnapshotResult<SnapshotBootstrap> {
     let chunks = if let Some(mut messages) = messages {
         let mut plan = SnapshotChunkPlan::default();
@@ -238,10 +255,13 @@ async fn serialize_snapshot_bootstrap(
         None
     };
 
-    let envelope = EventEnvelope {
-        chat_id: chat_id.to_string(),
-        seq,
-        event,
+    let envelope = SubscriptionSnapshotEnvelope {
+        envelope: EventEnvelope {
+            chat_id: chat_id.to_string(),
+            seq,
+            event,
+        },
+        engine_instance_id,
     };
     let counts = chunks
         .as_ref()
@@ -412,7 +432,14 @@ async fn prepare_snapshot_job(
     };
     let (snapshot, background_agents) = snapshot.await;
     let started_at = perf_diagnostics::is_enabled().then(Instant::now);
-    let result = serialize_snapshot_bootstrap(&chat_id, seq, snapshot, messages).await;
+    let result = serialize_snapshot_bootstrap(
+        &chat_id,
+        seq,
+        snapshot,
+        messages,
+        (!recovery).then(native_engine_identity),
+    )
+    .await;
     if let Some(started_at) = started_at {
         record_sse_serialize(
             &chat_id,
@@ -686,9 +713,6 @@ async fn subscribe_chat(
 
     let session_arc =
         get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
-    if let Err(error) = crate::agents::delivery::recover_runner_deliveries(&app, &chat_id).await {
-        tracing::warn!(%chat_id, %error, "runner delivery recovery failed");
-    }
     let (needs_task_goal, version) = {
         let session = session_arc.lock().await;
         (
@@ -702,12 +726,10 @@ async fn subscribe_chat(
         {
             tracing::warn!(%chat_id, %error, "Task goal hydration before snapshot refused");
         } else if session_arc.lock().await.trajectory_version != version {
-            super::trajectories::maybe_save_trajectory_with_intent(
+            super::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
     }
     spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
@@ -888,10 +910,16 @@ pub(crate) fn cancel_queued_locked(
     session
         .command_queue
         .retain(|r| r.client_request_id != client_request_id);
-    session.command_enqueued_at.remove(client_request_id);
-    session.queued_user_merge_targets.remove(client_request_id);
     if session.command_queue.len() < initial_len {
+        let admitted_send = session.has_queued_settings_pin(client_request_id);
+        session.clear_queue_timestamp(client_request_id);
         super::app_context::release(chat_id, client_request_id);
+        if admitted_send {
+            session.publish_send_event(refact_chat_api::SendEvent::SubmissionCancelled {
+                request_id: client_request_id.to_owned(),
+                reason: "cancelled_before_preparation".into(),
+            });
+        }
         session.touch();
         session.emit_queue_update();
         session.queue_notify.notify_one();
@@ -901,15 +929,73 @@ pub(crate) fn cancel_queued_locked(
     }
 }
 
+fn command_kind(body: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Kind {
+        #[serde(rename = "type")]
+        kind: String,
+    }
+    serde_json::from_slice::<Kind>(body)
+        .ok()
+        .map(|kind| kind.kind)
+}
+
+fn legacy_send_removed_response() -> Response<Body> {
+    command_error_response(
+        StatusCode::BAD_REQUEST,
+        "legacy_send_removed",
+        "The unversioned user_message command was removed; send user_message_versioned".into(),
+    )
+}
+
 pub async fn handle_v1_chat_command(
     State(app): State<AppState>,
     Path(chat_id): Path<String>,
     body_bytes: hyper::body::Bytes,
 ) -> Result<Response<Body>, ScratchError> {
+    let accepted_at = std::time::Instant::now();
     validate_trajectory_id(&chat_id)?;
 
-    let request: CommandRequest = serde_json::from_slice(&body_bytes)
-        .map_err(|e| ScratchError::new(StatusCode::BAD_REQUEST, format!("Invalid JSON: {}", e)))?;
+    match command_kind(&body_bytes) {
+        Some(kind) if kind == refact_chat_api::send::LEGACY_SEND_TYPE => {
+            return Ok(legacy_send_removed_response());
+        }
+        Some(kind) if refact_chat_api::send::is_versioned_command_type(&kind) => {
+            let command =
+                match serde_json::from_slice::<refact_chat_api::VersionedCommand>(&body_bytes) {
+                    Ok(command) => command,
+                    Err(error) => {
+                        return Ok(command_error_response(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_command",
+                            format!("Invalid {kind} command: {error}"),
+                        ));
+                    }
+                };
+            return match command {
+                refact_chat_api::VersionedCommand::UserMessageVersioned(send) => {
+                    Box::pin(admit_send(app, chat_id, send, accepted_at)).await
+                }
+                refact_chat_api::VersionedCommand::SetParamsVersioned(request) => {
+                    Box::pin(handle_versioned_settings_command(app, chat_id, request)).await
+                }
+                refact_chat_api::VersionedCommand::OpenChat(request) => {
+                    Box::pin(handle_open_chat(app, chat_id, request)).await
+                }
+            };
+        }
+        _ => {}
+    }
+
+    let request: CommandRequest = match serde_json::from_slice(&body_bytes) {
+        Ok(request) => request,
+        Err(error) => {
+            return Err(ScratchError::new(
+                StatusCode::BAD_REQUEST,
+                format!("Invalid JSON: {error}"),
+            ));
+        }
+    };
     if matches!(request.command, ChatCommand::PatchMessages { .. }) {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
@@ -926,19 +1012,33 @@ pub async fn handle_v1_chat_command(
         None
     };
     let sessions = app.chat.sessions.clone();
-
-    let session_arc =
-        get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
-    if let Err(error) = crate::agents::delivery::recover_runner_deliveries(&app, &chat_id).await {
-        tracing::warn!(%chat_id, %error, "runner delivery recovery failed");
-    }
-    spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
-    let _app_workspace_lease = if matches!(request.command, ChatCommand::SetAppWorkspace { .. }) {
-        Some(super::app_workspace::AppWorkspaceMutationLease::acquire(session_arc.clone()).await)
+    let is_stop = matches!(request.command, ChatCommand::Abort {});
+    let live_stop = if is_stop {
+        super::session_runtime::lock_live_session_for_stop(&sessions, &chat_id, &app.gcx.shutdown).await?
     } else {
         None
     };
-    let mut session = session_arc.lock().await;
+    let (session_arc, mut session, _app_workspace_lease) = match live_stop {
+        Some((session_arc, session)) => (session_arc, session, None),
+        None => {
+            let session_arc =
+                get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
+            spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
+            let lease = if matches!(request.command, ChatCommand::SetAppWorkspace { .. }) {
+                Some(
+                    super::app_workspace::AppWorkspaceMutationLease::acquire(session_arc.clone())
+                        .await,
+                )
+            } else {
+                None
+            };
+            let session = session_arc.clone().lock_owned().await;
+            (session_arc, session, lease)
+        }
+    };
+    if is_stop && session.closed {
+        return Err(super::session_runtime::SessionOpenError::Closed.into());
+    }
     let _native_mutation =
         super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
             .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
@@ -1042,21 +1142,6 @@ pub async fn handle_v1_chat_command(
                 Ok(()) => serde_json::json!({"applied":true}),
                 Err(error) => serde_json::json!({"error":error}),
             };
-            drop(session);
-            if let Err(error) =
-                super::trajectories::flush_trajectory_for_session(app.clone(), session_arc.clone())
-                    .await
-            {
-                session_arc.lock().await.emit(ChatEvent::Ack {
-                    client_request_id: request.client_request_id.clone(), accepted: false,
-                    result: Some(serde_json::json!({"status":"unknown", "error":"Approval outcome durability is uncertain"})),
-                });
-                return Err(ScratchError::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    format!("Approval outcome durability is uncertain: {error}"),
-                ));
-            }
-            let mut session = session_arc.lock().await;
             if accepted {
                 session.remember_accepted_request(&request.client_request_id);
             }
@@ -1141,7 +1226,6 @@ pub async fn handle_v1_chat_command(
                         .goal
                         .as_ref()
                         .is_none_or(|goal| goal.active && goal.status == GoalStatus::Active))
-                && r.retry_not_before_ms.unwrap_or(0) <= super::recovery::now_ms()
         });
         if accepted {
             if let Some(mut record) = session.runtime.recovery.clone() {
@@ -1230,16 +1314,14 @@ pub async fn handle_v1_chat_command(
             .unwrap());
     }
 
-    if matches!(request.command, ChatCommand::Abort {}) {
+    if is_stop {
         let should_save_trajectory = abort_chat_locked(&mut session, &request.client_request_id);
         drop(session);
         if should_save_trajectory {
-            super::trajectories::maybe_save_trajectory_with_intent(
+            super::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -1280,12 +1362,10 @@ pub async fn handle_v1_chat_command(
         });
         drop(session);
         if result.is_ok() {
-            super::trajectories::maybe_save_trajectory_with_intent(
+            super::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
         return Ok(Response::builder()
             .status(status)
@@ -1298,6 +1378,20 @@ pub async fn handle_v1_chat_command(
         ref patch,
     } = request.command
     {
+        let ordinary = super::versioned_settings::ordinary_fields_in(patch);
+        if !ordinary.is_empty() {
+            let payload = serde_json::json!({
+                "code": "ordinary_settings_require_versioned_patch",
+                "error": "Ordinary chat settings must be changed with set_params_versioned",
+                "fields": ordinary,
+            });
+            session.emit(ChatEvent::Ack {
+                client_request_id: request.client_request_id,
+                accepted: false,
+                result: Some(payload.clone()),
+            });
+            return Ok(json_command_response(StatusCode::BAD_REQUEST, payload));
+        }
         if let Err(error) = super::recovery::validate_policy_patch(patch) {
             session.emit(ChatEvent::Ack {
                 client_request_id: request.client_request_id,
@@ -1323,11 +1417,6 @@ pub async fn handle_v1_chat_command(
                 error,
             ));
         }
-        let mode_switch_reason = patch
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
         let scope_patch = super::worktree_lifecycle::is_scope_patch(patch);
         drop(session);
         let _scope_transition = if scope_patch {
@@ -1408,7 +1497,7 @@ pub async fn handle_v1_chat_command(
         let old_code_mode = session.thread.code_mode_enabled;
         let old_worktree = session.thread.worktree.clone();
         let (mut changed, sanitized_patch) =
-            super::queue::apply_setparams_patch(&mut session.thread, patch);
+            super::queue::apply_live_setparams_patch(&mut session, patch);
         let worktree_message = worktree_update
             .as_ref()
             .filter(|update| update.changed)
@@ -1420,65 +1509,12 @@ pub async fn handle_v1_chat_command(
             session.thread.worktree = update.worktree;
             changed |= update.changed;
         }
-
-        let mode_in_patch = patch.get("mode").and_then(|v| v.as_str());
-        if let Some(mode_str) = mode_in_patch {
-            let normalized_mode = map_legacy_mode_to_id(mode_str);
-            if session.thread.mode != normalized_mode {
-                session.thread.mode = normalized_mode.to_string();
-                changed = true;
-            }
-        }
-
         let mode_changed = session.thread.mode != old_mode;
         let code_mode_changed = session.thread.code_mode_enabled != old_code_mode;
         let refresh_code_mode = mode_changed
             || code_mode_changed
             || session.thread.model != old_model
             || session.thread.worktree != old_worktree;
-        if mode_changed {
-            let model_id = if session.thread.model.is_empty() {
-                None
-            } else {
-                Some(session.thread.model.as_str())
-            };
-            if let Some(mode_config) =
-                get_mode_config(app.gcx.clone(), &session.thread.mode, model_id).await
-            {
-                let defaults = &mode_config.thread_defaults;
-                if let Some(v) = defaults.include_project_info {
-                    if session.thread.include_project_info != v {
-                        session.thread.include_project_info = v;
-                        changed = true;
-                    }
-                }
-                if let Some(v) = defaults.checkpoints_enabled {
-                    if session.thread.checkpoints_enabled != v {
-                        session.thread.checkpoints_enabled = v;
-                        changed = true;
-                    }
-                }
-                if let Some(v) = defaults.auto_approve_editing_tools {
-                    if session.thread.auto_approve_editing_tools != v {
-                        session.thread.auto_approve_editing_tools = v;
-                        changed = true;
-                    }
-                }
-                if let Some(v) = defaults.auto_approve_dangerous_commands {
-                    if session.thread.auto_approve_dangerous_commands != v {
-                        session.thread.auto_approve_dangerous_commands = v;
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        if session.thread.model != old_model {
-            sanitize_messages_for_model_switch(&mut session.messages);
-        }
-        if session.thread.model != old_model || mode_changed {
-            session.release_turn_only_state();
-        }
         let title_in_patch = patch.get("title").and_then(|v| v.as_str());
         let is_gen_in_patch = patch.get("is_title_generated").and_then(|v| v.as_bool());
         if let Some(title) = title_in_patch {
@@ -1499,86 +1535,27 @@ pub async fn handle_v1_chat_command(
             if let Some(update) = worktree_update {
                 obj.insert("worktree".to_string(), update.sse_value);
             }
-            if mode_changed {
-                obj.insert("mode".to_string(), serde_json::json!(session.thread.mode));
-                obj.insert(
-                    "include_project_info".to_string(),
-                    serde_json::json!(session.thread.include_project_info),
-                );
-                obj.insert(
-                    "checkpoints_enabled".to_string(),
-                    serde_json::json!(session.thread.checkpoints_enabled),
-                );
-                obj.insert(
-                    "auto_approve_editing_tools".to_string(),
-                    serde_json::json!(session.thread.auto_approve_editing_tools),
-                );
-                obj.insert(
-                    "auto_approve_dangerous_commands".to_string(),
-                    serde_json::json!(session.thread.auto_approve_dangerous_commands),
-                );
-            }
         }
-        session.emit(ChatEvent::ThreadUpdated {
-            params: patch_for_chat_sse,
-        });
-        if changed {
-            session.increment_version();
-            session.touch();
-        }
-        if mode_changed {
-            add_mode_switch_event_and_plan_if_changed(
-                app.clone(),
-                &mut session,
-                &old_mode,
-                mode_switch_reason.as_deref(),
-                "chat.session",
-            )
-            .await;
-        }
+        instant_settings::publish_locked(&mut session, patch_for_chat_sse, changed);
         if let Some(message) = worktree_message {
             session.add_message(message);
         }
-        session.remember_accepted_request(&request.client_request_id);
-        session.emit(ChatEvent::Ack {
-            client_request_id: request.client_request_id,
-            accepted: true,
-            result: Some(serde_json::json!({"applied": true})),
-        });
+        instant_settings::ack_locked(&mut session, request.client_request_id);
+        let revision = session.settings_revision();
         drop(session);
         if refresh_code_mode {
             super::generation::refresh_code_mode_status(&app, &session_arc).await;
         }
         if changed {
-            super::trajectories::maybe_save_trajectory_with_intent(
+            super::trajectories::maybe_save_trajectory_background(
                 app.clone(),
                 session_arc.clone(),
-                TrajectoryCommitIntent::Required,
-            )
-            .await;
+            );
         }
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"status":"applied"}"#))
-            .unwrap());
+        return Ok(set_params_applied_response(revision));
     }
 
     let validation_error = match &request.command {
-        ChatCommand::UserMessage {
-            content,
-            attachments,
-            context_files,
-            client_message_id,
-            suppress_auto_enrichment: _,
-            app_context_ids: _,
-        } => validate_content_with_attachments(content, attachments)
-            .err()
-            .or_else(|| validate_context_files(context_files).err())
-            .or_else(|| {
-                refact_chat_api::validate_client_message_id(client_message_id.as_deref()).err()
-            })
-            .or_else(|| super::app_context::admit(&chat_id, &request).err()),
         ChatCommand::RetryFromIndex {
             content,
             attachments,
@@ -1593,21 +1570,11 @@ pub async fn handle_v1_chat_command(
     };
 
     if let Some(error) = validation_error {
-        session.emit(ChatEvent::Ack {
-            client_request_id: request.client_request_id,
-            accepted: false,
-            result: Some(serde_json::json!({"error": error})),
-        });
-        let body = serde_json::to_string(&serde_json::json!({
-            "status": "invalid_content",
-            "error": error
-        }))
-        .unwrap_or_else(|_| r#"{"status":"invalid_content"}"#.to_string());
-        return Ok(Response::builder()
-            .status(StatusCode::BAD_REQUEST)
-            .header("Content-Type", "application/json")
-            .body(Body::from(body))
-            .unwrap());
+        return Ok(invalid_content_response(
+            &mut session,
+            request.client_request_id,
+            error,
+        ));
     }
 
     let goal_advisory = if matches!(&request.command, ChatCommand::UpdateGoal { .. }) {
@@ -1620,12 +1587,6 @@ pub async fn handle_v1_chat_command(
     };
     let client_request_id_for_ack = request.client_request_id.clone();
     let enqueue_outcome = session.enqueue_accepted_command(request);
-    if matches!(
-        enqueue_outcome,
-        EnqueueCommandOutcome::Full | EnqueueCommandOutcome::Rejected
-    ) {
-        super::app_context::release(&chat_id, &client_request_id_for_ack);
-    }
     if enqueue_outcome == EnqueueCommandOutcome::Rejected {
         return Ok(Response::builder()
             .status(StatusCode::CONFLICT)
@@ -1634,16 +1595,7 @@ pub async fn handle_v1_chat_command(
             .unwrap());
     }
     if enqueue_outcome == EnqueueCommandOutcome::Full {
-        session.emit(ChatEvent::Ack {
-            client_request_id: client_request_id_for_ack,
-            accepted: false,
-            result: Some(serde_json::json!({"error": "queue full"})),
-        });
-        return Ok(Response::builder()
-            .status(StatusCode::TOO_MANY_REQUESTS)
-            .header("Content-Type", "application/json")
-            .body(Body::from(r#"{"status":"queue_full"}"#))
-            .unwrap());
+        return Ok(queue_full_response(&mut session, client_request_id_for_ack));
     }
 
     for advisory in goal_advisory {
@@ -1675,6 +1627,906 @@ pub async fn handle_v1_chat_command(
         .header("Content-Type", "application/json")
         .body(Body::from(r#"{"status":"accepted"}"#))
         .unwrap())
+}
+
+fn invalid_content_response(
+    session: &mut ChatSession,
+    client_request_id: String,
+    error: String,
+) -> Response<Body> {
+    session.emit(ChatEvent::Ack {
+        client_request_id,
+        accepted: false,
+        result: Some(serde_json::json!({"error": error})),
+    });
+    json_command_response(
+        StatusCode::BAD_REQUEST,
+        serde_json::json!({"status":"invalid_content", "error":error}),
+    )
+}
+
+fn queue_full_response(session: &mut ChatSession, client_request_id: String) -> Response<Body> {
+    session.emit(ChatEvent::Ack {
+        client_request_id,
+        accepted: false,
+        result: Some(serde_json::json!({"error": "queue full"})),
+    });
+    json_command_response(
+        StatusCode::TOO_MANY_REQUESTS,
+        serde_json::json!({"status":"queue_full"}),
+    )
+}
+
+fn json_command_response(status: StatusCode, payload: serde_json::Value) -> Response<Body> {
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap()
+}
+
+fn set_params_applied_response(
+    revision: refact_chat_api::versioned_settings::SettingsRevision,
+) -> Response<Body> {
+    json_command_response(
+        StatusCode::OK,
+        serde_json::json!({"status":"applied", "settings_revision":revision}),
+    )
+}
+
+fn invalid_patch_status(
+    error: super::versioned_settings::PatchError,
+) -> (StatusCode, &'static str) {
+    use super::versioned_settings::PatchError;
+    match error {
+        PatchError::DisallowedField => (StatusCode::FORBIDDEN, "settings_field_not_allowed"),
+        _ => (StatusCode::BAD_REQUEST, "invalid_settings_patch"),
+    }
+}
+
+fn invalid_patch_response(error: super::versioned_settings::PatchError) -> Response<Body> {
+    let (status, code) = invalid_patch_status(error);
+    command_error_response(status, code, "Invalid versioned settings patch".into())
+}
+
+fn engine_stopping_response() -> Response<Body> {
+    command_error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "engine_stopping",
+        "Engine is stopping".into(),
+    )
+}
+
+fn validate_request_id(id: &str) -> Result<(), String> {
+    refact_chat_api::validate_client_message_id(Some(id))
+        .map_err(|_| "client_request_id must contain 1..256 characters".to_string())?;
+    if id.chars().any(char::is_control) {
+        return Err("client_request_id must not contain control characters".into());
+    }
+    Ok(())
+}
+
+fn validate_send_request(send: &refact_chat_api::SendRequest) -> Result<(), String> {
+    validate_request_id(&send.client_request_id)?;
+    validate_content_with_attachments(&send.content, &send.attachments)?;
+    validate_context_files(&send.context_files)?;
+    refact_chat_api::validate_client_message_id(send.client_message_id.as_deref())?;
+    if send
+        .app_context_ids
+        .iter()
+        .any(|id| validate_request_id(id).is_err())
+    {
+        return Err("app_context_ids must be valid identifiers".into());
+    }
+    Ok(())
+}
+
+fn canonical_json(value: &serde_json::Value, out: &mut Vec<u8>) {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut keys: Vec<_> = fields.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                canonical_json(&serde_json::Value::String(key.clone()), out);
+                out.push(b':');
+                canonical_json(&fields[key], out);
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => out.extend_from_slice(scalar.to_string().as_bytes()),
+    }
+}
+
+/// Identity of the complete admitted input, independent of JSON key order.
+fn send_digest(send: &refact_chat_api::SendRequest) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut value = serde_json::to_value(send).unwrap_or_default();
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("client_request_id");
+        fields.insert("priority".into(), serde_json::json!(send.priority));
+        fields.insert(
+            "suppress_auto_enrichment".into(),
+            serde_json::json!(send.suppress_auto_enrichment),
+        );
+    }
+    let mut bytes = Vec::new();
+    canonical_json(&value, &mut bytes);
+    Sha256::digest(&bytes).into()
+}
+
+fn queued_send_request(send: &refact_chat_api::SendRequest) -> CommandRequest {
+    CommandRequest {
+        native_approval_guard: None,
+        supervision_guard: None,
+        client_request_id: send.client_request_id.clone(),
+        priority: send.priority,
+        command: ChatCommand::UserMessage {
+            content: send.content.clone(),
+            attachments: send.attachments.clone(),
+            context_files: send.context_files.clone(),
+            suppress_auto_enrichment: send.suppress_auto_enrichment,
+            client_message_id: send.client_message_id.clone(),
+            app_context_ids: send.app_context_ids.clone(),
+        },
+    }
+}
+
+fn duplicate_send(
+    session: &mut ChatSession,
+    request_id: &str,
+    row: refact_chat_history::trajectory_snapshot::SnapshotSendReceipt,
+) -> Response<Body> {
+    session.emit(ChatEvent::Ack {
+        client_request_id: request_id.to_owned(),
+        accepted: true,
+        result: Some(serde_json::json!({"duplicate":true})),
+    });
+    json_command_response(
+        StatusCode::OK,
+        serde_json::json!({"status":"duplicate", "client_request_id":request_id, "settings_revision":row.accepted_revision,"disposition":row.disposition,"admission_window":session.send_admission_window()}),
+    )
+}
+
+fn send_id_conflict(request_id: &str) -> Response<Body> {
+    send_error_response(
+        request_id,
+        StatusCode::CONFLICT,
+        "request_id_conflict",
+        "This client_request_id was already used for different or unverifiable input".into(),
+    )
+}
+
+enum RepeatedSend {
+    Duplicate(refact_chat_history::trajectory_snapshot::SnapshotSendReceipt),
+    Conflict,
+    OutcomeUnknown,
+}
+
+fn repeated_send(session: &ChatSession, request_id: &str, digest: &[u8; 32]) -> Option<RepeatedSend> {
+    let settings = session.settings.lock().unwrap();
+    let ledger = &settings.sends;
+    if let Some(row) = ledger.receipt(request_id) {
+        return Some(if ledger.digest(request_id).is_some_and(|(admitted, _)| &admitted == digest) {
+            RepeatedSend::Duplicate(row.clone())
+        } else { RepeatedSend::Conflict });
+    }
+    if !ledger.contains_fresh_request(request_id) {
+        return Some(RepeatedSend::OutcomeUnknown);
+    }
+    session.has_seen_request(request_id).then_some(RepeatedSend::Conflict)
+}
+
+/// Rejects a Send that reached the session; no queue entry, pin or settings change exists.
+fn reject_send(
+    session: &mut ChatSession,
+    request_id: &str,
+    status: StatusCode,
+    mut payload: serde_json::Value,
+    reason: &str,
+) -> Response<Body> {
+    with_request_id(&mut payload, request_id);
+    session.emit(ChatEvent::Ack {
+        client_request_id: request_id.to_owned(),
+        accepted: false,
+        result: Some(payload.clone()),
+    });
+    session.publish_send_event(refact_chat_api::SendEvent::SubmissionRejected {
+        request_id: request_id.to_owned(),
+        reason: reason.to_owned(),
+        phase: "admission".into(),
+        retryable: status != StatusCode::FORBIDDEN && status != StatusCode::BAD_REQUEST,
+    });
+    json_command_response(status, payload)
+}
+
+/// Every Send response body carries the submission's correlation id.
+fn with_request_id(payload: &mut serde_json::Value, request_id: &str) {
+    if let Some(fields) = payload.as_object_mut() {
+        fields
+            .entry("client_request_id")
+            .or_insert_with(|| serde_json::Value::String(request_id.to_owned()));
+    }
+}
+
+fn send_error_response(
+    request_id: &str,
+    status: StatusCode,
+    code: &str,
+    error: String,
+) -> Response<Body> {
+    json_command_response(
+        status,
+        serde_json::json!({"code": code, "error": error, "client_request_id": request_id}),
+    )
+}
+
+const STAGE_ATTEMPTS: usize = 3;
+
+pub(super) fn send_owner_scope(session: &ChatSession) -> (
+    Option<refact_chat_api::TaskMeta>,
+    bool,
+    Option<String>,
+    Option<String>,
+) {
+    (
+        session.thread.task_meta.clone(),
+        session.thread.buddy_meta.is_some(),
+        session.thread.root_chat_id.clone(),
+        session.thread.link_type.clone(),
+    )
+}
+
+async fn admit_send(
+    app: AppState,
+    chat_id: String,
+    send: refact_chat_api::SendRequest,
+    accepted_at: std::time::Instant,
+) -> Result<Response<Body>, ScratchError> {
+    use super::versioned_settings::SendSettings;
+    use instant_settings::StageError;
+    use serde_json::json;
+
+    let request_id = send.client_request_id.clone();
+    if let Err(error) = validate_send_request(&send) {
+        return Ok(json_command_response(
+            StatusCode::BAD_REQUEST,
+            json!({"status":"invalid_content", "code":"invalid_content", "client_request_id":request_id, "error":error}),
+        ));
+    }
+    if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+        return Ok(send_error_response(
+            &request_id,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "engine_stopping",
+            "Engine is stopping".into(),
+        ));
+    }
+    let mutation = match &send.settings {
+        refact_chat_api::SendSettings::Revision(_) => None,
+        refact_chat_api::SendSettings::Pending(pending) => {
+            match instant_settings::normalize_mutation(&pending.pending_patch) {
+                Ok(mutation) => Some(mutation),
+                Err(error) => {
+                    let (status, code) = invalid_patch_status(error);
+                    return Ok(send_error_response(
+                        &request_id,
+                        status,
+                        code,
+                        "Invalid versioned settings patch".into(),
+                    ));
+                }
+            }
+        }
+    };
+    let digest = send_digest(&send);
+    let request = queued_send_request(&send);
+    let sessions = app.chat.sessions.clone();
+    let session_arc =
+        get_or_create_session_with_trajectory(app.clone(), &sessions, &chat_id).await?;
+    use super::session_runtime::SessionOpenError;
+    let owner_scope = {
+        let session = session_arc.lock().await;
+        send_owner_scope(&session)
+    };
+    let send_settings = match (&send.settings, mutation.as_ref()) {
+        (refact_chat_api::SendSettings::Revision(revision), _) => {
+            SendSettings::Revision(revision.revision)
+        }
+        (_, Some(mutation)) => SendSettings::Pending(mutation),
+        _ => unreachable!(),
+    };
+
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let sealed = crate::agents::seal::seal_reason(&app, &chat_id).await;
+        let staged = instant_settings::stage_settings(
+            &app,
+            &session_arc,
+            mutation.as_ref().map(|m| m.patch()),
+            true,
+        )
+        .await;
+        let mut session = session_arc.clone().lock_owned().await;
+        if let Some(reason) = sealed {
+            let payload = json!({"code":"chat_sealed", "error":reason.message()});
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::FORBIDDEN,
+                payload,
+                "chat_sealed",
+            ));
+        }
+        if let Err(error) = super::queue::validate_guarded_command(&session, &request) {
+            let payload = json!({"code":"authority_changed", "error":error});
+            let response = reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::CONFLICT,
+                payload,
+                "authority_changed",
+            );
+            let snapshot = session.snapshot();
+            session.emit(snapshot);
+            return Ok(response);
+        }
+        let live = sessions.try_read().map_err(|_| SessionOpenError::Busy)?;
+        if session.closed
+            || !live.get(&chat_id).is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
+            || owner_scope != send_owner_scope(&session)
+        {
+            return Err(SessionOpenError::Busy.into());
+        }
+        drop(live);
+        let native_mutation =
+            super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
+                .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+        match repeated_send(&session, &request_id, &digest) {
+            Some(RepeatedSend::Duplicate(revision)) => {
+                return Ok(duplicate_send(&mut session, &request_id, revision))
+            }
+            Some(RepeatedSend::Conflict) => return Ok(send_id_conflict(&request_id)),
+            Some(RepeatedSend::OutcomeUnknown) => return Ok(send_error_response(
+                &request_id, StatusCode::CONFLICT, "outcome_unknown",
+                "The engine cannot confirm this Send. Resend explicitly to try again.".into(),
+            )),
+            None => {}
+        }
+        if crate::buddy::companion::is_companion(&session.thread) && mutation.is_some() {
+            let payload = json!({"code":"settings_scope_not_allowed", "error":"Companion settings cannot be changed"});
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::FORBIDDEN,
+                payload,
+                "settings_scope_not_allowed",
+            ));
+        }
+        if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Ok(send_error_response(
+                &request_id,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "engine_stopping",
+                "Engine is stopping".into(),
+            ));
+        }
+        if session.command_queue_at_capacity() {
+            let payload = json!({"status":"queue_full", "code":"queue_full", "error":"queue full"});
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::TOO_MANY_REQUESTS,
+                payload,
+                "queue_full",
+            ));
+        }
+        let staged = match staged {
+            Ok(staged)
+                if staged.base == session.settings_revision()
+                    && staged.caps_are_current(&app.gcx) =>
+            {
+                staged
+            }
+            Ok(_) if attempt < STAGE_ATTEMPTS => continue,
+            Ok(_) => {
+                let reason = "model_configuration_changed";
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "admission",
+                );
+                instant_settings::reject_settings_locked(
+                    &mut session,
+                    mutation.as_ref().map(|m| m.id()),
+                    Some(&request_id),
+                    reason,
+                    "admission",
+                );
+                return Ok(reject_send(
+                    &mut session,
+                    &request_id,
+                    StatusCode::CONFLICT,
+                    payload,
+                    reason,
+                ));
+            }
+            Err(StageError::Conflict(reason)) => {
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "admission",
+                );
+                instant_settings::reject_settings_locked(
+                    &mut session,
+                    mutation.as_ref().map(|m| m.id()),
+                    Some(&request_id),
+                    reason,
+                    "admission",
+                );
+                return Ok(reject_send(
+                    &mut session,
+                    &request_id,
+                    StatusCode::CONFLICT,
+                    payload,
+                    reason,
+                ));
+            }
+        };
+        if staged
+            .model
+            .as_ref()
+            .is_some_and(|model| model.managed_cloud_refused)
+        {
+            let reason = instant_settings::MANAGED_CLOUD_CREDENTIALS_NOT_SUPPORTED;
+            let mut payload = instant_settings::conflict_payload(
+                reason,
+                session.settings_revision(),
+                "admission",
+            );
+            payload["client_request_id"] = json!(request_id);
+            payload["error"] =
+                json!("Send does not support this Claude cloud credential configuration yet.");
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::CONFLICT,
+                payload,
+                reason,
+            ));
+        }
+        if let Err(error) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .cas
+            .check_send(send_settings)
+        {
+            let reason = instant_settings::conflict_reason(error);
+            let payload = instant_settings::conflict_payload(
+                reason,
+                session.settings_revision(),
+                "admission",
+            );
+            instant_settings::reject_settings_locked(
+                &mut session,
+                mutation.as_ref().map(|m| m.id()),
+                Some(&request_id),
+                reason,
+                "admission",
+            );
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::CONFLICT,
+                payload,
+                reason,
+            ));
+        }
+        if let Err(error) = super::app_context::admit(&chat_id, &request) {
+            let payload =
+                json!({"status":"invalid_content", "code":"invalid_content", "error":error});
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::BAD_REQUEST,
+                payload,
+                "invalid_content",
+            ));
+        }
+        if let Err(error) = super::queue::apply_guarded_command_authority(&session, &request) {
+            super::app_context::release(&chat_id, &request_id);
+            let payload = json!({"code":"authority_changed", "error":error});
+            return Ok(reject_send(
+                &mut session,
+                &request_id,
+                StatusCode::CONFLICT,
+                payload,
+                "authority_changed",
+            ));
+        }
+        // Every fallible check passed under this lock: apply, pin and enqueue together.
+        let admitted =
+            match instant_settings::admit_send_locked(&mut session, send_settings, &staged) {
+                Ok(admitted) => admitted,
+                Err(error) => {
+                    super::app_context::release(&chat_id, &request_id);
+                    let reason = instant_settings::conflict_reason(error);
+                    let payload = instant_settings::conflict_payload(
+                        reason,
+                        session.settings_revision(),
+                        "admission",
+                    );
+                    return Ok(reject_send(
+                        &mut session,
+                        &request_id,
+                        StatusCode::CONFLICT,
+                        payload,
+                        reason,
+                    ));
+                }
+            };
+        let mut pin = staged.send_pin(&session, admitted.revision, &request_id, digest);
+        pin.timing = super::request_timing::RequestTiming::enabled(accepted_at);
+        if let Some(timing) = &pin.timing {
+            timing.mark(super::request_timing::Stage::Queued);
+        }
+        session.enqueue_admitted_send(instant_settings::AdmittedSend::new(request, pin, digest));
+        let mut payload = json!({"status":"queued", "client_request_id":request_id, "settings_revision":admitted.revision,"admission_window":session.send_admission_window()});
+        let mut changed = false;
+        if let Some(outcome) = admitted.mutation {
+            changed = matches!(
+                outcome.status,
+                super::versioned_settings::MutationStatus::Applied {
+                    changed: true
+                }
+            );
+            payload["settings"] = instant_settings::mutation_payload(outcome);
+        }
+        session.remember_accepted_request(&request_id);
+        session.emit(ChatEvent::Ack {
+            client_request_id: request_id.clone(),
+            accepted: true,
+            result: Some(payload.clone()),
+        });
+        session.publish_send_event(refact_chat_api::SendEvent::SubmissionAccepted {
+            request_id: request_id.clone(),
+            client_message_id: send.client_message_id.clone(),
+            settings_revision: admitted.revision,
+            priority: send.priority,
+        });
+        let queue_notify = session.queue_notify.clone();
+        let processor_running = session.queue_processor_running.clone();
+        drop(native_mutation);
+        drop(session);
+        if changed {
+            super::trajectories::maybe_save_trajectory_background(app.clone(), session_arc.clone());
+        }
+        if !processor_running.swap(true, Ordering::SeqCst) {
+            tokio::spawn(process_command_queue(
+                app.clone(),
+                session_arc,
+                processor_running,
+            ));
+        } else {
+            queue_notify.notify_one();
+        }
+        spawn_pending_background_agent_flush(app.clone(), chat_id.clone());
+
+        return Ok(json_command_response(StatusCode::ACCEPTED, payload));
+    }
+}
+
+async fn handle_versioned_settings_command(
+    app: AppState,
+    chat_id: String,
+    command: refact_chat_api::SetParamsVersionedRequest,
+) -> Result<Response<Body>, ScratchError> {
+    use super::versioned_settings::MutationStatus;
+    use instant_settings::StageError;
+    use serde_json::json;
+
+    let refact_chat_api::SetParamsVersionedRequest {
+        client_request_id,
+        mutation,
+    } = command;
+    if let Err(error) = validate_request_id(&client_request_id) {
+        return Ok(command_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_command",
+            error,
+        ));
+    }
+    let mutation = match instant_settings::normalize_mutation(&mutation) {
+        Ok(mutation) => mutation,
+        Err(error) => return Ok(invalid_patch_response(error)),
+    };
+    let sessions = &app.chat.sessions;
+    let session_arc = get_or_create_session_with_trajectory(app.clone(), sessions, &chat_id).await?;
+    let owner_scope = send_owner_scope(&*session_arc.lock().await);
+    let request = CommandRequest {
+        client_request_id: client_request_id.clone(),
+        priority: false,
+        native_approval_guard: None,
+        supervision_guard: None,
+        command: ChatCommand::SetParams {
+            patch: mutation.patch().as_json(),
+        },
+    };
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let require_pin = mutation.patch().model().is_some();
+        let staged = instant_settings::stage_settings(
+            &app,
+            &session_arc,
+            Some(mutation.patch()),
+            require_pin,
+        )
+        .await;
+        let mut session = session_arc.clone().lock_owned().await;
+        let busy = super::session_runtime::SessionOpenError::Busy;
+        let live = sessions.try_read().map_err(|_| super::session_runtime::SessionOpenError::Busy)?;
+        if session.closed
+            || !live.get(&chat_id).is_some_and(|owner| Arc::ptr_eq(owner, &session_arc))
+            || owner_scope != send_owner_scope(&session)
+        {
+            return Err(busy.into());
+        }
+        drop(live);
+        let native_mutation =
+            super::session::NativeMutationGuard::enter_locked(&session_arc, &mut session)
+                .map_err(|error| ScratchError::new(StatusCode::CONFLICT, error))?;
+        let reject = |session: &mut ChatSession,
+                      status: StatusCode,
+                      payload: serde_json::Value,
+                      reason: &str| {
+            instant_settings::reject_settings_locked(
+                session,
+                Some(mutation.id()),
+                Some(&client_request_id),
+                reason,
+                "mutation",
+            );
+            session.emit(ChatEvent::Ack {
+                client_request_id: client_request_id.clone(),
+                accepted: false,
+                result: Some(payload.clone()),
+            });
+            json_command_response(status, payload)
+        };
+        if crate::buddy::companion::is_companion(&session.thread)
+            || !instant_settings::admission_scope_open(&session)
+        {
+            let payload = json!({"code":"settings_scope_not_allowed", "error":"Settings cannot be changed in this chat scope"});
+            return Ok(reject(
+                &mut session,
+                StatusCode::FORBIDDEN,
+                payload,
+                "settings_scope_not_allowed",
+            ));
+        }
+        if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+            return Ok(engine_stopping_response());
+        }
+        if let Err(error) = super::queue::validate_guarded_command(&session, &request) {
+            let payload = json!({"code":"authority_changed", "error":error});
+            return Ok(reject(
+                &mut session,
+                StatusCode::CONFLICT,
+                payload,
+                "authority_changed",
+            ));
+        }
+        let staged = match staged {
+            Ok(staged)
+                if staged.base == session.settings_revision()
+                    && (!require_pin || staged.caps_are_current(&app.gcx)) =>
+            {
+                staged
+            }
+            Ok(_) if attempt < STAGE_ATTEMPTS => continue,
+            Ok(_) => {
+                let reason = "model_configuration_changed";
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "mutation",
+                );
+                return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+            }
+            Err(StageError::Conflict(reason)) => {
+                let payload = instant_settings::conflict_payload(
+                    reason,
+                    session.settings_revision(),
+                    "mutation",
+                );
+                return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+            }
+        };
+        if let Err(error) = session
+            .settings
+            .get_mut()
+            .unwrap()
+            .cas
+            .would_apply(&mutation)
+        {
+            let reason = instant_settings::conflict_reason(error);
+            let payload =
+                instant_settings::conflict_payload(reason, session.settings_revision(), "mutation");
+            return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+        }
+        if let Err(error) = super::queue::apply_guarded_command_authority(&session, &request) {
+            let payload = json!({"code":"authority_changed", "error":error});
+            return Ok(reject(
+                &mut session,
+                StatusCode::CONFLICT,
+                payload,
+                "authority_changed",
+            ));
+        }
+        let provider_thread = session.thread.clone();
+        let (status, payload, changed) =
+            match instant_settings::apply_versioned_locked(&mut session, &mutation, &staged) {
+                Ok(outcome) => {
+                    let changed = matches!(
+                        outcome.status,
+                        MutationStatus::Applied {
+                            changed: true
+                        }
+                    );
+                    let result = instant_settings::mutation_payload(outcome);
+                    (
+                        StatusCode::OK,
+                        json!({"status":result["status"], "settings":result}),
+                        changed,
+                    )
+                }
+                Err(error) => {
+                    let reason = instant_settings::conflict_reason(error);
+                    let payload = instant_settings::conflict_payload(
+                        reason,
+                        session.settings_revision(),
+                        "mutation",
+                    );
+                    return Ok(reject(&mut session, StatusCode::CONFLICT, payload, reason));
+                }
+            };
+        session.remember_accepted_request(&client_request_id);
+        session.emit(ChatEvent::Ack {
+            client_request_id,
+            accepted: true,
+            result: Some(payload.clone()),
+        });
+        let refresh_code_mode = !crate::tools::tools_list::same_provider_thread(
+            &session.thread, &provider_thread,
+        );
+        if refresh_code_mode {
+            let background_app = app.clone();
+            let target = Arc::downgrade(&session_arc);
+            super::observations::publish(&app, &session_arc, &mut session, super::observations::Kind::CodeMode, async move {
+                if let Some(target) = target.upgrade() {
+                    super::generation::refresh_code_mode_status(&background_app, &target).await;
+                }
+            });
+        }
+        drop(native_mutation);
+        drop(session);
+        if changed {
+            super::trajectories::maybe_save_trajectory_background(app, session_arc);
+        }
+        return Ok(json_command_response(status, payload));
+    }
+}
+
+async fn handle_open_chat(
+    app: AppState,
+    chat_id: String,
+    command: refact_chat_api::OpenChatRequest,
+) -> Result<Response<Body>, ScratchError> {
+    use super::session_runtime::{SessionOpenError, open_chat_session};
+    use super::versioned_settings::OrdinaryPatch;
+    use serde_json::json;
+
+    if let Err(error) = validate_request_id(&command.client_request_id) {
+        return Ok(command_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_command",
+            error,
+        ));
+    }
+    let seed = match command
+        .seed
+        .as_ref()
+        .map(OrdinaryPatch::normalize)
+        .transpose()
+    {
+        Ok(seed) => seed,
+        Err(error) => return Ok(invalid_patch_response(error)),
+    };
+    if app.runtime.shutdown_flag.load(Ordering::Acquire) {
+        return Ok(engine_stopping_response());
+    }
+    let opened = match open_chat_session(app.clone(), &chat_id, seed).await {
+        Ok(opened) => opened,
+        Err(SessionOpenError::SeedConflict {
+            reason,
+            revision,
+        }) => {
+            return Ok(json_command_response(
+                StatusCode::CONFLICT,
+                instant_settings::conflict_payload(reason, revision, "open"),
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let session = opened.session.lock().await;
+    crate::ext::hooks_runner::warm_prompt_hook_at_open(&app.gcx, session.work_project_root.clone());
+    if opened.created && session.thread.include_project_info {
+        let gcx = app.gcx.clone();
+        tokio::spawn(async move {
+            let revision = super::preamble_cache::Revision::read(&gcx);
+            let _ = gcx.preamble_cache.discovery(&gcx, &revision).await;
+        });
+    }
+    let revision = session.settings_revision();
+    Ok(json_command_response(
+        StatusCode::OK,
+        json!({
+            "status": if opened.created { "created" } else { "existing" },
+            "client_request_id": command.client_request_id,
+            "settings_revision": revision,
+            "incarnation": revision.incarnation().to_string(),
+            "admission_window": session.send_admission_window(),
+        }),
+    ))
+}
+
+pub(super) async fn apply_open_seed(
+    app: &AppState,
+    candidate: &Arc<tokio::sync::Mutex<ChatSession>>,
+    seed: super::versioned_settings::OrdinaryPatch,
+) -> Result<(), super::session_runtime::SessionOpenError> {
+    use refact_chat_api::versioned_settings::SettingsMutationId;
+    use super::session_runtime::SessionOpenError;
+    use super::versioned_settings::SettingsMutation;
+
+    let staged = instant_settings::stage_settings(app, candidate, Some(&seed), false).await;
+    let mut session = candidate.lock().await;
+    let revision = session.settings_revision();
+    let staged = staged.map_err(|instant_settings::StageError::Conflict(reason)| {
+        SessionOpenError::SeedConflict {
+            reason,
+            revision,
+        }
+    })?;
+    debug_assert_eq!(staged.base, revision);
+    let mutation = SettingsMutation::new(
+        SettingsMutationId::try_from(uuid::Uuid::new_v4()).expect("v4 UUID is never nil"),
+        revision,
+        seed,
+    );
+    instant_settings::apply_versioned_locked(&mut session, &mutation, &staged).map_err(
+        |error| SessionOpenError::SeedConflict {
+            reason: instant_settings::conflict_reason(error),
+            revision: session.settings_revision(),
+        },
+    )?;
+    Ok(())
 }
 
 pub async fn handle_v1_chat_cancel_queued(
@@ -1908,6 +2760,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_send_can_later_emit_negative_ack_and_terminal_rejection() {
+        let root = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(root.path()).await;
+        let model = instant_settings::install_test_send_caps(&app).await;
+        let chat_id = uuid::Uuid::new_v4().to_string();
+        let mut live = ChatSession::new(chat_id.clone());
+        let request = format!("{}.late-settings-refusal", live.send_admission_window());
+        let request_id = request.as_str();
+        live.thread.model = model;
+        live.queue_processor_running.store(true, Ordering::SeqCst);
+        let running = live.queue_processor_running.clone();
+        let revision = live.settings_revision();
+        let mut events = live.subscribe();
+        let session = Arc::new(Mutex::new(live));
+        app.chat.sessions.write().await.insert(chat_id.clone(), session.clone());
+        let response = handle_v1_chat_command(
+            State(app.clone()),
+            Path(chat_id),
+            serde_json::to_vec(&json!({
+                "type":"user_message_versioned", "client_request_id":request_id,
+                "content":"a queued message", "settings":{"revision":revision}
+            })).unwrap().into(),
+        ).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &hyper::body::to_bytes(response.into_body()).await.unwrap(),
+        ).unwrap();
+        assert_eq!(body["client_request_id"], request_id);
+
+        let next = |raw: Arc<String>| serde_json::from_str::<EventEnvelope>(&raw).unwrap().event;
+        let mut accepted = None;
+        while let Ok(raw) = events.try_recv() {
+            match next(raw) {
+                ChatEvent::Ack { client_request_id, accepted: true, result } => {
+                    assert_eq!(client_request_id, request_id);
+                    assert_eq!(result, Some(body.clone()));
+                    assert!(accepted.replace(client_request_id).is_none());
+                }
+                ChatEvent::Ack { accepted: false, .. }
+                | ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected { .. }, .. } => {
+                    panic!("unexpected rejection before the queue was released")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(accepted.as_deref(), Some(request_id));
+        app.gcx.client_state_refresh.caps_changed();
+        let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(process_command_queue(
+            app, session.clone(), running,
+        )));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut negative_ack = false;
+            loop {
+                match next(events.recv().await.unwrap()) {
+                    ChatEvent::Ack { client_request_id, accepted, result } => {
+                        assert_eq!(client_request_id, request_id);
+                        assert!(!accepted);
+                        assert!(!negative_ack);
+                        let conflict = result.unwrap();
+                        assert_eq!(conflict["code"], "settings_conflict");
+                        assert_eq!(conflict["reason"], "model_configuration_changed");
+                        negative_ack = true;
+                    }
+                    ChatEvent::SendEvent { event: refact_chat_api::SendEvent::SubmissionRejected {
+                        request_id: rejected, reason, retryable, ..
+                    }, .. } => {
+                        assert_eq!(rejected, request_id);
+                        assert_eq!(reason, "model_configuration_changed");
+                        assert!(retryable);
+                        assert!(negative_ack, "terminal rejection must follow the negative ACK");
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert!(session.lock().await.messages.iter().all(|m| m.role != "user"));
+        drop(worker);
+    }
+
+    #[tokio::test]
     async fn code_mode_set_params_roundtrips_and_refreshes_runtime_status() {
         let root = tempfile::tempdir().unwrap();
         let (app, mode) = test_app_with_pythonless_mode(root.path()).await;
@@ -1928,10 +2861,11 @@ mod tests {
             session.subscribe()
         };
         for (i, enabled) in [(0, Some(true)), (1, Some(false)), (2, None)] {
+            let revision = session.lock().await.settings_revision();
             let body = serde_json::to_vec(&serde_json::json!({
                 "client_request_id": format!("code-mode-{i}"),
-                "type": "set_params",
-                "patch": {"code_mode_enabled": enabled},
+                "type": "set_params_versioned",
+                "mutation": {"expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(), "patch":{"code_mode_enabled":enabled}},
             }))
             .unwrap();
             let response =
@@ -1939,19 +2873,35 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let session = session.lock().await;
-            assert_eq!(session.thread.code_mode_enabled, enabled);
+            let mut saw_thread_update = false;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let live = session.lock().await;
+                    if live.runtime.code_mode.as_ref().is_some_and(|status| status.reason.as_deref() == Some("This mode doesn't include the python tool.")) == (enabled == Some(true))
+                        && (enabled == Some(true) || live.runtime.code_mode.is_none()) {
+                        break;
+                    }
+                    drop(live);
+                    let event = events.recv().await.unwrap();
+                    let value: serde_json::Value = serde_json::from_str(&event).unwrap();
+                    if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some() {
+                        assert_eq!(value["code_mode_enabled"], serde_json::json!(enabled));
+                        saw_thread_update = true;
+                    }
+                }
+            }).await.expect("background Code mode refresh must publish current status");
+            let live = session.lock().await;
+            assert_eq!(live.thread.code_mode_enabled, enabled);
             if enabled == Some(true) {
-                let status = session.runtime.code_mode.as_ref().unwrap();
+                let status = live.runtime.code_mode.as_ref().unwrap();
                 assert!(!status.active);
                 assert_eq!(
                     status.reason.as_deref(),
                     Some("This mode doesn't include the python tool.")
                 );
             } else {
-                assert!(session.runtime.code_mode.is_none());
+                assert!(live.runtime.code_mode.is_none());
             }
-            let mut saw_thread_update = false;
             while let Ok(event) = events.try_recv() {
                 let value: serde_json::Value = serde_json::from_str(&event).unwrap();
                 if value["type"] == "thread_updated" && value.get("code_mode_enabled").is_some() {
@@ -1960,14 +2910,18 @@ mod tests {
                 }
             }
             assert!(saw_thread_update);
-            drop(session);
+            drop(live);
+            crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
             let loaded =
                 crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), chat_id)
                     .await
                     .unwrap();
             assert_eq!(loaded.thread.code_mode_enabled, enabled);
         }
-        let invalid = serde_json::json!({"type":"set_params","client_request_id":"invalid-code-mode","patch":{"code_mode_enabled":"true"}});
+        let revision = session.lock().await.settings_revision();
+        let invalid = serde_json::json!({"type":"set_params_versioned","client_request_id":"invalid-code-mode","mutation":{
+            "expected_revision":revision, "mutation_id":uuid::Uuid::new_v4(), "patch":{"code_mode_enabled":"true"}
+        }});
         let response = handle_v1_chat_command(
             State(app.clone()),
             Path(chat_id.into()),
@@ -1975,17 +2929,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert_eq!(session.lock().await.thread.code_mode_enabled, None);
-        let mut saw_thread_update = false;
         while let Ok(event) = events.try_recv() {
             let event: serde_json::Value = serde_json::from_str(&event).unwrap();
             if event["type"] == "thread_updated" {
-                saw_thread_update = true;
                 assert!(event.get("code_mode_enabled").is_none());
             }
         }
-        assert!(saw_thread_update);
     }
 
     #[tokio::test]
@@ -2082,6 +3033,29 @@ mod tests {
             .await
             .insert(chat_id.into(), session.clone());
         session
+    }
+
+    #[tokio::test]
+    async fn unchunked_bootstrap_stamps_process_identity_without_changing_the_event() {
+        let workspace = tempfile::tempdir().unwrap();
+        let app = test_app_with_workspace(workspace.path()).await;
+        let chat_id = "worker-identity";
+        let session = insert_test_session(&app, chat_id).await;
+        let seq = 9_007_199_254_740_993;
+        session.lock().await.event_seq = seq;
+        let params = HashMap::from([("chat_id".into(), chat_id.into())]);
+        let mut body = handle_v1_chat_subscribe(State(app), axum::extract::Query(params))
+            .await
+            .unwrap()
+            .into_body();
+        let frame = next_mux_frame(&mut body).await.unwrap();
+        assert_eq!(frame["engine_instance_id"], native_engine_identity());
+        assert_eq!(frame["seq"], seq.to_string());
+        assert!(frame.get("snapshot_chunked").is_none());
+        let envelope: EventEnvelope = serde_json::from_value(frame).unwrap();
+        assert_eq!(envelope.chat_id, chat_id);
+        assert_eq!(envelope.seq, seq);
+        assert!(matches!(envelope.event, ChatEvent::Snapshot { .. }));
     }
 
     /// Reads the next `data:` frame; `None` means the body reached EOF. Panics on a body error.
@@ -2240,12 +3214,21 @@ mod tests {
             });
         }
 
-        async fn expect_snapshot_frames(body: &mut Body, seq: u64, expected: &[ChatMessage]) {
+        async fn expect_snapshot_frames(
+            body: &mut Body,
+            seq: u64,
+            expected: &[ChatMessage],
+            engine_instance_id: Option<&str>,
+        ) {
             let seq = seq.to_string();
             let header = next_mux_frame(body).await.unwrap();
             assert_eq!(header["chat_id"], LARGE);
             assert_eq!(header["type"], "snapshot");
             assert_eq!(header["seq"], seq);
+            assert_eq!(
+                header.get("engine_instance_id"),
+                engine_instance_id.map(serde_json::Value::from).as_ref()
+            );
             assert_eq!(header["snapshot_chunked"], true);
             assert_eq!(header["messages"], json!([]));
             assert_eq!(header["message_count"], expected.len());
@@ -2256,6 +3239,7 @@ mod tests {
                 assert_eq!(chunk["chat_id"], LARGE);
                 assert_eq!(chunk["type"], "snapshot_chunk");
                 assert_eq!(chunk["seq"], seq);
+                assert!(chunk.get("engine_instance_id").is_none());
                 assert_eq!(chunk["chunk_index"], chunk_index);
                 assert_eq!(chunk["chunk_count"], 2);
                 actual.extend(chunk["messages"].as_array().unwrap().iter().cloned());
@@ -2284,7 +3268,13 @@ mod tests {
             "seq": "1", "message_id": "during-initial-sizing"})
         );
         release.send(()).unwrap();
-        expect_snapshot_frames(&mut body, INITIAL_SEQ, &initial).await;
+        expect_snapshot_frames(
+            &mut body,
+            INITIAL_SEQ,
+            &initial,
+            Some(native_engine_identity()),
+        )
+        .await;
         assert_eq!(
             next_mux_frame(&mut body).await.unwrap(),
             json!({"chat_id": LARGE,
@@ -2314,7 +3304,7 @@ mod tests {
             "seq": "2", "message_id": "during-recovery-sizing"})
         );
         release.send(()).unwrap();
-        expect_snapshot_frames(&mut body, recovery_seq, &recovered).await;
+        expect_snapshot_frames(&mut body, recovery_seq, &recovered, None).await;
         assert_eq!(
             next_mux_frame(&mut body).await.unwrap(),
             json!({"chat_id": LARGE,
@@ -2818,6 +3808,10 @@ mod tests {
             .await
             .insert(chat_id.to_string(), session_arc.clone());
 
+        let path = crate::chat::trajectories::snapshot_target_path(
+            app.gcx.clone(), chat_id, None, false, Some(chat_id), None,
+        ).await.unwrap();
+        let writer = crate::chat::persistence::source_lock(&path.with_extension("trajectory.lock")).unwrap();
         let request = CommandRequest {
             native_approval_guard: None,
             supervision_guard: None,
@@ -2835,7 +3829,8 @@ mod tests {
         let session = session_arc.lock().await;
         assert_eq!(session.runtime.state, SessionState::Idle);
         assert!(session.messages[1].tool_calls.is_none());
-        assert!(!session.trajectory_dirty);
+        assert!(session.trajectory_dirty);
+        assert!(!path.exists());
         drop(session);
 
         let mut saw_sleep_removed = false;
@@ -2851,6 +3846,8 @@ mod tests {
         }
         assert!(saw_sleep_removed);
 
+        drop(writer);
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session_arc).await;
         let trajectory_path = workspace
             .path()
             .join(".refact")

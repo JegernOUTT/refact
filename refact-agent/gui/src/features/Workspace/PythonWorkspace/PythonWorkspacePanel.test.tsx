@@ -1,6 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
-import { render, screen, waitFor, within } from "../../../utils/test-utils";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
+import type { AppStore } from "../../../app/store";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
+import { activityTestConfig } from "../activitySse.fixture";
+import {
+  cleanup,
+  render as renderWithStore,
+  screen,
+  waitFor,
+  within,
+} from "../../../utils/test-utils";
 import { act } from "react-dom/test-utils";
 import { server } from "../../../utils/mockServer";
 import { workspaceExample } from "../../../services/refact/pythonWorkspace.fixture";
@@ -10,12 +22,26 @@ import { READ_ONLY_NOTE } from "../../../components/ChatContent/ToolCard/ReadOnl
 
 const SECTIONS_KEY = "refact.pythonWorkspace.sections";
 
+const projection = (payload: unknown) => ({
+  topic: "python.workspace" as const,
+  chat_id: "chat-a",
+  payload,
+});
+let frames: NonNullable<Parameters<typeof coreBusFixture>[0]>;
+let bus: ReturnType<typeof coreBusFixture>;
+const stores = new Set<AppStore>();
+
 function serve(patch: Record<string, unknown> = {}) {
-  server.use(
-    http.get("*/v1/python/workspace", () =>
-      HttpResponse.json({ ...workspaceExample, ...patch }),
-    ),
-  );
+  frames.splice(0, 1, projection({ ...workspaceExample, ...patch }));
+}
+
+function render(element: Parameters<typeof renderWithStore>[0]) {
+  const view = renderWithStore(element, {
+    preloadedState: { config: activityTestConfig },
+  });
+  stores.add(view.store);
+  void act(() => view.store.dispatch(startEventBus()));
+  return view;
 }
 
 function variables(count: number) {
@@ -30,9 +56,16 @@ const runsSection = () => screen.findByRole("region", { name: "Recent runs" });
 
 beforeEach(() => {
   window.localStorage.removeItem(SECTIONS_KEY);
+  frames = [];
   serve();
+  bus = coreBusFixture(frames);
+  server.use(...bus.handlers);
 });
 afterEach(() => {
+  cleanup();
+  for (const store of stores) store.dispatch(stopEventBus());
+  stores.clear();
+  bus.close();
   vi.restoreAllMocks();
   document.body.querySelectorAll("[data-python-run-id]").forEach((node) => {
     node.remove();
@@ -99,7 +132,7 @@ describe("PythonWorkspacePanel", () => {
       within(session).getByRole("button", { name: "Show in chat" }),
     ).toBeInTheDocument();
   });
-  it("titles runs by description, then code preview, then ID", async () => {
+  it("titles runs by description or ID without exposing source previews", async () => {
     serve({
       runs: [
         {
@@ -122,7 +155,7 @@ describe("PythonWorkspacePanel", () => {
     const rows = within(section).getAllByRole("listitem");
     expect(
       rows.map((row) => row.firstElementChild?.firstChild?.textContent),
-    ).toEqual(["Count TODOs", "x = 1", "Run c"]);
+    ).toEqual(["Count TODOs", "Run b", "Run c"]);
   });
   it("shows five runs newest first with Show all", async () => {
     serve({
@@ -220,16 +253,24 @@ describe("PythonWorkspacePanel", () => {
       path: "/python/artifacts/charts/chart.png",
     });
   });
-  it("renders variables as single-line rows with one tab stop each", async () => {
-    const view = render(<PythonWorkspacePanel chatId="chat-a" />);
+  it("shows variable names and types without exposing preview values", async () => {
+    serve({
+      session: {
+        ...workspaceExample.session,
+        variables: [
+          { name: "answer", type_name: "int", preview: "private value" },
+        ],
+      },
+    });
+    render(<PythonWorkspacePanel chatId="chat-a" />);
     const section = await screen.findByRole("region", { name: "Variables" });
-    const row = within(section).getByRole("button", { name: /answer/ });
-    expect(row).toHaveTextContent("answerint42");
-    expect(section.querySelectorAll("[tabindex='0']")).toHaveLength(0);
-    expect(within(section).getAllByRole("button")).toHaveLength(2);
-    await view.user.click(row);
-    expect(row).toHaveAttribute("aria-expanded", "true");
-    expect(section.querySelector("pre")).toHaveTextContent("42");
+    expect(within(section).getByRole("listitem")).toHaveTextContent(
+      "answerint",
+    );
+    expect(section).not.toHaveTextContent("private value");
+    expect(
+      within(section).queryByRole("button", { name: /answer/ }),
+    ).toBeNull();
   });
   it("collapses many variables, filters loaded ones and explains the cap", async () => {
     serve({
@@ -288,22 +329,30 @@ describe("PythonWorkspacePanel", () => {
       view.unmount();
     }
   });
-  it("refreshes on demand and once per window focus", async () => {
-    const request = vi.fn(() => HttpResponse.json(workspaceExample));
-    server.use(http.get("*/v1/python/workspace", request));
+  it("resnapshots only on explicit Refresh, not on window focus", async () => {
+    const resetKeys = () =>
+      bus.controls.flatMap((control) => control.reset ?? []);
     const view = render(<PythonWorkspacePanel chatId="chat-a" />);
     await runsSection();
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(bus.requests).toHaveLength(1);
+    expect(resetKeys()).toHaveLength(0);
+    void act(() => window.dispatchEvent(new Event("focus")));
     await view.user.click(screen.getByRole("button", { name: "Refresh" }));
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
-    window.dispatchEvent(new Event("focus"));
-    await waitFor(() => expect(request).toHaveBeenCalledTimes(3));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    expect(request).toHaveBeenCalledTimes(3);
+    await waitFor(() =>
+      expect(resetKeys()).toEqual([
+        {
+          topic: "python.workspace",
+          scope: {
+            kind: "project",
+            project_id: "project-test",
+            chat_id: "chat-a",
+          },
+        },
+      ]),
+    );
+    expect(bus.requests).toHaveLength(1);
   });
-  it("ticks relative times once a minute without refetching", async () => {
-    const request = vi.fn(() => HttpResponse.json(workspaceExample));
-    server.use(http.get("*/v1/python/workspace", request));
+  it("ticks relative times once a minute without requesting a new projection", async () => {
     let now = 1700000000000 + 60_000;
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -318,7 +367,10 @@ describe("PythonWorkspacePanel", () => {
         vi.advanceTimersByTime(60_000);
       });
       expect(section.querySelector("time")).toHaveTextContent("3m ago");
-      expect(request).toHaveBeenCalledTimes(1);
+      expect(bus.requests).toHaveLength(1);
+      expect(
+        bus.controls.flatMap((control) => control.reset ?? []),
+      ).toHaveLength(0);
     } finally {
       vi.useRealTimers();
       clock.mockRestore();
@@ -341,12 +393,10 @@ describe("PythonWorkspacePanel", () => {
     ).toBeInTheDocument();
   });
   it("shows errors with Try again", async () => {
-    server.use(
-      http.get(
-        "*/v1/python/workspace",
-        () => new HttpResponse(null, { status: 500 }),
-      ),
-    );
+    frames.splice(0, 1, {
+      ...projection({ code: "unavailable" }),
+      type: "unavailable",
+    });
     render(<PythonWorkspacePanel chatId="chat-a" />);
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent("Couldn't load workspace");
@@ -367,10 +417,15 @@ describe("PythonWorkspacePanel", () => {
       within(section).getByRole("searchbox", { name: "Filter variables" }),
       "var_01",
     );
-    serve({
-      session: { ...workspaceExample.session, variables: variables(5) },
-    });
-    await view.user.click(screen.getByRole("button", { name: "Refresh" }));
+    act(() =>
+      bus.push({
+        ...projection({
+          ...workspaceExample,
+          session: { ...workspaceExample.session, variables: variables(5) },
+        }),
+        type: "delta",
+      }),
+    );
     await waitFor(() =>
       expect(
         screen.getByRole("button", { name: "Variables · 5" }),
@@ -405,15 +460,6 @@ describe("PythonWorkspacePanel", () => {
     expect(row).not.toHaveAttribute("aria-disabled");
     await view.user.click(row);
     expect(scroll).toHaveBeenCalled();
-  });
-  it("titles a run without description by its preview, like the card", async () => {
-    serve({
-      runs: [{ ...workspaceExample.runs[0], code_preview: "# Count TODOs" }],
-    });
-    render(<PythonWorkspacePanel chatId="chat-a" />);
-    const section = await runsSection();
-    expect(section).toHaveTextContent("Count TODOs");
-    expect(section).not.toHaveTextContent("# Count");
   });
   it("hides open actions for a run ID that is not a plain name", async () => {
     vi.spyOn(openFileHook, "useOpenFileInApp").mockReturnValue({
@@ -482,113 +528,36 @@ describe("PythonWorkspacePanel", () => {
     await screen.findByRole("button", { name: "Variables" });
     const section = screen.getByRole("region", { name: "Variables" });
     expect(section).toHaveTextContent("Some variables could not be listed");
-    expect(
-      within(section).getByRole("button", { name: /answer/ }),
-    ).toBeInTheDocument();
+    expect(within(section).getByRole("listitem")).toHaveTextContent(
+      "answerint",
+    );
   });
-  describe("displays", () => {
-    const displays = [
-      {
-        index: 1,
-        kind: "table",
-        title: "Slowest tests",
-        columns: ["name", "s"],
-        rows: [["a", 1]],
-        rows_total: 40,
-        truncated: true,
-        path: "/python/runs/run-one/displays/1.json",
-        run_id: "run-one",
-        started_at_ms: Date.now() - 120_000,
-      },
-      {
-        index: 2,
-        kind: "markdown",
-        text: "## Notes",
-        truncated: false,
-        path: "/python/runs/run-one/displays/2.json",
-        run_id: "run-one",
-        started_at_ms: Date.now() - 120_000,
-      },
-    ];
-    it("is hidden without displays and sits between Recent runs and Artifacts", async () => {
-      const view = render(<PythonWorkspacePanel chatId="chat-a" />);
-      await runsSection();
-      expect(screen.queryByRole("region", { name: "Displays" })).toBeNull();
-      view.unmount();
-      serve({ displays });
+  it("does not expose display content in the workspace panel", async () => {
+    serve({ displays: [{ kind: "markdown", text: "private output" }] });
+    render(<PythonWorkspacePanel chatId="chat-a" />);
+    await runsSection();
+    expect(screen.queryByRole("region", { name: "Displays" })).toBeNull();
+    expect(screen.queryByText("private output")).toBeNull();
+  });
+  it("adds model calls and displays to the run meta", async () => {
+    serve({
+      runs: [
+        {
+          ...workspaceExample.runs[0],
+          status: "completed",
+          calls_total: 14,
+          llm_calls: 12,
+          displays_total: 3,
+          engine_changes: 2,
+        },
+      ],
+    });
+    const section = await (async () => {
       render(<PythonWorkspacePanel chatId="chat-a" />);
-      await screen.findByRole("region", { name: "Displays" });
-      const names = screen
-        .getAllByRole("region")
-        .map((node) => node.getAttribute("aria-label"))
-        .filter((name) =>
-          ["Recent runs", "Displays", "Artifacts"].includes(name ?? ""),
-        );
-      expect(names).toEqual(["Recent runs", "Displays", "Artifacts"]);
-    });
-    it("lists compact rows that expand in place with Show in chat and Open full data", async () => {
-      const openFile = vi.fn();
-      vi.spyOn(openFileHook, "useOpenFileInApp").mockReturnValue({
-        openFile,
-        canOpen: true,
-      });
-      serve({ displays });
-      const view = render(<PythonWorkspacePanel chatId="chat-a" />);
-      const section = await screen.findByRole("region", { name: "Displays" });
-      const row = within(section).getByRole("button", {
-        name: /^Slowest tests 40 rows × 2 columns · 2m ago$/,
-      });
-      expect(row).toHaveAttribute("aria-expanded", "false");
-      await view.user.click(row);
-      expect(row).toHaveAttribute("aria-expanded", "true");
-      expect(
-        within(section).getByRole("region", { name: "Slowest tests table" }),
-      ).toBeInTheDocument();
-      expect(within(section).getByText("Showing 1 of 40 rows")).toBeVisible();
-      expect(
-        within(section).getByRole("button", { name: "Show in chat" }),
-      ).toHaveAttribute("aria-disabled", "true");
-      await view.user.click(
-        within(section).getByRole("button", {
-          name: "Open full data of Slowest tests",
-        }),
-      );
-      expect(openFile).toHaveBeenCalledWith({
-        path: "/python/runs/run-one/displays/1.json",
-      });
-    });
-    it("remembers the Displays section state", async () => {
-      serve({ displays });
-      const view = render(<PythonWorkspacePanel chatId="chat-a" />);
-      await view.user.click(
-        await screen.findByRole("button", { name: "Displays · 2" }),
-      );
-      view.unmount();
-      render(<PythonWorkspacePanel chatId="chat-a" />);
-      expect(
-        await screen.findByRole("button", { name: "Displays · 2" }),
-      ).toHaveAttribute("aria-expanded", "false");
-    });
-    it("adds model calls and displays to the run meta", async () => {
-      serve({
-        runs: [
-          {
-            ...workspaceExample.runs[0],
-            status: "completed",
-            calls_total: 14,
-            llm_calls: 12,
-            displays_total: 3,
-            engine_changes: 2,
-          },
-        ],
-      });
-      const section = await (async () => {
-        render(<PythonWorkspacePanel chatId="chat-a" />);
-        return runsSection();
-      })();
-      expect(section).toHaveTextContent(
-        /2 calls · 12 model calls · 3 displays · 2 engine changes · background/,
-      );
-    });
+      return runsSection();
+    })();
+    expect(section).toHaveTextContent(
+      /2 calls · 12 model calls · 3 displays · 2 engine changes · background/,
+    );
   });
 });

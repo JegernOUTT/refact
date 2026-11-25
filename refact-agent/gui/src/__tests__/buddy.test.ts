@@ -1,3 +1,11 @@
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "../features/Buddy/__tests__/buddyStateBusFixture";
+import { useBuddyStateBridge } from "../features/Buddy/bus/useBuddyStateBridge";
+import { selectBuddyOperatorStatus } from "../features/Buddy/bus/operatorStatus";
+import { operatorStatus } from "../features/Buddy/__tests__/buddyHomeFixtures";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import React from "react";
 import { http, HttpResponse } from "msw";
@@ -73,7 +81,7 @@ import {
 import { setUpStore } from "../app/store";
 import { trajectoriesApi } from "../services/refact";
 import { buddyApi, type BuddyErrorReport } from "../services/refact/buddy";
-import { buddyOperatorApi } from "../services/refact/buddyOperator";
+
 import type {
   BuddySnapshot,
   BuddyState,
@@ -97,7 +105,6 @@ import {
   createChatWithId,
   markThreadSseError,
   restoreChat,
-  restoreChatFromBackend,
   openExistingBuddyChat,
   startBuddyInvestigation,
   setIsWaitingForResponse,
@@ -411,7 +418,6 @@ function makeChatThreadSnapshot(args?: {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -462,9 +468,6 @@ type BuddyTestStore = ReturnType<typeof setUpStore>;
 
 function setupBuddyCompanionHandlers() {
   server.use(
-    http.get("*/v1/buddy/opportunities", () =>
-      HttpResponse.json({ opportunities: [] }),
-    ),
     http.post("*/v1/buddy/runtime/:id/dismiss", () =>
       HttpResponse.json({ dismissed: true }),
     ),
@@ -489,8 +492,25 @@ function setupBuddyCompanionHandlers() {
   );
 }
 
-function renderBuddyChatCompanion(store: BuddyTestStore, chatId: string) {
-  return render(React.createElement(BuddyChatCompanion, { chatId }), { store });
+function StateBridge() {
+  useBuddyStateBridge(true);
+  return null;
+}
+
+function renderBuddyChatCompanion(
+  store: BuddyTestStore,
+  chatId: string,
+  stateBus = false,
+) {
+  return render(
+    React.createElement(
+      React.Fragment,
+      null,
+      stateBus ? React.createElement(StateBridge) : null,
+      React.createElement(BuddyChatCompanion, { chatId }),
+    ),
+    { store },
+  );
 }
 
 function notificationElement(container: HTMLElement, id: string) {
@@ -641,7 +661,7 @@ describe("Buddy chat notification freshness", () => {
   });
 
   test("failed opportunity accept keeps bubble visible and displays error", async () => {
-    const store = setUpStore();
+    const store = setUpStore({ config: withBuddyWebConfig() });
     const opportunity = makeOpportunity({
       id: "opp-accept-fails",
       priority: "high",
@@ -649,18 +669,15 @@ describe("Buddy chat notification freshness", () => {
       proposed_actions: [{ kind: "open_page", page: { type: "buddy" } }],
     });
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [opportunity] }),
-      ),
       http.post("*/v1/buddy/opportunities/:id/accept", () =>
         HttpResponse.json({ detail: "accept failed" }, { status: 500 }),
       ),
     );
-    store.dispatch(
-      setBuddySnapshot(makeSnapshot({ opportunities: [opportunity] })),
-    );
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot({ opportunities: [opportunity] })),
+    ]);
 
-    const { container } = renderBuddyChatCompanion(store, "chat-a");
+    const { container } = renderBuddyChatCompanion(store, "chat-a", true);
     await expectCompanionNotification(
       container,
       "opportunity:opp-accept-fails",
@@ -679,7 +696,7 @@ describe("Buddy chat notification freshness", () => {
   });
 
   test("failed opportunity dismiss keeps bubble visible and displays error", async () => {
-    const store = setUpStore();
+    const store = setUpStore({ config: withBuddyWebConfig() });
     const opportunity = makeOpportunity({
       id: "opp-dismiss-fails",
       priority: "high",
@@ -687,18 +704,15 @@ describe("Buddy chat notification freshness", () => {
       proposed_actions: [{ kind: "dismiss" }],
     });
     server.use(
-      http.get("*/v1/buddy/opportunities", () =>
-        HttpResponse.json({ opportunities: [opportunity] }),
-      ),
       http.post("*/v1/buddy/opportunities/:id/dismiss", () =>
         HttpResponse.json({ detail: "dismiss failed" }, { status: 409 }),
       ),
     );
-    store.dispatch(
-      setBuddySnapshot(makeSnapshot({ opportunities: [opportunity] })),
-    );
+    attachBuddyTestBus(store, [
+      buddyStateFrame(makeSnapshot({ opportunities: [opportunity] })),
+    ]);
 
-    const { container } = renderBuddyChatCompanion(store, "chat-a");
+    const { container } = renderBuddyChatCompanion(store, "chat-a", true);
     await expectCompanionNotification(
       container,
       "opportunity:opp-dismiss-fails",
@@ -1071,24 +1085,22 @@ describe("Buddy chat notification freshness", () => {
   test("after cooldown a durable opportunity can appear", async () => {
     const nowSpy = vi.spyOn(Date, "now").mockReturnValue(0);
     try {
-      const store = setUpStore();
+      const store = setUpStore({ config: withBuddyWebConfig() });
       const opportunity = makeOpportunity({
         id: "opp-after-cooldown",
         summary: "Check durable opportunity",
         proposed_actions: [{ kind: "dismiss" }],
         created_at: new Date(0).toISOString(),
       });
-      server.use(
-        http.get("*/v1/buddy/opportunities", () =>
-          HttpResponse.json({ opportunities: [opportunity] }),
-        ),
-      );
-      store.dispatch(
-        setBuddySnapshot(makeSnapshot({ opportunities: [opportunity] })),
-      );
+      attachBuddyTestBus(store, [
+        buddyStateFrame(makeSnapshot({ opportunities: [opportunity] })),
+      ]);
       store.dispatch(snoozeChatBubbles(5 * 60 * 1000));
 
-      const { container } = renderBuddyChatCompanion(store, "chat-a");
+      const { container } = renderBuddyChatCompanion(store, "chat-a", true);
+      await waitFor(() =>
+        expect(store.getState().buddy.opportunities).toHaveLength(1),
+      );
       expectNoCompanionNotificationNow(
         container,
         "opportunity:opp-after-cooldown",
@@ -3804,8 +3816,13 @@ describe("buddy opportunities, pulse, and drafts", () => {
       setBuddySnapshot(makeSnapshot({ active_drafts: [d1, d2] })),
     );
     const s2 = reducer(s1, removeDraft("d1"));
-    expect(s2.activeDrafts).toEqual([d2]);
-    expect(s2.snapshot?.active_drafts).toEqual([d2]);
+    const {
+      yaml_or_json: _content,
+      explanation: _explanation,
+      ...metadata
+    } = d2;
+    expect(s2.activeDrafts).toEqual([metadata]);
+    expect(s2.snapshot?.active_drafts).toEqual([metadata]);
   });
 
   test("DraftRemoved after snapshot does not leave stale snapshot drafts", () => {
@@ -4208,96 +4225,101 @@ describe("executeBuddyAction setup controls", () => {
   });
 
   test("acting on a suggestion resolves it so the same bubble cannot return", async () => {
-    const authorityQuery = vi.spyOn(
-      buddyOperatorApi.endpoints.getBuddyOperatorStatus,
-      "initiate",
+    const requested: string[] = [];
+    server.use(
+      http.post("*/v1/buddy/suggestions/:id/dismiss", ({ params }) => {
+        requested.push(String(params.id));
+        return HttpResponse.json({ dismissed: true });
+      }),
     );
-    const unwrap = vi.fn().mockResolvedValue({});
-    const mutation = vi
-      .spyOn(buddyApi.endpoints.dismissBuddySuggestion, "initiate")
-      .mockReturnValue((() => ({ unwrap })) as never);
-    const cases = [
+    const store = setUpStore({ config: withBuddyWebConfig() });
+    const snapshot = makeSnapshot({
+      state: {
+        ...makeState(),
+        suggestion_state: [
+          makeSuggestion("worktree-cleanup-1"),
+          makeSuggestion("unrelated-suggestion"),
+        ],
+      },
+    });
+    const bus = attachBuddyTestBus(store, [buddyStateFrame(snapshot)]);
+    render(React.createElement(StateBridge), { store });
+    await waitFor(() =>
+      expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+        "disabled",
+      ),
+    );
+    for (const [index, action] of [
       "open_worktrees",
       "review_worktree_cleanup",
       "open_worktree_cleanup",
       "open_buddy",
-    ];
-
-    for (const action of cases) {
-      // Only an authoritative disabled rollout permits legacy suggestion work.
-      const { dispatch, innerDispatch } = makeThunkDispatch({
-        data: { mode: "disabled" },
-      });
-      const control: BuddyControl = {
-        id: action,
-        label: action,
-        action,
-        style: "secondary",
-      };
-      authorityQuery.mockClear();
-      mutation.mockClear();
-      unwrap.mockClear();
-      const outcome = await executeBuddyAction(control, dispatch as never, {
-        triggerText: "4 clean abandoned worktrees",
-        triggerSource: "suggestion",
-        suggestionId: "worktree-cleanup-1",
-      });
-      // innerDispatch records each plain action once, unlike combining both
-      // dispatch layers, which duplicates forwarded reducer actions.
-      const actions = innerDispatch.mock.calls.map(
-        ([dispatched]) => dispatched,
-      );
-      const resolved = actions.filter(dismissBuddySuggestion.match);
-      expect(outcome).toEqual({ status: "ok" });
-      expect(authorityQuery).toHaveBeenCalledTimes(1);
-      expect(authorityQuery).toHaveBeenCalledWith(expect.any(String), {
-        subscribe: false,
-        forceRefetch: true,
-      });
-      expect(resolved).toEqual([dismissBuddySuggestion("worktree-cleanup-1")]);
-      expect(mutation).toHaveBeenCalledExactlyOnceWith("worktree-cleanup-1");
-      expect(unwrap).toHaveBeenCalledTimes(1);
-      expect(actions).toContainEqual(clearActiveSpeech());
-      expect(actions).toContainEqual(
-        push({ name: action === "open_buddy" ? "buddy" : "tasks list" }),
-      );
-      const state = reducer(
-        reducer(
-          undefined,
-          setBuddySnapshot(
-            makeSnapshot({
-              state: {
-                ...makeState(),
-                suggestion_state: [
-                  makeSuggestion("worktree-cleanup-1"),
-                  makeSuggestion("unrelated-suggestion"),
-                ],
-              },
-            }),
-          ),
+    ].entries()) {
+      bus.push(buddyStateFrame(snapshot, {}, index + 2));
+      await waitFor(() =>
+        expect(store.getState().buddy.stateProjection?.revision).toBe(
+          index + 2,
         ),
-        resolved[0],
       );
-      expect(state.snapshot?.state.suggestion_state).toMatchObject([
+      const outcome = await executeBuddyAction(
+        { id: action, label: action, action, style: "secondary" },
+        store.dispatch,
+        {
+          triggerText: "4 clean abandoned worktrees",
+          triggerSource: "suggestion",
+          suggestionId: "worktree-cleanup-1",
+        },
+      );
+      expect(outcome).toEqual({ status: "ok" });
+      expect(requested).toEqual(
+        Array<string>(index + 1).fill("worktree-cleanup-1"),
+      );
+      expect(store.getState().buddy.activeSpeech).toBeNull();
+      expect(store.getState().pages.at(-1)).toEqual({
+        name: action === "open_buddy" ? "buddy" : "tasks list",
+      });
+      expect(
+        store.getState().buddy.snapshot?.state.suggestion_state,
+      ).toMatchObject([
         { id: "worktree-cleanup-1", dismissed: true },
         { id: "unrelated-suggestion", dismissed: false },
       ]);
     }
   });
 
-  test("unavailable operator authority leaves suggestions unresolved without mutation", async () => {
-    const mutation = vi.spyOn(
-      buddyApi.endpoints.dismissBuddySuggestion,
-      "initiate",
-    );
-    const authorities = [
-      {},
-      { error: { status: "FETCH_ERROR", error: "unavailable" } },
-      { data: { mode: "enabled" } },
-    ];
-    for (const authority of authorities) {
+  test.each(["pending", "unavailable", "enabled"] as const)(
+    "%s operator authority leaves suggestions unresolved without mutation",
+    async (mode) => {
+      const requested: string[] = [];
+      server.use(
+        http.post("*/v1/buddy/suggestions/:id/dismiss", ({ params }) => {
+          requested.push(String(params.id));
+          return HttpResponse.json({ dismissed: true });
+        }),
+      );
+      const store = setUpStore({ config: withBuddyWebConfig() });
+      const snapshot = makeSnapshot({
+        state: {
+          ...makeState(),
+          suggestion_state: [makeSuggestion("worktree-cleanup-1")],
+        },
+      });
+      if (mode !== "pending") {
+        attachBuddyTestBus(
+          store,
+          [buddyStateFrame(snapshot)],
+          operatorStatus(mode),
+        );
+        render(React.createElement(StateBridge), { store });
+        await waitFor(() =>
+          expect(selectBuddyOperatorStatus(store.getState()).status?.mode).toBe(
+            mode,
+          ),
+        );
+      } else {
+        store.dispatch(setBuddySnapshot(snapshot));
+      }
       for (const action of ["open_worktrees", "dismiss_suggestion"]) {
-        const { dispatch, innerDispatch } = makeThunkDispatch(authority);
         const outcome = await executeBuddyAction(
           {
             id: action,
@@ -4306,7 +4328,7 @@ describe("executeBuddyAction setup controls", () => {
             action_param: "worktree-cleanup-1",
             style: "secondary",
           },
-          dispatch as never,
+          store.dispatch,
           {
             triggerText: "4 clean abandoned worktrees",
             triggerSource: "suggestion",
@@ -4314,20 +4336,13 @@ describe("executeBuddyAction setup controls", () => {
           },
         );
         expect(outcome.status).toBe("unsupported");
-        expect(mutation).not.toHaveBeenCalled();
-        const actions = innerDispatch.mock.calls
-          .map(([dispatched]) => dispatched)
-          .filter((dispatched) => typeof dispatched !== "function");
-        expect(actions).toHaveLength(1);
-        expect(isActionWithType(actions[0], setActiveSpeech.type)).toBe(true);
+        expect(requested).toEqual([]);
         expect(
-          actions.some((dispatched) =>
-            isActionWithType(dispatched, dismissBuddySuggestion.type),
-          ),
-        ).toBe(false);
+          store.getState().buddy.snapshot?.state.suggestion_state,
+        ).toMatchObject([{ id: "worktree-cleanup-1", dismissed: false }]);
       }
-    }
-  });
+    },
+  );
 
   test("suggestion stays alive for care, quest and dismiss controls", () => {
     const preserving = [
@@ -6027,52 +6042,6 @@ describe("restoreChat buddy_meta handling", () => {
     expect(rt?.thread.buddy_meta?.is_buddy_chat).toBe(true);
     expect(rt?.session_state).toBe("error");
     expect(rt?.error).toContain("Buddy investigation setup failed.");
-  });
-
-  test("restoreChatFromBackend requests trajectory with non-subscribed query", async () => {
-    const initiateSpy = vi.spyOn(
-      trajectoriesApi.endpoints.getTrajectory,
-      "initiate",
-    );
-    const dispatch = vi.fn((action: unknown) => {
-      if (typeof action === "function") {
-        return {
-          unwrap: () =>
-            Promise.resolve({
-              id: "backend-no-subscribe",
-              title: "Backend No Subscribe",
-              created_at: "2024-01-01T00:00:00Z",
-              updated_at: "2024-01-02T00:00:00Z",
-              model: "",
-              mode: "agent",
-              tool_use: "agent",
-              messages: [],
-            }),
-        };
-      }
-      return action;
-    });
-
-    await restoreChatFromBackend({
-      id: "backend-no-subscribe",
-      fallback: {
-        id: "backend-no-subscribe",
-        title: "Backend No Subscribe",
-        model: "",
-        messages: [],
-        boost_reasoning: false,
-        context_tokens_cap: undefined,
-        include_project_info: true,
-        increase_max_tokens: false,
-        createdAt: "2024-01-01T00:00:00Z",
-        updatedAt: "2024-01-02T00:00:00Z",
-      },
-    })(dispatch as never, (() => ({})) as never, undefined);
-
-    expect(initiateSpy).toHaveBeenCalledWith("backend-no-subscribe", {
-      forceRefetch: true,
-      subscribe: false,
-    });
   });
 
   test("restoreChat with buddy_meta preserves it in thread and skips open_thread_ids", () => {

@@ -1,4 +1,3 @@
-import { pythonWorkspaceApi } from "../services/refact/pythonWorkspace";
 import { appWorkspacePersistenceMiddleware } from "../features/Apps/appWorkspacePersistence";
 import {
   browserViewsSlice,
@@ -9,6 +8,7 @@ import { appsApi } from "../services/refact/apps";
 import { surfaceSessionMiddleware } from "../features/Workspace/surfaceSessionState";
 import { combineSlices, configureStore } from "@reduxjs/toolkit";
 import { storage } from "./storage";
+import { registerPendingSubmissionStore } from "../features/Chat/PendingSubmission/state";
 import { pruneStaleDraftMessages } from "../utils/threadStorage";
 import {
   FLUSH,
@@ -22,13 +22,7 @@ import {
   type PersistedState,
 } from "redux-persist";
 import { organizationApi } from "../services/refact/organization";
-import { statsApi } from "../services/refact/stats";
 import { codeIntelApi } from "../services/refact/codeIntel";
-import { workApi } from "../services/refact/work";
-import { causalApi } from "../services/refact/causal";
-import { attentionApi } from "../services/refact/attention";
-import { hookSurfaceApi } from "../services/refact/hookSurface";
-import { metricsApi } from "../services/refact/metrics";
 import {
   capsApi,
   promptsApi,
@@ -59,9 +53,7 @@ import { daemonApi } from "../services/refact/daemon";
 import { chatModesApi } from "../services/refact/chatModes";
 import { customizationApi } from "../services/refact/customization";
 import { projectInformationApi } from "../services/refact/projectInformation";
-import { setupStatusApi } from "../services/refact/setupStatus";
 import { webSearchSettingsApi } from "../services/refact/webSearchSettings";
-import { browserSettingsApi } from "../services/refact/browserSettings";
 import { extensionsApi } from "../services/refact/extensions";
 import { pluginsApi } from "../services/refact/plugins";
 import { tipOfTheDaySlice } from "../features/TipOfTheDay";
@@ -81,19 +73,20 @@ import { errorSlice } from "../features/Errors/errorsSlice";
 import { pagesSlice } from "../features/Pages/pagesSlice";
 import mergeInitialState from "redux-persist/lib/stateReconciler/autoMergeLevel2";
 import { listenerMiddleware } from "./middleware";
+import {
+  eventBusMiddleware,
+  eventBusSlice,
+} from "../services/refact/eventBus/store";
 import { informationSlice } from "../features/Errors/informationSlice";
 import { linksApi } from "../services/refact/links";
 import { integrationsSlice } from "../features/Integrations";
 import { currentProjectInfoReducer } from "../features/Chat/currentProject";
-import { checkpointsSlice } from "../features/Checkpoints/checkpointsSlice";
-import { checkpointsApi } from "../services/refact/checkpoints";
 import { patchesAndDiffsTrackerSlice } from "../features/PatchesAndDiffsTracker/patchesAndDiffsTrackerSlice";
 import { tasksSlice } from "../features/Tasks";
 import { knowledgeSlice } from "../features/Knowledge/knowledgeSlice";
 import { connectionSlice } from "../features/Connection";
 import { browserSlice } from "../features/Browser";
 import { designSlice } from "../features/Design";
-import { skillsStatusApi } from "../services/refact/skillsStatus";
 import { mcpServerInfoApi } from "../services/refact/mcpServerInfo";
 import { mcpInteractionsApi } from "../services/refact/mcpInteractions";
 import { mcpMarketplaceApi } from "../services/refact/mcpMarketplace";
@@ -101,6 +94,7 @@ import { extensionsMarketplaceApi } from "../services/refact/extensionsMarketpla
 import { memoryEnrichmentApi } from "../services/refact/memoryEnrichment";
 import { gitReadApi } from "../services/refact/gitRead";
 import { reviewApi } from "../services/refact/review";
+import { reviewAdmissionMiddleware } from "../features/Review/reviewAdmission";
 import { buddySlice } from "../features/Buddy/buddySlice";
 import { configureBuddyFrontendErrorReporter } from "../features/Buddy/reportBuddyFrontendError";
 import { sidebarReducer } from "../features/Sidebar/sidebarSlice";
@@ -175,13 +169,7 @@ const rootReducer = combineSlices(
     chat: chatReducer,
     [appsApi.reducerPath]: appsApi.reducer,
     [organizationApi.reducerPath]: organizationApi.reducer,
-    [statsApi.reducerPath]: statsApi.reducer,
     [codeIntelApi.reducerPath]: codeIntelApi.reducer,
-    [workApi.reducerPath]: workApi.reducer,
-    [causalApi.reducerPath]: causalApi.reducer,
-    [attentionApi.reducerPath]: attentionApi.reducer,
-    [hookSurfaceApi.reducerPath]: hookSurfaceApi.reducer,
-    [metricsApi.reducerPath]: metricsApi.reducer,
     [capsApi.reducerPath]: capsApi.reducer,
     [promptsApi.reducerPath]: promptsApi.reducer,
     [toolsApi.reducerPath]: toolsApi.reducer,
@@ -189,7 +177,6 @@ const rootReducer = combineSlices(
     [pathApi.reducerPath]: pathApi.reducer,
     [pingApi.reducerPath]: pingApi.reducer,
     [linksApi.reducerPath]: linksApi.reducer,
-    [checkpointsApi.reducerPath]: checkpointsApi.reducer,
     [knowledgeApi.reducerPath]: knowledgeApi.reducer,
     [knowledgeGraphApi.reducerPath]: knowledgeGraphApi.reducer,
     [ragStatusApi.reducerPath]: ragStatusApi.reducer,
@@ -207,13 +194,11 @@ const rootReducer = combineSlices(
     [gitReadApi.reducerPath]: gitReadApi.reducer,
     [reviewApi.reducerPath]: reviewApi.reducer,
     [daemonApi.reducerPath]: daemonApi.reducer,
-    [skillsStatusApi.reducerPath]: skillsStatusApi.reducer,
     [mcpServerInfoApi.reducerPath]: mcpServerInfoApi.reducer,
     [mcpInteractionsApi.reducerPath]: mcpInteractionsApi.reducer,
     [chatModesApi.reducerPath]: chatModesApi.reducer,
     [customizationApi.reducerPath]: customizationApi.reducer,
     [projectInformationApi.reducerPath]: projectInformationApi.reducer,
-    [setupStatusApi.reducerPath]: setupStatusApi.reducer,
     [extensionsApi.reducerPath]: extensionsApi.reducer,
     [pluginsApi.reducerPath]: pluginsApi.reducer,
     [mcpMarketplaceApi.reducerPath]: mcpMarketplaceApi.reducer,
@@ -224,14 +209,13 @@ const rootReducer = combineSlices(
     [privacyApi.reducerPath]: privacyApi.reducer,
     [shellPolicyApi.reducerPath]: shellPolicyApi.reducer,
     [indexingSettingsApi.reducerPath]: indexingSettingsApi.reducer,
-    [browserSettingsApi.reducerPath]: browserSettingsApi.reducer,
     [webSearchSettingsApi.reducerPath]: webSearchSettingsApi.reducer,
     [performanceApi.reducerPath]: performanceApi.reducer,
     [skillsSettingsApi.reducerPath]: skillsSettingsApi.reducer,
     [backgroundAgentsApi.reducerPath]: backgroundAgentsApi.reducer,
-    [pythonWorkspaceApi.reducerPath]: pythonWorkspaceApi.reducer,
   },
   appsSlice,
+  eventBusSlice,
   historySlice,
   buddySlice,
   errorSlice,
@@ -239,7 +223,6 @@ const rootReducer = combineSlices(
   pagesSlice,
   integrationsApi,
   integrationsSlice,
-  checkpointsSlice,
   patchesAndDiffsTrackerSlice,
   tasksSlice,
   knowledgeSlice,
@@ -334,13 +317,7 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           appsApi.middleware,
           pingApi.middleware,
           organizationApi.middleware,
-          statsApi.middleware,
           codeIntelApi.middleware,
-          workApi.middleware,
-          causalApi.middleware,
-          attentionApi.middleware,
-          hookSurfaceApi.middleware,
-          metricsApi.middleware,
           capsApi.middleware,
           promptsApi.middleware,
           toolsApi.middleware,
@@ -348,7 +325,6 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           pathApi.middleware,
           linksApi.middleware,
           integrationsApi.middleware,
-          checkpointsApi.middleware,
           knowledgeApi.middleware,
           knowledgeGraphApi.middleware,
           ragStatusApi.middleware,
@@ -366,11 +342,9 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           reviewApi.middleware,
           gitReadApi.middleware,
           daemonApi.middleware,
-          skillsStatusApi.middleware,
           chatModesApi.middleware,
           customizationApi.middleware,
           projectInformationApi.middleware,
-          setupStatusApi.middleware,
           extensionsApi.middleware,
           pluginsApi.middleware,
           mcpServerInfoApi.middleware,
@@ -383,12 +357,10 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           privacyApi.middleware,
           shellPolicyApi.middleware,
           indexingSettingsApi.middleware,
-          browserSettingsApi.middleware,
           webSearchSettingsApi.middleware,
           performanceApi.middleware,
           skillsSettingsApi.middleware,
           backgroundAgentsApi.middleware,
-          pythonWorkspaceApi.middleware,
         )
         .prepend(historyMiddleware.middleware)
         .prepend(
@@ -396,10 +368,13 @@ export function setUpStore(preloadedState?: Partial<RootState>) {
           browserWorkspaceMiddleware,
           surfaceSessionMiddleware,
           listenerMiddleware.middleware,
+          reviewAdmissionMiddleware,
+          eventBusMiddleware,
         );
     },
   });
 
+  registerPendingSubmissionStore(store);
   return store;
 }
 

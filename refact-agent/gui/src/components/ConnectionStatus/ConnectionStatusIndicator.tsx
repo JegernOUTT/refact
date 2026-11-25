@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from "react";
+import React, { useCallback } from "react";
 import { CheckCircle, LoaderCircle, RefreshCw, XCircle } from "lucide-react";
 import { Icon, Tooltip } from "../ui";
 import { useAppSelector } from "../../hooks/useAppSelector";
@@ -11,48 +11,31 @@ import {
 } from "../../features/Connection";
 import { requestSseRefresh } from "../../features/Chat/Thread/actions";
 import { selectCurrentThreadId } from "../../features/Chat/Thread/selectors";
-import { trajectoriesApi } from "../../services/refact/trajectories";
-import { tasksApi } from "../../services/refact/tasks";
-import { replaceSnapshotHistory } from "../../features/History/historySlice";
+import { useBusProjection } from "../../services/refact/eventBus/store";
+import {
+  historyInterest,
+  tasksInterest,
+} from "../../services/refact/sidebarSubscription";
 import styles from "./ConnectionStatus.module.css";
 
 function useRefreshWorkspaceData() {
   const dispatch = useAppDispatch();
   const currentThreadId = useAppSelector(selectCurrentThreadId);
 
-  return useCallback(async () => {
-    const trajQuery = dispatch(
-      trajectoriesApi.endpoints.listTrajectoriesPaginated.initiate(
-        { limit: 50, displayableOnly: true },
-        { forceRefetch: true },
-      ),
-    );
-    const tasksQuery = dispatch(
-      tasksApi.endpoints.listTasks.initiate(undefined, {
-        forceRefetch: true,
-      }),
-    );
-    try {
-      if (currentThreadId) {
-        dispatch(requestSseRefresh({ chatId: currentThreadId }));
-      }
-      const trajectoriesResult = await trajQuery.unwrap();
-      await tasksQuery.unwrap();
-      dispatch(
-        replaceSnapshotHistory({
-          items: trajectoriesResult.items,
-          pagination: {
-            cursor: trajectoriesResult.next_cursor,
-            hasMore: trajectoriesResult.has_more,
-            totalCount: trajectoriesResult.total_count,
-          },
-        }),
-      );
-    } finally {
-      trajQuery.unsubscribe();
-      tasksQuery.unsubscribe();
-    }
-  }, [dispatch, currentThreadId]);
+  const { refetch: refreshHistory, isFetching: historyRefreshing } =
+    useBusProjection(historyInterest);
+  const { refetch: refreshTasks, isFetching: tasksRefreshing } =
+    useBusProjection(tasksInterest);
+  const refreshWorkspaceData = useCallback(() => {
+    if (currentThreadId)
+      dispatch(requestSseRefresh({ chatId: currentThreadId }));
+    refreshHistory();
+    refreshTasks();
+  }, [dispatch, currentThreadId, refreshHistory, refreshTasks]);
+  return {
+    refreshWorkspaceData,
+    isRefreshing: historyRefreshing || tasksRefreshing,
+  };
 }
 
 export const ConnectionStatusIndicator: React.FC = () => {
@@ -60,17 +43,8 @@ export const ConnectionStatusIndicator: React.FC = () => {
   const problem = useAppSelector(selectConnectionProblem);
   const backendStatus = useAppSelector(selectBackendStatus);
   const sseStatus = useAppSelector(selectCurrentChatSseStatus);
-  const refreshWorkspaceData = useRefreshWorkspaceData();
-  const [isRefreshing, setIsRefreshing] = useState(false);
-
-  const handleRefresh = useCallback(async () => {
-    setIsRefreshing(true);
-    try {
-      await refreshWorkspaceData();
-    } finally {
-      setIsRefreshing(false);
-    }
-  }, [refreshWorkspaceData]);
+  const { refreshWorkspaceData: handleRefresh, isRefreshing } =
+    useRefreshWorkspaceData();
 
   const isReconnecting =
     sseStatus === "connecting" || backendStatus === "unknown";
@@ -88,7 +62,7 @@ export const ConnectionStatusIndicator: React.FC = () => {
         <Tooltip.Trigger asChild>
           <button
             type="button"
-            onClick={() => void handleRefresh()}
+            onClick={handleRefresh}
             disabled={isRefreshing}
             className={`${styles.statusButton} ${getStatusClass()}`}
           >
@@ -121,7 +95,7 @@ export const ConnectionStatusIndicator: React.FC = () => {
       <Tooltip.Trigger asChild>
         <button
           type="button"
-          onClick={() => void handleRefresh()}
+          onClick={handleRefresh}
           disabled={isRefreshing || isReconnecting}
           className={`${styles.statusButton} ${getStatusClass()} ${
             isReconnecting ? styles.reconnectingPulse : ""
@@ -175,27 +149,24 @@ interface MiniStatusIndicatorProps {
   label: string;
   status: MiniStatusState;
   tooltip: string;
-  onRefresh?: () => void;
 }
 
 export const MiniStatusIndicator: React.FC<MiniStatusIndicatorProps> = ({
   label,
   status,
   tooltip,
-  onRefresh,
 }) => {
   const icon = status === "working" ? LoaderCircle : CheckCircle;
 
   return (
     <Tooltip>
       <Tooltip.Trigger asChild>
-        <button
-          type="button"
+        <span
+          role="img"
+          tabIndex={0}
           className={`${styles.miniStatusButton} ${
             styles[`miniStatus-${status}`]
           }`}
-          onClick={onRefresh}
-          disabled={!onRefresh}
           aria-label={`${label} status: ${status}`}
         >
           <span className={styles.indicator}>
@@ -205,7 +176,7 @@ export const MiniStatusIndicator: React.FC<MiniStatusIndicatorProps> = ({
               className={miniStatusIconClass[status]}
             />
           </span>
-        </button>
+        </span>
       </Tooltip.Trigger>
       <Tooltip.Content side="bottom">{tooltip}</Tooltip.Content>
     </Tooltip>

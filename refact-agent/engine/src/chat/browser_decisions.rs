@@ -94,7 +94,6 @@ mod tests {
             content: json!("send this once context is selected"),
             attachments: vec![],
             client_message_id: Some("optimistic-1".to_string()),
-            checkpoints: vec![],
             context_files: vec![],
             suppress_auto_enrichment: false,
             skill_activation_name: None,

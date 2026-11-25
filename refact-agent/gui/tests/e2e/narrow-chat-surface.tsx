@@ -1,3 +1,5 @@
+import { startEventBus } from "../../src/services/refact/eventBus/store";
+import { reviewBusFixture } from "../../src/features/Review/reviewBusFixture";
 import { createRoot } from "react-dom/client";
 import { Provider } from "react-redux";
 
@@ -11,7 +13,7 @@ import "../../src/lib/render/web.css";
 
 /*
  * Browser fixture: production ReviewChatSurface with no review open, in one
- * pane or two side-by-side panes (?panes=2). Review endpoints return null.
+ * pane or two side-by-side panes (?panes=2).
  */
 
 const params = new URLSearchParams(window.location.search);
@@ -37,20 +39,21 @@ function json(body: unknown, status = 200): Response {
   });
 }
 
+const bus = reviewBusFixture(({ topic }) =>
+  topic === "review.status" ? null : undefined,
+);
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const request = input instanceof Request ? input : new Request(input, init);
   const url = new URL(request.url);
-  if (
-    url.pathname.startsWith("/v1/review-stacks/by-chat/") ||
-    url.pathname.startsWith("/v1/reviews/by-chat/")
-  )
-    return json(null);
+  if (url.pathname === "/v1/event-bus") return bus.open(request);
+  if (url.pathname === "/v1/event-bus/control") return bus.control(request);
   if (url.pathname.startsWith("/v1/")) return json({ detail: "fixture" }, 404);
   return realFetch(input, init);
 };
 
 const store = setUpStore({ config });
+store.dispatch(startEventBus());
 for (const chatId of chatIds) {
   store.dispatch(
     applyChatEvent({
@@ -66,7 +69,6 @@ for (const chatId of chatIds) {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: true,
-        checkpoints_enabled: true,
         is_title_generated: false,
       },
       runtime: {

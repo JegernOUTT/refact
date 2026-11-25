@@ -1,5 +1,4 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { v4 as uuidv4 } from "uuid";
 import { useStore } from "react-redux";
 import type { AppStore } from "../../app/store";
 import {
@@ -18,16 +17,22 @@ import {
   selectRuntimeById,
 } from "../Chat/Thread/selectors";
 import { getEngineEndpointIdentity } from "../../services/refact/apiUrl";
-import { capsApi } from "../../services/refact/caps";
-import { sendChatCommand } from "../../services/refact/chatCommands";
+import { capsInterest, readCapsSnapshot } from "../../services/refact/caps";
+import { readMetadataSection } from "../../services/refact/clientState";
+import { requestBusTopicReset } from "../../services/refact/eventBus/store";
+import { submitChatMessage } from "../Chat/Thread/actions";
 import {
   privacyApi,
   privacyDestinationForModel,
 } from "../../services/refact/privacy";
 import { trajectoriesApi } from "../../services/refact/trajectories";
-import { toolsApi } from "../../services/refact/tools";
+import type { ToolGroup } from "../../services/refact/tools";
 import {
-  tasksApi,
+  taskBoardInterest,
+  selectTaskDetail,
+  waitForTaskBoard,
+  waitForTaskDetail,
+  waitForTaskProjection,
   taskErrorMessage,
   type BoardCard,
   type TaskBoard,
@@ -286,11 +291,9 @@ function CardWorkflowRequestsInstance({
     const sourceThread = initial.chat.current_thread_id;
     const sourceChat = selectTaskActiveChat(initial, taskId)?.chatId;
     const projectInfo = JSON.stringify(initial.current_project);
-    let attemptedRequest: {
-      owner: string;
-      requestId: string;
-      rev: number;
-    } | null = null;
+    const attempt: {
+      request?: Pick<OwnerRequestReceipt, "owner" | "requestId" | "rev">;
+    } = {};
     let valid = true;
     const checkSource = () => {
       const state = store.getState();
@@ -312,15 +315,9 @@ function CardWorkflowRequestsInstance({
     const unsubscribe = store.subscribe(checkSource);
     const options = { forceRefetch: true, subscribe: false };
     try {
-      const task = await store
-        .dispatch(tasksApi.endpoints.getTask.initiate(taskId, options))
-        .unwrap();
+      const detail = await waitForTaskDetail(store, taskId);
       if (!checkSource()) return;
-      if (task.id !== taskId)
-        throw new Error("Task response does not match this request.");
-      const latest = await store
-        .dispatch(tasksApi.endpoints.getBoard.initiate(taskId, options))
-        .unwrap();
+      const latest = await waitForTaskBoard(store, taskId, { refresh: true });
       if (!checkSource()) return;
       if (!Number.isSafeInteger(latest.rev) || latest.rev < 0)
         throw new Error(
@@ -337,15 +334,7 @@ function CardWorkflowRequestsInstance({
         );
       if (!latest.cards.some((entry) => entry.id === card.id))
         throw new Error("Card is no longer on this board.");
-      const planners = await store
-        .dispatch(
-          tasksApi.endpoints.listTaskTrajectories.initiate(
-            { taskId, role: "planner" },
-            options,
-          ),
-        )
-        .unwrap();
-      if (!checkSource()) return;
+      const planners = detail.planner_trajectories;
       if (!planners.some((entry) => entry.id === latest.owner_chat_id))
         throw new Error(
           "Board owner is not a visible planner for this task; request blocked.",
@@ -369,9 +358,9 @@ function CardWorkflowRequestsInstance({
         !destination.model.trim()
       )
         throw new Error("Owner session or model is unavailable.");
-      const caps = await store
-        .dispatch(capsApi.endpoints.getCaps.initiate(undefined, options))
-        .unwrap();
+      const caps = await waitForTaskProjection(store, capsInterest, (value) =>
+        readCapsSnapshot(readMetadataSection(value, "caps")),
+      );
       if (!checkSource()) return;
       const chatModels: Partial<
         Record<string, (typeof caps.chat_models)[string]>
@@ -380,9 +369,11 @@ function CardWorkflowRequestsInstance({
         throw new Error(
           "Owner model is unavailable or not enabled; request blocked.",
         );
-      const groups = await store
-        .dispatch(toolsApi.endpoints.getToolGroups.initiate(undefined, options))
-        .unwrap();
+      const groups = await waitForTaskProjection(
+        store,
+        { topic: "catalog.tools" },
+        (value) => (Array.isArray(value) ? (value as ToolGroup[]) : undefined),
+      );
       if (!checkSource()) return;
       const tool = groups
         .flatMap((group) => group.tools)
@@ -423,9 +414,9 @@ function CardWorkflowRequestsInstance({
           inspection.refusal ??
             "Owner model permission is unavailable; request blocked.",
         );
-      const finalBoard = await store
-        .dispatch(tasksApi.endpoints.getBoard.initiate(taskId, options))
-        .unwrap();
+      const finalBoard = await waitForTaskBoard(store, taskId, {
+        refresh: true,
+      });
       if (!checkSource()) return;
       if (
         finalBoard.rev !== latest.rev ||
@@ -435,7 +426,19 @@ function CardWorkflowRequestsInstance({
         throw new Error(
           "Board changed during request preparation. Review current context and submit separately.",
         );
-      const ownerRuntime = selectRuntimeById(store.getState(), destination.id);
+      const state = store.getState();
+      const currentPlanners = selectTaskDetail(state, taskId)
+        ?.planner_trajectories;
+      if (
+        !currentPlanners?.some((entry) => entry.id === destination.id) ||
+        (needsTarget &&
+          !currentPlanners.some((entry) => entry.id === target.trim()))
+      ) {
+        throw new Error(
+          "Planner membership changed during request preparation. Review the current request context.",
+        );
+      }
+      const ownerRuntime = selectRuntimeById(state, destination.id);
       if (
         !ownerRuntime?.snapshot_received ||
         ownerRuntime.thread.model !== destination.model ||
@@ -456,29 +459,27 @@ function CardWorkflowRequestsInstance({
         draft.trim(),
       ].join("\n\n");
       if (!checkSource()) return;
-      const requestId = uuidv4();
-      attemptedRequest = {
-        owner: destination.id,
-        requestId,
-        rev: finalBoard.rev,
-      };
-      setReceipt({ ...attemptedRequest, phase: "sending" });
-      await sendChatCommand(
-        destination.id,
-        initial.config,
-        initial.config.apiKey ?? undefined,
-        { type: "user_message", content },
-        false,
-        requestId,
-      );
-      if (mounted.current)
+      const current = await submitChatMessage(store, {
+        chatId: destination.id,
+        content,
+        onRequestId(requestId) {
+          attempt.request = {
+            owner: destination.id,
+            requestId,
+            rev: finalBoard.rev,
+          };
+          if (mounted.current)
+            setReceipt({ ...attempt.request, phase: "sending" });
+        },
+      });
+      if (attempt.request && mounted.current)
         setReceipt({
-          ...attemptedRequest,
-          phase: checkSource() ? "sent" : "uncertain",
+          ...attempt.request,
+          phase: current && checkSource() ? "sent" : "uncertain",
         });
     } catch (cause) {
-      if (attemptedRequest && mounted.current)
-        setReceipt({ ...attemptedRequest, phase: "uncertain" });
+      if (attempt.request && mounted.current)
+        setReceipt({ ...attempt.request, phase: "uncertain" });
       if (checkSource())
         setError(
           `Request blocked or not confirmed: ${taskErrorMessage(
@@ -659,14 +660,9 @@ function CardWorkflowRequestsInstance({
         size="sm"
         variant="ghost"
         disabled={pending}
-        onClick={() => {
-          void store.dispatch(
-            tasksApi.endpoints.getBoard.initiate(taskId, {
-              forceRefetch: true,
-              subscribe: false,
-            }),
-          );
-        }}
+        onClick={() =>
+          store.dispatch(requestBusTopicReset(taskBoardInterest(taskId)))
+        }
       >
         Refresh board evidence
       </Button>

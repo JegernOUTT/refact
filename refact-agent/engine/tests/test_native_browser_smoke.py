@@ -11,6 +11,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from event_bus_test_client import worker_bus_sync
 
 
 UNICODE = "smoke 雪 café 🐸"
@@ -180,7 +181,9 @@ class Smoke:
         raise AssertionError("artifact chunk budget exhausted")
 
     def run(self, base):
-        tools = self.http_json("/v1/tools")
+        with worker_bus_sync(self.args.url, opener=self.http) as bus:
+            bus.subscribe(("catalog.tools", None))
+            tools = bus.snapshot("catalog.tools")
         chrome = [t for g in tools for t in g["tools"] if t["spec"]["name"] == "chrome"]
         require(len(chrome) == 1 and chrome[0]["enabled"], "live chrome unavailable")
         schema = json.dumps(chrome[0]["spec"])

@@ -1,48 +1,14 @@
 import { expect, test, type Page } from "@playwright/test";
+import { configureBuddyFixtureBus } from "./buddy-event-bus-fixture";
 
 const ROUTE = "/tests/e2e/route-showcase.html?route=buddy&operator=enabled";
 
 async function openApprovalsError(page: Page) {
+  await configureBuddyFixtureBus(page, {
+    "buddy.approvals": { status: "unavailable" },
+  });
   await page.route("**/*", async (route) => {
     const url = new URL(route.request().url());
-    if (url.pathname === "/v1/buddy/approvals/current")
-      return route.fulfill({ status: 503, json: { detail: "unavailable" } });
-    if (url.pathname === "/v1/buddy/decisions/current")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: "/workspace/refact",
-          coverage: "loaded_native_sessions",
-          truncated: false,
-          questions: [],
-        },
-      });
-    if (url.pathname === "/v1/buddy/native-work")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: "/workspace/refact",
-          coverage: "loaded_native_sessions",
-          next_cursor: null,
-          sessions: [],
-        },
-      });
-    if (url.pathname === "/v1/buddy/supervision/context")
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project: null,
-          worker: null,
-          authenticated_owner: null,
-          features: {
-            storage: false,
-            actions: false,
-            supervision: false,
-            improvement: false,
-            editorial: false,
-          },
-        },
-      });
     if (url.pathname.startsWith("/v1/"))
       return route.fulfill({ status: 503, json: { detail: "fixture only" } });
     return route.continue();

@@ -1,13 +1,20 @@
 import { http, HttpResponse } from "msw";
 import { screen, waitFor } from "@testing-library/react";
+import { act } from "react-dom/test-utils";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 import { server } from "../../../../utils/mockServer";
-import { render } from "../../../../utils/test-utils";
+import { render as renderWithStore } from "../../../../utils/test-utils";
 import {
-  gitReadApi,
-  type GitFileResponse,
-} from "../../../../services/refact/gitRead";
+  startEventBus,
+  stopEventBus,
+} from "../../../../services/refact/eventBus/store";
+import type { GitFileResponse } from "../../../../services/refact/gitRead";
+import { encodeVariant } from "../../../../services/refact/eventBus/variant";
+import {
+  variantParams,
+  workspaceBusFixture,
+} from "../../FilesPanel/workspaceBusFixture";
 import { selectGitDiffViewerPrefs } from "../gitPanelSlice";
 import { GitDiffViewer } from "./GitDiffViewer";
 import type { GitDiffDescriptor } from "./gitDiffDescriptor";
@@ -73,43 +80,66 @@ const modified: GitDiffDescriptor = {
   kind: "working",
 };
 
-let headOid = "head-1";
-let statusCalls = 0;
-
-function serveStatus() {
-  server.use(
-    http.get("*/v1/git/status", ({ request }) => {
-      statusCalls += 1;
-      const root = new URL(request.url).searchParams.get("root") ?? "/repo";
-      return HttpResponse.json({
-        roots: [
-          {
-            root,
-            branch: "main",
-            head_detached: false,
-            ahead: 0,
-            behind: 0,
-            staged: [],
-            unstaged: [],
-            untracked_included: true,
-            head_oid: headOid,
-          },
-        ],
-      });
-    }),
-  );
+function diffSnapshot(
+  root: string,
+  path: string,
+  identity = { head: "head-1", index: "index-1", worktree: "worktree-1" },
+) {
+  return {
+    roots: [
+      {
+        root,
+        patch: "",
+        truncated: false,
+        file_identities: { [path]: identity },
+      },
+    ],
+  };
 }
 
+let bus: ReturnType<typeof workspaceBusFixture>;
+
 beforeEach(() => {
-  headOid = "head-1";
-  statusCalls = 0;
-  serveStatus();
+  bus = workspaceBusFixture(({ topic, scope }) => {
+    const { kind, params } = variantParams(scope.variant);
+    if (topic !== "workspace.git" || kind !== "diff") return undefined;
+    const root = params.get("root");
+    const paths = params.getAll("paths");
+    if (root && paths.length === 1) return diffSnapshot(root, paths[0]);
+    return undefined;
+  });
+  server.use(...bus.handlers);
   vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(
     () => undefined,
   );
 });
 
+let store: ReturnType<typeof renderWithStore>["store"] | undefined;
+
+function render(...args: Parameters<typeof renderWithStore>) {
+  const view = renderWithStore(args[0], {
+    ...args[1],
+    preloadedState: {
+      config: {
+        host: "web",
+        engineServed: true,
+        lspPort: 8001,
+        themeProps: { appearance: "dark" },
+      },
+      ...args[1]?.preloadedState,
+    },
+  });
+  store = view.store;
+  act(() => {
+    view.store.dispatch(startEventBus());
+  });
+  return view;
+}
+
 afterEach(() => {
+  store?.dispatch(stopEventBus());
+  store = undefined;
+  bus.close();
   vi.restoreAllMocks();
 });
 
@@ -291,33 +321,49 @@ describe("GitDiffViewer", () => {
     ).toBeDisabled();
   });
 
-  test("refetches the HEAD side when HEAD moves outside the app", async () => {
+  test("refetches only the side whose file identity changed outside the app", async () => {
     const calls = serveFiles({
       "HEAD@src/app.ts": file("HEAD", "src/app.ts", "old\n"),
       "WORKTREE@src/app.ts": file("WORKTREE", "src/app.ts", "new\n"),
     });
-    const { store } = render(<GitDiffViewer descriptor={modified} />);
+    render(<GitDiffViewer descriptor={modified} />);
     await screen.findByRole("textbox", { name: "HEAD version of src/app.ts" });
-    const headFetches = () =>
-      calls.filter((key) => key === "HEAD@src/app.ts").length;
-    expect(headFetches()).toBe(1);
+    const fetches = (side: string) =>
+      calls.filter((key) => key === `${side}@src/app.ts`).length;
+    expect(fetches("HEAD")).toBe(1);
+    expect(fetches("WORKTREE")).toBe(1);
 
-    // Same HEAD: a status refresh alone must not refetch the HEAD side.
-    const before = statusCalls;
-    store.dispatch(
-      gitReadApi.util.invalidateTags([{ type: "GitStatus", id: "/repo" }]),
-    );
-    await waitFor(() => expect(statusCalls).toBeGreaterThan(before));
-    expect(headFetches()).toBe(1);
+    const variant = encodeVariant("diff", {
+      root: modified.root,
+      paths: [modified.path],
+      staged: false,
+      against_head: false,
+    });
+    const update = async (head: string, worktree: string) => {
+      await act(() => {
+        bus.push(
+          "workspace.git",
+          variant,
+          diffSnapshot(modified.root, modified.path, {
+            head,
+            index: "index-1",
+            worktree,
+          }),
+        );
+        return Promise.resolve();
+      });
+    };
 
-    // A commit made in a terminal moves HEAD; the next status read sees it.
-    headOid = "head-2";
-    store.dispatch(
-      gitReadApi.util.invalidateTags([{ type: "GitStatus", id: "/repo" }]),
-    );
-    await waitFor(() => expect(headFetches()).toBe(2));
-    expect(
-      calls.filter((key) => key === "WORKTREE@src/app.ts").length,
-    ).toBeGreaterThanOrEqual(1);
+    await update("head-1", "worktree-1");
+    expect(fetches("HEAD")).toBe(1);
+    expect(fetches("WORKTREE")).toBe(1);
+
+    await update("head-2", "worktree-1");
+    await waitFor(() => expect(fetches("HEAD")).toBe(2));
+    expect(fetches("WORKTREE")).toBe(1);
+
+    await update("head-2", "worktree-2");
+    await waitFor(() => expect(fetches("WORKTREE")).toBe(2));
+    expect(fetches("HEAD")).toBe(2);
   });
 });

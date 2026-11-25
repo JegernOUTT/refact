@@ -5,7 +5,6 @@ import {
   goodPing,
   goodPrompts,
   goodUser,
-  goodVoiceStatus,
   emptyWorktrees,
   emptyTasks,
   noCommandPreview,
@@ -13,9 +12,12 @@ import {
   noTools,
   ToolConfirmation,
 } from "../__fixtures__/msw";
+import { emptyExecList } from "../__fixtures__/execEventBus";
 import type { RootState } from "../app/store";
 import type { ChatThread } from "../features/Chat/Thread";
 import type { ChatMessages } from "../services/refact";
+import { coreBusFixture } from "../__tests__/coreBusFixture";
+import { inactiveBuddyStateFrame } from "../features/Buddy/__tests__/inactiveBuddyStateFrame";
 
 export const STORY_CHAT_ID = "story-chat";
 
@@ -102,24 +104,35 @@ export function resolveStoryAppearance(
     : "dark";
 }
 
-const noExecList: HttpHandler = http.get("*/v1/exec/list", () =>
-  HttpResponse.json({ processes: [] }),
-);
-
-const noSkillsStatus: HttpHandler = http.get(
-  "*/v1/chats/:chatId/skills-status",
-  () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_excluded: [],
-      active_skill: null,
-    }),
-);
-
-const noBuddyOpportunities: HttpHandler = http.get(
-  "*/v1/buddy/opportunities",
-  () => HttpResponse.json({ opportunities: [] }),
+const chatStoryBus = coreBusFixture(
+  [
+    inactiveBuddyStateFrame,
+    {
+      topic: "chat.skills",
+      chat_id: STORY_CHAT_ID,
+      payload: {
+        skills_available: 0,
+        skills_included: [],
+        skills_enabled: false,
+        active_skill: null,
+      },
+    },
+    {
+      topic: "voice.status",
+      payload: {
+        enabled: false,
+        model_loaded: false,
+        model_name: "",
+        is_downloading: false,
+        download_progress: 0,
+      },
+    },
+  ],
+  (key) => {
+    if (key.scope.kind !== "project") return;
+    const frame = emptyExecList(key);
+    return frame && { topic: key.topic, chat_id: key.scope.chat_id, ...frame };
+  },
 );
 
 const goodPrivacyPolicy: HttpHandler = http.get("*/v1/privacy/policy", () =>
@@ -158,16 +171,13 @@ export const CHAT_STORY_MSW_HANDLERS: HttpHandler[] = [
   goodChatModes,
   goodPrompts,
   goodUser,
-  goodVoiceStatus,
   noTools,
   noCompletions,
   noCommandPreview,
   ToolConfirmation,
   emptyWorktrees,
   emptyTasks,
-  noExecList,
-  noSkillsStatus,
-  noBuddyOpportunities,
+  ...chatStoryBus.handlers,
   goodPrivacyPolicy,
   goodPrivacyInspect,
 ];

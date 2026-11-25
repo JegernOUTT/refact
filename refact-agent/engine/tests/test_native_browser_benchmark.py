@@ -12,6 +12,8 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from event_bus_test_client import open_chat_sync, worker_bus_sync
+
 HTML = b'''<!doctype html><title>Local pinned benchmark</title>
 <button id="click" onclick="window.clicks++">Count</button>
 <form onsubmit="event.preventDefault();window.submits++;window.saved=document.querySelector('#text').value">
@@ -32,6 +34,7 @@ class Client:
         self.generation = None
         self.http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.profiles = []
+        open_chat_sync(self.engine, self.chat, opener=self.http)
 
     def call(self, steps, **options):
         assert 0 < len(steps) <= 64
@@ -54,17 +57,17 @@ class Client:
                 resolved.append(message)
                 continue
             assert message.get('tool_call_id', job.get('tool_call_id')) == call, message
-            deadline = time.monotonic() + 120
-            while time.monotonic() < deadline:
-                with self.http.open(self.engine + f"/v1/chats/{self.chat}/tool-jobs/{job['job_id']}", timeout=20) as response:
-                    state = json.loads(response.read(24 * 1024 * 1024))
-                if state.get('result') is not None:
-                    assert state['status'] == 'succeeded', state
-                    resolved.extend(state['result']['messages'])
-                    break
-                time.sleep(.01)
-            else:
-                raise AssertionError(f'native browser job timed out: {job}')
+            with worker_bus_sync(self.engine, opener=self.http, timeout=120) as feed:
+                feed.subscribe(("jobs.status", self.chat, job['job_id']))
+                while True:
+                    state = feed.record()['payload']
+                    if state['status'] in {'succeeded', 'failed', 'cancelled', 'unknown'}:
+                        break
+            assert state['status'] == 'succeeded', state
+            path = f"/v1/chats/{self.chat}/tool-jobs/{job['job_id']}/result"
+            with self.http.open(self.engine + path, timeout=20) as response:
+                result = json.loads(response.read(24 * 1024 * 1024))
+            resolved.extend(result['result']['messages'])
         elapsed = (time.perf_counter_ns() - start) / 1e9
         messages = [m for m in resolved if m.get('tool_call_id') == call and m['role'] == 'tool']
         assert all(not m.get('tool_failed') for m in messages), messages

@@ -102,7 +102,7 @@ fn list<'a>(
                     "specific":m.specific,"scope":scope,"tools_count":m.tools.len(),
                     "allow_integrations":m.allow_integrations,"allow_mcp":m.allow_mcp,"allow_subagents":m.allow_subagents,
                     "tool_confirm":m.tool_confirm.rules.iter().map(|r| json!({"match":r.match_pattern,"action":r.action})).collect::<Vec<_>>(),
-                    "thread_defaults":{"include_project_info":d.include_project_info.unwrap_or(true),"checkpoints_enabled":d.checkpoints_enabled.unwrap_or(true),"auto_approve_editing_tools":d.auto_approve_editing_tools.unwrap_or(false),"auto_approve_dangerous_commands":d.auto_approve_dangerous_commands.unwrap_or(false)},
+                    "thread_defaults":{"include_project_info":d.include_project_info.unwrap_or(true),"auto_approve_editing_tools":d.auto_approve_editing_tools.unwrap_or(false),"auto_approve_dangerous_commands":d.auto_approve_dangerous_commands.unwrap_or(false)},
                     "order":m.ui.order.unwrap_or(100),
                 })
             })

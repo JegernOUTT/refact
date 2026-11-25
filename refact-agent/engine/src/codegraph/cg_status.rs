@@ -133,7 +133,7 @@ pub async fn get_codegraph_status(gcx: Arc<GlobalContext>) -> CodeGraphStatus {
     }
 }
 
-fn eta_seconds(queued: usize, throughput_files_per_min: f64) -> Option<u64> {
+pub(super) fn eta_seconds(queued: usize, throughput_files_per_min: f64) -> Option<u64> {
     if queued == 0 || throughput_files_per_min <= f64::EPSILON {
         None
     } else {

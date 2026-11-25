@@ -1,4 +1,4 @@
-import type { CapCost, CapsResponse } from "../services/refact";
+import type { CapCost, CapsModelSnapshot } from "../services/refact";
 import type { ModelCapabilities } from "../features/Providers/ProviderForm/ProviderModelsList/utils/groupModelsWithPricing";
 import { extractProvider, getProviderDisplayName } from "./modelProviders";
 
@@ -40,7 +40,7 @@ const PROVIDER_PRIORITY: Record<string, number> = {
 };
 
 function extractCapabilities(
-  capsModel: CapsResponse["chat_models"][string] | undefined,
+  capsModel: CapsModelSnapshot["chat_models"][string] | undefined,
 ): ModelCapabilities | undefined {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
   if (typeof capsModel !== "object" || !capsModel) return undefined;
@@ -57,7 +57,7 @@ function extractCapabilities(
 }
 
 function getContextWindow(
-  capsModel: CapsResponse["chat_models"][string] | undefined,
+  capsModel: CapsModelSnapshot["chat_models"][string] | undefined,
 ): number | undefined {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
   if (typeof capsModel !== "object" || !capsModel) return undefined;
@@ -67,7 +67,7 @@ function getContextWindow(
 
 export function enrichModels(
   usableModels: UsableModel[],
-  caps: CapsResponse | undefined,
+  caps: CapsModelSnapshot | undefined,
 ): EnrichedModel[] {
   if (!caps) {
     return usableModels.map((model) => ({
@@ -148,7 +148,7 @@ export function groupModelsByProvider(models: EnrichedModel[]): ModelGroup[] {
 
 export function enrichAndGroupModels(
   usableModels: UsableModel[],
-  caps: CapsResponse | undefined,
+  caps: CapsModelSnapshot | undefined,
 ): ModelGroup[] {
   const enriched = enrichModels(usableModels, caps);
   return groupModelsByProvider(enriched);

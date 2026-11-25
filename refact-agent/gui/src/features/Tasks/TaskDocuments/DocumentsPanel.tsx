@@ -23,12 +23,14 @@ import {
   useDelayedUnmount,
 } from "../../../components/shared/useDelayedUnmount";
 import { DocumentEditor } from "./DocumentEditor";
+import { skipToken } from "@reduxjs/toolkit/query";
+import { useAppSelector } from "../../../hooks/useAppSelector";
+import { getEngineEndpointIdentity } from "../../../services/refact/apiUrl";
 import {
   type TaskDocumentSummary,
   useDeleteTaskDocumentMutation,
-  useGetTaskDocumentHistoryQuery,
-  useGetTaskDocumentQuery,
-  useListTaskDocumentsQuery,
+  taskDocumentsApi,
+  useTaskDocuments,
   usePinTaskDocumentMutation,
 } from "../../../services/refact/taskDocumentsApi";
 import {
@@ -64,7 +66,8 @@ type DocumentRowProps = {
   expandedContent?: string;
   isExpandedLoading: boolean;
   isExpandedError: boolean;
-  onRetryExpanded: () => void;
+  isExpandedStale: boolean;
+  onReloadExpanded: () => void;
   isActionPending: boolean;
   hasDeleteError: boolean;
   onToggleExpand: () => void;
@@ -80,7 +83,8 @@ const DocumentRow: React.FC<DocumentRowProps> = ({
   expandedContent,
   isExpandedLoading,
   isExpandedError,
-  onRetryExpanded,
+  isExpandedStale,
+  onReloadExpanded,
   isActionPending,
   hasDeleteError,
   onToggleExpand,
@@ -243,6 +247,23 @@ const DocumentRow: React.FC<DocumentRowProps> = ({
           data-state={isAnimatingOpen ? "open" : "closed"}
         >
           <div className={styles.content}>
+            {isExpanded && isExpandedStale && (
+              <Flex gap="2" align="center" wrap="wrap" role="status">
+                <Text size="2">A newer document version is available.</Text>
+                {!isExpandedError && (
+                  <Button
+                    variant="soft"
+                    disabled={isExpandedLoading}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onReloadExpanded();
+                    }}
+                  >
+                    Reload content
+                  </Button>
+                )}
+              </Flex>
+            )}
             {isExpandedError ? (
               <ErrorState
                 title={`Failed to load document ${document.slug}.`}
@@ -252,7 +273,7 @@ const DocumentRow: React.FC<DocumentRowProps> = ({
                     disabled={isExpandedLoading}
                     onClick={(event) => {
                       event.stopPropagation();
-                      onRetryExpanded();
+                      onReloadExpanded();
                     }}
                   >
                     Retry content
@@ -284,6 +305,18 @@ type DocumentsPanelProps = {
 };
 
 export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
+  const endpoint = useAppSelector((state) =>
+    getEngineEndpointIdentity(state.config),
+  );
+  return (
+    <ScopedDocumentsPanel
+      key={JSON.stringify([endpoint, taskId])}
+      taskId={taskId}
+    />
+  );
+};
+
+const ScopedDocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
   const [kindFilter, setKindFilter] = useState<string>(ALL_VALUE);
   const [pinnedOnly, setPinnedOnly] = useState(false);
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
@@ -296,51 +329,56 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
     number | null
   >(null);
 
+  const [historyBasis, setHistoryBasis] = useState<TaskDocumentSummary>();
+  const [pendingPin, setPendingPin] = useState<{
+    slug: string;
+    pinned: boolean;
+  }>();
   const {
-    currentData: data,
-    isFetching,
+    data,
     error,
-    refetch: refetchDocuments,
-  } = useListTaskDocumentsQuery({ taskId });
+    isFetching,
+    isError,
+    refetch: resetDocuments,
+  } = useTaskDocuments(taskId);
+  const accessDenied =
+    error?.code === "unauthorized" || error?.code === "revoked";
+  const [getContent] =
+    taskDocumentsApi.endpoints.getTaskDocument.useLazyQuerySubscription();
+  const [getEditorContent] =
+    taskDocumentsApi.endpoints.getTaskDocument.useLazyQuerySubscription();
+  const [getHistoricalContent] =
+    taskDocumentsApi.endpoints.getTaskDocument.useLazyQuerySubscription();
+  const [getHistory] =
+    taskDocumentsApi.endpoints.getTaskDocumentHistory.useLazyQuerySubscription();
 
   const {
-    currentData: requestedExpandedDoc,
+    currentData: expandedDoc,
     isFetching: isExpandedFetching,
     isError: isExpandedError,
-    refetch: refetchExpanded,
-  } = useGetTaskDocumentQuery(
-    { taskId, slug: expandedSlug ?? "" },
-    { skip: !expandedSlug },
+    isUninitialized: isExpandedUninitialized,
+  } = taskDocumentsApi.endpoints.getTaskDocument.useQueryState(
+    expandedSlug ? { taskId, slug: expandedSlug } : skipToken,
   );
-  const expandedDoc =
-    requestedExpandedDoc?.slug === expandedSlug
-      ? requestedExpandedDoc
-      : undefined;
 
   const {
     currentData: historyData,
     isFetching: isHistoryFetching,
     isError: isHistoryError,
-    refetch: refetchHistory,
-  } = useGetTaskDocumentHistoryQuery(
-    { taskId, slug: historySlug ?? "" },
-    { skip: !historySlug || !historyOpen },
+    isUninitialized: isHistoryUninitialized,
+  } = taskDocumentsApi.endpoints.getTaskDocumentHistory.useQueryState(
+    historyOpen && historySlug ? { taskId, slug: historySlug } : skipToken,
   );
 
   const {
     currentData: selectedHistoryDoc,
     isFetching: isHistoryDocFetching,
     isError: isHistoryDocError,
-    refetch: refetchHistoryDoc,
-  } = useGetTaskDocumentQuery(
-    {
-      taskId,
-      slug: historySlug ?? "",
-      version: selectedHistoryVersion ?? undefined,
-    },
-    {
-      skip: !historyOpen || !historySlug || selectedHistoryVersion === null,
-    },
+    isUninitialized: isHistoryDocUninitialized,
+  } = taskDocumentsApi.endpoints.getTaskDocument.useQueryState(
+    historyOpen && historySlug && selectedHistoryVersion !== null
+      ? { taskId, slug: historySlug, version: selectedHistoryVersion }
+      : skipToken,
   );
   const currentHistoryDoc =
     selectedHistoryDoc?.slug === historySlug &&
@@ -348,11 +386,29 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
       ? selectedHistoryDoc
       : undefined;
 
-  const historyRows =
-    historyData?.slug === historySlug ? historyData.history : undefined;
-  const isHistoryContentLoading =
-    selectedHistoryVersion !== null &&
-    (isHistoryDocFetching || (!isHistoryDocError && !currentHistoryDoc));
+  const historyRows = historyData?.history;
+  const historySummary = data?.documents.find(
+    (doc) => doc.slug === historySlug,
+  );
+  const editorSummary = data?.documents.find((doc) => doc.slug === editorSlug);
+  const isHistoryStale = Boolean(
+    historyData &&
+      data &&
+      (historySummary?.version !== historyBasis?.version ||
+        historySummary?.created_at !== historyBasis?.created_at),
+  );
+
+  const reloadHistory = () => {
+    if (!historySlug) return;
+    setHistoryBasis(historySummary);
+    void getHistory({ taskId, slug: historySlug });
+  };
+
+  const loadHistoricalContent = (version: number, force = false) => {
+    if (!historySlug) return;
+    setSelectedHistoryVersion(version);
+    void getHistoricalContent({ taskId, slug: historySlug, version }, !force);
+  };
 
   const closeHistory = useCallback(() => {
     setHistoryOpen(false);
@@ -382,11 +438,17 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
   } | null>(null);
 
   const sorted = useMemo(() => {
-    return [...(data?.documents ?? [])].sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return b.updated_at.localeCompare(a.updated_at);
-    });
-  }, [data?.documents]);
+    return (data?.documents ?? [])
+      .map((doc) =>
+        pendingPin?.slug === doc.slug
+          ? { ...doc, pinned: pendingPin.pinned }
+          : doc,
+      )
+      .sort((a, b) => {
+        if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+        return b.updated_at.localeCompare(a.updated_at);
+      });
+  }, [data?.documents, pendingPin]);
 
   const visible = useMemo(() => {
     return sorted.filter((doc) => {
@@ -396,9 +458,14 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
     });
   }, [sorted, kindFilter, pinnedOnly]);
 
-  const handleToggleExpand = useCallback((slug: string) => {
-    setExpandedSlug((prev) => (prev === slug ? null : slug));
-  }, []);
+  const handleToggleExpand = (slug: string) => {
+    if (expandedSlug === slug) {
+      setExpandedSlug(null);
+    } else {
+      void getContent({ taskId, slug });
+      setExpandedSlug(slug);
+    }
+  };
 
   const handlePin = useCallback(
     async (slug: string, pinned: boolean) => {
@@ -406,6 +473,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
       actionPending.current = true;
       setIsActionPending(true);
       setActionError(null);
+      setPendingPin({ slug, pinned });
       try {
         await pinDocument({ taskId, slug, pinned }).unwrap();
       } catch {
@@ -418,6 +486,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
           } document ${slug} in task ${taskId}. Please try again.`,
         });
       } finally {
+        setPendingPin(undefined);
         actionPending.current = false;
         setIsActionPending(false);
       }
@@ -425,17 +494,20 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
     [pinDocument, taskId],
   );
 
-  const handleEdit = useCallback((slug: string) => {
+  const handleEdit = (slug: string) => {
+    void getEditorContent({ taskId, slug });
     setEditorSlug(slug);
     setEditorMode("edit");
     setEditorOpen(true);
-  }, []);
+  };
 
-  const handleHistory = useCallback((slug: string) => {
+  const handleHistory = (slug: string) => {
+    setHistoryBasis(data?.documents.find((doc) => doc.slug === slug));
+    void getHistory({ taskId, slug });
     setHistorySlug(slug);
     setSelectedHistoryVersion(null);
     setHistoryOpen(true);
-  }, []);
+  };
 
   const handleDelete = useCallback(
     async (slug: string) => {
@@ -489,7 +561,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
           size="sm"
           variant="soft"
           leftIcon={Plus}
-          disabled={isActionPending}
+          disabled={isActionPending || accessDenied}
           onClick={handleNewDocument}
         >
           New
@@ -528,7 +600,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
         </Flex>
       </Surface>
 
-      {error && (
+      {(isError || (!isFetching && !data)) && (
         <ErrorState
           title="Failed to load documents."
           variant="compact"
@@ -537,7 +609,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
             <Button
               variant="soft"
               disabled={isFetching}
-              onClick={() => void refetchDocuments()}
+              onClick={resetDocuments}
             >
               Retry documents
             </Button>
@@ -570,12 +642,21 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
                   : undefined
               }
               isExpandedLoading={
-                expandedSlug === doc.slug &&
-                (isExpandedFetching ||
-                  (!isExpandedError && expandedDoc?.slug !== doc.slug))
+                expandedSlug === doc.slug && isExpandedFetching
               }
-              isExpandedError={expandedSlug === doc.slug && isExpandedError}
-              onRetryExpanded={() => void refetchExpanded()}
+              isExpandedError={
+                expandedSlug === doc.slug &&
+                (isExpandedError || isExpandedUninitialized)
+              }
+              isExpandedStale={Boolean(
+                expandedSlug === doc.slug &&
+                  expandedDoc &&
+                  (doc.version > expandedDoc.version ||
+                    doc.created_at !== expandedDoc.created_at),
+              )}
+              onReloadExpanded={() =>
+                void getContent({ taskId, slug: doc.slug })
+              }
               isActionPending={isActionPending}
               hasDeleteError={
                 actionError?.taskId === taskId &&
@@ -589,7 +670,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
               onDelete={handleDelete}
             />
           ))
-        ) : !error ? (
+        ) : data ? (
           <Text as="div" className={styles.emptyState}>
             {sorted.length === 0
               ? "No documents yet. Click + New to create a reference document."
@@ -602,11 +683,16 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
         taskId={taskId}
         mode={editorMode}
         slug={editorSlug}
-        open={editorOpen}
+        summary={editorSummary}
+        documentMissing={Boolean(data && editorSlug && !editorSummary)}
+        open={editorOpen && !accessDenied}
         onOpenChange={setEditorOpen}
       />
 
-      <Dialog open={historyOpen} onOpenChange={handleHistoryOpenChange}>
+      <Dialog
+        open={historyOpen && !accessDenied}
+        onOpenChange={handleHistoryOpenChange}
+      >
         <Dialog.Content
           className={styles.historyDialog}
           maxHeight="calc(100dvh - var(--rf-space-5))"
@@ -615,14 +701,28 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
           <Dialog.Title>History: {historySlug}</Dialog.Title>
           <Flex gap="3" className={styles.historyBody}>
             <Flex direction="column" gap="2" className={styles.historyList}>
-              {isHistoryError ? (
+              {isHistoryStale && (
+                <Flex direction="column" gap="2" role="status">
+                  <Text size="2">Document history has changed.</Text>
+                  {!isHistoryError && (
+                    <Button
+                      variant="soft"
+                      disabled={isHistoryFetching}
+                      onClick={reloadHistory}
+                    >
+                      Reload history
+                    </Button>
+                  )}
+                </Flex>
+              )}
+              {isHistoryError || isHistoryUninitialized ? (
                 <ErrorState
                   title={`Failed to load history for ${historySlug ?? ""}.`}
                   retry={
                     <Button
                       variant="soft"
                       disabled={isHistoryFetching}
-                      onClick={() => void refetchHistory()}
+                      onClick={reloadHistory}
                     >
                       Retry history
                     </Button>
@@ -643,7 +743,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
                       selectedHistoryVersion === entry.version &&
                         styles.historyVersionButtonActive,
                     )}
-                    onClick={() => setSelectedHistoryVersion(entry.version)}
+                    onClick={() => loadHistoricalContent(entry.version)}
                   >
                     <Text size="2" weight="medium" as="span">
                       v{entry.version}
@@ -668,7 +768,7 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
                 <Text size="2" className={styles.mutedText}>
                   Select a version to view its content.
                 </Text>
-              ) : isHistoryDocError ? (
+              ) : isHistoryDocError || isHistoryDocUninitialized ? (
                 <ErrorState
                   title={`Failed to load historical content for ${
                     historySlug ?? ""
@@ -677,13 +777,15 @@ export const DocumentsPanel: React.FC<DocumentsPanelProps> = ({ taskId }) => {
                     <Button
                       variant="soft"
                       disabled={isHistoryDocFetching}
-                      onClick={() => void refetchHistoryDoc()}
+                      onClick={() =>
+                        loadHistoricalContent(selectedHistoryVersion, true)
+                      }
                     >
                       Retry historical content
                     </Button>
                   }
                 />
-              ) : isHistoryContentLoading ? (
+              ) : isHistoryDocFetching ? (
                 <div className={styles.inlineLoading}>
                   <Spinner size="sm" />
                 </div>

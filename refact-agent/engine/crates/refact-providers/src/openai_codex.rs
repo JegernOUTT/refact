@@ -11,8 +11,7 @@ use refact_core::provider_types::{available_model_from_catalog_and_live, LiveMod
 use refact_core::model_caps::ModelCapabilities;
 use refact_core::llm_types::WireFormat;
 use crate::llm_http_retry::{
-    insert_llm_http_header_retry_config, LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT,
-    LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
+    insert_llm_http_header_retry_config, LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT,
 };
 use crate::openai_codex_oauth::OAuthTokens;
 use crate::traits::{
@@ -57,10 +56,6 @@ fn default_http_response_header_retry_enabled() -> bool {
 
 fn default_http_response_header_retry_timeout_seconds() -> u64 {
     LLM_HTTP_HEADER_RETRY_TIMEOUT_SECONDS_DEFAULT
-}
-
-fn default_http_response_header_retry_max_attempts() -> usize {
-    LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_DEFAULT
 }
 
 /// Resolves models.dev capabilities for an id the live API already returned.
@@ -108,8 +103,6 @@ pub struct OpenAICodexProvider {
     pub http_response_header_retry_enabled: bool,
     #[serde(default = "default_http_response_header_retry_timeout_seconds")]
     pub http_response_header_retry_timeout_seconds: u64,
-    #[serde(default = "default_http_response_header_retry_max_attempts")]
-    pub http_response_header_retry_max_attempts: usize,
 }
 
 impl Default for OpenAICodexProvider {
@@ -123,8 +116,6 @@ impl Default for OpenAICodexProvider {
             http_response_header_retry_enabled: default_http_response_header_retry_enabled(),
             http_response_header_retry_timeout_seconds:
                 default_http_response_header_retry_timeout_seconds(),
-            http_response_header_retry_max_attempts:
-                default_http_response_header_retry_max_attempts(),
         }
     }
 }
@@ -1347,11 +1338,6 @@ fields:
     f_desc: "Seconds to wait for HTTP response headers or WebSocket connection before retrying."
     f_label: "Transport timeout, seconds"
     f_default: 10
-  http_response_header_retry_max_attempts:
-    f_type: integer
-    f_desc: "Maximum transport attempts before surfacing the timeout error."
-    f_label: "Max retry attempts"
-    f_default: 10
 oauth:
   supported: true
   methods:
@@ -1391,12 +1377,7 @@ available:
         if let Some(timeout_seconds) =
             Self::yaml_usize_field(&yaml, "http_response_header_retry_timeout_seconds")?
         {
-            self.http_response_header_retry_timeout_seconds = timeout_seconds.max(1) as u64;
-        }
-        if let Some(max_attempts) =
-            Self::yaml_usize_field(&yaml, "http_response_header_retry_max_attempts")?
-        {
-            self.http_response_header_retry_max_attempts = max_attempts.max(1);
+            self.http_response_header_retry_timeout_seconds = timeout_seconds as u64;
         }
         parse_enabled_models(&yaml, &mut self.enabled_models);
         parse_custom_models(&yaml, &mut self.custom_models);
@@ -1422,7 +1403,6 @@ available:
             "use_websocket": self.use_websocket,
             "http_response_header_retry_enabled": self.http_response_header_retry_enabled,
             "http_response_header_retry_timeout_seconds": self.http_response_header_retry_timeout_seconds,
-            "http_response_header_retry_max_attempts": self.http_response_header_retry_max_attempts,
             "enabled_models": self.enabled_models,
             "custom_models": self.custom_models
         })
@@ -1449,7 +1429,6 @@ available:
                     &mut extra_headers,
                     self.http_response_header_retry_enabled,
                     self.http_response_header_retry_timeout_seconds,
-                    self.http_response_header_retry_max_attempts,
                 );
                 (
                     "https://chatgpt.com/backend-api/codex/responses".to_string(),
@@ -1946,13 +1925,6 @@ mod tests {
                 .map(String::as_str),
             Some("120")
         );
-        assert_eq!(
-            runtime
-                .extra_headers
-                .get(crate::llm_http_retry::LLM_HTTP_HEADER_RETRY_MAX_ATTEMPTS_HEADER)
-                .map(String::as_str),
-            Some("10")
-        );
 
         p.use_websocket = true;
         let runtime = p.build_runtime().unwrap();
@@ -1980,7 +1952,6 @@ mod tests {
                 r#"
 http_response_header_retry_enabled: false
 http_response_header_retry_timeout_seconds: "7"
-http_response_header_retry_max_attempts: 12
 "#,
             )
             .unwrap(),
@@ -1989,17 +1960,12 @@ http_response_header_retry_max_attempts: 12
 
         assert!(!p.http_response_header_retry_enabled);
         assert_eq!(p.http_response_header_retry_timeout_seconds, 7);
-        assert_eq!(p.http_response_header_retry_max_attempts, 12);
 
         let settings = p.provider_settings_as_json();
         assert_eq!(settings["http_response_header_retry_enabled"], json!(false));
         assert_eq!(
             settings["http_response_header_retry_timeout_seconds"],
             json!(7)
-        );
-        assert_eq!(
-            settings["http_response_header_retry_max_attempts"],
-            json!(12)
         );
     }
 

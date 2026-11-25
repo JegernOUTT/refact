@@ -1,4 +1,7 @@
 import asyncio
+
+import aiohttp
+from event_bus_test_client import chat_events, fixture_command
 import json
 import os
 import uuid
@@ -11,14 +14,10 @@ from owned_engine import owned_engine, MODEL, native_messages
 
 
 async def _post_command(client: httpx.AsyncClient, base_url: str, chat_id: str, payload: dict) -> dict:
-    if payload.get("type") == "set_params":
+    if payload.get("type") == "set_params_versioned":
         payload = {**payload, "patch": {"model": MODEL, **payload["patch"]}}
-    response = await client.post(
-        f"{base_url}/v1/chats/{chat_id}/commands",
-        json={"client_request_id": str(uuid.uuid4()), **payload},
-    )
-    assert response.status_code in (200, 202), response.text
-    return response.json()
+    async with aiohttp.ClientSession() as transport:
+        return await fixture_command(transport, base_url, chat_id, payload)
 
 
 async def _init_workspace(client: httpx.AsyncClient, base_url: str) -> None:
@@ -29,32 +28,19 @@ async def _init_workspace(client: httpx.AsyncClient, base_url: str) -> None:
     assert response.status_code == 200, response.text
 
 
-async def _read_sse_event(lines) -> dict:
-    async for line in lines:
-        if line.startswith("data: "):
-            return json.loads(line[6:])
-    raise AssertionError("SSE stream ended before an event arrived")
-
-
 async def _collect_until(base_url: str, chat_id: str, predicate, timeout: float = 30.0) -> list[dict]:
     events: list[dict] = []
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream(
-            "GET",
-            f"{base_url}/v1/chats/subscribe",
-            params={"chat_id": chat_id},
-        ) as response:
-            assert response.status_code == 200, response.text
-            lines = response.aiter_lines()
+    async with aiohttp.ClientSession() as client:
+        async with chat_events(client, base_url, chat_id, timeout=timeout) as feed:
             deadline = asyncio.get_running_loop().time() + timeout
             while True:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     raise AssertionError(f"timed out waiting for events; saw {events!r}")
                 try:
-                    event = await asyncio.wait_for(_read_sse_event(lines), timeout=remaining)
+                    event = await asyncio.wait_for(anext(feed), timeout=remaining)
                 except TimeoutError:
-                    raise AssertionError(f"SSE timed out; saw {events!r}") from None
+                    raise AssertionError(f"event bus timed out; saw {events!r}") from None
                 events.append(event)
                 if predicate(events):
                     return events
@@ -116,7 +102,7 @@ async def _execute_tool(
     *,
     model_name: str = MODEL,
 ) -> list[dict]:
-    await _post_command(client, base_url, chat_id, {"type": "set_params", "patch": {"model": MODEL}})
+    await _post_command(client, base_url, chat_id, {"type": "set_params_versioned", "patch": {"model": MODEL}})
     assistant = {
         "role": "assistant",
         "content": "",

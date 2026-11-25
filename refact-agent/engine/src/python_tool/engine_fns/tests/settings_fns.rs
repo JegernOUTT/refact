@@ -13,7 +13,7 @@ async fn get_schema_diff_and_limits_read_the_fixture_project() {
     coordination(&dir, "python_max_llm_calls: 7\n");
     let m = run(
         &app,
-        "full = await engine('settings.get')\nassert full['ok'] and len(full['data']['settings']) > 200, full\ng = await engine('settings.get', keys=['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity', 'python_tool_enabled'])\ns = await engine('settings.schema')\nd = await engine('settings.diff')\nl = await engine('session.limits')\ni = await engine('system.info')\n[g['data'], s['data'], d['data'], l['data'], i['data']]",
+        "full = await engine('settings.get')\nassert full['ok'] and 'trajectory_writer_enabled' not in full['data']['settings'], full\nassert all(key in full['data']['settings'] for key in ['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity', 'python_tool_enabled']), full\ng = await engine('settings.get', keys=['python_max_llm_calls', 'max_queue_size', 'event_channel_capacity', 'python_tool_enabled'])\ns = await engine('settings.schema')\nd = await engine('settings.diff')\nl = await engine('session.limits')\ni = await engine('system.info')\n[g['data'], s['data'], d['data'], l['data'], i['data']]",
     )
     .await;
     let out = result(&m);
@@ -31,7 +31,7 @@ async fn get_schema_diff_and_limits_read_the_fixture_project() {
     assert_eq!(row(get, "event_channel_capacity")["restart_only"], true);
     assert_eq!(row(get, "python_tool_enabled")["value"], true);
     let schema = &out[1]["keys"];
-    assert!(schema.as_object().unwrap().len() > 200);
+    assert!(schema.get("trajectory_writer_enabled").is_none());
     for key in [
         "python_engine_read_enabled",
         "python_engine_change_enabled",

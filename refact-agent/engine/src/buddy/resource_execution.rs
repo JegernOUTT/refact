@@ -364,23 +364,6 @@ async fn registered_catalog_with_grant(
                 )),
             )
         }
-        "project_code" => {
-            let worktrees = crate::worktrees::service::WorktreeService::new(
-                app.paths.cache_dir.clone(),
-                project.canonical_root.clone().into(),
-            )
-            .map_err(ResourceError::ValidationFailed)?;
-            (
-                "checkpoint_isolated_candidate",
-                Arc::new(project_code::ProjectCodeAdapter::new(
-                    app.gcx,
-                    project,
-                    worktrees,
-                    bound_draft(runtime, spec).await?,
-                    materials,
-                )?),
-            )
-        }
         customization::ADAPTER_ID => {
             let files = customization::CustomizationFileAdapter::new(
                 project,

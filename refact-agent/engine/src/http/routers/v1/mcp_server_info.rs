@@ -1,18 +1,20 @@
-use axum::extract::Query;
-use axum::http::{Response, StatusCode};
-use axum::extract::State;
+use std::net::SocketAddr;
+
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, HeaderMap, Response, StatusCode};
+use axum::Json;
 use hyper::Body;
 use serde::{Deserialize, Serialize};
 
 use crate::app_state::AppState;
 use crate::custom_error::ScratchError;
-use crate::integrations::mcp::mcp_naming;
+use crate::integrations::mcp::{event_state, mcp_naming};
 use crate::integrations::mcp::session_mcp::{SessionMCP, MCPConnectionStatus};
 use crate::integrations::mcp::mcp_metrics::MCPServerMetrics;
 use crate::integrations::mcp::management::reconnect_mcp_server;
 
 #[derive(Deserialize)]
-pub struct McpServerInfoQuery {
+pub struct McpServerInfoRequest {
     pub config_path: String,
 }
 
@@ -63,16 +65,20 @@ pub(crate) struct McpServerInfoResponse {
     resources: Vec<McpResourceInfo>,
     prompts: Vec<McpPromptInfo>,
     capabilities: serde_json::Value,
-    logs_tail: Vec<String>,
     metrics: MCPServerMetrics,
     active_progress: Vec<crate::integrations::mcp::session_mcp::MCPProgressInfo>,
 }
 
 pub async fn handle_v1_mcp_server_info(
     State(app): State<AppState>,
-    Query(params): Query<McpServerInfoQuery>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(params): Json<McpServerInfoRequest>,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
-    let response = mcp_server_info(app.gcx.clone(), params.config_path.clone()).await?;
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
+    require_admitted(&app, &params.config_path)?;
+    let response = mcp_server_info(app.gcx.clone(), params.config_path).await?;
+    require_admitted(&app, &response.config_path)?;
 
     let payload = serde_json::to_string_pretty(&response).map_err(|e| {
         ScratchError::new(
@@ -83,15 +89,19 @@ pub async fn handle_v1_mcp_server_info(
 
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "private, no-store")
         .body(Body::from(payload))
         .unwrap())
 }
 
 pub async fn handle_v1_mcp_server_reconnect(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
+    event_state::authorize_operator(&app, &headers, peer.map(|peer| peer.0))?;
     let gcx = app.gcx.clone();
     let post = serde_json::from_slice::<McpServerReconnectRequest>(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -100,6 +110,7 @@ pub async fn handle_v1_mcp_server_reconnect(
         )
     })?;
 
+    require_admitted(&app, &post.config_path)?;
     reconnect_mcp_server(gcx, &post.config_path).await?;
 
     Ok(Response::builder()
@@ -109,6 +120,17 @@ pub async fn handle_v1_mcp_server_reconnect(
             serde_json::json!({"reconnect_triggered": true}).to_string(),
         ))
         .unwrap())
+}
+
+fn require_admitted(app: &AppState, path: &str) -> Result<(), ScratchError> {
+    if event_state::path_is_admitted(&app.gcx, path) {
+        Ok(())
+    } else {
+        Err(ScratchError::new(
+            StatusCode::NOT_FOUND,
+            "MCP config not found".into(),
+        ))
+    }
 }
 
 pub(crate) async fn mcp_server_info(
@@ -135,7 +157,6 @@ pub(crate) async fn mcp_server_info(
         tools_raw,
         resources_raw,
         prompts_raw,
-        logs_arc,
         metrics_arc,
         active_progress,
     ) = {
@@ -155,7 +176,6 @@ pub(crate) async fn mcp_server_info(
             mcp_session.mcp_tools.clone(),
             mcp_session.mcp_resources.clone(),
             mcp_session.mcp_prompts.clone(),
-            mcp_session.logs.clone(),
             mcp_session.metrics.clone(),
             {
                 let now_ms = std::time::SystemTime::now()
@@ -268,8 +288,6 @@ pub(crate) async fn mcp_server_info(
         })
         .collect();
 
-    let logs_tail = logs_arc.try_lock().map(|l| l.clone()).unwrap_or_default();
-
     let metrics = if let Ok(mut m) = metrics_arc.try_lock() {
         m.snapshot()
     } else {
@@ -287,7 +305,6 @@ pub(crate) async fn mcp_server_info(
         resources,
         prompts,
         capabilities: capabilities_json,
-        logs_tail,
         metrics,
         active_progress,
     })

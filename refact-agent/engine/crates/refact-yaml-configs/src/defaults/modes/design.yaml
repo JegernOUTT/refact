@@ -1,4 +1,4 @@
-schema_version: 36
+schema_version: 37
 id: design
 title: Design
 description: Evidence-driven UI implementation using the live design system and browser measurements
@@ -6,7 +6,6 @@ specific: false
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: true
   auto_approve_editing_tools: true
   auto_approve_dangerous_commands: false
 

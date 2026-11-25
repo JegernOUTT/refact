@@ -29,10 +29,8 @@ function defaultProps(source: BugReportSource): LogViewerProps {
     source,
     filter: "",
     levelFilter: "all",
-    paused: false,
     onFilterChange: vi.fn(),
     onLevelFilterChange: vi.fn(),
-    onTogglePaused: vi.fn(),
   };
 }
 

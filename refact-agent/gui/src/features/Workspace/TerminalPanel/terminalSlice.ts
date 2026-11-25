@@ -43,6 +43,7 @@ export type TerminalState = {
   activeProcessIdByChat: Record<string, string | null | undefined>;
   workbenchOpenByChat: Record<string, boolean | undefined>;
   recentlyClosedByChat: Record<string, string[] | undefined>;
+  listedByChat?: Record<string, string[] | undefined>;
 };
 
 const initialState: TerminalState = {
@@ -117,14 +118,12 @@ export const terminalSlice = createSlice({
     sessionsReattached: (state, action: PayloadAction<ChatSessionsPayload>) => {
       const { chatId, sessions } = action.payload;
       const knownIds = new Set(sessions.map((session) => session.process_id));
+      const listed = (state.listedByChat ??= {});
+      const previouslyListed = new Set(listed[chatId]);
+      listed[chatId] = Array.from(knownIds);
       const closedIds = new Set(state.recentlyClosedByChat[chatId]);
-      const finishedIds = new Set(
-        sessions
-          .filter((session) => isFinishedStatus(session.status))
-          .map((session) => session.process_id),
-      );
-      for (const session of (state.sessionsByChat[chatId] ?? []).slice()) {
-        if (finishedIds.has(session.process_id))
+      for (const session of sessions) {
+        if (isFinishedStatus(session.status))
           closeSession(state, chatId, session.process_id);
       }
       const reattachedSessions = [
@@ -134,7 +133,9 @@ export const terminalSlice = createSlice({
             !closedIds.has(session.process_id),
         ),
         ...(state.sessionsByChat[chatId] ?? []).filter(
-          (session) => !knownIds.has(session.process_id),
+          (session) =>
+            !knownIds.has(session.process_id) &&
+            !previouslyListed.has(session.process_id),
         ),
       ];
       const activeProcessId = state.activeProcessIdByChat[chatId];
@@ -201,6 +202,14 @@ export const terminalSlice = createSlice({
         state.workbenchOpenByChat[chatId] ?? false
       );
     },
+    resetTerminalProcesses: (state, action: PayloadAction<string>) => {
+      const chatId = action.payload;
+      Reflect.deleteProperty(state.sessionsByChat, chatId);
+      Reflect.deleteProperty(state.activeProcessIdByChat, chatId);
+      Reflect.deleteProperty(state.recentlyClosedByChat, chatId);
+      if (state.listedByChat)
+        Reflect.deleteProperty(state.listedByChat, chatId);
+    },
     clearTerminalChatState: (state, action: PayloadAction<string>) => {
       const { [action.payload]: _sessions, ...otherSessions } =
         state.sessionsByChat;
@@ -214,6 +223,8 @@ export const terminalSlice = createSlice({
       state.activeProcessIdByChat = otherActiveProcessIds;
       state.workbenchOpenByChat = otherWorkbenchOpen;
       state.recentlyClosedByChat = otherClosed;
+      if (state.listedByChat)
+        Reflect.deleteProperty(state.listedByChat, action.payload);
     },
   },
 });
@@ -222,6 +233,7 @@ export const {
   activeSessionChanged,
   clearTerminalChatState,
   completedSessionsReconciled,
+  resetTerminalProcesses,
   sessionAdded,
   sessionRemoved,
   sessionsReattached,

@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import {
   Bot,
   ChevronDown,
@@ -22,7 +22,7 @@ import {
   isReviewConflict,
   reviewErrorMessage,
   useCancelReviewRunMutation,
-  useGetReviewBlobQuery,
+  reviewApi,
   type BlobRef,
   type Evidence,
   type Material,
@@ -37,7 +37,13 @@ import {
   label,
 } from "./labels";
 import { newRequestKey, shortOid } from "./model";
-import { useReviewReadOnly } from "./readOnly";
+import {
+  useReviewAuthority,
+  useReviewReadOnly,
+  useReviewCacheArgs,
+  useReviewReadSubscription,
+} from "./readOnly";
+import { isStaleReviewRead } from "./reviewAdmission";
 import styles from "./Review.module.css";
 
 export function Drawer({
@@ -102,14 +108,25 @@ function BlobViewer({
   name: string;
 }) {
   const [open, setOpen] = useState(false);
-  const { data, error, isFetching } = useGetReviewBlobQuery(
-    { reviewId, digest: blob.digest },
-    { skip: !open },
+  const queryArgs = useMemo(
+    () => ({ reviewId, digest: blob.digest }),
+    [reviewId, blob.digest],
   );
+  const args = useReviewCacheArgs(queryArgs);
+  const endpoint = reviewApi.endpoints.getReviewBlob;
+  const {
+    currentData: data,
+    error,
+    isFetching,
+  } = endpoint.useQueryState(args, {
+    skip: !open || args.cacheOwner === undefined,
+  });
+  const staleRead = isStaleReviewRead(error);
+  useReviewReadSubscription(endpoint, args, open, error);
   let body: ReactNode = null;
   if (open) {
     if (isFetching) body = <span className={styles.meta}>Loading…</span>;
-    else if (error) {
+    else if (error && !staleRead && !data) {
       body = <p className={styles.errorText}>{reviewErrorMessage(error)}</p>;
     } else if (data?.kind === "binary") {
       body = (
@@ -464,8 +481,10 @@ export function SourcesAndEvidence({
 function RunItem({ review, run }: { review: Review; run: Run }) {
   const [cancelRun, { isLoading }] = useCancelReviewRunMutation();
   const readOnly = useReviewReadOnly();
+  const pin = useReviewAuthority();
   const [error, setError] = useState<string | null>(null);
   const cancel = async () => {
+    if (!pin()) return;
     setError(null);
     const result = await cancelRun({
       reviewId: review.id,

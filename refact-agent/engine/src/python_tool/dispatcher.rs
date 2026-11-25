@@ -988,14 +988,14 @@ impl NestedDispatcher {
             )
         };
         let native_abort = Arc::new(AtomicBool::new(false));
-        let (nested_context, outer_abort) = {
+        let nested_context = {
             let mut context = c.ccx.lock().await;
-            let outer_abort = context.abort_flag.clone();
             let mut nested = context
                 .freeze_tool_job(&call.id, native_abort.clone())
                 .map_err(|e| ("RuntimeError", e, false))?;
             nested.execution_abort = native_abort.clone();
-            (Arc::new(AMutex::new(nested)), outer_abort)
+            nested.execution_cancellation = c.cancel.clone();
+            Arc::new(AMutex::new(nested))
         };
         let calls = [call.clone()];
         let app = c.app.clone();
@@ -1056,15 +1056,7 @@ impl NestedDispatcher {
         });
         tokio::select! {
             result = &mut execution => result.map(|r| (r.0, false)).map_err(|e| ("RuntimeError", e.to_string(), true)),
-            _ = async {
-                loop {
-                    if outer_abort.load(Ordering::Acquire) { break; }
-                    tokio::select! {
-                        _ = c.cancel.cancelled() => break,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
-                    }
-                }
-            } => {
+            _ = c.cancel.cancelled() => {
                 native_abort.store(true, Ordering::Release);
                 // Cancellation is a request, not proof of terminal execution. Keep the
                 // outer owner (and semaphore permit) alive until the drainer settles;
@@ -1080,14 +1072,8 @@ impl NestedDispatcher {
                             tracing::warn!(chat_id = %c.chat_id, run_id = %c.run_id,
                                 "cancelled Python run waiting for nested execution to settle");
                         }
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
-                            // Only engine shutdown may escape this drain. Admission is
-                            // permanently closed then; the spawned drainer still owns
-                            // ParentRegistration until its execution actually ends.
-                            if crate::tools::tool_python::engine_shutting_down(&c.app) {
-                                break;
-                            }
-                        }
+                        _ = c.app.gcx.shutdown.cancelled() => break,
+                        _ = c.app.runtime.tool_jobs.scopes.shutdown_requested() => break,
                     }
                 }
                 Err(("RuntimeError", "python run cancelled".into(), true))

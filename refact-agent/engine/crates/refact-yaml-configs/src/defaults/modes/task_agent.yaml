@@ -1,4 +1,4 @@
-schema_version: 40
+schema_version: 41
 id: task_agent
 title: Task Agent
 description: Execute single task card
@@ -6,7 +6,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: true
   auto_approve_editing_tools: true
   auto_approve_dangerous_commands: true
 

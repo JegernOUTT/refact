@@ -9,3 +9,5 @@ pub use runtime::{
     JobBinding, JobEvent, JobReceipt, JobResult, JobRuntime, JobSnapshot, JobStatus, Submission,
     RESULT_NOT_KEPT, RESULT_RETENTION_BYTES, TERMINAL_RECORD_CAP,
 };
+
+pub(crate) use runtime::TerminalRef;

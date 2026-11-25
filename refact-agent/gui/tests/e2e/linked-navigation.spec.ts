@@ -92,7 +92,6 @@ function snapshotEvent(chatId: string): string {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: false,
       is_title_generated: true,
       task_meta: taskMeta[chatId],
     },

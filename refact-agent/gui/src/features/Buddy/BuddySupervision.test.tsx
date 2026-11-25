@@ -1,9 +1,9 @@
-import { StrictMode } from "react";
+import { StrictMode, type ReactElement } from "react";
 import { act } from "react-dom/test-utils";
 import { useBuddyEditorialDelivery } from "./useBuddyEditorialDelivery";
+import { buddyEditorialApi } from "../../services/refact/buddyEditorial";
 import { updateConfig } from "../Config/configSlice";
 import { http, HttpResponse } from "msw";
-import { setupListeners } from "@reduxjs/toolkit/query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { resetBuddyPersistentState } from "./ui";
@@ -11,13 +11,37 @@ import { setUpStore } from "../../app/store";
 import { fireEvent, render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { BuddySupervision } from "./BuddySupervision";
+import { BuddyHome } from "./BuddyHome";
+import { selectActiveSpeech } from "./buddySlice";
+import { useBuddyStateBridge } from "./bus/useBuddyStateBridge";
+import {
+  installBuddyHomeHandlers,
+  makeSnapshot,
+  operatorStatus,
+} from "./__tests__/buddyHomeFixtures";
+import { buddyStateFrame } from "./__tests__/buddyStateBusFixture";
+import {
+  buddyBusConfig,
+  installBuddyBus,
+  operatorFrame,
+  startBuddyBus,
+  stopBuddyBuses,
+  supervisionFrame,
+} from "./__tests__/buddyBusFixture";
 import type {
   MandateRequest,
   SupervisionContext,
 } from "../../services/refact/buddySupervision";
 
+vi.mock("./BuddyCharacter", async () => {
+  const { mockBuddyCharacterModule } = await import(
+    "./__tests__/buddyHomeFixtures"
+  );
+  return mockBuddyCharacterModule();
+});
+
 const config = {
-  config: { host: "vscode" as const, lspPort: 8001, themeProps: {} },
+  config: buddyBusConfig,
 };
 const context: SupervisionContext = {
   schema_version: 1,
@@ -38,7 +62,37 @@ const context: SupervisionContext = {
 };
 HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
-afterEach(() => resetBuddyPersistentState());
+afterEach(() => {
+  stopBuddyBuses();
+  resetBuddyPersistentState();
+});
+function mount(ui: ReactElement, frames = [supervisionFrame(context)]) {
+  const bus = installBuddyBus(frames);
+  const store = setUpStore(config);
+  const view = render(ui, { store });
+  act(() => startBuddyBus(store));
+  return { ...view, bus };
+}
+function nativeStatus(link: { mandate_id: string }) {
+  return {
+    project: context.project,
+    worker: context.worker,
+    link,
+    native_goal: { status: "paused" },
+    native_worker: null,
+    native_worker_goal: null,
+    coverage: "Native observations only",
+    host_wake_supported: false,
+    daemon_wake_supported: false,
+  };
+}
+const editorialContext = {
+  ...context,
+  features: { ...context.features, editorial: true },
+};
+const changeVisibility = () => {
+  document.dispatchEvent(new Event(["visibility", "change"].join("")));
+};
 async function openGrantForm() {
   fireEvent.click(
     await screen.findByRole("button", { name: /work on its own/ }),
@@ -72,27 +126,28 @@ describe("Buddy supervision controls", () => {
         return HttpResponse.json({});
       }),
     );
-    let reads = 0;
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () => {
-        reads++;
-        return HttpResponse.json({
-          schema_version: 1,
-          project: null,
-          worker: null,
-          authenticated_owner: null,
-          features: {
-            storage: false,
-            supervision: false,
-            editorial: false,
-            actions: false,
-            improvement: false,
-          },
-        });
+    const { bus } = mount(<BuddySupervision />, [
+      supervisionFrame({
+        schema_version: 1,
+        project: null,
+        worker: null,
+        authenticated_owner: null,
+        features: {
+          storage: false,
+          supervision: false,
+          editorial: false,
+          actions: false,
+          improvement: false,
+        },
       }),
+    ]);
+    await waitFor(() =>
+      expect(
+        bus.controls
+          .flatMap((control) => control.replace ?? [])
+          .map((entry) => entry.topic),
+      ).toContain("buddy.supervision"),
     );
-    render(<BuddySupervision />, { preloadedState: config });
-    await waitFor(() => expect(reads).toBeGreaterThan(0));
     expect(screen.queryByLabelText("Buddy supervision")).toBeNull();
     expect(
       screen.queryByRole("button", { name: /work on its own/ }),
@@ -103,79 +158,37 @@ describe("Buddy supervision controls", () => {
     expect(writes).toBe(0);
   });
 
-  it("pauses context polling while hidden and resumes immediately when visible", async () => {
+  it("does not fetch context on visibility changes and replaces it from the bus", async () => {
     let reads = 0;
-    const originalVisibility = Object.getOwnPropertyDescriptor(
-      document,
-      "visibilityState",
-    );
-    let visibility: DocumentVisibilityState = "visible";
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibility,
-    });
     server.use(
-      http.get("*/v1/buddy/supervision/context", () => {
-        reads += 1;
-        return HttpResponse.json(context);
+      http.get("*/v1/buddy/*", () => {
+        reads++;
+        return HttpResponse.json({}, { status: 404 });
       }),
     );
-    vi.useFakeTimers();
-    const store = setUpStore(config);
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(<BuddySupervision />, { store });
-    try {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(12500);
-      });
-      const visibleReads = reads;
-      expect(visibleReads).toBeGreaterThanOrEqual(3);
-      act(() => {
-        visibility = "hidden";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      expect(reads).toBe(visibleReads);
-      act(() => {
-        visibility = "visible";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(reads).toBe(visibleReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      expect(reads).toBe(visibleReads + 2);
-    } finally {
-      stopListeners();
-      view.unmount();
-      vi.useRealTimers();
-      if (originalVisibility)
-        Object.defineProperty(document, "visibilityState", originalVisibility);
-      else Reflect.deleteProperty(document, "visibilityState");
-    }
+    const { bus } = mount(<BuddySupervision />);
+    await screen.findByRole("button", { name: /work on its own/ });
+    act(changeVisibility);
+    expect(reads).toBe(0);
+    act(() =>
+      bus.push(
+        supervisionFrame({ ...context, authenticated_owner: null }, [], 2),
+      ),
+    );
+    expect(
+      await screen.findByText(/Only this project's signed-in owner/),
+    ).toBeVisible();
+    act(changeVisibility);
+    act(() => bus.push(supervisionFrame(context, [], 3)));
+    expect(
+      await screen.findByRole("button", { name: /work on its own/ }),
+    ).toBeVisible();
+    expect(reads).toBe(0);
+    expect(bus.requests).toHaveLength(1);
   });
 
-  it("pauses mandate-status polling while hidden and resumes immediately", async () => {
-    let statusReads = 0;
-    const originalVisibility = Object.getOwnPropertyDescriptor(
-      document,
-      "visibilityState",
-    );
-    let visibility: DocumentVisibilityState = "visible";
-    Object.defineProperty(document, "visibilityState", {
-      configurable: true,
-      get: () => visibility,
-    });
+  it("observes a mandate without per-id reads and never infers completion from missing status", async () => {
+    let reads = 0;
     const link = {
       schema_version: 1,
       project: context.project,
@@ -190,107 +203,79 @@ describe("Buddy supervision controls", () => {
       pause_requested: false,
     };
     server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
-      http.get("*/v1/buddy/supervision/mandates/mandate-1/status", () => {
-        statusReads += 1;
-        return HttpResponse.json({
-          project: context.project,
-          worker: context.worker,
-          link,
-          native_goal: { status: "paused" },
-          native_worker: null,
-          native_worker_goal: null,
-          coverage: "Native observations only",
-          host_wake_supported: false,
-          daemon_wake_supported: false,
-        });
+      http.get("*/v1/buddy/*", () => {
+        reads++;
+        return HttpResponse.json({}, { status: 404 });
       }),
     );
-    const store = setUpStore(config);
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(<BuddySupervision />, { store });
-    try {
-      await openGrantForm();
-      fireEvent.change(screen.getByLabelText("Existing permission ID"), {
-        target: { value: "mandate-1" },
-      });
-      vi.useFakeTimers();
-      fireEvent.click(
-        screen.getByRole("button", { name: "Check existing permission" }),
-      );
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(12500);
-      });
-      const visibleReads = statusReads;
-      expect(visibleReads).toBeGreaterThanOrEqual(3);
-      act(() => {
-        visibility = "hidden";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      expect(statusReads).toBe(visibleReads);
-      act(() => {
-        visibility = "visible";
-        document.dispatchEvent(new Event("visibilitychange"));
-        window.dispatchEvent(new Event("visibilitychange"));
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(statusReads).toBe(visibleReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      expect(statusReads).toBe(visibleReads + 2);
-    } finally {
-      stopListeners();
-      view.unmount();
-      vi.useRealTimers();
-      if (originalVisibility)
-        Object.defineProperty(document, "visibilityState", originalVisibility);
-      else Reflect.deleteProperty(document, "visibilityState");
-    }
+    const { bus } = mount(<BuddySupervision />);
+    await openGrantForm();
+    fireEvent.change(screen.getByLabelText("Existing permission ID"), {
+      target: { value: link.mandate_id },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: "Check existing permission" }),
+    );
+    expect(screen.getByText(/Status not reported/)).toBeVisible();
+    act(changeVisibility);
+    act(() =>
+      bus.push(
+        supervisionFrame(
+          context,
+          [{ mandate_id: link.mandate_id, status: nativeStatus(link) }],
+          2,
+        ),
+      ),
+    );
+    expect(await screen.findByText("Native observations only")).toBeVisible();
+    expect(screen.getByText(/No verified delivery yet/)).toBeVisible();
+    act(changeVisibility);
+    act(() =>
+      bus.push(
+        supervisionFrame(
+          context,
+          [{ mandate_id: link.mandate_id, status: null }],
+          3,
+        ),
+      ),
+    );
+    expect(await screen.findByText(/Status not reported/)).toBeVisible();
+    expect(screen.queryByText(/Verified delivery:/)).toBeNull();
+    expect(reads).toBe(0);
+    expect(bus.requests).toHaveLength(1);
   });
 
   it("surfaces a failed context load as an error with a retry, never as a silent panel", async () => {
-    let reads = 0;
-    let offline = true;
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () => {
-        reads++;
-        return offline
-          ? HttpResponse.json({}, { status: 503 })
-          : HttpResponse.json(context);
-      }),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    const { bus } = mount(<BuddySupervision />, [supervisionFrame(null)]);
     expect(
       await screen.findByText("Couldn't load supervision."),
     ).toBeInTheDocument();
-    const seen = reads;
-    offline = false;
+    const seen = bus.controls.length;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(bus.controls.length).toBeGreaterThan(seen));
+    act(() => bus.push(supervisionFrame(context, [], 2)));
     expect(
       await screen.findByRole("button", { name: /work on its own/ }),
     ).toBeInTheDocument();
-    expect(reads).toBeGreaterThan(seen);
+    expect(bus.requests).toHaveLength(1);
+  });
+
+  it("fails closed when supervision is not available on the connection", async () => {
+    const denied = {
+      ...supervisionFrame(null),
+      type: "unavailable" as const,
+      payload: { code: "unsupported_topic" },
+    };
+    const { bus } = mount(<BuddySupervision />, [denied]);
+    expect(await screen.findByText("Couldn't load supervision.")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /work on its own/ }),
+    ).toBeNull();
+    expect(bus.controls.flatMap((control) => control.reset ?? [])).toEqual([]);
   });
 
   it("keeps the grant form collapsed until it is explicitly opened", async () => {
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />);
     await screen.findByRole("button", { name: /work on its own/ });
     expect(screen.queryByLabelText("Model ID")).toBeNull();
     expect(
@@ -301,12 +286,9 @@ describe("Buddy supervision controls", () => {
   });
 
   it("shows only the missing-owner reason instead of a dead form", async () => {
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json({ ...context, authenticated_owner: null }),
-      ),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />, [
+      supervisionFrame({ ...context, authenticated_owner: null }),
+    ]);
 
     const reason = await screen.findByText(
       "Only this project's signed-in owner can grant a permission.",
@@ -320,12 +302,7 @@ describe("Buddy supervision controls", () => {
   });
 
   it("keeps the whole read-tool list out of the worker scope options", async () => {
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />);
     await openGrantForm();
     const user = userEvent.setup();
     await user.click(screen.getByRole("combobox", { name: "What it may do" }));
@@ -342,15 +319,12 @@ describe("Buddy supervision controls", () => {
   });
 
   it("explains unavailable storage without offering the permission form", async () => {
-    server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json({
-          ...context,
-          features: { ...context.features, storage: false },
-        }),
-      ),
-    );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />, [
+      supervisionFrame({
+        ...context,
+        features: { ...context.features, storage: false },
+      }),
+    ]);
     expect(
       await screen.findByText(/Buddy storage is unavailable/),
     ).toBeInTheDocument();
@@ -362,9 +336,6 @@ describe("Buddy supervision controls", () => {
   it("requires renewed confirmation after editing and never repeats uncertain grant", async () => {
     let writes = 0;
     server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
       http.post("*/v1/buddy/supervision/mandates", () => {
         writes++;
         return HttpResponse.json({}, { status: 503 });
@@ -373,7 +344,7 @@ describe("Buddy supervision controls", () => {
         HttpResponse.json({}, { status: 409 }),
       ),
     );
-    render(<BuddySupervision />, { preloadedState: config });
+    mount(<BuddySupervision />);
     await openGrantForm();
     fillGrant();
     fireEvent.change(screen.getByLabelText("Maximum turns (1–100)"), {
@@ -417,9 +388,6 @@ describe("Buddy supervision controls", () => {
       delivery_run_id: null,
     };
     server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json(context),
-      ),
       http.post("*/v1/buddy/supervision/mandates", async ({ request }) => {
         grant = (await request.json()) as MandateRequest;
         link.mandate_id = grant.mandate.mandate_id;
@@ -441,25 +409,12 @@ describe("Buddy supervision controls", () => {
           return HttpResponse.json(link);
         },
       ),
-      http.get("*/v1/buddy/supervision/mandates/:id/status", () =>
-        HttpResponse.json({
-          project: context.project,
-          worker: context.worker,
-          link,
-          native_goal: { status: "paused" },
-          native_worker: null,
-          native_worker_goal: null,
-          coverage: "Native observations only",
-          host_wake_supported: false,
-          daemon_wake_supported: false,
-        }),
-      ),
       http.post("*/v1/buddy/supervision/mandates/:id/spawn", () => {
         spawns++;
         return HttpResponse.json(link);
       }),
     );
-    render(<BuddySupervision />, { preloadedState: config });
+    const { bus } = mount(<BuddySupervision />);
     await openGrantForm();
     fillGrant();
     fireEvent.click(screen.getByRole("button", { name: "Grant permission" }));
@@ -474,6 +429,16 @@ describe("Buddy supervision controls", () => {
       { target: { value: "Explain limitations" } },
     );
     fireEvent.click(screen.getByRole("button", { name: "Set goal (paused)" }));
+    await waitFor(() => expect(intake).toBeDefined());
+    act(() =>
+      bus.push(
+        supervisionFrame(
+          context,
+          [{ mandate_id: link.mandate_id, status: nativeStatus(link) }],
+          2,
+        ),
+      ),
+    );
     await screen.findByText("Native observations only");
     expect(intake).toEqual({
       content: "Explain the design",
@@ -489,8 +454,13 @@ describe("Buddy supervision controls", () => {
 
 const speech = {
   id: "speech-1",
-  text: "Evidence-backed editorial message",
+  text: "Synthetic passive editorial fixture",
   editorial_delivery_required: true,
+};
+const winningClaim = {
+  claimed: true,
+  permission_granted: false,
+  text: "Synthetic authorized editorial fixture",
 };
 function Delivery({
   surface = "panel",
@@ -516,6 +486,101 @@ function Delivery({
   );
 }
 describe("editorial HTTP integration", () => {
+  it("renders only the winning text in the visible Buddy Home note and withholds expired offers", async () => {
+    installBuddyHomeHandlers();
+    const claims: unknown[] = [];
+    server.use(
+      http.post("*/v1/buddy/editorial/claim", async ({ request }) => {
+        claims.push(await request.json());
+        return HttpResponse.json(winningClaim);
+      }),
+    );
+    const passive = {
+      ...speech,
+      id: "expired-speech",
+      created_at: "2024-01-01T00:00:00Z",
+      mood: "neutral",
+      persistent: false,
+      ttl_seconds: 1,
+      scope: "global",
+      controls: [],
+    };
+    function HomeWithBridge() {
+      useBuddyStateBridge(true);
+      return <BuddyHome />;
+    }
+    const { bus, store, user } = mount(<HomeWithBridge />, [
+      buddyStateFrame(makeSnapshot(undefined, { active_speech: passive })),
+      supervisionFrame(editorialContext),
+      operatorFrame(operatorStatus("disabled")),
+    ]);
+    await screen.findByTestId("buddy-home-overview");
+    expect(claims).toHaveLength(0);
+    expect(screen.queryByText(speech.text)).toBeNull();
+    expect(screen.queryByText(winningClaim.text)).toBeNull();
+    await user.click(screen.getByRole("tab", { name: "Activity" }));
+    await screen.findByRole("tab", { name: "Activity", selected: true });
+    const live = {
+      ...passive,
+      id: speech.id,
+      created_at: new Date().toISOString(),
+      ttl_seconds: 60,
+    };
+    act(() => {
+      bus.push(
+        buddyStateFrame(
+          makeSnapshot(undefined, { active_speech: live }),
+          {},
+          2,
+        ),
+      );
+    });
+    await waitFor(() =>
+      expect(selectActiveSpeech(store.getState())?.id).toBe(live.id),
+    );
+    expect(claims).toHaveLength(0);
+    await user.click(screen.getByRole("tab", { name: "Home" }));
+    expect(await screen.findAllByText(winningClaim.text)).toHaveLength(1);
+    expect(screen.getByLabelText("Buddy editorial message")).toHaveTextContent(
+      winningClaim.text,
+    );
+    expect(screen.queryByText(speech.text)).toBeNull();
+    expect(claims).toEqual([
+      {
+        project: context.project,
+        worker: context.worker,
+        speech_id: speech.id,
+        surface: "panel",
+      },
+    ]);
+  });
+
+  it("never claims or displays editorial speech when the supervision topic is denied", async () => {
+    let claims = 0;
+    server.use(
+      http.post("*/v1/buddy/editorial/claim", () => {
+        claims++;
+        return HttpResponse.json(winningClaim);
+      }),
+    );
+    const denied = {
+      ...supervisionFrame(null),
+      type: "unavailable" as const,
+      payload: { code: "unauthorized" },
+    };
+    const { bus, store } = mount(<Delivery />, [denied]);
+    await waitFor(() =>
+      expect(
+        Object.values(store.getState().eventBus.byKey).some(
+          (entry) => entry?.frame?.type === "unavailable",
+        ),
+      ).toBe(true),
+    );
+    expect(screen.queryByText(speech.text)).toBeNull();
+    expect(screen.queryByText(winningClaim.text)).toBeNull();
+    expect(claims).toBe(0);
+    expect(bus.controls.flatMap((control) => control.reset ?? [])).toEqual([]);
+  });
   it("claims once before text delivery and records explicit feedback with project and worker", async () => {
     const claims: unknown[] = [],
       feedback: unknown[] = [];
@@ -526,32 +591,31 @@ describe("editorial HTTP integration", () => {
       finish = resolve;
     });
     server.use(
-      http.get("*/v1/buddy/supervision/context", () =>
-        HttpResponse.json({
-          ...context,
-          features: { ...context.features, editorial: true },
-        }),
-      ),
       http.post("*/v1/buddy/editorial/claim", async ({ request }) => {
         claims.push(await request.json());
         await gate;
-        return HttpResponse.json({ claimed: true, permission_granted: false });
+        return HttpResponse.json(winningClaim);
       }),
       http.post("*/v1/buddy/editorial/feedback", async ({ request }) => {
         feedback.push(await request.json());
         return HttpResponse.json({ recorded: true, permission_granted: false });
       }),
     );
-    render(
+    const { store } = mount(
       <StrictMode>
         <Delivery />
       </StrictMode>,
-      { preloadedState: config },
+      [supervisionFrame(editorialContext)],
     );
     await waitFor(() => expect(claims).toHaveLength(1));
     expect(screen.queryByText(speech.text)).toBeNull();
+    expect(screen.queryByText(winningClaim.text)).toBeNull();
     finish();
-    await screen.findByText(speech.text);
+    expect(await screen.findAllByText(winningClaim.text)).toHaveLength(1);
+    expect(screen.queryByText(speech.text)).toBeNull();
+    expect(store.getState()[buddyEditorialApi.reducerPath].mutations).toEqual(
+      {},
+    );
     expect(claims[0]).toEqual({
       project: context.project,
       worker: context.worker,
@@ -568,34 +632,33 @@ describe("editorial HTTP integration", () => {
       feedback: "useful",
     });
   });
-  it.each([false, "offline", "permission"])(
-    "withholds denied or invalid acknowledgement %s without retry",
-    async (value) => {
+  it.each([
+    ["denied", { claimed: false, permission_granted: false }, 200],
+    ["offline", {}, 503],
+    ["foreign scope", winningClaim, 409],
+    ["permission", { ...winningClaim, permission_granted: true }, 200],
+    ["missing text", { claimed: true, permission_granted: false }, 200],
+    ["invalid text", { ...winningClaim, text: 1 }, 200],
+    ["text on a losing claim", { ...winningClaim, claimed: false }, 200],
+  ])(
+    "withholds denied or invalid acknowledgement (%s) without retry",
+    async (_reason, value, status) => {
       let claims = 0;
       server.use(
-        http.get("*/v1/buddy/supervision/context", () =>
-          HttpResponse.json({
-            ...context,
-            features: { ...context.features, editorial: true },
-          }),
-        ),
         http.post("*/v1/buddy/editorial/claim", () => {
           claims++;
-          return value === "offline"
-            ? HttpResponse.json({}, { status: 503 })
-            : HttpResponse.json({
-                claimed: value === "permission",
-                permission_granted: value === "permission",
-              });
+          return HttpResponse.json(value, { status });
         }),
       );
-      const view = render(<Delivery />, { preloadedState: config });
+      const view = mount(<Delivery />, [supervisionFrame(editorialContext)]);
       await waitFor(() => expect(claims).toBe(1));
       await act(async () => {
         await Promise.resolve();
       });
       view.rerender(<Delivery />);
       expect(screen.queryByText(speech.text)).toBeNull();
+      expect(screen.queryByText(winningClaim.text)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Helpful" })).toBeNull();
       expect(claims).toBe(1);
     },
   );
@@ -617,27 +680,30 @@ describe("editorial HTTP integration", () => {
       finish = resolve;
     });
     server.use(
-      http.get("http://127.0.0.1:8001/v1/buddy/supervision/context", () =>
-        HttpResponse.json({
-          ...context,
-          features: { ...context.features, editorial: true },
-        }),
-      ),
       http.post("*/v1/buddy/editorial/claim", async () => {
         started = true;
         await gate;
-        return HttpResponse.json({ claimed: true, permission_granted: false });
+        return HttpResponse.json(winningClaim);
       }),
     );
-    const view = render(<Delivery />, { preloadedState: config });
+    const view = mount(<Delivery />, [supervisionFrame(editorialContext)]);
+    server.use(
+      http.get(
+        "http://127.0.0.1:8002/v1/event-bus",
+        () => new HttpResponse(null, { status: 401 }),
+      ),
+    );
     await waitFor(() => expect(started).toBe(true));
     act(() => {
-      view.store.dispatch(updateConfig({ lspPort: 8002 }));
+      view.store.dispatch(
+        updateConfig({ lspUrl: "http://127.0.0.1:8002", lspPort: 8002 }),
+      );
     });
     await act(async () => {
       finish();
       await gate;
     });
     expect(screen.queryByText(speech.text)).toBeNull();
+    expect(screen.queryByText(winningClaim.text)).toBeNull();
   });
 });

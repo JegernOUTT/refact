@@ -53,11 +53,18 @@ describe("Customization form numeric fields", () => {
     setupModeHandlers();
     const onPatch = vi.fn();
     const { user } = render(
-      <ModeForm config={{ ui: { order: 3 } }} onPatch={onPatch} />,
+      <ModeForm
+        config={{
+          ui: { order: 3 },
+          thread_defaults: { checkpoints_enabled: true },
+        }}
+        onPatch={onPatch}
+      />,
       { preloadedState: CONFIG_STATE },
     );
 
     await user.click(screen.getByRole("button", { name: "Advanced" }));
+    expect(screen.queryByText("Checkpoints")).not.toBeInTheDocument();
     fireEvent.change(screen.getByDisplayValue("3"), {
       target: { value: "abc" },
     });

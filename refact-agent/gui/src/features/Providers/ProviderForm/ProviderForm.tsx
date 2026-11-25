@@ -10,6 +10,10 @@ import { Spinner } from "../../../components/Spinner";
 
 import { useProviderForm } from "./useProviderForm";
 import {
+  useProviderOAuthState,
+  useProviderReadiness,
+} from "../../../hooks/useProvidersQuery";
+import {
   claudeLoginKind,
   effectiveClaudeAuthType,
   effectiveClaudeBackend,
@@ -33,9 +37,7 @@ import styles from "./ProviderForm.module.css";
 import { ProviderModelsList } from "./ProviderModelsList/ProviderModelsList";
 import {
   useClaimClaudeCodeResetMutation,
-  useGetClaudeCodeResetStatusQuery,
-  useGetOpenRouterHealthQuery,
-  useGetProviderQuotaQuery,
+  claudeCodeResetsApi,
   useRedeemOpenAICodexResetCreditMutation,
 } from "../../../services/refact";
 import {
@@ -47,6 +49,10 @@ import {
   formatResetAt,
   formatUsagePercent,
 } from "../../../utils/providerQuota";
+import {
+  useOpenRouterAccount,
+  useProviderUsage,
+} from "../../../services/refact/providerUsage";
 
 export type ProviderFormProps = {
   currentProvider: ProviderListItem;
@@ -153,8 +159,8 @@ const findResetCredits = (facts: ProviderQuotaFact[]): number | null => {
 const CodexResetCreditAction: React.FC<{
   availableResets: number;
   providerName: string;
-  onRedeemed: () => void;
-}> = ({ availableResets, providerName, onRedeemed }) => {
+  usageScope: number;
+}> = ({ availableResets, providerName, usageScope }) => {
   const [redeem, { isLoading: isRedeeming }] =
     useRedeemOpenAICodexResetCreditMutation();
   const [redeemMessage, setRedeemMessage] = React.useState<string | null>(null);
@@ -168,6 +174,7 @@ const CodexResetCreditAction: React.FC<{
     const response = await redeem({
       providerName,
       redeemRequestId: redeemRequestIdRef.current,
+      usageScope,
       useInstanceRoute: true,
     });
     if ("error" in response) {
@@ -183,7 +190,6 @@ const CodexResetCreditAction: React.FC<{
     }
     redeemRequestIdRef.current = null;
     setRedeemMessage(formatRedeemCode(payload.data.code));
-    onRedeemed();
   };
 
   return (
@@ -298,17 +304,13 @@ const describeClaudeSessionReset = (
 
 const ClaudeCodeResetAction: React.FC<{
   providerName: string;
-  onClaimed: () => void;
-}> = ({ providerName, onClaimed }) => {
-  const {
-    data: statusResponse,
-    isFetching,
-    isError,
-    refetch,
-  } = useGetClaudeCodeResetStatusQuery({
-    providerName,
-    useInstanceRoute: true,
-  });
+  usageScope: number;
+}> = ({ providerName, usageScope }) => {
+  const [
+    checkResets,
+    { currentData: statusResponse, isFetching, isError, isUninitialized },
+  ] = claudeCodeResetsApi.useLazyGetClaudeCodeResetStatusQuery();
+  const [hasClaimed, setHasClaimed] = React.useState(false);
   const [claim, { isLoading: isClaiming }] = useClaimClaudeCodeResetMutation();
   const [message, setMessage] = React.useState<string | null>(null);
   const savedRequestIdRef = React.useRef<string | null>(null);
@@ -321,7 +323,12 @@ const ClaudeCodeResetAction: React.FC<{
     ? "Couldn't check usage resets."
     : statusResponse?.error ?? null;
   const nothingOffered =
-    !statusError && !isFetching && !nextGrant && !sessionOffered;
+    !isUninitialized &&
+    !hasClaimed &&
+    !statusError &&
+    !isFetching &&
+    !nextGrant &&
+    !sessionOffered;
   const ineligibleReason =
     saved?.ineligible_reason ?? session?.ineligible_reason ?? null;
 
@@ -335,6 +342,7 @@ const ClaudeCodeResetAction: React.FC<{
       providerName,
       useInstanceRoute: true,
       program,
+      usageScope,
       grantId: program === "cedar_ember" ? nextGrant?.id : undefined,
       requestId:
         program === "cedar_ember"
@@ -351,8 +359,8 @@ const ClaudeCodeResetAction: React.FC<{
       return;
     }
     if (program === "cedar_ember") savedRequestIdRef.current = null;
+    setHasClaimed(true);
     setMessage(formatClaudeResetClaim(payload.data));
-    onClaimed();
   };
 
   return (
@@ -364,9 +372,16 @@ const ClaudeCodeResetAction: React.FC<{
           variant="ghost"
           loading={isFetching}
           disabled={isFetching || isClaiming}
-          onClick={() => void refetch()}
+          onClick={() => {
+            setHasClaimed(false);
+            void checkResets({
+              providerName,
+              useInstanceRoute: true,
+              usageScope,
+            });
+          }}
         >
-          Refresh
+          {isUninitialized ? "Check usage resets" : "Refresh"}
         </Button>
       </div>
       {statusError ? (
@@ -374,7 +389,7 @@ const ClaudeCodeResetAction: React.FC<{
           {statusError}
         </div>
       ) : null}
-      {saved?.eligible && nextGrant ? (
+      {!hasClaimed && saved?.eligible && nextGrant ? (
         <div className={styles.usageActions}>
           <div className={styles.usageMeta}>
             {describeClaudeGrant(nextGrant, saved)}
@@ -395,7 +410,7 @@ const ClaudeCodeResetAction: React.FC<{
           </Button>
         </div>
       ) : null}
-      {session && sessionOffered ? (
+      {!hasClaimed && session && sessionOffered ? (
         <div className={styles.usageActions}>
           <div className={styles.usageMeta}>
             {describeClaudeSessionReset(session)}
@@ -435,6 +450,7 @@ type ProviderQuotaPanelProps = {
   fetching: boolean;
   loading: boolean;
   snapshot?: ProviderQuotaSnapshot;
+  onRefresh?: () => void;
 };
 
 export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
@@ -443,6 +459,7 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
   fetching,
   loading,
   snapshot,
+  onRefresh,
 }) => {
   const fetchedAt = snapshot?.fetched_at
     ? new Date(snapshot.fetched_at).toLocaleString()
@@ -472,6 +489,14 @@ export const ProviderQuotaPanel: React.FC<ProviderQuotaPanelProps> = ({
           {snapshot && !snapshot.available ? (
             <Badge tone="muted">Unavailable</Badge>
           ) : null}
+          <Button
+            size="1"
+            variant="ghost"
+            disabled={fetching || !onRefresh}
+            onClick={onRefresh}
+          >
+            Refresh quota
+          </Button>
         </div>
       </div>
 
@@ -563,6 +588,9 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
     handleFieldSave,
     handleSettingsSave,
     detailedProvider,
+    editorStale,
+    editorError,
+    reloadEditor,
   } = useProviderForm({ providerName: currentProvider.name });
   const claudeBackend = formValues
     ? effectiveClaudeBackend(baseProvider, formValues)
@@ -571,21 +599,35 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
     baseProvider === "litellm" ||
     ((baseProvider === "claude_code" || baseProvider === "anthropic") &&
       (!formValues || claudeBackend !== "oauth"));
-  const [forceQuotaRefresh, setForceQuotaRefresh] = React.useState(false);
-  const { data: openRouterHealth } = useGetOpenRouterHealthQuery(
-    { providerName: currentProvider.name, useInstanceRoute: true },
-    { skip: baseProvider !== "openrouter" },
+  const account = useOpenRouterAccount(
+    baseProvider === "openrouter" ? currentProvider.name : undefined,
+  );
+  const readiness = useProviderReadiness().data?.providers.find(
+    (provider) => provider.name === currentProvider.name,
+  );
+  const oauth = useProviderOAuthState(
+    currentProvider.name,
+    parsedSchema?.oauth?.supported === true,
   );
   const {
     data: quotaResponse,
     isError: quotaError,
     isFetching: quotaFetching,
     isLoading: quotaLoading,
-  } = useGetProviderQuotaQuery(
-    { providerName: currentProvider.name, refresh: forceQuotaRefresh },
-    { pollingInterval: 60_000, skip: skipQuota },
-  );
+    onRefresh: refreshQuota,
+    usageScope,
+  } = useProviderUsage(skipQuota ? undefined : currentProvider.name);
 
+  if (editorError && (!formValues || !parsedSchema)) {
+    return (
+      <div role="alert">
+        Provider settings are unavailable.
+        <Button variant="soft" onClick={reloadEditor}>
+          Reload provider
+        </Button>
+      </div>
+    );
+  }
   if (!isProviderLoadedSuccessfully || !formValues || !parsedSchema) {
     return <Spinner spinning />;
   }
@@ -604,21 +646,24 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
           parsedSchema.fields,
           formValues,
         );
-  const status: ProviderStatus =
-    detailedProvider?.status ?? currentProvider.status;
+  const status: ProviderStatus = readiness?.status ?? currentProvider.status;
   const hasCredentials =
-    detailedProvider?.has_credentials ?? currentProvider.has_credentials;
+    readiness?.has_credentials ?? currentProvider.has_credentials;
   const isReadonly = formValues.readonly;
   return (
     <div className={styles.providerForm}>
+      {editorStale || editorError ? (
+        <div role="status">
+          Provider settings changed. Reload to continue editing.
+          <Button variant="soft" onClick={reloadEditor}>
+            Reload provider
+          </Button>
+        </div>
+      ) : null}
       <div className={styles.formSection}>
         <div className={styles.statusRow}>
           <StatusBadge status={status} />
-          {baseProvider === "openrouter" && openRouterHealth ? (
-            <Badge tone={openRouterHealth.ok ? "success" : "danger"}>
-              {openRouterHealth.ok ? "Key OK" : "Key Error"}
-            </Badge>
-          ) : null}
+          {account ? <Badge tone="success">Key verified</Badge> : null}
           {parsedSchema.description ? (
             <div className={styles.statusDescription}>
               {parsedSchema.description.trim().split("\n")[0]}
@@ -632,15 +677,20 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
             loading={quotaLoading}
             fetching={quotaFetching}
             error={quotaError}
+            onRefresh={refreshQuota}
             action={
+              usageScope !== undefined &&
               baseProvider === "claude_code" &&
               claudeBackend === "oauth" &&
               quotaResponse?.quota ? (
                 <ClaudeCodeResetAction
+                  key={usageScope}
                   providerName={currentProvider.name}
-                  onClaimed={() => setForceQuotaRefresh(true)}
+                  usageScope={usageScope}
                 />
-              ) : baseProvider === "openai_codex" && quotaResponse?.quota ? (
+              ) : usageScope !== undefined &&
+                baseProvider === "openai_codex" &&
+                quotaResponse?.quota ? (
                 (() => {
                   const availableResets = findResetCredits(
                     quotaResponse.quota.facts,
@@ -649,7 +699,8 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                     <CodexResetCreditAction
                       availableResets={availableResets}
                       providerName={currentProvider.name}
-                      onRedeemed={() => setForceQuotaRefresh(true)}
+                      key={usageScope}
+                      usageScope={usageScope}
                     />
                   );
                 })()
@@ -671,6 +722,8 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
               key={currentProvider.name}
               providerName={currentProvider.name}
               readonly={isReadonly}
+              editorStale={editorStale}
+              savedRevision={detailedProvider?.revision}
               settingsRevision={JSON.stringify(detailedProvider?.settings)}
               recoverySettingsRevision={JSON.stringify(
                 Object.entries({
@@ -684,10 +737,13 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                   .sort(([a], [b]) => a.localeCompare(b)),
               )}
               onSaveRecovery={async (profile, region) => {
-                await handleSettingsSave({
+                const saved = await handleSettingsSave({
                   aws_profile: profile,
                   aws_region: region,
                 });
+                if (!saved)
+                  throw new Error("Reload the provider to continue sign-in.");
+                return { revision: saved.revision };
               }}
               savedProfile={
                 typeof formValues.aws_profile === "string"
@@ -706,7 +762,7 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                     baseProvider={baseProvider}
                     loginKind={loginKind}
                     backend={claudeBackend}
-                    readonly={isReadonly}
+                    readonly={isReadonly || editorStale}
                     oauthConnected={Boolean(formValues.oauth_connected)}
                     authStatus={
                       typeof formValues.auth_status === "string"
@@ -736,10 +792,12 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                 baseProvider={baseProvider}
                 loginKind={loginKind}
                 backend={claudeBackend}
-                readonly={isReadonly}
-                oauthConnected={Boolean(
-                  "oauth_connected" in formValues && formValues.oauth_connected,
-                )}
+                readonly={isReadonly || editorStale}
+                oauthConnected={
+                  loginKind === "native"
+                    ? Boolean(formValues.oauth_connected)
+                    : oauth?.configured === true
+                }
                 authStatus={
                   "auth_status" in formValues
                     ? String(formValues.auth_status)
@@ -755,7 +813,7 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                 <SchemaField
                   field={field}
                   value={formValues[field.key]}
-                  disabled={isReadonly}
+                  disabled={isReadonly || editorStale}
                   onSave={handleFieldSave}
                 />
               </div>
@@ -784,7 +842,7 @@ export const ProviderForm: React.FC<ProviderFormProps> = ({
                       <SchemaField
                         field={field}
                         value={formValues[field.key]}
-                        disabled={isReadonly}
+                        disabled={isReadonly || editorStale}
                         onSave={handleFieldSave}
                       />
                     </div>

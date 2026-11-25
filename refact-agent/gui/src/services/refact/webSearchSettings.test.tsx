@@ -1,13 +1,16 @@
+import { http, HttpResponse } from "msw";
+import { catalogEventBus } from "../../__fixtures__/catalogEventBus";
+import { server } from "../../utils/mockServer";
+import { render as renderWithStore } from "../../utils/test-utils";
+import { startEventBus, stopEventBus } from "./eventBus/store";
 import { configureStore } from "@reduxjs/toolkit";
 import { useState } from "react";
 import { Provider } from "react-redux";
-import { render, renderHook, screen, waitFor } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import { renderHook, screen, waitFor } from "@testing-library/react";
 import { WebSearchSettingsSection } from "../../features/Settings/WebSearchSettingsSection";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   webSearchSettingsApi,
-  useGetWebSearchSettingsQuery,
   useUpdateWebSearchSettingsMutation,
   useTestWebSearchProvidersMutation,
 } from "./webSearchSettings";
@@ -25,7 +28,12 @@ function Wrapper({ children }: { children: React.ReactNode }) {
   );
   return <Provider store={store}>{children}</Provider>;
 }
-afterEach(() => vi.unstubAllGlobals());
+let stopBus: (() => void) | undefined;
+afterEach(() => {
+  stopBus?.();
+  stopBus = undefined;
+  vi.unstubAllGlobals();
+});
 describe("Web Search settings service hooks", () => {
   it("uses the engine endpoint, auth and sparse save wrapper", async () => {
     const fetch = vi.fn((request: Request) =>
@@ -41,21 +49,16 @@ describe("Web Search settings service hooks", () => {
       ),
     );
     vi.stubGlobal("fetch", fetch);
-    const { result } = renderHook(
-      () => ({
-        get: useGetWebSearchSettingsQuery(undefined),
-        update: useUpdateWebSearchSettingsMutation(),
-      }),
-      { wrapper: Wrapper },
-    );
-    await waitFor(() => expect(result.current.get.isSuccess).toBe(true));
+    const { result } = renderHook(() => useUpdateWebSearchSettingsMutation(), {
+      wrapper: Wrapper,
+    });
+    await result.current[0]({ config: { deadline_ms: 9000 } }).unwrap();
     expect(fetch.mock.calls[0][0].url).toBe(
       "http://127.0.0.1:9123/v1/web-search-settings",
     );
     expect(fetch.mock.calls[0][0].headers.get("Authorization")).toBe(
       "Bearer engine-token",
     );
-    await result.current.update[0]({ config: { deadline_ms: 9000 } }).unwrap();
     const post = fetch.mock.calls
       .map(([request]) => request)
       .find((request) => request.method === "POST");
@@ -63,7 +66,7 @@ describe("Web Search settings service hooks", () => {
       JSON.stringify({ config: { deadline_ms: 9000 } }),
     );
   });
-  it("shows saved settings and provider metadata when the follow-up GET fails", async () => {
+  it("applies published settings and provider metadata without a follow-up GET", async () => {
     const initial = {
       config: {
         schema_version: 1,
@@ -102,36 +105,37 @@ describe("Web Search settings service hooks", () => {
       })),
     };
     let gets = 0;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((request: Request) => {
-        const failed = request.method === "GET" && ++gets > 1;
-        return Promise.resolve(
-          new Response(
-            JSON.stringify(
-              failed
-                ? { detail: "Unavailable" }
-                : request.method === "POST"
-                  ? saved
-                  : initial,
-            ),
-            {
-              status: failed ? 503 : 200,
-              headers: { "Content-Type": "application/json" },
-            },
-          ),
-        );
+    const bus = catalogEventBus({ "settings.web-search": initial });
+    server.use(
+      http.get("*/v1/web-search-settings", () => {
+        gets += 1;
+        return HttpResponse.error();
+      }),
+      http.post("*/v1/web-search-settings", () => {
+        bus.update("settings.web-search", saved);
+        return HttpResponse.json(saved);
       }),
     );
-    const user = userEvent.setup();
-    render(<WebSearchSettingsSection />, { wrapper: Wrapper });
+    const { store, user } = renderWithStore(<WebSearchSettingsSection />, {
+      preloadedState: {
+        config: {
+          host: "web",
+          lspUrl: "http://127.0.0.1:9123",
+          lspPort: 9123,
+          apiKey: "engine-token",
+          themeProps: {},
+        },
+      },
+    });
+    store.dispatch(startEventBus());
+    stopBus = () => store.dispatch(stopEventBus());
     const deadline = await screen.findByLabelText("Search deadline (ms)");
     await user.clear(deadline);
     await user.type(deadline, "9000");
     await user.type(screen.getByLabelText("Brave API key"), "new-secret");
     await user.click(screen.getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(gets).toBe(2));
     await waitFor(() => {
+      expect(gets).toBe(0);
       expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
       expect(screen.getByLabelText("Search deadline (ms)")).toHaveValue(9000);
       expect(screen.getByLabelText("Brave API key")).toHaveAttribute(

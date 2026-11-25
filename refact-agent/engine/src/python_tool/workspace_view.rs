@@ -7,6 +7,8 @@ use serde_json::Value;
 use super::registry::SessionStatus;
 use super::workspace::PythonWorkspace;
 use crate::app_state::AppState;
+use crate::chat::types::ChatSession;
+use crate::http::routers::v1::chat_activity::ChatBinding;
 
 #[derive(Debug, Serialize)]
 pub struct WorkspaceView {
@@ -39,6 +41,8 @@ pub struct SessionView {
     pub status: String,
     pub live: bool,
     pub state_persisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state_save_status: Option<&'static str>,
     pub state_bytes: u64,
     pub saved_at_ms: Option<u64>,
     pub last_run_id: Option<String>,
@@ -111,110 +115,294 @@ pub async fn workspace_view(app: &AppState, chat_id: &str) -> Result<WorkspaceVi
     let last_run_restored = app.python_tool.registry.last_run_restored(chat_id);
     let active = app.python_tool.active_run_ids(chat_id);
     let live_counts = if let Some(session) = app.chat.sessions.read().await.get(chat_id).cloned() {
-        session
-            .lock()
-            .await
-            .runtime
-            .python_runs
-            .iter()
-            .map(|run| {
-                (
-                    run.run_id.clone(),
-                    run.calls
-                        .iter()
-                        .map(|call| u64::from(call.seq))
-                        .max()
-                        .unwrap_or(0),
-                )
-            })
-            .collect::<std::collections::HashMap<_, _>>()
+        live_counts(&*session.lock().await)
     } else {
         Default::default()
     };
+    let state_save_status = app.python_tool.registry.state_save_status(chat_id);
     let chat_id = chat_id.to_owned();
     tokio::task::spawn_blocking(move || {
-        let mut view = collect(&workspace, &chat_id, quota, status, &active);
+        let mut view = collect_in(
+            Storage::resolve(&workspace),
+            &workspace,
+            &chat_id,
+            quota,
+            status,
+            &active,
+            true,
+        );
         apply_live_counts(&mut view, &live_counts);
         view.session.reset_reason = reset_reason;
         view.session.last_run_restored = last_run_restored;
+        view.session.state_save_status = state_save_status;
         view
     })
     .await
     .map_err(|e| e.to_string())
 }
 
+fn live_counts(session: &ChatSession) -> std::collections::HashMap<String, u64> {
+    session
+        .runtime
+        .python_runs
+        .iter()
+        .map(|run| {
+            (
+                run.run_id.clone(),
+                run.calls
+                    .iter()
+                    .map(|call| u64::from(call.seq))
+                    .max()
+                    .unwrap_or(0),
+            )
+        })
+        .collect()
+}
+
+fn matches_binding(chat: &ChatSession, id: &str, binding: &ChatBinding) -> bool {
+    !binding.closed
+        && !chat.closed
+        && chat.chat_id == id
+        && chat.delivery_save_id == binding.incarnation
+        && chat.work_project_root == binding.root
+        && chat.thread.worktree == binding.worktree
+        && chat.thread.task_meta.is_some() == binding.task
+}
+
+pub(crate) async fn bus_view(
+    app: &AppState,
+    chat_id: &str,
+    binding: &ChatBinding,
+) -> Result<WorkspaceView, String> {
+    let unavailable = || "Python workspace ownership is unavailable".to_owned();
+    let project = binding.root.as_ref().ok_or_else(unavailable)?;
+    let roots = crate::files_correction::get_project_dirs(app.gcx.clone()).await;
+    if !roots.contains(project)
+        || binding
+            .worktree
+            .as_ref()
+            .is_some_and(|tree| &tree.source_workspace_root != project)
+        || app.chat.sessions.1.activity.binding(chat_id).as_ref() != Some(binding)
+    {
+        return Err(unavailable());
+    }
+    let session = app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(chat_id)
+        .cloned()
+        .ok_or_else(unavailable)?;
+    let (workspace, live_counts) = {
+        let chat = session.lock().await;
+        if !matches_binding(&chat, chat_id, binding) {
+            return Err(unavailable());
+        }
+        (
+            PythonWorkspace::for_bus_chat(app, &chat, project)?,
+            live_counts(&chat),
+        )
+    };
+    let (status, reset, restored) = app
+        .python_tool
+        .registry
+        .bus_status(chat_id, binding.incarnation, workspace.dir())
+        .unwrap_or_default();
+    let live_counts = if status.running {
+        live_counts
+    } else {
+        Default::default()
+    };
+    let active: Vec<_> = live_counts.keys().cloned().collect();
+    let state_save_status = app.python_tool.registry.state_save_status(chat_id);
+    let project_path = project.clone();
+    let expected_dir = workspace.dir().to_owned();
+    let id = chat_id.to_owned();
+    let mut view = tokio::task::spawn_blocking(move || {
+        let storage = Storage::for_bus_project(&project_path)?;
+        match storage.open_dir(workspace.dir()) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err("Python workspace storage is unavailable".to_owned()),
+        }
+        let quota = storage.project_quota()?;
+        let mut view = collect_in(
+            Some(storage),
+            &workspace,
+            &id,
+            quota,
+            status,
+            &active,
+            false,
+        );
+        apply_live_counts(&mut view, &live_counts);
+        view.session.reset_reason = reset.then(|| "Session reset".into());
+        view.session.last_run_restored = restored;
+        view.session.state_save_status = state_save_status;
+        Ok::<_, String>(view)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let chat = session.lock().await;
+    if !matches_binding(&chat, chat_id, binding)
+        || PythonWorkspace::for_bus_chat(app, &chat, project)?.dir() != expected_dir
+        || app.chat.sessions.1.activity.binding(chat_id).as_ref() != Some(binding)
+    {
+        return Err(unavailable());
+    }
+    drop(chat);
+    if !app
+        .chat
+        .sessions
+        .read()
+        .await
+        .get(chat_id)
+        .is_some_and(|live| std::sync::Arc::ptr_eq(live, &session))
+        || crate::files_correction::get_project_dirs(app.gcx.clone()).await != roots
+    {
+        return Err(unavailable());
+    }
+    for variable in &mut view.session.variables {
+        variable.preview.clear();
+    }
+    for run in &mut view.runs {
+        run.code_preview = None;
+    }
+    view.displays.clear();
+    view.displays_truncated = false;
+    Ok(view)
+}
+
 struct Storage {
     root: PathBuf,
-    real: PathBuf,
+    dir: cap_std::fs::Dir,
 }
 impl Storage {
     fn resolve(workspace: &PythonWorkspace) -> Option<Self> {
         let root = workspace.storage_root();
         let real = std::fs::canonicalize(&root).ok()?;
+        let dir = cap_std::fs::Dir::open_ambient_dir(real, cap_std::ambient_authority()).ok()?;
         Some(Self {
             root,
-            real,
+            dir,
         })
     }
-    /// The path below the checked storage base that `path`, as the workspace spells it, stands
-    /// for; every component below the base is checked not to be a link. Reads use this path, so
-    /// a storage alias changed after the check is never followed.
-    fn real(&self, path: &Path) -> Option<PathBuf> {
-        let relative = path.strip_prefix(&self.root).ok()?;
-        let mut current = self.real.clone();
-        for component in relative.components() {
-            let std::path::Component::Normal(part) = component else {
-                return None;
-            };
-            current.push(part);
-            let metadata = std::fs::symlink_metadata(&current).ok()?;
-            if metadata.file_type().is_symlink() || super::run_output::is_reparse_point(&metadata) {
-                return None;
-            }
+
+    fn for_bus_project(project: &Path) -> Result<Self, String> {
+        let canonical = dunce::canonicalize(project).map_err(|_| "Python project unavailable")?;
+        if canonical != project {
+            return Err("Python project ownership changed".into());
         }
-        Some(current)
+        let root = project
+            .ancestors()
+            .last()
+            .ok_or("Python project has no root")?;
+        let base = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())
+            .map_err(|_| "Python project unavailable")?;
+        let dir = Self {
+            root: root.into(),
+            dir: base,
+        }
+        .open_dir(project)
+        .map_err(|_| "Python project unavailable")?;
+        Ok(Self {
+            root: canonical,
+            dir,
+        })
+    }
+
+    fn open_dir(&self, path: &Path) -> std::io::Result<cap_std::fs::Dir> {
+        use cap_fs_ext::DirExt;
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(std::io::Error::other)?;
+        let mut dir = self.dir.try_clone()?;
+        for component in relative.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(std::io::Error::other("Invalid Python workspace path"));
+            };
+            dir = dir.open_dir_nofollow(name)?;
+        }
+        Ok(dir)
+    }
+
+    fn project_quota(&self) -> Result<u64, String> {
+        use crate::runtime_settings::{current, resolve_coordination, CoordinationOverride};
+        let config = self.root.join(".refact/coordination.yaml");
+        let overrides: CoordinationOverride = match self
+            .open_dir(config.parent().unwrap())
+            .and_then(|dir| read_file(&dir, config.file_name().unwrap(), 1024 * 1024))
+        {
+            Ok(raw) if !raw.iter().all(u8::is_ascii_whitespace) => {
+                serde_yaml::from_slice(&raw).map_err(|_| "Python project quota is invalid")?
+            }
+            Ok(_) => Default::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(_) => return Err("Python project quota is unavailable".into()),
+        };
+        Ok(resolve_coordination(&current().coordination, &overrides)?.python_disk_quota_bytes)
     }
 }
-fn read_json(storage: &Storage, path: &Path) -> Option<Value> {
-    read_json_bounded(storage, path, 4 * 1024 * 1024)
-}
-fn read_json_bounded(storage: &Storage, path: &Path, limit: u64) -> Option<Value> {
-    read_json_file(&storage.real(path)?, limit)
-}
-/// Reads a file found below the checked base; a link there is not a file and is not read.
-fn read_json_file(real: &Path, limit: u64) -> Option<Value> {
+
+fn read_file(
+    dir: &cap_std::fs::Dir,
+    name: &std::ffi::OsStr,
+    limit: u64,
+) -> std::io::Result<Vec<u8>> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
     use std::io::Read;
-    let metadata = std::fs::symlink_metadata(real).ok()?;
-    if !metadata.is_file() || metadata.len() > limit {
-        return None;
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options)?;
+    let metadata = file.metadata()?;
+    if !regular_file(&metadata) || metadata.len() > limit {
+        return Err(std::io::Error::other("Invalid Python workspace file"));
     }
     let mut bytes = Vec::new();
-    std::fs::File::open(real)
-        .ok()?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return None;
+        return Err(std::io::Error::other("Python workspace file exceeds limit"));
     }
-    serde_json::from_slice(&bytes).ok()
+    Ok(bytes)
 }
-fn modified(meta: &std::fs::Metadata) -> u64 {
+
+fn read_json_file(dir: &cap_std::fs::Dir, name: &std::ffi::OsStr, limit: u64) -> Option<Value> {
+    serde_json::from_slice(&read_file(dir, name, limit).ok()?).ok()
+}
+fn modified(meta: &cap_std::fs::Metadata) -> u64 {
     meta.modified()
-        .unwrap_or(UNIX_EPOCH)
-        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| time.into_std().duration_since(UNIX_EPOCH).ok())
         .unwrap_or_default()
         .as_millis() as u64
 }
-fn children(path: &Path) -> Vec<std::path::PathBuf> {
-    std::fs::read_dir(path)
+fn children(dir: &cap_std::fs::Dir) -> Vec<std::ffi::OsString> {
+    dir.entries()
         .into_iter()
         .flatten()
-        .filter_map(Result::ok)
         .take(10001)
-        .map(|e| e.path())
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name())
         .collect()
 }
+fn regular_file(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+#[cfg(test)]
 fn collect(
     workspace: &PythonWorkspace,
     chat_id: &str,
@@ -229,6 +417,7 @@ fn collect(
         quota,
         status,
         active,
+        true,
     )
 }
 /// Every read, listing and walk goes through `storage`, the base checked once.
@@ -239,12 +428,13 @@ fn collect_in(
     quota: u64,
     status: SessionStatus,
     active: &[String],
+    include_displays: bool,
 ) -> WorkspaceView {
-    let real_dir = storage
+    use cap_fs_ext::DirExt;
+    let dir = storage
         .as_ref()
-        .and_then(|storage| storage.real(workspace.dir()))
-        .filter(|dir| dir.is_dir());
-    let exists = real_dir.is_some();
+        .and_then(|storage| storage.open_dir(workspace.dir()).ok());
+    let exists = dir.is_some();
     let mut view = WorkspaceView {
         schema: 1,
         chat_id: chat_id.into(),
@@ -263,7 +453,7 @@ fn collect_in(
         displays_truncated: false,
         disk: DiskView::default(),
     };
-    let (Some(storage), Some(real_dir)) = (storage, real_dir) else {
+    let (Some(storage), Some(dir)) = (storage, dir) else {
         return view;
     };
     view.disk.quota_bytes = quota;
@@ -276,7 +466,7 @@ fn collect_in(
         "idle"
     }
     .into();
-    if let Some(meta) = read_json(&storage, &workspace.dir().join("state.json")) {
+    if let Some(meta) = read_json_file(&dir, "state.json".as_ref(), 4 * 1024 * 1024) {
         view.session.state_persisted = true;
         view.session.state_bytes = meta["bytes"].as_u64().unwrap_or_default();
         view.session.saved_at_ms = meta["saved_at_ms"].as_u64();
@@ -297,32 +487,45 @@ fn collect_in(
         }
     }
     let artifacts = workspace.artifacts_dir();
-    let mut pending = vec![(workspace.dir().to_owned(), real_dir, 0usize)];
+    let privacy_pending = super::workspace::run_privacy_pending(workspace.dir());
+    let mut pending = children(&dir)
+        .into_iter()
+        .map(|name| (workspace.dir().join(name), 1usize))
+        .collect::<Vec<_>>();
     let mut visited = 0usize;
-    while let Some((path, real, depth)) = pending.pop() {
+    while let Some((path, depth)) = pending.pop() {
         visited += 1;
         if visited > 10000 || depth > 16 {
             view.artifacts_truncated = true;
             view.runs_truncated = true;
             continue;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&real) else {
+        let parent = if path.parent() == Some(workspace.dir()) {
+            dir.try_clone()
+        } else {
+            storage.open_dir(path.parent().unwrap())
+        };
+        let Ok(parent) = parent else { continue };
+        let name = path.file_name().unwrap();
+        let Ok(meta) = parent.symlink_metadata(name) else {
             continue;
         };
         if meta.is_dir() {
-            for child in children(&real) {
+            let Ok(child_dir) = parent.open_dir_nofollow(name) else {
+                continue;
+            };
+            for child in children(&child_dir) {
                 if pending.len() + visited >= 10000 {
                     view.artifacts_truncated = true;
                     view.runs_truncated = true;
                     break;
                 }
-                if let Some(name) = child.file_name() {
-                    pending.push((path.join(name), child.clone(), depth + 1));
-                }
+                pending.push((path.join(child), depth + 1));
             }
-        } else if meta.is_file() {
+        } else if regular_file(&meta) {
             view.disk.workspace_bytes = view.disk.workspace_bytes.saturating_add(meta.len());
             if let Ok(rel) = path.strip_prefix(&artifacts) {
+                if privacy_pending { continue; }
                 view.artifacts.push(ArtifactView {
                     path: path.to_string_lossy().into(),
                     rel_path: rel.to_string_lossy().replace('\\', "/"),
@@ -339,35 +542,40 @@ fn collect_in(
     });
     view.artifacts_truncated |= view.artifacts.len() > 500;
     view.artifacts.truncate(500);
-    if let Some(runs_dir) = storage.real(&workspace.runs_dir()) {
+    if let Ok(runs_dir) = dir.open_dir_nofollow("runs") {
         // Select using directory metadata, before opening any run.json. At
         // most 500 bounded metadata payloads are decoded per view request.
         let mut directories = std::collections::BinaryHeap::new();
-        if let Ok(entries) = std::fs::read_dir(&runs_dir) {
-            for entry in entries.filter_map(Result::ok) {
-                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+        if let Ok(entries) = runs_dir.entries() {
+            for entry in entries.take(10001).filter_map(Result::ok) {
+                let name = entry.file_name();
+                let Ok(meta) = runs_dir.symlink_metadata(&name) else {
                     continue;
                 };
                 if !meta.is_dir() {
                     continue;
                 }
-                directories.push(std::cmp::Reverse((modified(&meta), entry.path())));
+                directories.push(std::cmp::Reverse((modified(&meta), name)));
                 if directories.len() > 500 {
                     directories.pop();
                     view.runs_truncated = true;
                 }
             }
         }
-        for std::cmp::Reverse((_, path)) in directories {
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+        for std::cmp::Reverse((_, name)) in directories {
+            let Ok(run_dir) = runs_dir.open_dir_nofollow(&name) else {
                 continue;
             };
-            if !meta.is_dir() {
+            let Ok(meta) = run_dir.dir_metadata() else {
                 continue;
-            }
-            let run_id = path.file_name().unwrap().to_string_lossy().to_string();
-            let data = read_json_file(&path.join(super::workspace::RUN_SUMMARY_FILE), 64 * 1024)
-                .or_else(|| read_json_file(&path.join("run.json"), 64 * 1024));
+            };
+            let run_id = name.to_string_lossy().into_owned();
+            let data = read_json_file(
+                &run_dir,
+                super::workspace::RUN_SUMMARY_FILE.as_ref(),
+                64 * 1024,
+            )
+            .or_else(|| read_json_file(&run_dir, "run.json".as_ref(), 64 * 1024));
             let valid = data.as_ref().filter(|d| d["status"].is_string());
             view.runs.push(RunView {
                 status: valid
@@ -418,7 +626,9 @@ fn collect_in(
     });
     view.runs_truncated |= view.runs.len() > 500;
     view.runs.truncate(500);
-    collect_displays(workspace, &storage, &mut view);
+    if include_displays {
+        collect_displays(workspace, &storage, &mut view);
+    }
     view
 }
 
@@ -428,21 +638,23 @@ const DISPLAY_FILE_LIMIT: u64 = 16 * 1024 * 1024;
 fn collect_displays(workspace: &PythonWorkspace, storage: &Storage, view: &mut WorkspaceView) {
     for run in &view.runs {
         let dir = workspace.run_dir(&run.run_id).join("displays");
-        let Some(real_dir) = storage.real(&dir) else {
+        let Ok(real_dir) = storage.open_dir(&dir) else {
             continue;
         };
         let mut files: Vec<(u32, std::path::PathBuf)> = children(&real_dir)
             .into_iter()
-            .filter_map(|path| {
+            .filter_map(|name| {
+                let path = Path::new(&name);
                 let index = path.file_stem()?.to_str()?.parse::<u32>().ok()?;
-                (path.extension()? == "json").then_some((index, path))
+                (path.extension()? == "json").then_some((index, name.into()))
             })
             .collect();
         files.sort_by(|a, b| b.0.cmp(&a.0));
         for (index, path) in files {
-            let Some((stored, display)) = read_json_file(&path, DISPLAY_FILE_LIMIT)
-                .as_ref()
-                .and_then(super::display::from_file)
+            let Some((stored, display)) =
+                read_json_file(&real_dir, path.as_os_str(), DISPLAY_FILE_LIMIT)
+                    .as_ref()
+                    .and_then(super::display::from_file)
             else {
                 continue;
             };

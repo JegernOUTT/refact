@@ -51,6 +51,7 @@ struct Domain {
 struct Registration {
     keys: Vec<ScopeKey>,
     cancel: Arc<AtomicBool>,
+    cancellation: Option<tokio_util::sync::CancellationToken>,
     label: String,
 }
 #[derive(Default)]
@@ -66,6 +67,7 @@ struct State {
 pub struct ScopeCoordinator {
     state: Mutex<State>,
     changed: Notify,
+    shutdown: tokio_util::sync::CancellationToken,
 }
 
 pub struct ExecutionLease {
@@ -80,6 +82,10 @@ pub struct ScopeChangeGuard {
 }
 
 impl ScopeCoordinator {
+    pub(crate) async fn shutdown_requested(&self) {
+        self.shutdown.cancelled().await;
+    }
+
     pub fn is_shutdown(&self) -> bool {
         self.state
             .lock()
@@ -119,6 +125,15 @@ impl ScopeCoordinator {
         keys: &[ScopeKey],
         cancel: Arc<AtomicBool>,
     ) -> Result<ExecutionLease, ScopeChangeError> {
+        self.acquire_with_cancellation(keys, cancel, None)
+    }
+
+    pub(crate) fn acquire_with_cancellation(
+        self: &Arc<Self>,
+        keys: &[ScopeKey],
+        cancel: Arc<AtomicBool>,
+        cancellation: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<ExecutionLease, ScopeChangeError> {
         let keys = Self::keys(keys)?;
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.shutdown
@@ -144,6 +159,7 @@ impl ScopeCoordinator {
             Registration {
                 keys,
                 cancel,
+                cancellation,
                 label: "unlabelled".into(),
             },
         );
@@ -175,17 +191,7 @@ impl ScopeCoordinator {
                     return Ok(());
                 }
             }
-            tokio::select! {
-                _ = &mut notified => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                    let fences: Vec<_> = keys.iter().filter_map(|key| {
-                        state.domains.get(key).filter(|domain| domain.closed)
-                            .map(|domain| (key, &domain.operation))
-                    }).collect();
-                    tracing::info!(?fences, "tool admission waiting for scope fence release");
-                }
-            }
+            notified.await;
         }
     }
 
@@ -193,29 +199,21 @@ impl ScopeCoordinator {
         self: &Arc<Self>,
         keys: &[ScopeKey],
         cancel: Arc<AtomicBool>,
+        cancellation: tokio_util::sync::CancellationToken,
     ) -> Result<ExecutionLease, ScopeChangeError> {
         loop {
-            if self.is_shutdown() {
-                return Err(ScopeChangeError::Closed);
+            tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => return Err(ScopeChangeError::Closed),
+                _ = cancellation.cancelled() => return Err(ScopeChangeError::Cancelled),
+                result = self.wait_open(keys) => result?,
             }
-            if cancel.load(Ordering::Acquire) {
+            if cancellation.is_cancelled() {
                 return Err(ScopeChangeError::Cancelled);
             }
-            match self.acquire(keys, cancel.clone()) {
-                Err(ScopeChangeError::Busy) => {}
+            match self.acquire_with_cancellation(keys, cancel.clone(), Some(cancellation.clone())) {
+                Err(ScopeChangeError::Busy) => {},
                 result => return result,
-            }
-            let waiting = self.wait_open(keys);
-            tokio::pin!(waiting);
-            loop {
-                tokio::select! {
-                    result = &mut waiting => { result?; break; },
-                    _ = tokio::time::sleep(refact_work_core::coordination_settings().lock_poll_interval()) => {
-                        if cancel.load(Ordering::Acquire) {
-                            return Err(ScopeChangeError::Cancelled);
-                        }
-                    }
-                }
             }
         }
     }
@@ -303,6 +301,9 @@ impl ScopeCoordinator {
                     for job in state.jobs.values() {
                         if job.keys.iter().any(|key| keys.contains(key)) {
                             job.cancel.store(true, Ordering::Release);
+                            if let Some(cancellation) = &job.cancellation {
+                                cancellation.cancel();
+                            }
                         }
                     }
                     true
@@ -365,9 +366,6 @@ impl ScopeCoordinator {
             tokio::select! {
                 _ = &mut notified => {},
                 _ = deadline_reached => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    self.log_blockers(Some(&guard.keys), operation);
-                }
             }
         }
     }
@@ -387,12 +385,7 @@ impl ScopeCoordinator {
             {
                 return Ok(());
             }
-            tokio::select! {
-                _ = &mut notified => {},
-                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
-                    self.log_blockers(None, "shutdown");
-                }
-            }
+            notified.await;
         }
     }
 
@@ -416,12 +409,16 @@ impl ScopeCoordinator {
             state.shutdown_request = Some(request);
         }
         state.shutdown = true;
+        self.shutdown.cancel();
         for domain in state.domains.values_mut() {
             domain.closed = true;
             domain.permanent = true;
         }
         for job in state.jobs.values() {
             job.cancel.store(true, Ordering::Release);
+            if let Some(cancellation) = &job.cancellation {
+                cancellation.cancel();
+            }
         }
         self.changed.notify_waiters();
     }
@@ -632,7 +629,7 @@ mod tests {
         tokio::time::advance(DRAIN).await;
         let mut waiters = std::array::from_fn::<_, 2, _>(|_| {
             let mut waiter =
-                Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false))));
+                Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
             let wakes = Arc::new(WakeCount::default());
             let waker = Waker::from(wakes.clone());
             assert!(
@@ -785,12 +782,12 @@ mod tests {
         let keys = [key()];
         let guard = coordinator.begin_scope_change(&keys).await.unwrap();
         let mut dropped =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false))));
+            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
         assert!(futures::poll!(&mut dropped).is_pending());
         drop(dropped);
         assert!(coordinator.state.lock().unwrap().jobs.is_empty());
         let mut waiting =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false))));
+            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
         assert!(futures::poll!(&mut waiting).is_pending());
         drop(guard);
         let lease = waiting.await.unwrap();
@@ -805,7 +802,7 @@ mod tests {
         let keys = [key()];
         let _guard = coordinator.begin_scope_change(&keys).await.unwrap();
         let mut waiting =
-            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false))));
+            Box::pin(coordinator.acquire_wait(&keys, Arc::new(AtomicBool::new(false)), Default::default()));
         assert!(futures::poll!(&mut waiting).is_pending());
         coordinator.begin_shutdown_requested("test shutdown");
         assert!(matches!(waiting.await, Err(ScopeChangeError::Closed)));
@@ -814,14 +811,35 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn scope_waiters_only_need_release_and_shutdown_events() {
+        let coordinator = Arc::new(ScopeCoordinator::default());
+        let keys = [key()];
+        let guard = coordinator.begin_scope_change(&keys).await.unwrap();
+        let opening = coordinator.wait_open(&keys);
+        let shutdown = coordinator.shutdown_requested();
+        tokio::pin!(opening, shutdown);
+        assert!(futures::poll!(&mut opening).is_pending());
+        assert!(futures::poll!(&mut shutdown).is_pending());
+        let now = tokio::time::Instant::now();
+        drop(guard);
+        opening.await.unwrap();
+        coordinator.begin_shutdown();
+        shutdown.await;
+        coordinator.shutdown_requested().await;
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn abort_while_waiting_leaves_no_registration() {
         let coordinator = Arc::new(ScopeCoordinator::default());
         let keys = [key()];
         let _guard = coordinator.begin_scope_change(&keys).await.unwrap();
         let abort = Arc::new(AtomicBool::new(false));
-        let mut waiting = Box::pin(coordinator.acquire_wait(&keys, abort.clone()));
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let mut waiting = Box::pin(coordinator.acquire_wait(&keys, abort.clone(), cancellation.clone()));
         assert!(futures::poll!(&mut waiting).is_pending());
         abort.store(true, Ordering::Release);
+        cancellation.cancel();
         assert!(matches!(waiting.await, Err(ScopeChangeError::Cancelled)));
         assert!(coordinator.state.lock().unwrap().jobs.is_empty());
     }
@@ -943,7 +961,7 @@ mod python_fence_tests {
         assert!(futures::poll!(&mut fence).is_pending());
         let nested = tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            coordinator.acquire_wait(&[python], Arc::new(AtomicBool::new(false))),
+            coordinator.acquire_wait(&[python], Arc::new(AtomicBool::new(false)), Default::default()),
         )
         .await
         .unwrap()

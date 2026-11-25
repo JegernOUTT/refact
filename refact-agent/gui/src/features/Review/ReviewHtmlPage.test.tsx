@@ -76,7 +76,7 @@ describe("HTML page pinned previews", () => {
 });
 
 it("focuses an explicitly requested HTML block discussion", async () => {
-  const { render } = await import("../../utils/test-utils");
+  const { render } = await import("./authorizedReviewTestRender");
   const { screen, waitFor } = await import("@testing-library/react");
   const { RichDiscussionContext } = await import("./ReviewRichBlocks");
   const target = {

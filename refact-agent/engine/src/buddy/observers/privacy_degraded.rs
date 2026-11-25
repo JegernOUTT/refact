@@ -27,6 +27,7 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
     let model =
         crate::buddy::actor::resolve_buddy_chat_model(AppState::from_gcx(gcx.clone()).await).await;
     let snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -45,8 +46,7 @@ async fn create_warning_chat(gcx: Arc<GlobalContext>, reason: &str) -> Result<St
             warning_text(reason),
         )],
         created_at,
-        boost_reasoning: false,
-        checkpoints_enabled: false,
+        boost_reasoning: Some(false),
         context_tokens_cap: None,
         auto_compression_cap: None,
         auto_compression_cap_pending: true,

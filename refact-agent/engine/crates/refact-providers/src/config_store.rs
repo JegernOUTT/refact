@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AMutex;
 
 use crate::identity::validate_provider_instance_id;
@@ -19,6 +20,7 @@ const PROVIDER_FILE_LOCK_TIMEOUT_SECS: u64 = 30;
 
 pub struct ProviderFileLock {
     file: File,
+    path: PathBuf,
 }
 
 impl Drop for ProviderFileLock {
@@ -38,6 +40,15 @@ pub async fn lock_provider_oauth_file(
     instance_id: &str,
 ) -> Result<ProviderFileLock, String> {
     lock_provider_file(config_dir, instance_id, "oauth").await
+}
+
+/// Keeps a config observation and its in-memory publication ordered against cooperating writers.
+/// Manual edits do not participate in this lock. Drop the guard before any upstream work.
+pub async fn lock_provider_config_observation(
+    config_dir: &Path,
+    instance_id: &str,
+) -> Result<ProviderFileLock, String> {
+    lock_provider_config_file(config_dir, instance_id).await
 }
 
 async fn lock_provider_config_file(
@@ -64,15 +75,19 @@ fn provider_lock_is_contended(error: &std::io::Error) -> bool {
     false
 }
 
+fn provider_lock_path(config_dir: &Path, instance_id: &str, purpose: &str) -> PathBuf {
+    config_dir
+        .join("providers.d")
+        .join(format!(".{instance_id}.{purpose}.lock"))
+}
+
 async fn lock_provider_file(
     config_dir: &Path,
     instance_id: &str,
     purpose: &str,
 ) -> Result<ProviderFileLock, String> {
     validate_provider_instance_id(instance_id)?;
-    let lock_path = config_dir
-        .join("providers.d")
-        .join(format!(".{instance_id}.{purpose}.lock"));
+    let lock_path = provider_lock_path(config_dir, instance_id, purpose);
     tokio::fs::create_dir_all(
         lock_path
             .parent()
@@ -99,6 +114,7 @@ async fn lock_provider_file(
                 Ok(()) => {
                     return Ok(ProviderFileLock {
                         file,
+                        path: lock_path,
                     })
                 }
                 Err(error) if provider_lock_is_contended(&error) => {
@@ -157,6 +173,16 @@ async fn set_private_permissions(_path: &Path) -> Result<(), String> {
 }
 
 async fn write_provider_config_value(path: &Path, value: &serde_yaml::Value) -> Result<(), String> {
+    write_provider_config_value_observed(path, value, false)
+        .await
+        .map(|_| ())
+}
+
+async fn write_provider_config_value_observed(
+    path: &Path,
+    value: &serde_yaml::Value,
+    observe: bool,
+) -> Result<Option<[u8; 32]>, String> {
     let providers_dir = path
         .parent()
         .ok_or_else(|| "Provider config path has no parent directory".to_string())?;
@@ -186,6 +212,7 @@ async fn write_provider_config_value(path: &Path, value: &serde_yaml::Value) -> 
     file.flush()
         .await
         .map_err(|error| format!("Failed to write temp config: {}", error))?;
+    let revision = observe.then(|| Sha256::digest(content).into());
     drop(file);
 
     set_private_permissions(&temp_path).await?;
@@ -194,7 +221,7 @@ async fn write_provider_config_value(path: &Path, value: &serde_yaml::Value) -> 
         .map_err(|error| format!("Failed to rename config: {}", error))?;
     set_private_permissions(path).await?;
 
-    Ok(())
+    Ok(revision)
 }
 
 const LEGACY_LITELLM_FIELDS: &[&str] = &["admin_url", "admin_api_key"];
@@ -373,6 +400,56 @@ where
     strip_legacy_litellm_fields(instance_id, &mut updated);
     write_sanitized(&path, instance_id, &updated).await?;
     Ok(Some(updated))
+}
+
+pub async fn update_provider_oauth_config_if<F>(
+    config_dir: &Path,
+    instance_id: &str,
+    guard: &ProviderFileLock,
+    update: F,
+) -> Result<Option<([u8; 32], [u8; 32])>, String>
+where
+    F: FnOnce(serde_yaml::Value) -> Result<Option<serde_yaml::Value>, String>,
+{
+    let Some((value, previous)) =
+        read_provider_config_observation(config_dir, instance_id, guard).await?
+    else {
+        return Ok(None);
+    };
+    let Some(updated) = update(value)? else {
+        return Ok(None);
+    };
+    let path = provider_config_path(config_dir, instance_id);
+    let written = write_provider_config_value_observed(&path, &updated, true)
+        .await?
+        .expect("OAuth write records its resulting revision");
+    Ok(Some((previous, written)))
+}
+
+pub async fn read_provider_config_observation(
+    config_dir: &Path,
+    instance_id: &str,
+    guard: &ProviderFileLock,
+) -> Result<Option<(serde_yaml::Value, [u8; 32])>, String> {
+    validate_provider_instance_id(instance_id)?;
+    let path = provider_config_path(config_dir, instance_id);
+    if guard.path != provider_lock_path(config_dir, instance_id, "config") {
+        return Err("Provider config observation requires its matching file lock".into());
+    }
+    let mut file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Failed to open provider config: {error}")),
+    };
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .await
+        .map_err(|error| format!("Failed to read provider config: {error}"))?;
+    let previous = Sha256::digest(&content).into();
+    drop(file);
+    let value = serde_yaml::from_str(&content)
+        .map_err(|error| format!("Existing config is invalid YAML: {error}"))?;
+    Ok(Some((value, previous)))
 }
 
 #[cfg(test)]

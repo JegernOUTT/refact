@@ -2676,7 +2676,8 @@ mod tests {
         let blocked = block_coordination_store(&gcx);
         let mut runner = CronRunner::new(store.clone(), gcx.clone());
 
-        runner.fire_due_tasks(now).await;
+        let audit = Arc::new(tokio::sync::Notify::new());
+        outbox::AUDIT_COMPLETED.scope(audit.clone(), runner.fire_due_tasks(now)).await;
 
         let stored = store.get("cron_no_outbox").await.unwrap();
         assert_eq!(stored.last_status.as_deref(), Some("fired"));
@@ -2690,6 +2691,7 @@ mod tests {
                 && message.content.content_text_only() == "scheduled prompt"));
         }
 
+        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified()).await.expect("delivery audit did not finish");
         let reported = outbox::durability_warnings();
         assert!(
             reported
@@ -2711,18 +2713,27 @@ mod tests {
         let (_workspace, gcx) = gcx_with_session_in_own_cache(SessionState::Idle).await;
         let mut runner = CronRunner::new(store.clone(), gcx.clone());
 
-        runner.fire_due_tasks(now).await;
+        let audit = Arc::new(tokio::sync::Notify::new());
+        outbox::AUDIT_COMPLETED.scope(audit.clone(), runner.fire_due_tasks(now)).await;
 
         let stored = store.get("cron_outbox_persist").await.unwrap();
         assert_eq!(stored.last_status.as_deref(), Some("fired"));
+        tokio::time::timeout(std::time::Duration::from_secs(10), audit.notified()).await.expect("delivery audit did not finish");
+        let active = session(&gcx).await;
+        let (source, delivery_id) = {
+            let live = active.lock().await;
+            let notice = event_message(&live, "cron_fire", "cron_outbox_persist");
+            (crate::coordination::scope::session_source_root(&live),
+             refact_core::chat_types::delivery_id_of_message(notice).unwrap().to_owned())
+        };
         let app = AppState::from_gcx(gcx).await;
-        let project = outbox::project_key_for_root(&app, None).await;
+        let project = outbox::project_key_for_root(&app, source).await;
         let outbox = outbox::outbox_for(&app, project)
             .await
             .expect("a usable store must yield an outbox");
         assert_eq!(
             outbox
-                .status_of("cron-cron_outbox_persist-0-turn")
+                .status_of(&delivery_id)
                 .await
                 .unwrap(),
             Some(DeliveryState::Delivered),

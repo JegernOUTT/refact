@@ -438,7 +438,9 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
     )
     .unwrap();
     mcp_only(&app, "open").await;
+    crate::integrations::mcp::event_state::admit_test_mcp_paths(&app.gcx, &[&open, &hidden]);
     let (sampling, _rx1) = create_mcp_interaction(
+        &app.gcx,
         &open,
         MCPInteractionKind::SamplingApproval {
             message_count: 2,
@@ -446,8 +448,10 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
             preview: "OTHER-CHAT-CONTENT".into(),
         },
     )
-    .await;
+    .await
+    .unwrap();
     let (foreign, _rx2) = create_mcp_interaction(
+        &app.gcx,
         &hidden,
         MCPInteractionKind::Elicitation {
             message: "HIDDEN-SERVER-ASK".into(),
@@ -456,7 +460,8 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
             elicitation_id: None,
         },
     )
-    .await;
+    .await
+    .unwrap();
     let m = run(&app, "[(await engine('integrations.mcp_interactions'))['data'], (await engine('integrations.mcp_export'))['data']]").await;
     let out = result(&m);
     let text = out.to_string();
@@ -483,7 +488,7 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
         .await
         .unwrap();
     assert_eq!(result(&finish(task).await)["delivered"], true);
-    let response = tokio::time::timeout(Duration::from_secs(15), _rx1)
+    let response = tokio::time::timeout(Duration::from_secs(15), _rx1.receive())
         .await
         .unwrap()
         .unwrap();
@@ -494,7 +499,7 @@ async fn mcp_reads_and_answers_follow_the_model_filter_and_hide_previews() {
         "{}",
         result(&m)
     );
-    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(&hidden).await;
+    crate::integrations::mcp::mcp_interactions::cancel_mcp_interactions_for_config(&app.gcx, &hidden);
 }
 
 #[tokio::test]
@@ -858,7 +863,7 @@ async fn planner_instructions_are_checked_against_the_planner_model_and_shown_in
     assert_eq!(result(&finish(task).await), true);
 }
 
-fn checkpoint_repo(root: &std::path::Path) {
+fn init_worktree_repo(root: &std::path::Path) {
     git(root, &["init", "-q"]);
     git(root, &["config", "user.email", "zone@example.com"]);
     git(root, &["config", "user.name", "zone"]);
@@ -870,108 +875,10 @@ fn checkpoint_repo(root: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn restore_checkpoint_lists_files_refuses_a_moved_tree_and_restores() {
-    let (dir, app, ccx) = fixture().await;
-    let root = project(&dir);
-    checkpoint_repo(&root);
-    let (checkpoint, _) = crate::git::checkpoints::create_workspace_checkpoint_for_root(
-        app.gcx.clone(),
-        &root,
-        None,
-        "python-test",
-    )
-    .await
-    .unwrap();
-    std::fs::write(root.join("zone_a.txt"), "a2\n").unwrap();
-    {
-        let mut message = crate::call_validation::ChatMessage::new("user".into(), "hi".into());
-        message.checkpoints = vec![checkpoint];
-        ccx.lock().await.messages = vec![message];
-    }
-    let restore =
-        "r = await engine('agents.restore_checkpoint', message_index=0)\n[r['ok'], r['error']]";
-    let task = {
-        let ccx = ccx.clone();
-        tokio::spawn(async move { run_ccx(ccx, restore).await })
-    };
-    let request = next_request(&app, &task).await;
-    let engine = request.engine.clone().unwrap();
-    assert_eq!(
-        engine.class,
-        refact_chat_api::PythonEngineClass::Destructive
-    );
-    let labels: Vec<&str> = engine.items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(
-        labels,
-        vec!["file", "files overwritten"],
-        "{:?}",
-        engine.items
-    );
-    assert_eq!(engine.items[0].old, Some(json!("zone_a.txt")));
-    assert_eq!(engine.items[0].new, Some(json!("modified back")));
-    assert_eq!(engine.items[1].new, Some(json!("1 in total")));
-    assert!(engine
-        .warning
-        .as_deref()
-        .unwrap()
-        .contains("1 files are overwritten"));
-    decide(&app, &request.request_id, Decision::Deny)
-        .await
-        .unwrap();
-    finish(task).await;
-    assert_eq!(
-        std::fs::read_to_string(root.join("zone_a.txt")).unwrap(),
-        "a2\n"
-    );
-
-    let task = {
-        let ccx = ccx.clone();
-        tokio::spawn(async move { run_ccx(ccx, restore).await })
-    };
-    let request = next_request(&app, &task).await;
-    std::fs::write(root.join("zone_a.txt"), "a3\n").unwrap();
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    let out = result(&finish(task).await);
-    assert_eq!(out[0], false, "{out}");
-    assert!(
-        out[1]
-            .as_str()
-            .unwrap()
-            .contains("changed since the preview"),
-        "{out}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("zone_a.txt")).unwrap(),
-        "a3\n"
-    );
-
-    let task = {
-        let ccx = ccx.clone();
-        tokio::spawn(async move { run_ccx(ccx, restore).await })
-    };
-    let request = next_request(&app, &task).await;
-    decide(&app, &request.request_id, Decision::AllowOnce)
-        .await
-        .unwrap();
-    let out = result(&finish(task).await);
-    assert_eq!(out[0], true, "{out}");
-    assert_eq!(
-        std::fs::read_to_string(root.join("zone_a.txt")).unwrap(),
-        "a1\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(root.join("zone_b.txt")).unwrap(),
-        "b1\n"
-    );
-}
-
-#[tokio::test]
 async fn cleanup_worktrees_shows_uncommitted_work_and_deletes_only_on_approval() {
     let (dir, app, _) = fixture().await;
     let root = project(&dir);
-    checkpoint_repo(&root);
+    init_worktree_repo(&root);
     let service = crate::worktrees::service::WorktreeService::new(
         app.paths.cache_dir.clone(),
         dunce::canonicalize(&root).unwrap(),

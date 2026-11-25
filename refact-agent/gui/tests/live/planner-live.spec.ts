@@ -3,6 +3,16 @@ import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import { EventBusClient } from "../../src/services/refact/eventBus/client";
+import { fetchBusTransport } from "../../src/services/refact/eventBus/transport";
+
+type BoardSnapshot = {
+  cards: {
+    id: string;
+    target_files?: string[];
+    comments?: { body: string }[];
+  }[];
+};
 
 // REFACT_TEST_BINARY, REFACT_TEST_BINARY_SHA256, REFACT_TEST_GUI_SHA256 are mandatory.
 // From gui: playwright test -c playwright.planner.config.ts
@@ -118,8 +128,20 @@ live(
 );
 
 live(
-  "blank targets and sibling comments render before a repairing board GET; filters distinguish an empty collection",
-  async ({ page, context, origin, request }) => {
+  "task.board pushes blank targets and sibling comments; filters distinguish an empty collection",
+  async ({ page, context, origin }) => {
+    const boardReads: string[] = [];
+    await context.route(
+      /\/v1\/tasks\/[^/]+\/board(?:\?.*)?$/,
+      async (route) => {
+        if (route.request().method() === "GET") {
+          boardReads.push(route.request().url());
+          await route.abort();
+        } else {
+          await route.fallback();
+        }
+      },
+    );
     await page.goto(origin, { waitUntil: "domcontentloaded" });
     const button = (p: Page, name: string) =>
       p.getByRole("button", { name, exact: true });
@@ -128,7 +150,9 @@ live(
     await button(page, "More new actions").click();
     await page.getByRole("menuitem", { name: "New Task", exact: true }).click();
     await expect(button(page, "Create card")).toBeVisible();
-    const boardUrl = `${origin}/v1/tasks/${page.url().split("/").pop()}/board`;
+    const taskId = page.url().split("/").pop();
+    if (!taskId) throw new Error("New Task did not navigate to a task");
+    const boardUrl = `${origin}/v1/tasks/${taskId}/board`;
     const create = async (id: string, files?: string) => {
       await button(page, "Create card").click();
       const dialog = page.getByRole("dialog");
@@ -149,9 +173,7 @@ live(
         (r) => r.url() === boardUrl && r.request().method() === "POST",
       );
       await confirm.click();
-      const parsed = (await (await response).json()) as {
-        cards: { id: string; target_files?: string[] }[];
-      };
+      const parsed = (await (await response).json()) as BoardSnapshot;
       expect(parsed.cards.find((c) => c.id === id)?.target_files).toEqual(
         files ? [files] : [],
       );
@@ -161,17 +183,41 @@ live(
     const observer = await context.newPage();
     await observer.goto(page.url());
     await expect(card(observer, "CONTROL")).toBeVisible();
-    // Hold (do not mock) GETs after both pages have initialized. Only the POST
-    // and genuine pushed board can make the new blank card or comment visible.
-    let resume!: () => void;
-    const held = new Promise<void>((r) => {
-      resume = r;
-    });
-    await context.route(boardUrl, async (route) => {
-      if (route.request().method() === "GET") await held;
-      await route.continue();
-    });
+    let board: BoardSnapshot | undefined;
+    const bus = new EventBusClient(
+      fetchBusTransport(`${origin}/v1/event-bus`),
+      {
+        hello(identity) {
+          if (identity.kind !== "worker")
+            throw new Error("Expected owned worker");
+          bus.replace([
+            {
+              topic: "task.board",
+              scope: {
+                kind: "project",
+                project_id: identity.project_id,
+                resource_id: taskId,
+              },
+            },
+          ]);
+        },
+        frame(_id, frame) {
+          if (frame.type === "snapshot" && frame.topic === "task.board") {
+            board = frame.payload as BoardSnapshot;
+          }
+        },
+        status() {},
+        topicError() {},
+        invalidate() {
+          board = undefined;
+        },
+      },
+    );
+    bus.start();
     try {
+      await expect
+        .poll(() => board?.cards.some((c) => c.id === "CONTROL"))
+        .toBe(true);
       await create("BLANK");
       await expect(card(observer, "BLANK")).toBeVisible();
       await card(observer, "CONTROL").click();
@@ -191,20 +237,20 @@ live(
           .getByText("Comment beside blank target", { exact: true }),
       ).toBeVisible();
       await button(page, "Close").click();
-      const board = (await (await request.get(boardUrl)).json()) as {
-        cards: { id: string; comments?: { body: string }[] }[];
-      };
-      expect(
-        board.cards
-          .find((c) => c.id === "CONTROL")
-          ?.comments?.map((c) => c.body),
-      ).toContain("Comment beside blank target");
-      expect(board.cards.find((c) => c.id === "BLANK")).toHaveProperty(
+      await expect
+        .poll(
+          () =>
+            board?.cards
+              .find((c) => c.id === "CONTROL")
+              ?.comments?.map((c) => c.body),
+        )
+        .toContain("Comment beside blank target");
+      expect(board?.cards.find((c) => c.id === "BLANK")).toHaveProperty(
         "target_files",
         [],
       );
     } finally {
-      resume();
+      bus.stop();
     }
     await observer.close();
     await page.reload();
@@ -244,5 +290,8 @@ live(
     await expect(
       page.getByText("Theme preview", { exact: true }),
     ).toBeVisible();
+    expect(boardReads, "retired GET /v1/tasks/:id/board was attempted").toEqual(
+      [],
+    );
   },
 );

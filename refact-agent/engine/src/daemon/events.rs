@@ -148,6 +148,60 @@ impl EventBus {
     }
 }
 
+#[derive(Clone, Serialize, PartialEq)]
+pub(super) struct BusEvent {
+    seq: String,
+    ts_ms: u64,
+    kind: String,
+    project_id: Option<String>,
+    payload: Map<String, Value>,
+}
+
+pub(super) async fn bus_snapshot(events: &EventBus, limit: usize) -> Vec<BusEvent> {
+    let state = events.state.lock().await;
+    state
+        .ring
+        .iter()
+        .skip(state.ring.len().saturating_sub(limit))
+        .map(|event| {
+            let mut payload = Map::new();
+            for key in [
+                "pid",
+                "http_port",
+                "lsp_port",
+                "lsp_clients",
+                "busy_chats",
+                "exec_running",
+                "exit_code",
+                "last_activity_ts",
+                "retrying_ports",
+            ] {
+                if let Some(value) = event
+                    .payload
+                    .get(key)
+                    .filter(|value| value.is_number() || value.is_boolean() || value.is_null())
+                {
+                    payload.insert(key.to_owned(), value.clone());
+                }
+            }
+            if event.kind == "cron_wake" {
+                if let Some(task_id) = event.payload.get("task_id").and_then(Value::as_str).filter(|id| {
+                    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                }) {
+                    payload.insert("task_id".into(), Value::String(task_id.into()));
+                }
+            }
+            BusEvent {
+                seq: event.seq.to_string(),
+                ts_ms: event.ts_ms,
+                kind: event.kind.clone(),
+                project_id: event.project_id.clone(),
+                payload,
+            }
+        })
+        .collect()
+}
+
 fn redact_value(value: Value) -> Value {
     match value {
         Value::String(value) => {

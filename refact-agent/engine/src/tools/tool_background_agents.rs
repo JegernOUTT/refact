@@ -1799,12 +1799,15 @@ mod tests {
             );
         }
         {
-            let mut state = app.gcx.caps_state.write().await;
-            state.caps = Some(Arc::new(caps));
-            state.last_attempted_ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs();
+            crate::global_context::tests::install_stamped_caps(
+                &app.gcx,
+                Arc::new(caps),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs(),
+            )
+            .await;
         }
         let mut session = ChatSession::new("subchat-partial".into());
         session.thread.parent_id = Some(PARENT.into());
@@ -1823,11 +1826,10 @@ mod tests {
             source,
             ChatMessage::new("assistant".into(), partial_text.clone()),
         ];
-        crate::chat::trajectories::save_trajectory_as_with_intent(
+        crate::chat::trajectories::save_trajectory_as(
             app.gcx.clone(),
             &session.thread,
             &messages,
-            crate::chat::types::TrajectoryCommitIntent::Required,
         )
         .await;
         let saved =
@@ -2578,7 +2580,7 @@ mod tests {
         let json = rx.try_recv().expect("background agent update");
         let envelope: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(envelope["chat_id"], PARENT);
-        assert_eq!(envelope["seq"], 1);
+        assert_eq!(envelope["seq"], "1");
         assert_eq!(envelope["type"], "background_agent_updated");
         assert_eq!(envelope["agent"]["agentId"], record.agent_id);
         assert_eq!(

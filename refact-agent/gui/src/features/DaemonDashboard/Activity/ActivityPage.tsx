@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { Tabs } from "../../../components/ui";
-import { useObservationPolling } from "../useObservationPolling";
 import { useAppSelector } from "../../../hooks";
 import { useListProjectsQuery } from "../../../services/refact/daemon";
 import { selectDashboardParams } from "../dashboardSlice";
@@ -9,10 +8,7 @@ import { EventsTimeline } from "./EventsTimeline";
 import { LogTailPane } from "./LogTailPane";
 
 export function ActivityPage() {
-  const { data: workers = [] } = useListProjectsQuery(
-    undefined,
-    useObservationPolling(),
-  );
+  const { data: workers = [] } = useListProjectsQuery();
   const [pane, setPane] = useState("logs");
   const params = useAppSelector(selectDashboardParams);
   const projectIdParam = params.projectId;

@@ -1,12 +1,11 @@
 import React, { useCallback, useState } from "react";
-import { ArrowLeft, Bug, FolderSearch } from "lucide-react";
+import { ArrowLeft, Bug, FolderSearch, RefreshCw } from "lucide-react";
 
 import {
   Badge,
   Icon,
   IconButton,
   Popover,
-  StatusDot,
   Tabs,
   Tooltip,
 } from "../../components/ui";
@@ -34,11 +33,17 @@ export const BugReportPage: React.FC<BugReportPageProps> = ({ onBack }) => {
     useState<BugReportSourceKey>("engine");
   const [filter, setFilter] = useState("");
   const [levelFilter, setLevelFilter] = useState<LevelFilter>("all");
-  const [paused, setPaused] = useState(false);
 
   const contextQuery = useGetBugReportContextQuery(undefined);
-  const { sources, aggregatedErrors, webuiLines, ideLines } =
-    useBugReportSources(paused, config.host);
+  const {
+    sources,
+    aggregatedErrors,
+    webuiLines,
+    ideLines,
+    refreshBackend,
+    isFetchingBackend,
+    refreshIde,
+  } = useBugReportSources(config.host);
 
   const active =
     sources.find((source) => source.key === activeSource) ?? sources[0];
@@ -79,10 +84,25 @@ export const BugReportPage: React.FC<BugReportPageProps> = ({ onBack }) => {
         <div className={styles.headerText}>
           <span className={styles.headerTitle}>Report a Bug</span>
           <span className={styles.headerSubtitle}>
-            Live logs · aggregated errors · one-click GitHub issue
+            Log snapshots · aggregated errors · one-click GitHub issue
           </span>
         </div>
         <span className={styles.headerSpacer} />
+        <Tooltip>
+          <Tooltip.Trigger asChild>
+            <IconButton
+              aria-label="Refresh logs and errors"
+              disabled={isFetchingBackend}
+              icon={RefreshCw}
+              onClick={refreshBackend}
+              size="sm"
+              variant="plain"
+            />
+          </Tooltip.Trigger>
+          <Tooltip.Content side="bottom">
+            Refresh engine and daemon logs and errors
+          </Tooltip.Content>
+        </Tooltip>
         <Popover>
           <Tooltip>
             <Tooltip.Trigger asChild>
@@ -119,10 +139,6 @@ export const BugReportPage: React.FC<BugReportPageProps> = ({ onBack }) => {
             </div>
           </Popover.Content>
         </Popover>
-        <span className={styles.streamChip}>
-          <StatusDot status={paused ? "paused" : "running"} />
-          {paused ? "streams paused" : "streams live"}
-        </span>
       </header>
 
       <div className={styles.main}>
@@ -165,8 +181,7 @@ export const BugReportPage: React.FC<BugReportPageProps> = ({ onBack }) => {
             onClear={active.key === "webui" ? clearWebuiLogEntries : undefined}
             onFilterChange={setFilter}
             onLevelFilterChange={setLevelFilter}
-            onTogglePaused={() => setPaused((value) => !value)}
-            paused={paused}
+            onRefreshIde={active.key === "ide" ? refreshIde : undefined}
             source={active}
           />
         </div>

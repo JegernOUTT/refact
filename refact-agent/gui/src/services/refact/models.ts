@@ -1,5 +1,6 @@
+import { useBusProjection } from "./eventBus/store";
 import { RootState } from "../../app/store";
-import { MODEL_DEFAULTS_URL, MODEL_URL, MODELS_URL } from "./consts";
+import { MODEL_DEFAULTS_URL, MODEL_URL } from "./consts";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { hasProperty } from "../../utils";
 import { isDetailMessage } from "./commands";
@@ -20,39 +21,6 @@ export const modelsApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getModels: builder.query<ModelsResponse, GetModelsArgs>({
-      providesTags: ["MODELS"],
-      queryFn: async (args, api, extraOptions, baseQuery) => {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, MODELS_URL);
-
-        const result = await baseQuery({
-          ...extraOptions,
-          method: "GET",
-          url,
-          params: {
-            "provider-name": args.providerName,
-          },
-          credentials: "same-origin",
-          redirect: "follow",
-        });
-        if (result.error) {
-          return { error: result.error };
-        }
-        if (!isModelsResponse(result.data)) {
-          return {
-            meta: result.meta,
-            error: {
-              error: "Invalid response from /v1/models",
-              data: result.data,
-              status: "CUSTOM_ERROR",
-            },
-          };
-        }
-
-        return { data: result.data };
-      },
-    }),
     getModel: builder.query<Model, GetModelArgs>({
       providesTags: ["MODEL"],
       queryFn: async (args, api, extraOptions, baseQuery) => {
@@ -194,7 +162,6 @@ export const modelsApi = createApi({
       },
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
 export type SimplifiedModel = {
@@ -300,4 +267,27 @@ export function isCodeChatModel(data: unknown): data is CodeChatModel {
 
 export function isModel(data: unknown): data is Model {
   return isCodeChatModel(data);
+}
+
+export function useGetModelsQuery({ providerName }: GetModelsArgs) {
+  const query = useBusProjection<Record<string, ModelsResponse>>(
+    providerName ? { topic: "catalog.models" } : undefined,
+  );
+  const data =
+    query.data && Object.prototype.hasOwnProperty.call(query.data, providerName)
+      ? query.data[providerName]
+      : undefined;
+  const error =
+    query.error ??
+    (query.isSuccess && !data
+      ? { message: "Model list for this provider is unavailable" }
+      : undefined);
+  return {
+    ...query,
+    data,
+    currentData: data,
+    error,
+    isSuccess: data !== undefined,
+    isError: error !== undefined,
+  };
 }

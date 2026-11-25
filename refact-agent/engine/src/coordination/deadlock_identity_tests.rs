@@ -119,7 +119,6 @@ pub(super) async fn app_with_workspace() -> (crate::app_state::AppState, tempfil
         .await
         .unwrap();
     *gcx.documents_state.workspace_folders.lock().unwrap() = vec![workspace.clone()];
-    let (project_root, _) = crate::caps::project_model_defaults_state(gcx.clone()).await;
     let mut caps = crate::caps::CodeAssistantCaps::default();
     caps.chat_models.insert(
         "openai/gpt-4o".into(),
@@ -134,13 +133,15 @@ pub(super) async fn app_with_workspace() -> (crate::app_state::AppState, tempfil
         }),
     );
     {
-        let mut state = gcx.caps_state.write().await;
-        state.caps = Some(Arc::new(caps));
-        state.loaded_project_root = Some(project_root);
-        state.last_attempted_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        crate::global_context::tests::install_stamped_caps(
+            &gcx,
+            Arc::new(caps),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .await;
     }
     let app = crate::app_state::AppState::from_gcx(gcx).await;
     app.chat.sessions.write().await.insert(

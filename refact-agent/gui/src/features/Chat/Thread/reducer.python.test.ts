@@ -331,7 +331,6 @@ describe("Python runtime", () => {
         boost_reasoning: false,
         context_tokens_cap: null,
         include_project_info: false,
-        checkpoints_enabled: false,
         is_title_generated: false,
       },
       runtime: {
@@ -429,7 +428,6 @@ describe("Python runtime", () => {
           boost_reasoning: false,
           context_tokens_cap: null,
           include_project_info: false,
-          checkpoints_enabled: false,
           is_title_generated: false,
         },
         runtime: {
@@ -678,7 +676,6 @@ describe("Python runtime", () => {
             boost_reasoning: false,
             context_tokens_cap: null,
             include_project_info: false,
-            checkpoints_enabled: false,
             is_title_generated: false,
           },
           runtime: {

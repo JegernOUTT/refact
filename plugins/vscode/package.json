@@ -114,7 +114,8 @@
 		"cursor"
 	],
 	"activationEvents": [
-		"onStartupFinished"
+		"onStartupFinished",
+		"onCommand:refactaicmd.refreshIndexingStatus"
 	],
 	"main": "./out/extension.js",
 	"contributes": {
@@ -251,6 +252,11 @@
 			{
 				"command": "refactaicmd.openSettings",
 				"title": "Settings Page",
+				"category": "Refact.ai"
+			},
+			{
+				"command": "refactaicmd.refreshIndexingStatus",
+				"title": "Refresh Indexing Status",
 				"category": "Refact.ai"
 			},
 			{
@@ -411,7 +417,7 @@
 		"watch": "tsc -watch -p ./",
 		"pretest": "npm run compile && npm run lint",
 		"lint": "eslint src --ext ts",
-		"test": "node ./out/sidebar.test.js && node ./out/refactDaemon.test.js && node ./out/launchRustHealth.test.js && node ./out/hostRelease.test.js",
+		"test": "node ./out/sidebar.test.js && node ./out/refactDaemon.test.js && node ./out/launchRustHealth.test.js && node ./out/hostRelease.test.js && node ./out/clientState.test.js",
 		"esbuild-base": "esbuild ./src/extension.ts --bundle --outfile=out/main.js --external:vscode --format=cjs --platform=node",
 		"esbuild": "npm run esbuild-base -- --sourcemap",
 		"esbuild-watch": "npm run esbuild-base -- --sourcemap --watch"

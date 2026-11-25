@@ -1,3 +1,11 @@
+import { type ReactElement } from "react";
+import { setUpStore } from "../../../app/store";
+import { useBuddyStateBridge } from "../bus/useBuddyStateBridge";
+import {
+  attachBuddyTestBus,
+  buddyStateFrame,
+  withBuddyWebConfig,
+} from "./buddyStateBusFixture";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "../../../utils/test-utils";
@@ -6,14 +14,27 @@ import { BuddyRecentChats, CHATS_PAGE_SIZE } from "../BuddyRecentChats";
 import { readBuddyPersistentState, resetBuddyPersistentState } from "../ui";
 import type { BuddyConversationEntry } from "../types";
 
-const CONFIG_STATE = {
-  config: {
-    apiKey: "test",
-    lspPort: 8001,
-    themeProps: {},
-    host: "vscode" as const,
-  },
-};
+function ConversationsWithBridge({ children }: { children: ReactElement }) {
+  useBuddyStateBridge(true);
+  return children;
+}
+
+function conversationsFrame(entries: BuddyConversationEntry[]) {
+  return buddyStateFrame(undefined, {
+    conversations: { entries, diagnostics: null },
+  });
+}
+
+function renderConversations(
+  ui: ReactElement,
+  entries: BuddyConversationEntry[],
+) {
+  const store = setUpStore({ config: withBuddyWebConfig({ apiKey: "test" }) });
+  attachBuddyTestBus(store, [conversationsFrame(entries)]);
+  return render(<ConversationsWithBridge>{ui}</ConversationsWithBridge>, {
+    store,
+  });
+}
 
 function makeConversation(
   overrides?: Partial<BuddyConversationEntry>,
@@ -43,13 +64,11 @@ describe("BuddyRecentChats", () => {
         updated_at: new Date(Date.UTC(2026, 0, 1, 0, 59 - index)).toISOString(),
       }),
     );
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(entries)),
-    );
 
-    const { user } = render(<BuddyRecentChats initialFilter="all" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderConversations(
+      <BuddyRecentChats initialFilter="all" />,
+      entries,
+    );
 
     await screen.findByRole("list");
     expect(CHATS_PAGE_SIZE).toBe(10);
@@ -93,13 +112,11 @@ describe("BuddyRecentChats", () => {
         updated_at: new Date(Date.UTC(2026, 0, 1, 0, 59 - index)).toISOString(),
       });
     });
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(entries)),
-    );
 
-    const { user } = render(<BuddyRecentChats compact showFilters={false} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderConversations(
+      <BuddyRecentChats compact showFilters={false} />,
+      entries,
+    );
 
     await screen.findByRole("list");
     expect(screen.getAllByRole("listitem")).toHaveLength(CHATS_PAGE_SIZE);
@@ -121,7 +138,6 @@ describe("BuddyRecentChats", () => {
   it("opens a recent chat row and navigates to chat", async () => {
     const entry = makeConversation();
     server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([entry])),
       http.get("*/v1/trajectories/:id", ({ params }) =>
         HttpResponse.json({
           id: String(params.id),
@@ -136,9 +152,10 @@ describe("BuddyRecentChats", () => {
       ),
     );
 
-    const { store, user } = render(<BuddyRecentChats initialFilter="chat" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { store, user } = renderConversations(
+      <BuddyRecentChats initialFilter="chat" />,
+      [entry],
+    );
 
     expect(
       await screen.findByRole("heading", { name: "Conversations" }),
@@ -171,15 +188,11 @@ describe("BuddyRecentChats", () => {
       badge: "Workflow",
       message_count: 1,
     });
-    server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([legacy, parenthetical]),
-      ),
-    );
 
-    render(<BuddyRecentChats compact showFilters={false} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    renderConversations(<BuddyRecentChats compact showFilters={false} />, [
+      legacy,
+      parenthetical,
+    ]);
 
     expect(
       await screen.findByRole("button", { name: "Open Error Detective" }),
@@ -205,25 +218,17 @@ describe("BuddyRecentChats", () => {
     ).not.toBeInTheDocument();
   });
   it("counts workflow-history run records as entries, never as messages", async () => {
-    server.use(
-      http.get("*/v1/buddy/conversations", () =>
-        HttpResponse.json([
-          makeConversation({
-            id: "buddy_security_whisperer",
-            kind: "system",
-            title: "Security Whisperer",
-            status: "failed",
-            message_count: 5,
-            icon: "🛡️",
-            badge: "Security",
-          }),
-        ]),
-      ),
-    );
-
-    render(<BuddyRecentChats initialFilter="all" />, {
-      preloadedState: CONFIG_STATE,
-    });
+    renderConversations(<BuddyRecentChats initialFilter="all" />, [
+      makeConversation({
+        id: "buddy_security_whisperer",
+        kind: "system",
+        title: "Security Whisperer",
+        status: "failed",
+        message_count: 5,
+        icon: "🛡️",
+        badge: "Security",
+      }),
+    ]);
 
     expect(await screen.findByText(/5 entries/)).toBeInTheDocument();
     expect(screen.queryByText(/5 messages/)).not.toBeInTheDocument();
@@ -248,13 +253,11 @@ describe("BuddyRecentChats", () => {
         badge: "Knowledge",
       }),
     ];
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(entries)),
-    );
 
-    render(<BuddyRecentChats compact showFilters={false} />, {
-      preloadedState: CONFIG_STATE,
-    });
+    renderConversations(
+      <BuddyRecentChats compact showFilters={false} />,
+      entries,
+    );
 
     const rows = await screen.findAllByRole("listitem");
     expect(rows).toHaveLength(2);
@@ -337,7 +340,6 @@ describe("BuddyRecentChats", () => {
       }),
     ];
     server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(entries)),
       http.get("*/v1/trajectories/:id", ({ params }) =>
         HttpResponse.json({
           id: String(params.id),
@@ -352,9 +354,9 @@ describe("BuddyRecentChats", () => {
       ),
     );
 
-    const { store, user } = render(
+    const { store, user } = renderConversations(
       <BuddyRecentChats compact showFilters={false} />,
-      { preloadedState: CONFIG_STATE },
+      entries,
     );
 
     const rows = await screen.findAllByRole("listitem");
@@ -416,12 +418,7 @@ describe("BuddyRecentChats filters", () => {
   ];
 
   it("defaults Activity to background chats, follows the filter heading and persists it", async () => {
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(mixed)),
-    );
-    const { user, unmount } = render(<BuddyRecentChats />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user, unmount } = renderConversations(<BuddyRecentChats />, mixed);
     expect(
       await screen.findByRole("heading", { name: "Background chats" }),
     ).toBeInTheDocument();
@@ -436,19 +433,14 @@ describe("BuddyRecentChats filters", () => {
     expect(screen.getByText("Human chat")).toBeInTheDocument();
     unmount();
 
-    render(<BuddyRecentChats />, { preloadedState: CONFIG_STATE });
+    renderConversations(<BuddyRecentChats />, mixed);
     expect(
       await screen.findByRole("heading", { name: "Conversations" }),
     ).toBeInTheDocument();
   });
 
   it("shows a filter-specific empty state without template leaks", async () => {
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json([mixed[0]])),
-    );
-    const { user } = render(<BuddyRecentChats />, {
-      preloadedState: CONFIG_STATE,
-    });
+    const { user } = renderConversations(<BuddyRecentChats />, [mixed[0]]);
     expect(
       await screen.findByText("No background chats yet"),
     ).toBeInTheDocument();
@@ -458,18 +450,15 @@ describe("BuddyRecentChats filters", () => {
   });
 
   it("compact Home list shows recent conversations and View all preselects Conversations", async () => {
-    server.use(
-      http.get("*/v1/buddy/conversations", () => HttpResponse.json(mixed)),
-    );
     const onViewAll = vi.fn();
-    const { user } = render(
+    const { user } = renderConversations(
       <BuddyRecentChats
         compact
         maxItems={3}
         initialFilter="chat"
         onViewAll={onViewAll}
       />,
-      { preloadedState: CONFIG_STATE },
+      mixed,
     );
     expect(
       await screen.findByRole("heading", { name: "Recent conversations" }),
@@ -483,20 +472,31 @@ describe("BuddyRecentChats filters", () => {
   });
 
   it("shows one-line error with retry when conversations fail to load", async () => {
-    let calls = 0;
-    server.use(
-      http.get("*/v1/buddy/conversations", () => {
-        calls += 1;
-        return calls === 1
-          ? HttpResponse.json({}, { status: 500 })
-          : HttpResponse.json(mixed);
-      }),
+    const store = setUpStore({ config: withBuddyWebConfig() });
+    const recovered = conversationsFrame(mixed);
+    const bus = attachBuddyTestBus(store, [
+      {
+        topic: "buddy.state",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      },
+    ]);
+    const { user } = render(
+      <ConversationsWithBridge>
+        <BuddyRecentChats initialFilter="chat" />
+      </ConversationsWithBridge>,
+      { store },
     );
-    const { user } = render(<BuddyRecentChats initialFilter="chat" />, {
-      preloadedState: CONFIG_STATE,
-    });
     expect(await screen.findByText("Couldn't load chats.")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(
+        bus.controls
+          .flatMap(({ reset }) => reset ?? [])
+          .map(({ topic }) => topic),
+      ).toEqual(["buddy.state"]),
+    );
+    bus.push(recovered);
     expect(await screen.findByText("Human chat")).toBeInTheDocument();
   });
 });

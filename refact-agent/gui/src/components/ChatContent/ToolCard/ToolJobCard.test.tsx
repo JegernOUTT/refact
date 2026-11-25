@@ -10,7 +10,10 @@ const mocks = vi.hoisted(() => ({
   status: "running",
   endpoint: "one",
   cancel: vi.fn(),
-  refetch: vi.fn(),
+  refresh: vi.fn(),
+  interest: vi.fn(),
+  mismatched: false,
+  refreshing: false,
   failed: false,
 }));
 vi.mock("../../../hooks/useAppSelector", () => ({
@@ -21,20 +24,39 @@ vi.mock("../../../services/refact/toolJobs", async (importOriginal) => ({
   ...(await importOriginal<
     typeof import("../../../services/refact/toolJobs")
   >()),
-  useGetToolJobQuery: () => ({
-    currentData: { receipt, status: mocks.status, revision: 2 },
-    isError: mocks.failed,
-    refetch: mocks.refetch,
-  }),
   useCancelToolJobMutation: () => [mocks.cancel, { isLoading: false }],
 }));
-const receipt = {
+vi.mock("../../../services/refact/eventBus/store", async (original) => ({
+  ...(await original<
+    typeof import("../../../services/refact/eventBus/store")
+  >()),
+  useBusProjection: (interest: unknown) => {
+    mocks.interest(interest);
+    return {
+      data: interest
+        ? {
+            ...identity,
+            chat_id: mocks.mismatched ? "other-chat" : identity.chat_id,
+            status: mocks.status,
+            revision: 2,
+          }
+        : undefined,
+      isError: mocks.failed,
+      isFetching: mocks.refreshing,
+      refetch: mocks.refresh,
+    };
+  },
+}));
+const identity = {
   job_id: "job",
   chat_id: "chat",
   tool_call_id: "call",
   tool_name: "code_health",
   model: "model",
   turn_id: "turn",
+};
+const receipt = {
+  ...identity,
   status: "accepted" as const,
   result_url: "/result",
   cancel_url: "/cancel",
@@ -45,10 +67,9 @@ const toolCall = {
   type: "function" as const,
   function: { name: "code_health", arguments: "{}" },
 };
-const args = { chatId: "chat", jobId: "job", endpoint: "same-origin" };
 
 describe("job transport", () => {
-  it("withholds in-flight responses after the endpoint changes", async () => {
+  it("uses POST only and withholds an in-flight cancellation response after the endpoint changes", async () => {
     vi.resetModules();
     vi.doUnmock("../../../services/refact/toolJobs");
     const { configureStore, createSlice } = await import("@reduxjs/toolkit");
@@ -71,7 +92,7 @@ describe("job transport", () => {
     });
     let resolve!: (response: Response) => void;
     const fetchMock = vi.fn(
-      () =>
+      (_request: Request) =>
         new Promise<Response>((done) => {
           resolve = done;
         }),
@@ -83,66 +104,64 @@ describe("job transport", () => {
       endpoint: "http://127.0.0.1:8123",
     };
     const pending = store.dispatch(
-      toolJobsApi.endpoints.getToolJob.initiate(query),
+      toolJobsApi.endpoints.cancelToolJob.initiate(query),
     );
-    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const request = fetchMock.mock.calls[0][0];
+    expect(request.method).toBe("POST");
+    expect(request.url).toContain("/v1/chats/chat/tool-jobs/job/cancel");
+    expect(Object.keys(toolJobsApi.endpoints)).not.toContain("getToolJob");
     store.dispatch(config.actions.change());
     resolve(
       new Response(
-        JSON.stringify({ receipt, status: "succeeded", revision: 4 }),
+        JSON.stringify({ job_id: "job", status: "cancel_requested" }),
         { headers: { "content-type": "application/json" } },
       ),
     );
     expect((await pending).data).toBeUndefined();
-    pending.unsubscribe();
+    pending.reset();
     vi.unstubAllGlobals();
     store.dispatch(toolJobsApi.util.resetApiState());
     vi.doMock("../../../services/refact/toolJobs", async (importOriginal) => ({
       ...(await importOriginal<
         typeof import("../../../services/refact/toolJobs")
       >()),
-      useGetToolJobQuery: () => ({
-        currentData: { receipt, status: mocks.status, revision: 2 },
-        isError: mocks.failed,
-        refetch: mocks.refetch,
-      }),
       useCancelToolJobMutation: () => [mocks.cancel, { isLoading: false }],
     }));
   });
 });
 
 describe("background tool job wire validation", () => {
-  it("accepts flattened receipts and validates status snapshots without exposing result", () => {
+  it("accepts receipts without URLs and validates flat status snapshots without retaining output", () => {
     expect(parseToolJobReceipt(receipt)).toEqual(receipt);
+    const status = { ...identity, status: "running", revision: 2 };
+    expect(parseToolJobReceipt(status)).toEqual(status);
     expect(
       parseToolJobSnapshot(
-        {
-          receipt,
-          status: "running",
-          revision: 2,
-          result: { secret: "not retained" },
-        },
-        args,
+        { ...status, result: { secret: "not retained" } },
+        receipt,
       ),
-    ).toEqual({ receipt, status: "running", revision: 2 });
-    expect(
-      parseToolJobSnapshot({ receipt, status: "succeeded", revision: 3 }, args)
-        ?.status,
-    ).toBe("succeeded");
+    ).toEqual(status);
   });
-  it("rejects malformed and mismatched identities or revisions", () => {
+  it("rejects malformed, stale, or mismatched status projections", () => {
+    const snapshot = { ...identity, status: "running", revision: 2 };
     expect(parseToolJobReceipt({ ...receipt, job_id: "" })).toBeNull();
+    for (const patch of [
+      { revision: -1 },
+      { status: "fake" },
+      { chat_id: "other" },
+      { job_id: "other" },
+      { tool_call_id: "other" },
+      { tool_name: "other" },
+      { turn_id: "other" },
+      { model: "other" },
+    ]) {
+      expect(
+        parseToolJobSnapshot({ ...snapshot, ...patch }, receipt),
+      ).toBeNull();
+    }
     expect(
-      parseToolJobSnapshot({ receipt, status: "running", revision: -1 }, args),
-    ).toBeNull();
-    expect(
-      parseToolJobSnapshot({ receipt, status: "fake", revision: 1 }, args),
-    ).toBeNull();
-    expect(
-      parseToolJobSnapshot(
-        { receipt, status: "running", revision: 1 },
-        { ...args, chatId: "other" },
-      ),
+      parseToolJobSnapshot(snapshot, { ...receipt, revision: 3 }),
     ).toBeNull();
   });
   it("treats failures, cancelled, and unknown as terminal without guessing success", () => {
@@ -171,6 +190,11 @@ describe("background tool job wire validation", () => {
     const draft = screen.getByLabelText("draft");
     draft.focus();
     const pill = screen.getByTestId("transcript-status-pill");
+    expect(mocks.interest).toHaveBeenLastCalledWith({
+      topic: "jobs.status",
+      chat_id: "chat",
+      resource_id: "job",
+    });
     expect(pill).toHaveTextContent("Running in background");
     expect(pill).toHaveAttribute("data-tone", "running");
     mocks.status = "succeeded";
@@ -194,7 +218,7 @@ describe("background tool job wire validation", () => {
     mocks.endpoint = "one";
     mocks.failed = false;
     mocks.cancel.mockReset();
-    mocks.refetch.mockReset();
+    mocks.refresh.mockReset();
     mocks.cancel.mockReturnValue({
       unwrap: () =>
         Promise.resolve({ job_id: "job", status: "cancel_requested" }),
@@ -212,19 +236,19 @@ describe("background tool job wire validation", () => {
     expect(cancel).toBeDisabled();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(mocks.cancel).toHaveBeenCalledTimes(1);
-    expect(mocks.refetch).toHaveBeenCalledTimes(1);
+    expect(mocks.refresh).not.toHaveBeenCalled();
   });
-  it("renders terminal completion without querying or triggering cancellation", async () => {
+  it("renders terminal completion without subscribing or triggering cancellation", async () => {
     vi.resetModules();
     const { ToolJobCompletionCard } = await import("./ToolJobCard");
     mocks.cancel.mockClear();
-    mocks.refetch.mockClear();
+    mocks.interest.mockClear();
     render(
       <ToolJobCompletionCard receipt={{ ...receipt, status: "unknown" }} />,
     );
     expect(screen.getByText("Outcome unknown")).toBeInTheDocument();
     expect(mocks.cancel).not.toHaveBeenCalled();
-    expect(mocks.refetch).not.toHaveBeenCalled();
+    expect(mocks.interest).not.toHaveBeenCalled();
   });
   it("does not allow cancellation after an endpoint change", async () => {
     vi.resetModules();
@@ -240,8 +264,38 @@ describe("background tool job wire validation", () => {
     mocks.endpoint = "two";
     rerender(<ToolJobCard receipt={receipt} toolCall={toolCall} />);
     expect(button).toBeDisabled();
+    expect(mocks.interest).toHaveBeenLastCalledWith(undefined);
     fireEvent.click(button);
     expect(mocks.cancel).not.toHaveBeenCalled();
     expect(screen.getByText("Status unavailable")).toBeInTheDocument();
+  });
+  it("fails closed on a mismatched projection", async () => {
+    const { ToolJobCard } = await import("./ToolJobCard");
+    mocks.endpoint = "one";
+    mocks.mismatched = true;
+    try {
+      render(<ToolJobCard receipt={receipt} toolCall={toolCall} />);
+      expect(screen.getByText("Status unavailable")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /cancel/i })).toBeDisabled();
+    } finally {
+      mocks.mismatched = false;
+    }
+  });
+  it("cannot cancel from a retained projection while recovering a stream gap", async () => {
+    const { ToolJobCard } = await import("./ToolJobCard");
+    mocks.status = "running";
+    mocks.cancel.mockClear();
+    const view = render(<ToolJobCard receipt={receipt} toolCall={toolCall} />);
+    const button = screen.getByRole("button", { name: /cancel/i });
+    expect(button).toBeEnabled();
+    mocks.refreshing = true;
+    try {
+      view.rerender(<ToolJobCard receipt={receipt} toolCall={toolCall} />);
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+      expect(mocks.cancel).not.toHaveBeenCalled();
+    } finally {
+      mocks.refreshing = false;
+    }
   });
 });

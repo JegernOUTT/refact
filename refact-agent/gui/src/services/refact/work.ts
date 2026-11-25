@@ -1,53 +1,72 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
-import type { RootState } from "../../app/store";
-import { buildApiUrlFromState } from "./apiUrl";
-import { parseWorkPage, type WorkPage, type WorkState } from "./workTypes";
+import { useMemo } from "react";
+import { useBusProjection, type ProjectInterest } from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
+import { parseWorkPage, type WorkState } from "./workTypes";
 
 export type WorkQuery = {
   endpoint: string;
   chatId?: string;
   states?: WorkState[];
+  limit?: number;
   cursor?: string;
 };
 
-export const workApi = createApi({
-  reducerPath: "workApi",
-  baseQuery: fetchBaseQuery({
-    prepareHeaders: (headers, { getState }) => {
-      const token = (getState() as RootState).config.apiKey;
-      if (token) headers.set("Authorization", `Bearer ${token}`);
-      return headers;
-    },
-  }),
-  keepUnusedDataFor: 0,
-  endpoints: (builder) => ({
-    getWork: builder.query<WorkPage, WorkQuery>({
-      merge: (current, incoming) => {
-        if (
-          current.snapshot_id === incoming.snapshot_id &&
-          current.seq > incoming.seq
-        )
-          return;
-        return incoming;
-      },
-      queryFn: async (query, api, _options, baseQuery) => {
-        const result = await baseQuery({
-          url: buildApiUrlFromState(api.getState() as RootState, "/v1/work", {
-            chat_id: query.chatId,
-            states: query.states?.join(","),
-            cursor: query.cursor,
-          }),
-        });
-        if (result.error) return { error: result.error };
-        const data = parseWorkPage(result.data);
-        return data
-          ? { data }
-          : {
-              error: { status: "CUSTOM_ERROR", error: "Invalid Work snapshot" },
-            };
-      },
-    }),
-  }),
-});
+export function useCoordinationProjection<T>(
+  interest: ProjectInterest | undefined,
+  parse: (payload: unknown) => T | null,
+  invalidScope = false,
+) {
+  const projection = useBusProjection<unknown>(interest);
+  const decoded = useMemo(
+    () => (projection.data === undefined ? undefined : parse(projection.data)),
+    [parse, projection.data],
+  );
+  const code = projection.error?.code;
+  const error = invalidScope
+    ? { status: 400 }
+    : code === "unauthorized" ||
+        code === "revoked" ||
+        code === "not_found" ||
+        code === "invalid_scope" ||
+        code === "unavailable"
+      ? {
+          data: {
+            code:
+              code === "revoked"
+                ? "scope_denied"
+                : code === "not_found"
+                  ? "not_found_or_not_visible"
+                  : code === "invalid_scope"
+                    ? "invalid_argument"
+                    : code,
+          },
+        }
+      : projection.error ??
+        (decoded === null ? { status: "CUSTOM_ERROR" } : undefined);
+  const data = error ? undefined : decoded ?? undefined;
+  return {
+    ...projection,
+    data,
+    currentData: data,
+    error,
+    isError: error !== undefined,
+    isSuccess: data !== undefined,
+  };
+}
 
-export const { useGetWorkQuery } = workApi;
+export function useGetWorkQuery(
+  { chatId, states, limit, cursor }: WorkQuery,
+  { skip = false } = {},
+) {
+  const params = { states: states?.length ? states : undefined, limit, cursor };
+  const keyed = Object.values(params).some((value) => value !== undefined);
+  const variant = keyed ? encodeVariant("work-list", params) : undefined;
+  const invalid = keyed && variant === undefined;
+  return useCoordinationProjection(
+    skip || invalid
+      ? undefined
+      : { topic: "work.overview", chat_id: chatId, variant },
+    parseWorkPage,
+    invalid,
+  );
+}

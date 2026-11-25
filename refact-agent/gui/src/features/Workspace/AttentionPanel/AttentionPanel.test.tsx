@@ -1,28 +1,19 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent } from "../../../utils/test-utils";
-import { server } from "../../../utils/mockServer";
+import { describe, expect, it } from "vitest";
+import { screen, fireEvent } from "../../../utils/test-utils";
+import {
+  coordinationBusFixture,
+  renderOnBus,
+} from "../WorkPanel/coordinationBusTestFixture";
 import { AttentionPanel } from "./AttentionPanel";
 import type {
   AttentionEntry,
   AttentionQueue,
 } from "../../../services/refact/attentionTypes";
 
-afterEach(() => vi.restoreAllMocks());
+const renderPanel = () => renderOnBus(<AttentionPanel />);
 
-const renderPanel = () =>
-  render(<AttentionPanel />, {
-    preloadedState: {
-      config: {
-        host: "ide",
-        lspPort: 8001,
-        themeProps: { appearance: "dark" },
-      },
-    },
-  });
-
-function queueHandler(queue: Record<string, unknown> | AttentionQueue) {
-  server.use(http.get("*/v1/attention", () => HttpResponse.json(queue)));
+function queueHandler(payload: Record<string, unknown> | AttentionQueue) {
+  return coordinationBusFixture([{ topic: "attention", payload }]);
 }
 
 const entry = (overrides: Partial<AttentionEntry> = {}): AttentionEntry => ({
@@ -61,19 +52,19 @@ const queue = (overrides: Partial<AttentionQueue> = {}): AttentionQueue => ({
 
 describe("Attention panel", () => {
   it("renders an explicit unavailable state rather than an empty success", async () => {
-    server.use(
-      http.get("*/v1/attention", () =>
-        HttpResponse.json({ code: "unauthorized" }, { status: 401 }),
-      ),
+    let ready = false;
+    coordinationBusFixture([], ({ topic }) =>
+      topic !== "attention"
+        ? undefined
+        : ready
+          ? { topic, payload: queue() }
+          : { topic, type: "unavailable", payload: { code: "unavailable" } },
     );
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Attention queue unavailable",
     );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Authentication is required",
-    );
-    queueHandler(queue());
+    ready = true;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(
       await screen.findByText("Nothing is waiting on you"),

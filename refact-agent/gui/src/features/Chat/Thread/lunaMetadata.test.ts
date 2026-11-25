@@ -56,7 +56,6 @@ function stateWith(changedRuntime: ChatThreadRuntime): RootState {
         threads: { first: changedRuntime, second },
         system_prompt: {},
         tool_use: "agent",
-        checkpoints_enabled: true,
         sse_refresh_requested: null,
         stream_version: 0,
       },

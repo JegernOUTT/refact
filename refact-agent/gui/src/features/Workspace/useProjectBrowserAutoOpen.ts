@@ -1,14 +1,14 @@
 import { addListener } from "@reduxjs/toolkit";
 import { useEffect } from "react";
-import type { AppDispatch, RootState } from "../../app/store";
+import type { RootState } from "../../app/store";
 import { useAppDispatch } from "../../hooks";
 import type { ChatEventEnvelope } from "../../services/refact/chatSubscription";
 import {
   browserHintsHandled,
-  fetchBrowserStatusAfterNow,
   openBrowserTabForChat,
   selectBrowserHintHandled,
 } from "../Browser/browserViews";
+import { useProjectBrowserProjection } from "../Browser/useProjectBrowserStatus";
 import { applyChatEvent } from "../Chat/Thread/actions";
 import { selectSnapshotReceivedById } from "../Chat/Thread/selectors";
 import { isValidBrowserTabId } from "./surfaceKey";
@@ -79,12 +79,13 @@ const hintNames = (
 
 export function useProjectBrowserAutoOpen() {
   const dispatch = useAppDispatch();
+  useProjectBrowserProjection();
 
   useEffect(() => {
     const unsubscribe = dispatch(
       addListener({
         actionCreator: applyChatEvent,
-        effect: async ({ payload: event }, api) => {
+        effect: ({ payload: event }, api) => {
           const replayed = snapshotBrowserOpenHints(event);
           if (replayed.length > 0) {
             api.dispatch(
@@ -120,7 +121,6 @@ export function useProjectBrowserAutoOpen() {
               chatId: event.chat_id,
               toolCallIds: [hint.toolCallId],
               names,
-              hintedTabId: tabId ?? undefined,
             }),
           );
           if (!tabId) return;
@@ -138,15 +138,6 @@ export function useProjectBrowserAutoOpen() {
                 automatic: true,
               }),
             );
-          await fetchBrowserStatusAfterNow(
-            api.dispatch as AppDispatch,
-            () => api.getState() as RootState,
-            (done, timeoutMs) =>
-              api.condition(
-                (_action, current) => done(current as RootState),
-                timeoutMs,
-              ),
-          );
         },
       }),
     );

@@ -67,25 +67,24 @@ export class LensProvider implements vscode.CodeLensProvider
         }
 
         let lenses: vscode.CodeLens[] = [];
-        const customization = await fetchAPI.get_prompt_customization().catch(error => {
-            console.log(["get_prompt_customization", error]);
-            return undefined;
-        });
-        const codeLensResult = await fetchAPI.get_json<CodeLensWireResponse>("/v1/code-lens", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-                uri: document.uri.toString(),
-                debug: debug,
-            }),
-        });
+        const customization = global.rust_binary_blob?.customization() ?? undefined;
+        const codeLensResult = customization
+            ? await fetchAPI.get_json<CodeLensWireResponse>("/v1/code-lens", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify({
+                    uri: document.uri.toString(),
+                    debug: debug,
+                }),
+            })
+            : undefined;
 
-        if (!codeLensResult.ok) {
+        if (codeLensResult && !codeLensResult.ok) {
             console.log(["/v1/code-lens error", codeLensResult.error.status, codeLensResult.error.message]);
-        } else if (customization && "code_lens" in customization) {
-            custom_code_lens = customization["code_lens"] as { [key: string]: any };
+        } else if (customization && codeLensResult) {
+            custom_code_lens = customization.code_lens as { [key: string]: any };
             const this_file_lens = codeLensResult.data;
             if (this_file_lens.detail !== undefined) {
                 console.log(["/v1/code-lens error", this_file_lens.detail]);

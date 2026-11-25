@@ -1654,7 +1654,7 @@ fn screenshot_artifact_from_step(data: &Value) -> Result<ImageArtifact, String> 
         .map_err(|error| format!("failed to parse screenshot artifact: {error}"))
 }
 
-async fn lock_runtime_for_screenshot(
+async fn lock_runtime_for_render(
     runtime: &Arc<AMutex<BrowserRuntime>>,
 ) -> Result<
     (
@@ -1663,13 +1663,20 @@ async fn lock_runtime_for_screenshot(
     ),
     String,
 > {
-    let mut locked = runtime.lock().await;
+    let locked = runtime.lock().await;
     let owner = locked.ownership.clone();
+    if !owner.is_current_generation() {
+        return Err("Browser runtime retired; action was not dispatched".into());
+    }
     if !owner.render_on_demand() {
         return Ok((locked, None));
     }
     let epoch = owner.connection_epoch();
-    let target = browser_controller::session_tab(&mut locked)?;
+    let owner_epoch = owner.owner_epoch();
+    let target = browser_controller::resolve_tab(
+        &locked,
+        &refact_integrations::browser_models::TabTarget::Active,
+    )?;
     drop(locked);
     let deadline = std::time::Instant::now() + refact_browser::visibility::ADMISSION_BUDGET;
     let lease = tokio::task::block_in_place(|| {
@@ -1680,14 +1687,21 @@ async fn lock_runtime_for_screenshot(
             deadline,
         )
     })?;
-    let mut locked = tokio::time::timeout_at(deadline.into(), runtime.lock())
+    let locked = tokio::time::timeout_at(deadline.into(), runtime.lock())
         .await
-        .map_err(|_| "Screenshot runtime stayed busy; action was not dispatched".to_string())?;
+        .map_err(|_| "Browser runtime stayed busy; action was not dispatched".to_string())?;
     if !Arc::ptr_eq(&locked.ownership, &owner)
         || !owner.is_connection_epoch(epoch)
-        || !Arc::ptr_eq(&browser_controller::session_tab(&mut locked)?, &target)
+        || owner.owner_epoch() != owner_epoch
+        || locked.recovery_fence.is_some()
+        || !locked
+            .get_active_tab()
+            .is_some_and(|tab| Arc::ptr_eq(&tab, &target))
+        || !locked
+            .find_tab(target.get_target_id())
+            .is_some_and(|tab| Arc::ptr_eq(&tab, &target))
     {
-        return Err("Screenshot target or connection changed; action was not dispatched".into());
+        return Err("Browser target or connection changed; action was not dispatched".into());
     }
     Ok((locked, lease))
 }
@@ -2118,6 +2132,56 @@ fn runtime_css_viewport(runtime: &BrowserRuntime, tab: &Tab) -> Result<CaptureVi
     }
 }
 
+use refact_browser::tab_gate::{EffectiveEmulation, GateUse, TabGate};
+
+fn previous_tool_viewport(
+    runtime: &BrowserRuntime,
+    id: &str,
+) -> Option<(ViewportState, EffectiveEmulation)> {
+    if let Some(viewport) = runtime.tab_devices.get(id) {
+        Some((
+            viewport.clone(),
+            EffectiveEmulation::ToolTabDevice {
+                dpr: viewport.device_scale_factor,
+            },
+        ))
+    } else {
+        runtime.context_state.viewport.as_ref().map(|viewport| {
+            (
+                viewport.clone(),
+                EffectiveEmulation::ToolContext {
+                    dpr: viewport.device_scale_factor,
+                },
+            )
+        })
+    }
+}
+
+fn write_tool_viewport(tab: &Tab, gate: &TabGate, viewport: &ViewportState) -> Result<(), String> {
+    gate.set_effective_emulation(EffectiveEmulation::Unknown);
+    refact_browser::context_state::apply_viewport(tab, viewport)?;
+    gate.set_effective_emulation(EffectiveEmulation::ToolContext {
+        dpr: viewport.device_scale_factor,
+    });
+    Ok(())
+}
+
+fn restore_tool_viewport(
+    tab: &Tab,
+    gate: &TabGate,
+    original: Option<&(ViewportState, EffectiveEmulation)>,
+) -> Result<(), String> {
+    gate.set_effective_emulation(EffectiveEmulation::Unknown);
+    if let Some((viewport, emulation)) = original {
+        refact_browser::context_state::apply_viewport(tab, viewport)?;
+        gate.set_effective_emulation(*emulation);
+    } else {
+        tab.call_method(Emulation::ClearDeviceMetricsOverride(None))
+            .map_err(|error| format!("Failed to restore browser viewport: {error}"))?;
+    }
+    Ok(())
+}
+
 /// Captures the viewport at an explicit CSS-pixel geometry with device scale factor 1 and no
 /// policy downscale, restoring whatever emulation the session had on every path.
 fn capture_pinned_screenshot(
@@ -2125,7 +2189,12 @@ fn capture_pinned_screenshot(
     tab: &Tab,
     viewport: CaptureViewport,
 ) -> Result<ImageArtifact, String> {
-    let original = runtime.context_state.viewport.clone();
+    let target_id = tab.get_target_id();
+    let gate = runtime.tab_gate(target_id);
+    let _guard = gate
+        .acquire(GateUse::Tool, std::time::Instant::now())
+        .map_err(|_| "Browser tab is busy; screenshot was not dispatched")?;
+    let original = previous_tool_viewport(runtime, target_id);
     let pinned = ViewportState {
         width: viewport.width,
         height: viewport.height,
@@ -2133,22 +2202,15 @@ fn capture_pinned_screenshot(
         is_mobile: false,
         has_touch: false,
     };
-    let captured = refact_browser::context_state::apply_viewport(tab, &pinned).and_then(|()| {
+    let captured = write_tool_viewport(tab, &gate, &pinned).and_then(|()| {
         capture_runtime_screenshot(
             runtime,
             &ImagePolicy::lossless_native(),
             default_page_text_masks(),
         )
     });
-    match original.as_ref() {
-        Some(viewport) => {
-            let _ = refact_browser::context_state::apply_viewport(tab, viewport);
-        }
-        None => {
-            let _ = tab.call_method(Emulation::ClearDeviceMetricsOverride(None));
-        }
-    }
-    captured
+    let restored = restore_tool_viewport(tab, &gate, original.as_ref());
+    captured.and_then(|image| restored.map(|()| image))
 }
 
 pub fn baseline_geometry_conflict(
@@ -2289,13 +2351,14 @@ pub struct ToolUiProbe {
 fn probe_matrix_cell(
     tab: &Tab,
     world: &WorldManager,
+    gate: &TabGate,
     viewport: &ViewportState,
     media: &MediaState,
     target: &TargetInput,
     state: BrowserElementState,
     properties_argument: &Value,
 ) -> Result<Value, String> {
-    refact_browser::context_state::apply_viewport(tab, viewport)?;
+    write_tool_viewport(tab, gate, viewport)?;
     refact_browser::context_state::apply_media(tab, media)?;
     let handle = resolve_target_handle(tab, world, target)?;
     let mut scrolled_into_view = false;
@@ -2364,9 +2427,14 @@ impl Tool for ToolUiProbe {
             .collect::<Result<Vec<_>, _>>()?;
         let (app, lookup, _, _) = tool_context(&ccx).await;
         let runtime = attached_runtime(app, &lookup).await?;
-        let mut runtime = runtime.lock().await;
+        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
-        let original_viewport = runtime.context_state.viewport.clone();
+        let target_id = tab.get_target_id();
+        let gate = runtime.tab_gate(target_id);
+        let _guard = gate
+            .acquire(GateUse::Tool, std::time::Instant::now())
+            .map_err(|_| "Browser tab is busy; probe was not dispatched")?;
+        let original_viewport = previous_tool_viewport(&runtime, target_id);
         let original_media = runtime.context_state.media.clone();
         let properties = if args.properties.is_empty() {
             DEFAULT_STYLE_PROPERTIES
@@ -2406,6 +2474,7 @@ impl Tool for ToolUiProbe {
             match probe_matrix_cell(
                 &tab,
                 &runtime.world_manager,
+                &gate,
                 &viewport_state,
                 &media,
                 target,
@@ -2427,12 +2496,9 @@ impl Tool for ToolUiProbe {
             table.push(row);
         }
         if applied_context {
-            if let Some(viewport) = original_viewport.as_ref() {
-                let _ = refact_browser::context_state::apply_viewport(&tab, viewport);
-            } else {
-                let _ = tab.call_method(Emulation::ClearDeviceMetricsOverride(None));
-            }
-            let _ = refact_browser::context_state::apply_media(&tab, &original_media);
+            let restored_viewport = restore_tool_viewport(&tab, &gate, original_viewport.as_ref());
+            let restored_media = refact_browser::context_state::apply_media(&tab, &original_media);
+            restored_viewport.and(restored_media)?;
         }
         runtime.touch();
         let cells_measured = table.iter().filter(|cell| cell_is_measured(cell)).count();
@@ -2522,7 +2588,7 @@ impl Tool for ToolMarkElements {
         let (app, lookup, model_id, _) = tool_context(&ccx).await;
         let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
         let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_screenshot(&runtime).await?;
+        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
         let root_handle = selector
             .map(|selector| {
@@ -2627,7 +2693,7 @@ impl Tool for ToolContrastAudit {
         };
         let token_scan = token_colors_from_files(&root, &token_files)?;
         let runtime = attached_runtime(app, &lookup).await?;
-        let mut runtime = runtime.lock().await;
+        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
         let raw = runtime
             .world_manager
@@ -2882,7 +2948,7 @@ impl Tool for ToolVisualDiff {
         }
         let policy = image_policy_for_model(app.gcx.clone(), &model_id).await;
         let runtime = attached_runtime(app, &lookup).await?;
-        let (mut runtime, _visibility) = lock_runtime_for_screenshot(&runtime).await?;
+        let (mut runtime, _visibility) = lock_runtime_for_render(&runtime).await?;
         let tab = browser_controller::session_tab(&mut runtime)?;
         let viewport = resolve_capture_viewport(
             requested_viewport,

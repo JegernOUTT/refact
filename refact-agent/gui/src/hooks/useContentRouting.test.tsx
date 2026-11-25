@@ -5,8 +5,17 @@ import { sidebarSectionSnapshotReceived } from "../features/Sidebar/sidebarSlice
 import React from "react";
 import { Provider } from "react-redux";
 import { renderHook, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 import { http, HttpResponse } from "msw";
+import { coreBusFixture } from "../__tests__/coreBusFixture";
 import { setUpStore } from "../app/store";
 import { change } from "../features/Pages/pagesSlice";
 import { updateConfig } from "../features/Config/configSlice";
@@ -14,6 +23,8 @@ import {
   openTab,
   selectFocusedWorkspaceSurfaceKey,
 } from "../features/Workspace/workspaceSlice";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import type { TaskBoard, TaskDetailProjection } from "../services/refact/tasks";
 import { server } from "../utils/mockServer";
 import { useContentRouting } from "./useContentRouting";
 import type { NavigationOutcome } from "./useInternalNavigation";
@@ -56,9 +67,19 @@ function setup(
   restored = true,
   host: "web" | "vscode" = "web",
   filesPanel = true,
+  bus?: ReturnType<typeof coreBusFixture>,
 ) {
   const store = setUpStore();
   store.dispatch(updateConfig({ host, capabilities: { filesPanel } }));
+  if (bus) {
+    server.use(...bus.handlers);
+    store.dispatch(updateConfig({ engineServed: true }));
+    store.dispatch(startEventBus());
+    onTestFinished(() => {
+      store.dispatch(stopEventBus());
+      bus.close();
+    });
+  }
   store.dispatch(change({ name: "history" }));
   store.dispatch(
     sidebarSectionSnapshotReceived({ section: "workspace", status: "ready" }),
@@ -163,6 +184,45 @@ describe("useContentRouting", () => {
     expect(window.location.hash).toBe("#/settings/privacy");
   });
   it("preserves task planner identity through surface routing and subsequent chat selections", async () => {
+    const date = "2026-01-01T00:00:00Z";
+    const bus = coreBusFixture([
+      {
+        topic: "task.detail",
+        resource_id: "task-1",
+        payload: {
+          meta: {
+            id: "task-1",
+            name: "Task",
+            status: "active",
+            created_at: date,
+            updated_at: date,
+            cards_total: 0,
+            cards_done: 0,
+            cards_failed: 0,
+            agents_active: 0,
+          },
+          board_summary: {},
+          planner_trajectories: ["planner-1", "planner-2"].map((id) => ({
+            id,
+            title: "Planner",
+            mode: "TASK_PLANNER",
+            created_at: date,
+            updated_at: date,
+          })),
+          agent_trajectories: [],
+        } satisfies TaskDetailProjection,
+      },
+      {
+        topic: "task.board",
+        resource_id: "task-1",
+        payload: {
+          schema_version: 1,
+          rev: 1,
+          cards: [],
+          columns: [],
+        } satisfies TaskBoard,
+      },
+    ]);
     server.use(
       http.get("*/v1/trajectories/:id", ({ params }) =>
         HttpResponse.json({
@@ -173,18 +233,9 @@ describe("useContentRouting", () => {
           task_meta: { task_id: "task-1", role: "planner" },
         }),
       ),
-      http.get("*/v1/tasks/task-1", () =>
-        HttpResponse.json({ meta: { id: "task-1", name: "Task" } }),
-      ),
-      http.get("*/v1/tasks/task-1/board", () =>
-        HttpResponse.json({ cards: [], columns: [] }),
-      ),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () =>
-        HttpResponse.json([{ id: "planner-1" }, { id: "planner-2" }]),
-      ),
     );
     window.history.replaceState(null, "", "/#/chat/planner-1");
-    const { result, store } = setup();
+    const { result, store } = setup(true, true, "web", true, bus);
     await waitFor(() => expect(result.current.pending).toBe(false));
     await waitFor(() =>
       expect(store.getState().pages.at(-1)?.name).toBe("chat"),

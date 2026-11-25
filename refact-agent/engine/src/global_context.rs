@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 use std::sync::RwLock as StdRwLock;
 use std::time::Duration;
+use clap::builder::{OsStringValueParser, TypedValueParser};
+use clap::Parser;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use clap::Parser;
 use tokio::signal;
+use tokio_util::sync::CancellationToken;
 use tokio::sync::{Mutex as AMutex, RwLock as ARwLock};
 use tracing::{error, info};
 
@@ -20,7 +22,6 @@ use crate::app_state::{
     RuntimeServices, TokenizerState, ToolCatalogCache, WorkspaceServices,
 };
 use crate::caps::CodeAssistantCaps;
-use crate::caps::providers::get_latest_provider_mtime;
 use crate::providers::{ProviderRegistry, load_providers_from_config};
 use crate::providers::quota::ProviderQuotaCache;
 use crate::custom_error::ScratchError;
@@ -29,7 +30,6 @@ use crate::files_in_workspace::DocumentsState;
 use crate::integrations::browser_runtime::BrowserRuntime;
 use crate::integrations::sessions::IntegrationSession;
 use crate::privacy::{PrivacyObservationRuntimeState, PrivacySettings};
-use crate::background_tasks::BackgroundTasksHolder;
 use crate::ext::hooks_runner::HooksConfig;
 use crate::scheduler::SchedulerConfig;
 use crate::voice::SharedVoiceService;
@@ -50,7 +50,7 @@ pub struct CommandLine {
     #[arg(
         long,
         default_value = "pong",
-        help = "A message to return in /v1/ping, useful to verify you're talking to the same process that you've started."
+        help = "Opaque launch nonce used to derive a supervised worker instance identity."
     )]
     pub ping_message: String,
     #[arg(
@@ -58,8 +58,13 @@ pub struct CommandLine {
         help = "Send logs to stderr, as opposed to ~/.cache/refact/logs, so it's easier to debug."
     )]
     pub logs_stderr: bool,
-    #[arg(long, default_value = "", help = "Send logs to a file.")]
-    pub logs_to_file: String,
+    #[arg(
+        long,
+        default_value = "",
+        value_parser = OsStringValueParser::new().map(PathBuf::from),
+        help = "Send logs to a file."
+    )]
+    pub logs_to_file: PathBuf,
     #[arg(
         long,
         help = "Trust self-signed SSL certificates, when connecting to an inference server."
@@ -70,7 +75,7 @@ pub struct CommandLine {
         long,
         short = 'p',
         default_value = "0",
-        help = "Bind <host>:<port> to listen for HTTP requests, such as /v1/chat and /v1/caps."
+        help = "Bind <host>:<port> to listen for HTTP requests, such as /v1/chat and /v1/event-bus."
     )]
     pub http_port: u16,
     #[arg(
@@ -309,6 +314,7 @@ impl ToolCatalogGenerations {
 
     pub fn advance_privacy(&self) {
         self.privacy.fetch_add(1, Ordering::SeqCst);
+        crate::event_bus::state_topics::privacy_changed();
     }
 
     pub fn advance_capabilities(&self) {
@@ -373,6 +379,7 @@ fn register_test_temp_dir(path: &std::path::Path) -> bool {
 
 pub struct GlobalContext {
     pub shutdown_flag: Arc<AtomicBool>,
+    pub(crate) shutdown: CancellationToken,
     pub lsp_tcp_client_count: Arc<AtomicUsize>,
     pub exec_registry: Arc<ExecRegistry>,
     pub tool_jobs: Arc<crate::tool_jobs::JobRuntime>,
@@ -380,14 +387,28 @@ pub struct GlobalContext {
     pub(crate) review_readiness: Arc<crate::review::readiness::ReadinessRegistry>,
     pub card_verifier_tasks: Arc<AMutex<tokio::task::JoinSet<()>>>,
     pub card_verifiers_shutting_down: AtomicBool,
+    pub(crate) card_verifier_shutdown: CancellationToken,
     pub card_verifier_requests: StdMutex<HashMap<u64, crate::chat::verifier::VerifyCardRequest>>,
     pub cmdline: CommandLine,
     pub http_client: reqwest::Client,
+    pub(crate) event_bus: Arc<crate::event_bus::hub::Hub>,
+    pub(crate) mcp_events: crate::integrations::mcp::event_state::McpEventState,
+    pub(crate) hook_catalog: crate::ext::hooks_catalog::HookCatalog,
+    pub(crate) provider_oauth_attempts: crate::event_bus::provider_state::OAuthAttempts,
+    pub(crate) event_bus_instance_id: String,
+    pub(crate) event_bus_started: AtomicBool,
+    pub(crate) http_listening: tokio::sync::watch::Sender<bool>,
+    pub(crate) event_bus_notifications:
+        parking_lot::Mutex<crate::event_bus::projections::Notifications>,
+    pub(crate) event_bus_buddy: crate::event_bus::buddy::BuddyBusTasks,
+    pub(crate) client_state: Arc<crate::http::routers::v1::client_state::ClientStateHub>,
+    pub(crate) client_state_refresh: Arc<crate::http::routers::v1::client_state::MetadataRefresh>,
     pub cache_dir: PathBuf,
     pub config_dir: PathBuf,
     pub caps_state: Arc<ARwLock<CapsState>>,
     pub caps_config_probe: Arc<StdMutex<Option<CapsConfigProbe>>>,
     pub tokenizer_state: Arc<StdRwLock<TokenizerState>>,
+    pub(crate) tokenizer_prewarm: crate::tokens::TokenizerPrewarm,
     pub codegraph: Arc<AMutex<Option<Arc<crate::codegraph::CodeGraphService>>>>,
     pub codegraph_error: Arc<StdMutex<String>>,
     pub ask_shutdown_sender: Arc<StdMutex<std::sync::mpsc::Sender<String>>>,
@@ -406,8 +427,6 @@ pub struct GlobalContext {
     pub integration_sessions:
         Arc<AMutex<HashMap<String, Arc<AMutex<Box<dyn IntegrationSession>>>>>>,
     pub browser_runtimes: Arc<AMutex<HashMap<String, Arc<AMutex<BrowserRuntime>>>>>,
-    pub init_shadow_repos_background_task_holder: BackgroundTasksHolder,
-    pub init_shadow_repos_lock: Arc<AMutex<bool>>,
     pub git_operations_abort_flag: Arc<AtomicBool>,
     pub app_searchable_id: Arc<StdMutex<String>>,
     pub trajectory_events_tx: Option<tokio::sync::broadcast::Sender<crate::chat::TrajectoryEvent>>,
@@ -415,6 +434,7 @@ pub struct GlobalContext {
     pub task_events_tx:
         Option<tokio::sync::broadcast::Sender<crate::tasks::events::TaskEventEnvelope>>,
     pub task_events_seq: Option<Arc<std::sync::atomic::AtomicU64>>,
+    pub(crate) task_monitor_changed: Arc<tokio::sync::Notify>,
     pub notification_events_tx: Option<
         tokio::sync::broadcast::Sender<crate::http::routers::v1::sidebar::NotificationEvent>,
     >,
@@ -456,6 +476,8 @@ pub struct GlobalContext {
     pub apps: Arc<crate::apps::AppRuntimes>,
     pub scheduler_config: SchedulerConfig,
     pub hooks_config: HooksConfig,
+    pub(crate) preamble_cache: crate::chat::preamble_cache::PreambleCache,
+    pub(crate) prompt_hook_metadata: Arc<crate::ext::hooks_runner::PromptHookMetadataCache>,
     pub terminal_security_config: TerminalSecurityConfig,
     /// Exclusive per-workspace leases held for the whole engine lifetime; dropping the context
     /// closes the lock descriptors and lets another engine take over the workspace.
@@ -465,6 +487,11 @@ pub struct GlobalContext {
 pub type SharedGlobalContext = Arc<GlobalContext>; // TODO: remove this type alias, confusing
 
 impl GlobalContext {
+    pub(crate) fn request_shutdown(&self) {
+        self.shutdown_flag.store(true, Ordering::SeqCst);
+        self.shutdown.cancel();
+    }
+
     pub fn app_state(&self, gcx: SharedGlobalContext) -> AppState {
         let activity_sink = Arc::new(AppActivitySink::new(self.user_activity.clone()));
         let buddy_event_sink = Arc::new(AppBuddyEventSink::new(
@@ -480,6 +507,7 @@ impl GlobalContext {
                 shutdown_flag: self.shutdown_flag.clone(),
                 cmdline: Arc::new(self.cmdline.clone()),
                 http_client: self.http_client.clone(),
+                client_state: self.client_state.clone(),
                 ask_shutdown_sender: self.ask_shutdown_sender.clone(),
                 exec_registry: self.exec_registry.clone(),
                 tool_jobs: self.tool_jobs.clone(),
@@ -543,7 +571,6 @@ impl GlobalContext {
                 browser_runtimes: self.browser_runtimes.clone(),
                 ext_cache_generation: self.ext_cache_generation.clone(),
                 project_registry_cache: self.project_registry_cache.clone(),
-                init_shadow_repos_lock: self.init_shadow_repos_lock.clone(),
                 git_operations_abort_flag: self.git_operations_abort_flag.clone(),
             },
             activity_sink,
@@ -630,51 +657,24 @@ impl HttpClientAccess for GlobalContext {
 const CAPS_RELOAD_BACKOFF: u64 = 60; // seconds
 const CAPS_BACKGROUND_RELOAD: u64 = 3600; // seconds
 
-const CAPS_CONFIG_PROBE_TTL: u64 = 1; // seconds, matches provider mtime granularity
-
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CapsConfigProbe {
-    pub probed_at_ts: u64,
-    pub latest_mtime: u64,
-    pub project_root: Option<PathBuf>,
+    generation: u64,
+    provider_revision: u64,
+    project_root: Option<PathBuf>,
 }
 
-#[cfg(test)]
-fn provider_scan_counters() -> &'static StdMutex<HashMap<PathBuf, usize>> {
-    static COUNTERS: std::sync::OnceLock<StdMutex<HashMap<PathBuf, usize>>> =
-        std::sync::OnceLock::new();
-    COUNTERS.get_or_init(|| StdMutex::new(HashMap::new()))
-}
-
-pub(crate) async fn caps_config_probe(gcx: &Arc<GlobalContext>, now: u64) -> CapsConfigProbe {
-    let cached = { gcx.caps_config_probe.lock().unwrap().clone() };
-    if let Some(cached) = cached {
-        if now.saturating_sub(cached.probed_at_ts) < CAPS_CONFIG_PROBE_TTL {
-            return cached;
-        }
-    }
-
-    #[cfg(test)]
-    {
-        *provider_scan_counters()
-            .lock()
-            .unwrap()
-            .entry(gcx.config_dir.clone())
-            .or_insert(0) += 1;
-    }
-
-    let provider_mtime = get_latest_provider_mtime(&gcx.config_dir)
+async fn caps_config_probe(gcx: &Arc<GlobalContext>) -> CapsConfigProbe {
+    let project_root = crate::files_correction::get_raw_project_dirs(gcx.clone())
         .await
-        .unwrap_or(0);
-    let (project_root, project_defaults_mtime) =
-        crate::caps::project_model_defaults_state(gcx.clone()).await;
-    let probe = CapsConfigProbe {
-        probed_at_ts: now,
-        latest_mtime: provider_mtime.max(project_defaults_mtime),
+        .into_iter()
+        .next();
+    let providers = gcx.providers.read().await;
+    CapsConfigProbe {
+        generation: gcx.client_state_refresh.caps_generation(),
+        provider_revision: providers.caps_revision(),
         project_root,
-    };
-    *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
-    probe
+    }
 }
 
 pub async fn migrate_to_config_folder(config_dir: &PathBuf, cache_dir: &PathBuf) -> io::Result<()> {
@@ -683,6 +683,18 @@ pub async fn migrate_to_config_folder(config_dir: &PathBuf, cache_dir: &PathBuf)
         let path = entry.path();
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
         let file_type = entry.file_type().await?;
+        if file_type.is_file() && file_name.eq_ignore_ascii_case("privacy.yaml") {
+            let source = cache_dir.join("privacy.yaml");
+            let destination = config_dir.join("privacy.yaml");
+            if migrate_legacy_privacy(&source, &destination).await? {
+                tracing::info!(
+                    "migrated privacy policy to {:?}, retaining {:?}",
+                    destination,
+                    source
+                );
+            }
+            continue;
+        }
         let is_yaml_cfg =
             file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("yaml");
         if is_yaml_cfg {
@@ -701,6 +713,95 @@ pub async fn migrate_to_config_folder(config_dir: &PathBuf, cache_dir: &PathBuf)
     }
 
     Ok(())
+}
+
+async fn migrate_legacy_privacy(source: &Path, destination: &Path) -> io::Result<bool> {
+    match tokio::fs::symlink_metadata(destination).await {
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let source = source.to_path_buf();
+    let destination = destination.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = match options.open(&source) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            file => file?,
+        };
+        let before = file.metadata()?;
+        if !is_regular_privacy_source(&before) {
+            return Err(io::Error::other(
+                "legacy privacy policy is not a regular file",
+            ));
+        }
+        crate::yaml_configs::create_configs::publish_private_privacy(&destination, |staged| {
+            let copied = io::copy(&mut file, staged)?;
+            let current = std::fs::symlink_metadata(&source)?;
+            if copied != before.len() || !same_privacy_source(&before, &current)? {
+                return Err(io::Error::other(
+                    "legacy privacy policy changed during migration",
+                ));
+            }
+            Ok(())
+        })
+    })
+    .await
+    .map_err(io::Error::other)?
+}
+
+fn is_regular_privacy_source(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+
+        if meta.file_attributes() & 0x0400 != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            return false;
+        }
+    }
+    meta.is_file()
+}
+
+fn same_privacy_source(
+    before: &std::fs::Metadata,
+    current: &std::fs::Metadata,
+) -> io::Result<bool> {
+    if !is_regular_privacy_source(current) {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (
+            current.dev(),
+            current.ino(),
+            current.ctime(),
+            current.ctime_nsec(),
+        ) {
+            return Ok(false);
+        }
+    }
+    Ok(before.len() == current.len() && before.modified()? == current.modified()?)
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -751,78 +852,216 @@ pub async fn try_load_caps_quickly_if_not_present(
     gcx: Arc<GlobalContext>,
     max_age_seconds: u64,
 ) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
-    let cmdline = gcx.cmdline.clone();
-    let caps_state = gcx.caps_state.clone();
-    let caps_reading_lock = caps_state.read().await.reading_lock.clone();
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let caps_last_attempted_ts;
+    if let Some(scoped) = Box::pin(crate::chat::scoped_cached_caps(&gcx)).await {
+        return scoped;
+    }
+    let now = caps_clock();
+    let max_age = if max_age_seconds > 0 {
+        max_age_seconds
+    } else {
+        CAPS_BACKGROUND_RELOAD
+    };
+    let probe = caps_config_probe(&gcx).await;
+    let reading_lock = {
+        let state = gcx.caps_state.read().await;
+        if gcx.client_state_refresh.caps_generation() != probe.generation {
+            return Err(stale_caps_load());
+        }
+        if let Some(caps) = stable_cached_caps(&gcx, &state, &probe) {
+            if state.last_attempted_ts.saturating_add(max_age) < now {
+                if let Ok(reader) = state.reading_lock.clone().try_lock_owned() {
+                    let gcx = gcx.clone();
+                    let previous = caps.clone();
+                    tokio::spawn(async move {
+                        let _reader = reader;
+                        let _ = rebuild_caps(&gcx, probe, now, Some(previous)).await;
+                    });
+                }
+            }
+            return Ok(caps);
+        }
+        state.reading_lock.clone()
+    };
 
     {
-        // gcx is not locked, but a specialized async mutex is, up until caps are saved
-        let _caps_reading_locked = caps_reading_lock.lock().await;
-
-        let probe = caps_config_probe(&gcx, now).await;
-        let latest_provider_mtime = probe.latest_mtime;
-        let project_defaults_root = probe.project_root;
-
-        let max_age = if max_age_seconds > 0 {
-            max_age_seconds
-        } else {
-            CAPS_BACKGROUND_RELOAD
-        };
-        {
-            let mut caps_state = caps_state.write().await;
-            if caps_state.last_attempted_ts + max_age < now
-                || latest_provider_mtime >= caps_state.last_attempted_ts
-                || caps_state.project_root_changed(&project_defaults_root)
-            {
-                caps_state.caps = None;
-                caps_state.last_attempted_ts = 0;
-                gcx.tool_catalog_generations.advance_capabilities();
-                caps_last_attempted_ts = 0;
-            } else {
-                if let Some(caps_arc) = caps_state.caps.clone() {
-                    return Ok(caps_arc.clone());
-                }
-                caps_last_attempted_ts = caps_state.last_attempted_ts;
-            }
+        let mut state = gcx.caps_state.write().await;
+        if gcx.client_state_refresh.caps_generation() != probe.generation {
+            return Err(stale_caps_load());
         }
-        if caps_last_attempted_ts + CAPS_RELOAD_BACKOFF > now {
-            let caps_state = caps_state.read().await;
+        if stable_cached_caps(&gcx, &state, &probe).is_none() && state.caps.take().is_some() {
+            state.last_attempted_ts = 0;
+            gcx.tool_catalog_generations.advance_capabilities();
+        }
+    }
+    let _reader = reading_lock.lock().await;
+    let now = caps_clock();
+    let probe = caps_config_probe(&gcx).await;
+    {
+        let state = gcx.caps_state.read().await;
+        if gcx.client_state_refresh.caps_generation() != probe.generation {
+            return Err(stale_caps_load());
+        }
+        if let Some(caps) = stable_cached_caps(&gcx, &state, &probe) {
+            return Ok(caps);
+        }
+    }
+    {
+        let mut state = gcx.caps_state.write().await;
+        if gcx.client_state_refresh.caps_generation() != probe.generation {
+            return Err(stale_caps_load());
+        }
+        if state.caps.take().is_some() {
+            state.last_attempted_ts = 0;
+            gcx.tool_catalog_generations.advance_capabilities();
+        }
+        if gcx.caps_config_probe.lock().unwrap().as_ref() == Some(&probe)
+            && state.last_attempted_ts.saturating_add(CAPS_RELOAD_BACKOFF) > now
+        {
             return Err(ScratchError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                caps_state.last_error.clone(),
+                state.last_error.clone(),
             ));
         }
+    }
+    rebuild_caps(&gcx, probe, now, None).await
+}
 
-        let caps_result = crate::caps::load_caps(cmdline, gcx.clone()).await;
+fn caps_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
 
-        {
-            let mut caps_state = caps_state.write().await;
-            caps_state.last_attempted_ts = now;
-            match caps_result {
+fn stale_caps_load() -> ScratchError {
+    ScratchError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Model configuration changed while resolving capabilities; retry shortly".into(),
+    )
+}
+
+fn stable_cached_caps(
+    gcx: &GlobalContext,
+    state: &CapsState,
+    probe: &CapsConfigProbe,
+) -> Option<Arc<CodeAssistantCaps>> {
+    if gcx.caps_config_probe.lock().unwrap().as_ref() != Some(probe) {
+        return None;
+    }
+    state.caps.clone()
+}
+
+pub(crate) fn refresh_restored_oauth_caps(gcx: Arc<GlobalContext>, provider_id: String) {
+    tokio::spawn(async move {
+        let generation = gcx.client_state_refresh.caps_generation();
+        let reader = gcx.caps_state.read().await.reading_lock.clone();
+        let _reading = reader.lock().await;
+        if gcx.client_state_refresh.caps_generation() != generation {
+            return;
+        }
+        let now = caps_clock();
+        let probe = caps_config_probe(&gcx).await;
+        let previous = {
+            let state = gcx.caps_state.read().await;
+            let Some(caps) = stable_cached_caps(&gcx, &state, &probe) else {
+                return;
+            };
+            if caps.chat_models.keys().any(|id| {
+                id.split_once('/')
+                    .is_some_and(|(provider, _)| provider == provider_id)
+            }) {
+                return;
+            }
+            caps
+        };
+        let _ = rebuild_caps(&gcx, probe, now, Some(previous)).await;
+    });
+}
+
+async fn rebuild_caps(
+    gcx: &Arc<GlobalContext>,
+    probe: CapsConfigProbe,
+    now: u64,
+    previous: Option<Arc<CodeAssistantCaps>>,
+) -> Result<Arc<CodeAssistantCaps>, ScratchError> {
+    if probe.generation != gcx.client_state_refresh.caps_generation() {
+        return Err(stale_caps_load());
+    }
+    let revisions = gcx.providers.read().await.instance_revisions().clone();
+    let result = crate::caps::load_caps(gcx.cmdline.clone(), gcx.clone()).await;
+    if caps_config_probe(gcx).await != probe {
+        return Err(stale_caps_load());
+    }
+    let metadata = result
+        .as_ref()
+        .ok()
+        .map(|caps| crate::http::routers::v1::client_state::CapsMetadata::from_caps(caps));
+    let providers = gcx.providers.read().await;
+    if providers.caps_revision() != probe.provider_revision {
+        return Err(stale_caps_load());
+    }
+    let mut state = gcx.caps_state.write().await;
+    let mut outcome = Err(stale_caps_load());
+    let mut published = false;
+    let generation = probe.generation;
+    gcx.client_state_refresh
+        .with_current_caps(probe.generation, || {
+            if let Some(previous) = &previous {
+                if state
+                    .caps
+                    .as_ref()
+                    .is_none_or(|current| !Arc::ptr_eq(current, previous))
+                {
+                    return;
+                }
+            }
+            state.last_attempted_ts = now;
+            *gcx.caps_config_probe.lock().unwrap() = Some(probe.clone());
+            outcome = match result {
                 Ok(caps) => {
-                    caps_state.caps = Some(caps.clone());
-                    caps_state.loaded_project_root = Some(project_defaults_root);
-                    caps_state.last_error = "".to_string();
+                    let mut revisions = revisions;
+                    revisions.retain(|id, revision| {
+                        providers.instance_revisions().get(id) == Some(revision)
+                    });
+                    gcx.client_state_refresh
+                        .remember_discovery(caps.clone(), revisions);
+                    state.caps = Some(caps.clone());
+                    state.loaded_project_root = Some(probe.project_root);
+                    state.last_error.clear();
                     gcx.tool_catalog_generations.advance_capabilities();
+                    if let Some(metadata) = metadata {
+                        gcx.client_state.publish(
+                            crate::http::routers::v1::client_state::SectionUpdate::Caps(metadata),
+                        );
+                    }
+                    published = true;
                     Ok(caps)
                 }
                 Err(e) => {
                     error!("caps fetch failed: {:?}", e);
-                    caps_state.last_error = format!("caps fetch failed: {}", e);
-                    return Err(ScratchError::new(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        caps_state.last_error.clone(),
-                    ));
+                    state.last_error = format!("caps fetch failed: {}", e);
+                    if let Some(previous) = previous {
+                        Ok(previous)
+                    } else {
+                        gcx.client_state.publish(
+                            crate::http::routers::v1::client_state::SectionUpdate::CapsUnavailable,
+                        );
+                        Err(ScratchError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            state.last_error.clone(),
+                        ))
+                    }
                 }
-            }
+            };
+        });
+    drop(state);
+    drop(providers);
+    if let Ok(caps) = &outcome {
+        if published {
+            crate::tokens::prewarm_tokenizers(gcx.clone(), caps.clone(), generation);
         }
     }
+    outcome
 }
 
 pub async fn look_for_piggyback_fields(
@@ -854,7 +1093,7 @@ pub async fn look_for_piggyback_fields(
 
 pub async fn block_until_signal(
     ask_shutdown_receiver: std::sync::mpsc::Receiver<String>,
-    shutdown_flag: Arc<AtomicBool>,
+    gcx: &GlobalContext,
 ) {
     let ctrl_c = async {
         signal::ctrl_c()
@@ -882,35 +1121,32 @@ pub async fn block_until_signal(
     #[cfg(not(unix))]
     let sigusr1 = std::future::pending::<()>();
 
-    let shutdown_flag_clone = shutdown_flag.clone();
     tokio::select! {
         _ = ctrl_c => {
             info!("SIGINT signal received");
-            shutdown_flag_clone.store(true, Ordering::SeqCst);
         },
         _ = sigterm => {
             info!("SIGTERM signal received");
-            shutdown_flag_clone.store(true, Ordering::SeqCst);
         },
         _ = sigusr1 => {
             info!("SIGUSR1 signal received");
-            shutdown_flag_clone.store(true, Ordering::SeqCst);
         },
         _ = tokio::task::spawn_blocking(move || {
             let _ = ask_shutdown_receiver.recv();
-            shutdown_flag.store(true, Ordering::SeqCst);
         }) => {
             info!("graceful shutdown requested");
         }
     }
+    gcx.request_shutdown();
 }
 
-fn build_shared_http_client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn build_shared_http_client_builder(insecure: bool) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .danger_accept_invalid_certs(insecure)
         .connect_timeout(Duration::from_secs(15))
         .tcp_keepalive(Some(Duration::from_secs(30)))
-        .pool_idle_timeout(Some(Duration::from_secs(60)))
+        .pool_idle_timeout(Some(Duration::from_secs(300)))
         .http2_keep_alive_interval(Some(Duration::from_secs(20)))
         .http2_keep_alive_timeout(Duration::from_secs(10))
         .http2_keep_alive_while_idle(true)
@@ -923,11 +1159,9 @@ pub async fn create_global_context(
 ) -> (Arc<GlobalContext>, std::sync::mpsc::Receiver<String>) {
     let (ask_shutdown_sender, ask_shutdown_receiver) = std::sync::mpsc::channel::<String>();
     let cmdline = cmdline.with_daemon_auth_token_from_env();
-    let mut http_client_builder = build_shared_http_client_builder();
-    if cmdline.insecure {
-        http_client_builder = http_client_builder.danger_accept_invalid_certs(true)
-    }
-    let http_client = http_client_builder.build().unwrap();
+    let http_client = build_shared_http_client_builder(cmdline.insecure)
+        .build()
+        .unwrap();
     let (scheduler_config, hooks_config, terminal_security_config) =
         load_engine_global_config(&config_dir, &cmdline).await;
     let trajectory_settings_path = crate::runtime_settings::settings_path(&config_dir);
@@ -966,6 +1200,7 @@ pub async fn create_global_context(
     );
     let cx = GlobalContext {
         shutdown_flag: Arc::new(AtomicBool::new(false)),
+        shutdown: CancellationToken::new(),
         lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
         exec_registry: Arc::new(ExecRegistry::new()),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(
@@ -977,9 +1212,21 @@ pub async fn create_global_context(
         review_readiness: Arc::new(Default::default()),
         card_verifier_tasks: Arc::new(AMutex::new(tokio::task::JoinSet::new())),
         card_verifiers_shutting_down: AtomicBool::new(false),
+        card_verifier_shutdown: CancellationToken::new(),
         card_verifier_requests: StdMutex::new(HashMap::new()),
         cmdline: cmdline.clone(),
         http_client: http_client.clone(),
+        event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
+        mcp_events: Default::default(),
+        hook_catalog: Default::default(),
+        provider_oauth_attempts: Default::default(),
+        event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
+        event_bus_started: AtomicBool::new(false),
+        http_listening: tokio::sync::watch::channel(false).0,
+        event_bus_notifications: parking_lot::Mutex::default(),
+        event_bus_buddy: Default::default(),
+        client_state: Arc::new(crate::http::routers::v1::client_state::ClientStateHub::new()),
+        client_state_refresh: Arc::default(),
         cache_dir,
         config_dir: config_dir.clone(),
         caps_state: Arc::new(ARwLock::new(CapsState {
@@ -991,6 +1238,7 @@ pub async fn create_global_context(
             loaded_project_root: None,
         })),
         caps_config_probe: Arc::new(StdMutex::new(None)),
+        tokenizer_prewarm: Default::default(),
         tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
             map: HashMap::new(),
             download_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -1015,14 +1263,13 @@ pub async fn create_global_context(
         ))),
         integration_sessions: Arc::new(AMutex::new(HashMap::new())),
         browser_runtimes: Arc::new(AMutex::new(HashMap::new())),
-        init_shadow_repos_background_task_holder: BackgroundTasksHolder::new(vec![]),
-        init_shadow_repos_lock: Arc::new(AMutex::new(false)),
         git_operations_abort_flag: Arc::new(AtomicBool::new(false)),
         app_searchable_id: Arc::new(StdMutex::new(get_app_searchable_id(&workspace_dirs))),
         trajectory_events_tx: Some(tokio::sync::broadcast::channel(1024).0),
         workspace_changed_tx: Some(tokio::sync::broadcast::channel(16).0),
         task_events_tx: Some(tokio::sync::broadcast::channel(1024).0),
         task_events_seq: Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+        task_monitor_changed: Default::default(),
         notification_events_tx: Some(tokio::sync::broadcast::channel(256).0),
         chat_sessions: crate::chat::create_sessions_map(),
         trajectory_index_coordinator: Arc::new(
@@ -1067,11 +1314,16 @@ pub async fn create_global_context(
         apps: Arc::new(Default::default()),
         scheduler_config,
         hooks_config,
+        preamble_cache: Default::default(),
+        prompt_hook_metadata: Default::default(),
         terminal_security_config,
         workspace_leases: Arc::new(StdMutex::new(Default::default())),
     };
     let gcx = Arc::new(cx);
+    crate::privacy::classification_cache::start_warming(&gcx);
     crate::files_in_workspace::watcher_init(gcx.clone()).await;
+    crate::ext::hooks_runner::start_prompt_hook_warming(&gcx);
+    crate::tokens::start_selection_warming(&gcx);
     let app_state = crate::app_state::AppState::from_gcx(gcx.clone()).await;
     crate::chat::start_session_cleanup_task(app_state);
     crate::chat::start_trajectory_watcher(gcx.clone());
@@ -1083,6 +1335,117 @@ pub mod tests {
     use super::*;
     #[cfg(test)]
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[cfg(test)]
+    pub(crate) async fn install_stamped_caps(
+        gcx: &Arc<GlobalContext>,
+        caps: Arc<CodeAssistantCaps>,
+        loaded_at: u64,
+    ) {
+        let probe = caps_config_probe(gcx).await;
+        let mut state = gcx.caps_state.write().await;
+        state.caps = Some(caps);
+        state.loaded_project_root = Some(probe.project_root.clone());
+        state.last_attempted_ts = loaded_at;
+        *gcx.caps_config_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[tokio::test]
+    async fn current_caps_skip_discovery_lock_even_when_age_refresh_is_due() {
+        let gcx = make_test_gcx().await;
+        let caps = Arc::new(CodeAssistantCaps::default());
+        install_stamped_caps(&gcx, caps.clone(), caps_clock() - 10).await;
+        let reader = gcx.caps_state.read().await.reading_lock.clone();
+        let _busy = reader.lock().await;
+        let cached = tokio::time::timeout(
+            Duration::from_secs(1),
+            try_load_caps_quickly_if_not_present(gcx.clone(), 1),
+        )
+        .await
+        .expect("a cached caps read must not wait for discovery")
+        .unwrap();
+        assert!(Arc::ptr_eq(&cached, &caps));
+        assert!(Arc::ptr_eq(
+            gcx.caps_state.read().await.caps.as_ref().unwrap(),
+            &caps
+        ));
+    }
+
+    #[tokio::test]
+    async fn privacy_migration_retains_legacy_and_preserves_existing_config() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let config = root.path().join("config");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let legacy = cache.join("privacy.yaml");
+        let canonical = config.join("privacy.yaml");
+        let original = b"privacy_rules:\n  blocked: ['*.private']\n";
+        std::fs::write(&legacy, original).unwrap();
+
+        migrate_to_config_folder(&config, &cache).await.unwrap();
+        assert_eq!(std::fs::read(&legacy).unwrap(), original);
+        assert_eq!(std::fs::read(&canonical).unwrap(), original);
+
+        let updated_legacy = b"privacy_rules:\n  blocked: ['different.txt']\n";
+        std::fs::write(&legacy, updated_legacy).unwrap();
+        migrate_to_config_folder(&config, &cache).await.unwrap();
+        assert_eq!(std::fs::read(&legacy).unwrap(), updated_legacy);
+        assert_eq!(std::fs::read(&canonical).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn privacy_case_variants_use_only_the_protected_migration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let config = root.path().join("config");
+        std::fs::create_dir(&cache).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        let variant = cache.join("Privacy.yaml");
+        let canonical = config.join("privacy.yaml");
+        let original = b"privacy_rules:\n  blocked: ['*.private']\n";
+        std::fs::write(&variant, original).unwrap();
+        std::fs::write(cache.join("indexing.yaml"), b"blocklist: []\n").unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        if std::fs::symlink_metadata(cache.join("privacy.yaml")).is_ok() {
+            let missing = root.path().join("missing.yaml");
+            std::os::unix::fs::symlink(&missing, &canonical).unwrap();
+            migrate_to_config_folder(&config, &cache).await.unwrap();
+            assert_eq!(std::fs::read_link(&canonical).unwrap(), missing);
+            assert!(std::fs::symlink_metadata(&missing).is_err());
+            assert_eq!(std::fs::read(&variant).unwrap(), original);
+
+            std::fs::remove_file(&canonical).unwrap();
+            migrate_to_config_folder(&config, &cache).await.unwrap();
+            assert_eq!(std::fs::read(&variant).unwrap(), original);
+            assert_eq!(std::fs::read(&canonical).unwrap(), original);
+            assert_eq!(mode(&canonical), 0o600);
+        } else {
+            migrate_to_config_folder(&config, &cache).await.unwrap();
+            assert_eq!(std::fs::read(&variant).unwrap(), original);
+            assert!(std::fs::symlink_metadata(config.join("Privacy.yaml")).is_err());
+            assert!(std::fs::symlink_metadata(&canonical).is_err());
+
+            let legacy = cache.join("privacy.yaml");
+            let lowercase = b"privacy_rules:\n  blocked: ['*.lowercase']\n";
+            std::fs::write(&legacy, lowercase).unwrap();
+            migrate_to_config_folder(&config, &cache).await.unwrap();
+            assert_eq!(std::fs::read(&legacy).unwrap(), lowercase);
+            assert_eq!(std::fs::read(&canonical).unwrap(), lowercase);
+            assert_eq!(mode(&canonical), 0o600);
+            assert_eq!(std::fs::read(&variant).unwrap(), original);
+            assert!(std::fs::symlink_metadata(config.join("Privacy.yaml")).is_err());
+        }
+        assert!(std::fs::symlink_metadata(cache.join("indexing.yaml")).is_err());
+        assert_eq!(
+            std::fs::read(config.join("indexing.yaml")).unwrap(),
+            b"blocklist: []\n"
+        );
+    }
 
     #[test]
     fn terminal_security_defaults_to_approval_only() {
@@ -1185,7 +1548,7 @@ pub mod tests {
                 .unwrap();
         });
 
-        let client = build_shared_http_client_builder().build().unwrap();
+        let client = build_shared_http_client_builder(false).build().unwrap();
         let response = client
             .post(format!("http://{source_addr}/provider"))
             .bearer_auth("provider-secret")
@@ -1200,6 +1563,27 @@ pub mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn logs_to_file_accepts_unset_empty_and_stderr_flags() {
+        for args in [&[][..], &["--logs-to-file", ""], &["--logs-to-file="]] {
+            let cmd =
+                CommandLine::from_iter_safe(["refact-lsp"].into_iter().chain(args.iter().copied()))
+                    .unwrap();
+            assert!(cmd.logs_to_file.as_os_str().is_empty());
+            assert!(!cmd.logs_stderr);
+        }
+
+        let cmd = CommandLine::from_iter_safe([
+            "refact-lsp",
+            "--logs-to-file",
+            "engine.log",
+            "--logs-stderr",
+        ])
+        .unwrap();
+        assert_eq!(cmd.logs_to_file, PathBuf::from("engine.log"));
+        assert!(cmd.logs_stderr);
     }
 
     #[test]
@@ -1356,7 +1740,7 @@ pub mod tests {
         let cmdline = CommandLine {
             ping_message: "pong".to_string(),
             logs_stderr: true,
-            logs_to_file: String::new(),
+            logs_to_file: PathBuf::new(),
             insecure: true,
             http_port: 0,
             http_host: None,
@@ -1389,13 +1773,11 @@ pub mod tests {
             project_id: String::new(),
         };
 
-        let http_client = build_shared_http_client_builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
+        let http_client = build_shared_http_client_builder(true).build().unwrap();
 
         let cx = GlobalContext {
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            shutdown: CancellationToken::new(),
             lsp_tcp_client_count: Arc::new(AtomicUsize::new(0)),
             exec_registry: Arc::new(ExecRegistry::new()),
         tool_jobs: crate::tool_jobs::JobRuntime::with_namespace(cache_dir.clone(), 256, crate::tool_jobs::RESULT_RETENTION_BYTES),
@@ -1403,9 +1785,21 @@ pub mod tests {
         review_readiness: Arc::new(Default::default()),
             card_verifier_tasks: Arc::new(AMutex::new(tokio::task::JoinSet::new())),
             card_verifiers_shutting_down: AtomicBool::new(false),
+            card_verifier_shutdown: CancellationToken::new(),
             card_verifier_requests: StdMutex::new(HashMap::new()),
+            event_bus_instance_id: crate::event_bus::instance_id(&cmdline),
             cmdline,
             http_client,
+            event_bus: Arc::new(crate::event_bus::hub::Hub::new()),
+            mcp_events: Default::default(),
+            hook_catalog: Default::default(),
+            provider_oauth_attempts: Default::default(),
+            event_bus_started: AtomicBool::new(false),
+            http_listening: tokio::sync::watch::channel(false).0,
+            event_bus_notifications: parking_lot::Mutex::default(),
+            event_bus_buddy: Default::default(),
+            client_state: Arc::new(crate::http::routers::v1::client_state::ClientStateHub::new()),
+            client_state_refresh: Arc::default(),
             cache_dir,
             config_dir,
             caps_state: Arc::new(ARwLock::new(CapsState {
@@ -1417,6 +1811,7 @@ pub mod tests {
                 loaded_project_root: None,
             })),
             caps_config_probe: Arc::new(StdMutex::new(None)),
+            tokenizer_prewarm: Default::default(),
             tokenizer_state: Arc::new(StdRwLock::new(TokenizerState {
                 map: HashMap::new(),
                 download_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -1441,14 +1836,13 @@ pub mod tests {
             ))),
             integration_sessions: Arc::new(AMutex::new(HashMap::new())),
             browser_runtimes: Arc::new(AMutex::new(HashMap::new())),
-            init_shadow_repos_background_task_holder: BackgroundTasksHolder::new(vec![]),
-            init_shadow_repos_lock: Arc::new(AMutex::new(false)),
             git_operations_abort_flag: Arc::new(AtomicBool::new(false)),
             app_searchable_id: Arc::new(StdMutex::new("test".to_string())),
             trajectory_events_tx: Some(tokio::sync::broadcast::channel(1024).0),
             workspace_changed_tx: Some(tokio::sync::broadcast::channel(16).0),
             task_events_tx: Some(tokio::sync::broadcast::channel(1024).0),
             task_events_seq: Some(Arc::new(std::sync::atomic::AtomicU64::new(0))),
+            task_monitor_changed: Default::default(),
             notification_events_tx: Some(tokio::sync::broadcast::channel(256).0),
             chat_sessions: crate::chat::create_sessions_map(),
             trajectory_index_coordinator: Arc::new(
@@ -1487,6 +1881,8 @@ pub mod tests {
         apps: Arc::new(Default::default()),
             scheduler_config: SchedulerConfig::default(),
             hooks_config: HooksConfig::default(),
+            preamble_cache: Default::default(),
+            prompt_hook_metadata: Default::default(),
             terminal_security_config: TerminalSecurityConfig::default(),
             workspace_leases: Arc::new(StdMutex::new(Default::default())),
         };

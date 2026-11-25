@@ -34,9 +34,11 @@ PHASE_TIMEOUT_SECONDS = 20
 RECEIPT_TIMEOUT_SECONDS = 75
 BARRIER_TIMEOUT_SECONDS = 120
 COMMAND_TIMEOUT_SECONDS = 150
+MODEL_CONTEXT = 131072
 
 
-from owned_engine import StubProvider, Engine, HTTP, until, write_fixture, verified_copy
+from owned_engine import StubProvider, Engine, HTTP, until, write_fixture, verified_copy, terminal_job_status
+from event_bus_test_client import worker_bus
 
 
 async def run(args):
@@ -46,19 +48,21 @@ async def run(args):
         binary = verified_copy(args.binary, args.binary_sha256, root / "refact-lsp")
         provider = StubProvider(workspace / "release", workspace / "provider-invocations")
         await provider.start()
-        write_fixture(workspace, config, cache, provider.port)
+        write_fixture(workspace, config, cache, provider.port, model_context=MODEL_CONTEXT)
         engine = Engine(binary, workspace, cache, config)
         chat = "tool-job-smoke-" + uuid.uuid4().hex
         try:
             engine.start()
             async with aiohttp.ClientSession(read_bufsize=2 ** 20) as session:
                 http = HTTP(session, engine.port)
-                await http.request("GET", "/ping")
+                await http.ready()
                 await http.request("POST", "/lsp-initialize", {"project_roots": [workspace.as_uri()]})
                 await http.snapshot(chat)
-                params = await http.command(chat, "set_params", patch={"model": MODEL, "mode": "agent", "auto_approve_dangerous_commands": True})
+                permissions = await http.command(chat, "set_params", patch={"auto_approve_dangerous_commands": True})
+                assert permissions.get("status") == "applied", permissions
+                params = await http.command(chat, "set_params_versioned", patch={"model": MODEL, "mode": "agent"})
                 assert params.get("status") == "applied", params
-                await http.command(chat, "user_message", content="Use cmdline_smoke exactly once and stop.")
+                await http.command(chat, "user_message_versioned", content="Use cmdline_smoke exactly once and stop.")
                 await until("native command barrier entered", lambda: asyncio.to_thread((workspace / "started").exists))
                 before = await wait_for_receipt(http, chat)
                 messages = before.get("messages", [])
@@ -69,30 +73,31 @@ async def run(args):
                 job_id = meta["job_id"]
                 assert meta.get("status") == "accepted", "receipt must not imply execution success"
                 assert receipt.get("tool_failed") is None
-                pending = await http.request("GET", f"/chats/{chat}/tool-jobs/{job_id}")
-                assert pending.get("result") is None, "barrier job unexpectedly completed"
-                assert pending.get("receipt", {}).get("job_id", job_id) == job_id
-                # Genuine new human command during unfinished job demonstrates the
-                # owning session remains responsive, without background-control tools.
-                accepted = await http.command(chat, "user_message", content=SECOND_PROMPT)
-                assert accepted.get("status") == "accepted", accepted
-                second = await until("second owning-chat model turn", lambda: _second_turn(http, chat))
-                assert second and provider.second_seen_pending, "new human turn not served before release"
-                assert not (workspace / "release").exists()
-                assert (await http.request("GET", f"/chats/{chat}/tool-jobs/{job_id}"))["result"] is None
-                invocations = (workspace / "invoked").read_text().splitlines()
-                assert invocations == ["1"], f"expected one native invocation before release: {invocations}"
-                (workspace / "release").write_text("release\n")
-                terminal = await until("job terminal status", lambda: _terminal(http, chat, job_id))
-                assert terminal["status"] == "succeeded", terminal
-                result = await http.request("GET", f"/chats/{chat}/tool-jobs/{job_id}")
+                async with worker_bus(session, http.base.removesuffix("/v1"), timeout=RECEIPT_TIMEOUT_SECONDS) as feed:
+                    await feed.subscribe(("jobs.status", chat, job_id))
+                    pending = await feed.snapshot("jobs.status")
+                    assert pending["status"] in {"running", "accepted"}, pending
+                    assert pending["job_id"] == job_id and "result" not in pending
+                    # The owning chat remains responsive before the barrier is released.
+                    accepted = await http.command(chat, "user_message_versioned", content=SECOND_PROMPT)
+                    assert accepted.get("status") == "queued", accepted
+                    second = await until("second owning-chat model turn", lambda: _second_turn(http, chat))
+                    assert second and provider.second_seen_pending, "new human turn not served before release"
+                    assert not (workspace / "release").exists()
+                    invocations = (workspace / "invoked").read_text().splitlines()
+                    assert invocations == ["1"], f"expected one native invocation before release: {invocations}"
+                    (workspace / "release").write_text("release\n")
+                    terminal = await terminal_job_status(feed)
+                assert terminal["status"] == "succeeded" and "result" not in terminal, terminal
+                result_path = f"/chats/{chat}/tool-jobs/{job_id}/result"
+                result = await http.request("GET", result_path)
                 assert result["status"] == "succeeded" and result.get("result")
                 native = result["result"].get("messages", [])
                 assert len(native) == 1 and MARKER in text(native[0]), native
                 assert native[0].get("tool_call_id") == "call-smoke-once"
                 assert native[0].get("tool_failed") is False
                 assert native[0].get("exec", {}).get("exit_code") == 0
-                assert (await http.request("GET", f"/chats/{chat}/tool-jobs/{job_id}"))["result"] == result["result"]
+                assert (await http.request("GET", result_path))["result"] == result["result"]
                 after = await until("one completion notice", lambda: _completion_snapshot(http, chat, job_id))
                 notices = completion_notices(after, job_id)
                 assert len(notices) == 1, f"expected one completion notice, got {len(notices)}"
@@ -174,11 +179,6 @@ async def _second_turn(http, chat):
                        for m in messages[positions[-1] + 1:]) else None
 
 
-async def _terminal(http, chat, job_id):
-    snapshot = await http.request("GET", f"/chats/{chat}/tool-jobs/{job_id}")
-    return snapshot if snapshot.get("result") is not None else None
-
-
 class FixtureDeadlineTests(unittest.IsolatedAsyncioTestCase):
     async def test_receipt_after_inline_budget_and_finite_timeout(self):
         now = 0.0
@@ -208,7 +208,10 @@ class FixtureDeadlineTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             workspace = root / "workspace"
-            write_fixture(workspace, root / "config", root / "cache", PROVIDER_PORT)
+            config = root / "config"
+            write_fixture(workspace, config, root / "cache", PROVIDER_PORT, model_context=MODEL_CONTEXT)
+            provider = (config / ".config/refact/providers.d/localstub.yaml").read_text()
+            self.assertIn(f"    n_ctx: {MODEL_CONTEXT}\n", provider)
             command = (workspace / ".refact/integrations.d/cmdline_smoke.yaml").read_text()
             self.assertIn(f"timeout: '{COMMAND_TIMEOUT_SECONDS}'", command)
             barrier = (workspace / "barrier_tool.py").read_text()

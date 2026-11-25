@@ -361,7 +361,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
     isError,
     refetch,
   } = useGetDefaultsQuery(undefined);
-  const { data: capsData, refetch: refetchCaps } = useGetCapsQuery(undefined);
+  const { data: capsData } = useGetCapsQuery(undefined);
   const { data: projectDefaults, isLoading: projectLoading } =
     useGetProjectDefaultsQuery(undefined);
   const {
@@ -533,7 +533,6 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
         }
         await updateProjectDefaults(payload).unwrap();
       }
-      void refetchCaps();
       setHasChanges(false);
       setHasProjectChanges(false);
       setSaveError(null);
@@ -546,7 +545,6 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
     hasProjectChanges,
     localDefaults,
     localProjectDefaults,
-    refetchCaps,
     updateDefaults,
     updateProjectDefaults,
   ]);
@@ -563,7 +561,7 @@ export const DefaultModels: React.FC<DefaultModelsProps> = ({
           <span>Failed to load default models configuration.</span>
         </div>
         <div className={styles.actions}>
-          <Button variant="soft" onClick={() => void refetch()}>
+          <Button variant="soft" onClick={refetch}>
             Retry
           </Button>
           {!embedded && (

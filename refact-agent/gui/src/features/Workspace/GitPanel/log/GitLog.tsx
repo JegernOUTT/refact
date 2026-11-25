@@ -91,11 +91,9 @@ export function GitLog({
     [log.commits],
   );
   const { refetch: refetchLog } = log;
-  const { refetch: refetchBranches } = branches;
   const refresh = useCallback(() => {
     void refetchLog();
-    void refetchBranches();
-  }, [refetchBranches, refetchLog]);
+  }, [refetchLog]);
   useRefetchOnFocus(refresh);
 
   useEffect(() => {

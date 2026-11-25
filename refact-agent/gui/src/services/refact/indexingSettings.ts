@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 
 import type { RootState } from "../../app/store";
@@ -31,26 +32,7 @@ export const indexingSettingsApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["IndexingSettings"],
   endpoints: (builder) => ({
-    getIndexingSettings: builder.query<
-      IndexingSettingsResponse,
-      IndexingSettingsScope
-    >({
-      queryFn: async (scope, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/indexing-settings", {
-            scope,
-          }),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as IndexingSettingsResponse };
-      },
-      providesTags: (_result, _error, scope) => [
-        { type: "IndexingSettings", id: scope },
-      ],
-    }),
     saveIndexingSettings: builder.mutation<
       IndexingSettingsResponse,
       SaveIndexingSettingsRequest
@@ -67,13 +49,28 @@ export const indexingSettingsApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as IndexingSettingsResponse };
       },
-      invalidatesTags: (_result, _error, { scope }) => [
-        { type: "IndexingSettings", id: scope },
-      ],
     }),
   }),
-  refetchOnMountOrArgChange: true,
 });
 
-export const { useGetIndexingSettingsQuery, useSaveIndexingSettingsMutation } =
-  indexingSettingsApi;
+export const { useSaveIndexingSettingsMutation } = indexingSettingsApi;
+
+export function useGetIndexingSettingsQuery(scope: IndexingSettingsScope) {
+  const query = useBusProjection<
+    Partial<Record<IndexingSettingsScope, IndexingSettingsResponse | null>>
+  >({ topic: "settings.indexing" });
+  const data = query.data?.[scope] ?? undefined;
+  const error =
+    query.error ??
+    (query.isSuccess && !data
+      ? { message: "Settings for this scope are unavailable" }
+      : undefined);
+  return {
+    ...query,
+    data,
+    currentData: data,
+    error,
+    isSuccess: data !== undefined,
+    isError: error !== undefined,
+  };
+}

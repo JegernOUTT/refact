@@ -7,14 +7,16 @@ import { useStore } from "react-redux";
 import type { AppStore } from "../app/store";
 import type { InternalLinkOrigin } from "../contexts/InternalLinkContext";
 import { parseRefactLink } from "../contexts/internalLinkUtils";
-import { selectAgentRosterSource } from "../features/AgentsPanel/agentsPanelSlice";
+import {
+  selectAgentRoster,
+  selectAgentRosterSource,
+  selectDisclosedAgentPool,
+} from "../features/AgentsPanel/agentsPanelSlice";
 import {
   buildBackgroundAgentsTree,
   createChatWithId,
   flattenBackgroundAgentTree,
   reconcileBackgroundAgents,
-  selectBackgroundAgentPool,
-  selectBackgroundAgentsByThread,
   selectRuntimeById,
   selectThreadById,
   switchToThread,
@@ -26,16 +28,20 @@ import {
   setTaskActiveChat,
 } from "../features/Tasks/tasksSlice";
 import { resolveChatLink } from "../features/Tasks/internalLinkResolver";
-import { backgroundAgentsApi } from "../services/refact/backgroundAgents";
 import { getEngineEndpointIdentity } from "../services/refact/apiUrl";
 import {
-  tasksApi,
+  selectTaskDetail,
+  selectTaskBoard,
+  waitForTaskDetail,
+  waitForTaskBoard,
+  waitForTaskProjection,
   taskErrorMessage,
   type TaskMeta,
   type TaskBoard,
 } from "../services/refact/tasks";
 import {
-  worktreesApi,
+  workspaceWorktreesInterest,
+  type WorktreeListResponse,
   type WorktreeRecordView,
 } from "../services/refact/worktrees";
 import { trajectoriesApi } from "../services/refact/trajectories";
@@ -93,15 +99,11 @@ export function useInternalNavigation({
     const context = localContext.current;
     if (!context) return undefined;
     const state = store.getState();
-    const task = tasksApi.endpoints.getTask.select(context.task.id)(state);
-    const board = tasksApi.endpoints.getBoard.select(context.task.id)(state);
-    const planners = tasksApi.endpoints.listTaskTrajectories.select({
-      taskId: context.task.id,
-      role: "planner",
-    })(state);
-    if (task.isError || board.isError || planners.isError) return undefined;
-    const saved = planners.data ?? context.plannerChats;
-    const plannerChats = saved.filter(
+    const detail = selectTaskDetail(state, context.task.id);
+    const board = selectTaskBoard(state, context.task.id);
+    if (!detail || !board) return undefined;
+    const saved = detail.planner_trajectories;
+    const plannerChats: LocalTaskChatContext["plannerChats"] = saved.filter(
       (planner) => !context.deletedPlannerIds?.has(planner.id),
     );
     for (const planner of context.plannerChats) {
@@ -115,8 +117,8 @@ export function useInternalNavigation({
     }
     return {
       ...context,
-      task: task.data ?? context.task,
-      board: board.data ?? context.board,
+      task: detail.meta,
+      board,
       plannerChats,
     };
   }, [store]);
@@ -124,15 +126,11 @@ export function useInternalNavigation({
   const knownAgent = useCallback(
     (chatId: string, sourceId: string) => {
       const state = store.getState();
+      const roster = selectAgentRoster(state, sourceId);
+      if (roster === undefined) return;
       return flattenBackgroundAgentTree(
         buildBackgroundAgentsTree(
-          reconcileBackgroundAgents(
-            selectBackgroundAgentPool(state),
-            backgroundAgentsApi.endpoints.getBackgroundAgents.select({
-              chatId: sourceId,
-              source: selectAgentRosterSource(state),
-            })(state).data,
-          ),
+          reconcileBackgroundAgents(selectDisclosedAgentPool(state), roster),
           sourceId,
         ),
       ).find((agent) => agent.child_chat_id === chatId);
@@ -176,6 +174,7 @@ export function useInternalNavigation({
         ? selectTaskActiveChat(initial, origin.taskId)?.chatId
         : undefined;
       let valid = true;
+      const agentSource = selectAgentRosterSource(initial);
       const agentValidity = { current: true };
       const controller = new AbortController();
       cancellation.current = controller;
@@ -185,6 +184,7 @@ export function useInternalNavigation({
           const latest = origin.chatId && knownAgent(target.id, origin.chatId);
           agentValidity.current =
             agentValidity.current &&
+            agentSource === selectAgentRosterSource(state) &&
             Boolean(
               latest &&
                 latest.agent_id === directAgent.agent_id &&
@@ -216,6 +216,7 @@ export function useInternalNavigation({
       const cancelled = new Promise<never>((_resolve, reject) => {
         rejectCancellation = reject;
       });
+      void cancelled.catch(() => undefined);
       const onAbort = () =>
         rejectCancellation(new Error("Navigation cancelled."));
       controller.signal.addEventListener("abort", onAbort, { once: true });
@@ -236,13 +237,27 @@ export function useInternalNavigation({
       const queryOptions = { forceRefetch: true, subscribe: false };
       try {
         if (target.type === "worktree") {
-          const inventory = await read(
-            store.dispatch(
-              worktreesApi.endpoints.listWorktrees.initiate(
-                undefined,
-                queryOptions,
-              ),
-            ),
+          const inventory = await waitForTaskProjection(
+            store,
+            workspaceWorktreesInterest,
+            (value) => {
+              if (
+                typeof value !== "object" ||
+                value === null ||
+                !("list" in value)
+              )
+                return undefined;
+              const list = value.list;
+              if (
+                typeof list !== "object" ||
+                list === null ||
+                !("worktrees" in list) ||
+                !Array.isArray(list.worktrees)
+              )
+                return undefined;
+              return list as WorktreeListResponse;
+            },
+            { signal: controller.signal },
           );
           if (!checkSource()) return "superseded";
           const record = inventory.worktrees.find(
@@ -261,22 +276,14 @@ export function useInternalNavigation({
           return "opened";
         }
         if (target.type === "task") {
-          const task = await read(
-            store.dispatch(
-              tasksApi.endpoints.getTask.initiate(target.id, queryOptions),
-            ),
-          );
+          const { meta: task } = await waitForTaskDetail(store, target.id, {
+            signal: controller.signal,
+          });
           if (!checkSource()) return "superseded";
-          if (task.id !== target.id)
-            throw new Error(
-              "Task response did not match the requested target.",
-            );
           if (target.cardId) {
-            const board = await read(
-              store.dispatch(
-                tasksApi.endpoints.getBoard.initiate(target.id, queryOptions),
-              ),
-            );
+            const board = await waitForTaskBoard(store, target.id, {
+              signal: controller.signal,
+            });
             if (!checkSource()) return "superseded";
             if (!board.cards.some((card) => card.id === target.cardId))
               throw new Error(`Card not found on this task: ${target.cardId}`);
@@ -326,20 +333,11 @@ export function useInternalNavigation({
         const source = origin.chatId
           ? selectThreadById(initial, origin.chatId)
           : undefined;
-        const agents = origin.chatId
-          ? [
-              ...Object.values(
-                selectBackgroundAgentsByThread(initial, origin.chatId),
-              ),
-              ...(backgroundAgentsApi.endpoints.getBackgroundAgents.select({
-                chatId: origin.chatId,
-                source: selectAgentRosterSource(initial),
-              })(initial).data ?? []),
-            ]
-          : [];
         const agent =
-          directAgent ??
-          agents.find((candidate) => candidate.child_chat_id === target.id);
+          origin.chatId &&
+          agentSource === selectAgentRosterSource(store.getState())
+            ? knownAgent(target.id, origin.chatId)
+            : undefined;
         let taskMeta = data.task_meta;
         let activeChat:
           | { type: "planner"; chatId: string }
@@ -395,29 +393,17 @@ export function useInternalNavigation({
         } else if (taskId) {
           if (!parseRefactLink(`refact://task/${taskId}`))
             throw new Error("Invalid task reference in chat response.");
-          validatedTask = await read(
-            store.dispatch(
-              tasksApi.endpoints.getTask.initiate(taskId, queryOptions),
-            ),
-          );
+          await waitForTaskDetail(store, taskId, { signal: controller.signal });
           if (!checkSource()) return "superseded";
-          if (validatedTask.id !== taskId)
-            throw new Error("Task response did not match the chat.");
-          const board = await read(
-            store.dispatch(
-              tasksApi.endpoints.getBoard.initiate(taskId, queryOptions),
-            ),
-          );
+          await waitForTaskBoard(store, taskId, { signal: controller.signal });
           if (!checkSource()) return "superseded";
-          const planners = await read(
-            store.dispatch(
-              tasksApi.endpoints.listTaskTrajectories.initiate(
-                { taskId, role: "planner" },
-                queryOptions,
-              ),
-            ),
-          );
-          if (!checkSource()) return "superseded";
+          const current = store.getState();
+          const detail = selectTaskDetail(current, taskId);
+          const board = selectTaskBoard(current, taskId);
+          if (!detail || !board)
+            throw new Error("Task is no longer available.");
+          validatedTask = detail.meta;
+          const planners = detail.planner_trajectories;
           const resolved = resolveChatLink(target.id, planners, board);
           if (
             resolved.kind === "agent" &&

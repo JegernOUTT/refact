@@ -11,6 +11,7 @@ import type {
   CompressionPhase,
   CompressionReason,
   ReviewReadiness,
+  TurnProgress,
 } from "../../../services/refact/chatSubscription";
 import {
   BackgroundAgentSummary,
@@ -156,7 +157,6 @@ export type ChatThread = {
   increase_max_tokens?: boolean;
   include_project_info?: boolean;
   context_tokens_cap?: number;
-  checkpoints_enabled?: boolean;
   /** If true, this chat belongs to a task workspace and should not appear in regular chat tabs */
   is_task_chat?: boolean;
   /** Task metadata for task-related chats */
@@ -231,9 +231,35 @@ export type ThreadConfirmation = {
   status: ToolConfirmationStatus;
 };
 
+export type SubmissionReceipt = {
+  requestId: string;
+  state:
+    | "queued"
+    | "preparing"
+    | "saved"
+    | "dispatched"
+    | "rejected"
+    | "cancelled";
+  messageId?: string;
+  reason?: string;
+};
+
 export type ChatThreadRuntime = {
+  locally_created?: boolean;
+  submission_receipts?: Record<string, SubmissionReceipt>;
+  submission_sequence?: number;
+  submission_incarnation?: string;
+  engine_instance_id?: string;
+  settings_stream_id?: string;
+  settings_profile?: "versioned";
+  settings_baseline?: "complete" | "reasoning_unknown";
+  settings_revision?: string;
+  settings_last_observed_revision?: string;
+  admission_window?: string;
+  settings_intent?: import("./versionedSettings").SettingsIntent;
   /** Ephemeral server feedback only; never grants permission or gates sending. */
   review_readiness?: ReviewReadiness;
+  turn_progress?: TurnProgress;
   recovery?:
     | import("../../../services/refact/chatSubscription").RecoveryRecord
     | null;
@@ -287,11 +313,9 @@ export type Chat = {
   threads: Record<string, ChatThreadRuntime | undefined>;
   system_prompt: SystemPrompts;
   tool_use: ToolUse;
-  checkpoints_enabled?: boolean;
   follow_ups_enabled?: boolean;
   max_new_tokens?: number;
-  /** When set, useChatSubscription should reconnect to get fresh state */
-  sse_refresh_requested: string | null;
+  sse_refresh_requested: string | string[] | null;
   /** Increments on every stream_delta to force component re-renders */
   stream_version: number;
 };

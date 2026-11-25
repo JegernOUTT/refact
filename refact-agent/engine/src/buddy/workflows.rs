@@ -5,6 +5,7 @@ use chrono::Utc;
 pub use refact_buddy_core::workflows::*;
 
 use crate::app_state::AppState;
+use crate::buddy::actor::BuddyService;
 use super::types::BuddyActivity;
 use super::outcome_runtime::terminal_from_workflow_result;
 
@@ -274,7 +275,8 @@ where
             );
             let roots = crate::files_correction::get_project_dirs(gcx.gcx.clone()).await;
             if let Some(root) = roots.first() {
-                crate::buddy::actor::BuddyService::append_workflow_transcript_to_path(
+                BuddyService::append_workflow_transcript_to_path(
+                    &gcx.buddy.buddy_events_tx,
                     root,
                     workflow_id,
                     &retained,
@@ -295,6 +297,7 @@ where
         .map(|error| workflow_failure_report(workflow_id, error, None));
 
     let buddy_arc = gcx.buddy.buddy.clone();
+    let events_tx = gcx.buddy.buddy_events_tx.clone();
     let project_dirs = crate::files_correction::get_project_dirs(gcx.gcx.clone()).await;
     let project_root = project_dirs.into_iter().next();
     let workflow_id_owned = workflow_id.to_string();
@@ -370,8 +373,7 @@ where
         }
 
         if let Some((path, report)) = failure_write {
-            crate::buddy::actor::BuddyService::append_workflow_failure_transcript(&path, &report)
-                .await;
+            BuddyService::append_workflow_failure_transcript(&events_tx, &path, &report).await;
         } else if let (false, Some(report), Some(root)) =
             (success, failure_report.as_ref(), project_root.as_ref())
         {
@@ -379,10 +381,10 @@ where
                 ".refact/buddy/chats/workflows/{}.json",
                 report.workflow_id
             ));
-            crate::buddy::actor::BuddyService::append_workflow_failure_transcript(&path, report)
-                .await;
+            BuddyService::append_workflow_failure_transcript(&events_tx, &path, report).await;
         } else if let Some(ref root) = project_root {
-            crate::buddy::actor::BuddyService::append_workflow_transcript_to_path(
+            BuddyService::append_workflow_transcript_to_path(
+                &events_tx,
                 root,
                 &workflow_id_owned,
                 &summary,
@@ -411,6 +413,76 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buddy::events::BuddyEvent;
+    use tokio::sync::broadcast::{self, error::TryRecvError};
+
+    #[tokio::test]
+    async fn workflow_transcript_notifies_once_per_successful_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = broadcast::channel(8);
+        let path = dir
+            .path()
+            .join(".refact/buddy/chats/workflows/commit_message.json");
+
+        let written = BuddyService::append_workflow_transcript_to_path(
+            &tx,
+            dir.path(),
+            "commit_message",
+            "Drafted a message",
+            true,
+        )
+        .await;
+        assert!(written);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BuddyEvent::ConversationsChanged)
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(path.is_file());
+
+        let report = workflow_failure_report("commit_message", "context canceled", None);
+        assert!(BuddyService::append_workflow_failure_transcript(&tx, &path, &report).await);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BuddyEvent::ConversationsChanged)
+        ));
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        let transcript: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();
+        assert_eq!(transcript["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(transcript["entries"][1]["success"], false);
+    }
+
+    #[tokio::test]
+    async fn rejected_or_failed_workflow_transcript_does_not_notify() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = broadcast::channel(8);
+        let written =
+            BuddyService::append_workflow_transcript_to_path(&tx, dir.path(), "", "Invalid ID", true)
+                .await;
+        assert!(!written);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(!dir.path().join(".refact").exists());
+
+        let path = dir
+            .path()
+            .join(".refact/buddy/chats/workflows/commit_message.json");
+        tokio::fs::create_dir_all(&path).await.unwrap();
+        let written = BuddyService::append_workflow_transcript_to_path(
+            &tx,
+            dir.path(),
+            "commit_message",
+            "Drafted a message",
+            true,
+        )
+        .await;
+        assert!(!written);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+        let report = workflow_failure_report("commit_message", "context canceled", None);
+        assert!(!BuddyService::append_workflow_failure_transcript(&tx, &path, &report).await);
+        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    }
 
     async fn isolated_app() -> (
         tempfile::TempDir,

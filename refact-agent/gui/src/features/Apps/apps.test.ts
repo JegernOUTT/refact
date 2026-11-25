@@ -21,10 +21,6 @@ describe("app platform boundaries", () => {
   it("omits empty optional request IDs while preserving explicit chat scopes", async () => {
     const requested: string[] = [];
     server.use(
-      http.get("*/v1/apps", ({ request }) => {
-        requested.push(request.url);
-        return HttpResponse.json({ apps: [], diagnostics: [] });
-      }),
       http.get("*/v1/apps/board/document", ({ request }) => {
         requested.push(request.url);
         return HttpResponse.json({
@@ -45,17 +41,18 @@ describe("app platform boundaries", () => {
     });
     try {
       for (const chatId of [undefined, "", "owner"]) {
-        await store.dispatch(appsApi.endpoints.getApps.initiate(chatId));
         await store.dispatch(
           appsApi.endpoints.getAppDocument.initiate({
             appId: "board",
+            revision: "r1",
+            viewId: "viewer",
             chatId,
             bindingId: "",
           }),
         );
         await store.dispatch(
           appsApi.endpoints.appCommand.initiate({
-            action: "source_list",
+            action: "details",
             app_id: "board",
             hostChatId: chatId,
           }),
@@ -63,8 +60,9 @@ describe("app platform boundaries", () => {
       }
       expect(requested).toEqual(
         ["", "", "?chat_id=owner"].flatMap((query) => [
-          `http://127.0.0.1:9494/v1/apps${query}`,
-          `http://127.0.0.1:9494/v1/apps/board/document${query}`,
+          `http://127.0.0.1:9494/v1/apps/board/document${
+            query ? query + "&" : "?"
+          }revision=r1`,
           `http://127.0.0.1:9494/v1/apps/commands${query}`,
         ]),
       );

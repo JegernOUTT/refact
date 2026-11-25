@@ -62,6 +62,7 @@ impl CachedCardStates {
 
 #[derive(Default)]
 pub(crate) struct CardStateCache {
+    execution: std::sync::RwLock<std::collections::HashMap<PathBuf, Arc<TaskBoard>>>,
     tasks: std::sync::Mutex<
         std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<CachedCardStates>>>,
     >,
@@ -69,9 +70,39 @@ pub(crate) struct CardStateCache {
         std::sync::Mutex<std::collections::HashMap<PathBuf, (String, TaskBoard, BoardProvenance)>>,
     #[cfg(test)]
     parses: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    execution_changed: tokio::sync::Notify,
 }
 
 impl CardStateCache {
+    fn publish_execution(&self, task_dir: &Path, board: &TaskBoard) {
+        let mut entries = self.execution.write().unwrap_or_else(|error| error.into_inner());
+        if entries.get(task_dir).is_some_and(|current| current.rev > board.rev) {
+            return;
+        }
+        entries.insert(task_dir.to_path_buf(), Arc::new(board.clone()));
+        #[cfg(test)]
+        self.execution_changed.notify_waiters();
+    }
+
+    pub(crate) fn invalidate_execution(&self, directory: &Path) {
+        self.execution.write().unwrap_or_else(|error| error.into_inner()).retain(|key, _| !key.starts_with(directory));
+        #[cfg(test)]
+        self.execution_changed.notify_waiters();
+    }
+
+    pub(crate) fn execution_board(&self, config: &Path, source: Option<&Path>, id: &str) -> Option<Arc<TaskBoard>> {
+        validate_task_id(id).ok()?;
+        let entries = self.execution.read().unwrap_or_else(|error| error.into_inner());
+        let global = entries.get(&config.join("tasks").join(id));
+        let local = source.and_then(|source| entries.get(&source.join(".refact/tasks").join(id)));
+        match (local, global) {
+            (Some(_), Some(_)) => None,
+            (Some(board), None) | (None, Some(board)) => Some(board.clone()),
+            _ => None,
+        }
+    }
+
     fn task(&self, task_dir: &Path) -> Arc<tokio::sync::Mutex<CachedCardStates>> {
         self.tasks
             .lock()
@@ -84,6 +115,27 @@ impl CardStateCache {
     #[cfg(test)]
     pub(crate) fn parse_count(&self) -> usize {
         self.parses.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_execution_board(
+        &self,
+        config: &Path,
+        source: &Path,
+        id: &str,
+        ready: impl Fn(Option<&TaskBoard>) -> bool,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let changed = self.execution_changed.notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
+                if ready(self.execution_board(config, Some(source), id).as_deref()) {
+                    return;
+                }
+                changed.await;
+            }
+        }).await.expect("board projection did not settle");
     }
 }
 
@@ -520,6 +572,27 @@ pub(crate) fn bound_task_active() -> bool {
     BOUND_TASK.try_with(|_| ()).is_ok()
 }
 
+pub(crate) struct TaskPublicationScope {
+    binding: Option<BoundTaskAccess>,
+    actor: String,
+}
+
+impl TaskPublicationScope {
+    pub(crate) fn capture() -> Self {
+        Self {
+            binding: BOUND_TASK.try_with(Clone::clone).ok(),
+            actor: crate::file_activity::current_actor().unwrap_or_default(),
+        }
+    }
+
+    pub(crate) async fn run<T>(&self, operation: std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + '_>>) -> T {
+        let Some(binding) = self.binding.clone() else {
+            return crate::file_activity::TOOL_ACTOR.scope(self.actor.clone(), operation).await;
+        };
+        crate::file_activity::TOOL_ACTOR.scope(self.actor.clone(), BOUND_TASK.scope(binding, operation)).await
+    }
+}
+
 #[derive(Clone)]
 struct BoundTaskAccess {
     binding: TaskDirectoryBinding,
@@ -935,6 +1008,51 @@ impl AcceptedTaskAttempt {
                 },
             ).await.map(|_| ())
         }).await
+    }
+}
+
+pub(crate) struct PinnedTaskRead {
+    dir: PathBuf,
+    identity: std::fs::Metadata,
+}
+
+impl PinnedTaskRead {
+    pub(crate) async fn capture(dir: PathBuf) -> Result<Self, String> {
+        let identity = fs::symlink_metadata(&dir).await.map_err(|error| error.to_string())?;
+        if !identity.is_dir() || identity.file_type().is_symlink() {
+            return Err("Task directory is not a regular directory".into());
+        }
+        let pin = Self { dir, identity };
+        pin.validate().await?;
+        Ok(pin)
+    }
+
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(crate) async fn validate(&self) -> Result<(), String> {
+        let canonical = fs::canonicalize(&self.dir).await.map_err(|error| error.to_string())?;
+        if dunce::simplified(&canonical) != self.dir || !same_directory_identity(&self.identity, &self.dir)? {
+            return Err("Task directory changed during the read".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn load_meta(&self, task_id: &str) -> Result<TaskMeta, String> {
+        let path = self.dir.join("meta.yaml");
+        require_regular_task_file(&path).await?;
+        let meta = load_task_meta_from_path(&path).await?;
+        if meta.id != task_id { return Err("Task metadata identity changed".into()); }
+        self.validate().await?;
+        Ok(meta)
+    }
+
+    pub(crate) async fn load_board(&self, gcx: &GlobalContext) -> Result<TaskBoard, String> {
+        require_regular_task_file(&self.dir.join("board.yaml")).await?;
+        let board = read_board_from_dir(gcx, &self.dir).await?;
+        self.validate().await?;
+        Ok(board)
     }
 }
 
@@ -1370,6 +1488,30 @@ async fn read_board_from_dir(gcx: &GlobalContext, task_dir: &Path) -> Result<Tas
         .map(|(board, _)| board)
 }
 
+pub(crate) async fn refresh_execution_board_at(
+    gcx: &GlobalContext,
+    tasks_root: &Path,
+    task_id: &str,
+) -> Result<(), String> {
+    validate_task_id(task_id)?;
+    let task_dir = tasks_root.join(task_id);
+    let previous = gcx.task_card_states.execution.read().unwrap_or_else(|e| e.into_inner())
+        .get(&task_dir).map(|board| (board.rev, board.owner_epoch));
+    gcx.task_card_states.invalidate_execution(&task_dir);
+    require_regular_directory(tasks_root).await?;
+    require_regular_directory(&task_dir).await?;
+    let guard = board_lock::acquire_board(&task_dir).await?;
+    if guard.dir() != task_dir {
+        return Err("Board refresh escaped its task directory".into());
+    }
+    require_regular_task_file(&task_dir.join("board.yaml")).await?;
+    let board = read_board_from_dir(gcx, &task_dir).await?;
+    if previous != Some((board.rev, board.owner_epoch)) {
+        crate::chat::task_agent_monitor::signal(&gcx.task_monitor_changed);
+    }
+    Ok(())
+}
+
 async fn read_board_with_provenance(
     gcx: &GlobalContext,
     task_dir: &Path,
@@ -1391,6 +1533,7 @@ async fn read_board_with_provenance(
         .get(&key)
         .filter(|(cached, _, _)| cached == &digest)
     {
+        gcx.task_card_states.publish_execution(key.parent().unwrap_or(task_dir), board);
         return Ok((board.clone(), provenance.clone()));
     }
     #[cfg(test)]
@@ -1413,6 +1556,7 @@ async fn read_board_with_provenance(
     if parsed.len() >= 16 {
         parsed.clear();
     }
+    gcx.task_card_states.publish_execution(key.parent().unwrap_or(task_dir), &board);
     parsed.insert(key, (digest, board.clone(), provenance.clone()));
     Ok((board, provenance))
 }
@@ -1453,6 +1597,7 @@ async fn write_board_locked(
     )
     .await?;
     cached.replace(board_stamp(&board_path).await.unwrap_or(None), board);
+    gcx.task_card_states.publish_execution(task_dir, board);
     gcx.work_boards.publish(task_dir, Some((board, provenance)));
     Ok(())
 }
@@ -2931,6 +3076,8 @@ pub async fn create_task(gcx: Arc<GlobalContext>, name: &str) -> Result<TaskMeta
         .await
         .map_err(|e| e.message())?;
     save_planner_instructions(gcx.clone(), &task_id, "").await?;
+    let canonical_dir = dunce::canonicalize(&task_dir).unwrap_or(task_dir);
+    crate::event_bus::task_state::task_created(&gcx, dunce::simplified(&canonical_dir), &task_id);
 
     emit_task_event(
         gcx.clone(),
@@ -2971,7 +3118,9 @@ pub async fn delete_task(gcx: Arc<GlobalContext>, task_id: &str) -> Result<(), S
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .remove(guard.dir());
+    gcx.task_card_states.invalidate_execution(guard.dir());
     gcx.work_boards.publish(guard.dir(), None);
+    crate::event_bus::task_state::task_removed(&gcx, task_id);
     drop(guard);
     if let Some(tasks_dir) = tasks_dir {
         if let Err(e) = super::index::remove_task_index_entry(&tasks_dir, task_id).await {
@@ -3042,7 +3191,7 @@ pub(crate) fn active_agent_count(cards: &[BoardCard]) -> usize {
         .sum()
 }
 
-pub fn get_task_trajectory_dir(task_dir: &PathBuf, role: &str, agent_id: Option<&str>) -> PathBuf {
+pub fn get_task_trajectory_dir(task_dir: &Path, role: &str, agent_id: Option<&str>) -> PathBuf {
     let base = task_dir.join("trajectories").join(role);
     match agent_id {
         Some(id) => base.join(id),
@@ -3237,10 +3386,21 @@ pub async fn list_task_trajectories_for(
     agent_id: Option<&str>,
     caller: crate::chat::trajectory_index::TrajectoryIndexListingCaller,
 ) -> Result<Vec<TrajectoryInfo>, String> {
+    let task_dir = find_task_dir(gcx.clone(), task_id).await?;
+    list_task_trajectories_from_dir(gcx, &task_dir, role, agent_id, caller, false).await
+}
+
+pub(crate) async fn list_task_trajectories_from_dir(
+    gcx: Arc<GlobalContext>,
+    task_dir: &Path,
+    role: &str,
+    agent_id: Option<&str>,
+    caller: crate::chat::trajectory_index::TrajectoryIndexListingCaller,
+    pinned: bool,
+) -> Result<Vec<TrajectoryInfo>, String> {
     use crate::chat::trajectories::{could_be_legacy_planner_copy, is_legacy_planner_copy};
     use crate::chat::trajectory_index::TrajectoryIndexListingCaller::TaskTrajectoryApi;
 
-    let task_dir = find_task_dir(gcx.clone(), task_id).await?;
     let mut trajectory_dirs = vec![role];
     let planner_api_listing =
         role == "planner" && agent_id.is_none() && caller == TaskTrajectoryApi;
@@ -3254,9 +3414,15 @@ pub async fn list_task_trajectories_for(
         .trajectory_index_coordinator;
     let mut entries = Vec::new();
     for stored_role in trajectory_dirs {
-        let traj_dir = get_task_trajectory_dir(&task_dir, stored_role, agent_id);
+        let traj_dir = get_task_trajectory_dir(task_dir, stored_role, agent_id);
         if !traj_dir.exists() {
             continue;
+        }
+        if pinned {
+            let real = fs::canonicalize(&traj_dir).await.map_err(|error| error.to_string())?;
+            if dunce::simplified(&real) != traj_dir {
+                return Err("Task trajectory directory is not at its trusted path".into());
+            }
         }
         entries.extend(
             crate::chat::trajectory_index::list_trajectory_entries_with_rollout_shared_for(
@@ -3276,7 +3442,8 @@ pub async fn list_task_trajectories_for(
             *role == "planner"
                 && could_be_legacy_planner_copy(&entry.mode, entry.link_type.as_deref())
         }) {
-        load_board_unlocked(gcx.clone(), task_id).await.ok()
+        if pinned { require_regular_task_file(&task_dir.join("board.yaml")).await?; }
+        read_board_from_dir(&gcx, task_dir).await.ok()
     } else {
         None
     };
@@ -3315,6 +3482,7 @@ pub async fn list_task_trajectories_for(
     for traj in &mut trajectories {
         if let Some(session_arc) = sessions.get(&traj.id) {
             let session = session_arc.lock().await;
+            if pinned && !session.thread.task_meta.as_ref().is_some_and(|meta| task_dir.file_name().and_then(|name| name.to_str()) == Some(meta.task_id.as_str())) { continue; }
             traj.session_state = Some(session.runtime.state.to_string());
             if !session.waiting_for_card_ids.is_empty() {
                 traj.waiting_for_card_ids = session.waiting_for_card_ids.clone();

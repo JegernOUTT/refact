@@ -1,9 +1,12 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { act } from "react-dom/test-utils";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { render, screen } from "../../utils/test-utils";
+import { bugReportApi } from "../../services/refact/bugReport";
+import { render, screen, waitFor } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { BugReportPage } from "./BugReportPage";
+import { LOG_TAIL_LINES } from "./useBugReportSources";
 
 const context = {
   engine_version: "0.10.14",
@@ -78,7 +81,12 @@ function useBugReportHandlers() {
 }
 
 describe("BugReportPage", () => {
-  it("renders log tabs, streamed lines, aggregated errors and log paths", async () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("renders log tabs, snapshot lines, aggregated errors and log paths", async () => {
     useBugReportHandlers();
     const onBack = vi.fn();
     const { user } = render(<BugReportPage onBack={onBack} />, {
@@ -116,5 +124,93 @@ describe("BugReportPage", () => {
     await user.click(errorItem);
 
     expect(await screen.findByText(daemonLine)).toBeInTheDocument();
+  });
+
+  it("does not poll diagnostics and refreshes backend and IDE snapshots independently", async () => {
+    const reads = { engine: 0, daemon: 0, errors: 0 };
+    const latestEngineLine = "12:00:02 INFO freshly appended engine line";
+    const latestDaemonLine = "12:00:02 INFO freshly appended daemon line";
+    const latestError = "Freshly logged error";
+    const postMessage = vi.fn();
+    vi.stubGlobal("acquireVsCodeApi", () => ({ postMessage }));
+    server.use(
+      http.get("*/v1/bug-report/context", () => HttpResponse.json(context)),
+      http.get("*/v1/bug-report/logs", ({ request }) => {
+        const source =
+          new URL(request.url).searchParams.get("source") === "daemon"
+            ? "daemon"
+            : "engine";
+        const initial = source === "engine" ? engineLogs : daemonLogs;
+        const latest =
+          source === "engine" ? latestEngineLine : latestDaemonLine;
+        reads[source] += 1;
+        return HttpResponse.json({
+          ...initial,
+          lines:
+            reads[source] === 1 ? initial.lines : [...initial.lines, latest],
+        });
+      }),
+      http.get("*/v1/bug-report/errors", () => {
+        reads.errors += 1;
+        return HttpResponse.json(
+          reads.errors === 1
+            ? errors
+            : {
+                errors: [
+                  { source: "engine", level: "error", message: latestError },
+                ],
+              },
+        );
+      }),
+    );
+
+    vi.useFakeTimers();
+    const { store, user } = render(<BugReportPage onBack={vi.fn()} />, {
+      preloadedState: PRELOADED_STATE,
+    });
+    await act(async () => {
+      await vi.waitFor(() => {
+        const api = bugReportApi.endpoints;
+        const state = store.getState();
+        expect(api.getBugReportErrors.select(undefined)(state).isSuccess).toBe(
+          true,
+        );
+        for (const source of ["engine", "daemon"] as const) {
+          expect(
+            api.getBugReportLogs.select({ source, tail: LOG_TAIL_LINES })(state)
+              .isSuccess,
+          ).toBe(true);
+        }
+      });
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    vi.useRealTimers();
+
+    expect(reads).toEqual({ engine: 1, daemon: 1, errors: 1 });
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({
+      type: "ide/requestLogs",
+      payload: { limit: LOG_TAIL_LINES },
+    });
+
+    const refresh = screen.getByRole("button", {
+      name: "Refresh logs and errors",
+    });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    await user.click(refresh);
+    expect(await screen.findByText(latestEngineLine)).toBeInTheDocument();
+    expect(await screen.findByText(latestError)).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: /^Daemon/ }));
+    expect(await screen.findByText(latestDaemonLine)).toBeInTheDocument();
+    expect(reads).toEqual({ engine: 2, daemon: 2, errors: 2 });
+    expect(postMessage).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole("tab", { name: /^IDE/ }));
+    await user.click(screen.getByRole("button", { name: "Refresh IDE logs" }));
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith({
+      type: "ide/requestLogs",
+      payload: { limit: LOG_TAIL_LINES },
+    });
+    expect(reads).toEqual({ engine: 2, daemon: 2, errors: 2 });
   });
 });

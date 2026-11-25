@@ -674,11 +674,6 @@ pub(crate) async fn rebind_task_agents(
                 }
             }
         }
-        if let Err(error) =
-            crate::chat::trajectories::try_save_trajectory(app.clone(), session_arc).await
-        {
-            tracing::warn!(%error, "custody trajectory persistence deferred");
-        }
     }
     Ok(rebound)
 }
@@ -767,6 +762,7 @@ mod tests {
                 .as_deref(),
             Some("successor")
         );
+        crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
         let stored = crate::chat::trajectories::load_trajectory_for_chat(app.gcx.clone(), &chat)
             .await
             .unwrap();

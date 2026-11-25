@@ -142,19 +142,23 @@ mod tests {
         let before = ProfileCounters {
             commands: 4,
             command_us: 90,
+            layout_metrics: 1,
             ..Default::default()
         };
         let after = ProfileCounters {
             commands: 7,
             command_us: 120,
             input: 2,
+            layout_metrics: 3,
             ..Default::default()
         };
         let result = delta(after, before);
         assert_eq!(result.commands, 3);
         assert_eq!(result.command_us, 30);
         assert_eq!(result.input, 2);
+        assert_eq!(result.layout_metrics, 2);
         assert_eq!(delta(before, after).commands, 0);
+        assert_eq!(delta(before, after).layout_metrics, 0);
     }
     #[test]
     fn serialized_record_contains_only_fixed_labels_and_scalar_counters() {

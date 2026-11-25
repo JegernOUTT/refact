@@ -1,12 +1,39 @@
 import { buildApiUrl } from "./apiUrl";
-import { normalizeConnection, type PortOrConnection } from "./chatCommands";
+import {
+  normalizeConnection,
+  type EngineApiConnection,
+  type PortOrConnection,
+} from "./chatCommands";
 
-function voiceUrl(
-  connection: PortOrConnection,
-  path: string,
-  query?: Record<string, string | number | boolean | null | undefined>,
-): string {
-  return buildApiUrl(normalizeConnection(connection), path, query);
+export type VoiceConnection = EngineApiConnection & { apiKey?: string | null };
+
+function voiceUrl(connection: PortOrConnection, path: string): string {
+  return buildApiUrl(normalizeConnection(connection), path);
+}
+
+function postVoiceStreamCommand(
+  connection: number | VoiceConnection,
+  sessionId: string,
+  action: "start" | "chunk",
+  body: object,
+): Promise<Response> {
+  const apiKey = typeof connection === "number" ? undefined : connection.apiKey;
+  return fetch(
+    voiceUrl(
+      connection,
+      `/v1/voice/stream/${encodeURIComponent(sessionId)}/${action}`,
+    ),
+    {
+      method: "POST",
+      credentials: "same-origin",
+      redirect: "error",
+      headers: {
+        "Content-Type": "application/json",
+        ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      },
+      body: JSON.stringify(body),
+    },
+  );
 }
 
 export interface TranscribeRequest {
@@ -38,6 +65,48 @@ export interface DownloadModelResponse {
   message: string;
 }
 
+export type VoiceTranscriptState = "active" | "ended" | "error";
+
+export interface VoiceTranscriptSnapshot {
+  session_id: string;
+  state: VoiceTranscriptState;
+  text: string;
+  is_final: boolean;
+  duration_ms: number;
+  error: string | null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function isVoiceStatus(value: unknown): value is VoiceStatusResponse {
+  return (
+    isRecord(value) &&
+    typeof value.enabled === "boolean" &&
+    typeof value.model_loaded === "boolean" &&
+    typeof value.model_name === "string" &&
+    typeof value.is_downloading === "boolean" &&
+    typeof value.download_progress === "number"
+  );
+}
+
+export function isVoiceTranscriptSnapshot(
+  value: unknown,
+): value is VoiceTranscriptSnapshot {
+  return (
+    isRecord(value) &&
+    typeof value.session_id === "string" &&
+    (value.state === "active" ||
+      value.state === "ended" ||
+      value.state === "error") &&
+    typeof value.text === "string" &&
+    typeof value.is_final === "boolean" &&
+    typeof value.duration_ms === "number" &&
+    (value.error === null || typeof value.error === "string")
+  );
+}
+
 export async function transcribeAudio(
   connection: PortOrConnection,
   request: TranscribeRequest,
@@ -54,16 +123,6 @@ export async function transcribeAudio(
   }
 
   return response.json() as Promise<TranscribeResponse>;
-}
-
-export async function getVoiceStatus(
-  connection: PortOrConnection,
-): Promise<VoiceStatusResponse> {
-  const response = await fetch(voiceUrl(connection, "/v1/voice/status"));
-  if (!response.ok) {
-    throw new Error("Failed to get voice status");
-  }
-  return response.json() as Promise<VoiceStatusResponse>;
 }
 
 export async function downloadVoiceModel(
@@ -84,79 +143,37 @@ export async function downloadVoiceModel(
   return response.json() as Promise<DownloadModelResponse>;
 }
 
-export interface StreamingTranscriptEvent {
-  type: "transcript";
-  session_id: string;
-  text: string;
-  is_final: boolean;
-  duration_ms: number;
-}
-
-export interface StreamingErrorEvent {
-  type: "error";
-  message: string;
-}
-
-export interface StreamingEndedEvent {
-  type: "ended";
-}
-
-export type VoiceStreamEvent =
-  | StreamingTranscriptEvent
-  | StreamingErrorEvent
-  | StreamingEndedEvent;
-
-export function subscribeToVoiceStream(
-  connection: PortOrConnection,
+export async function startVoiceSession(
+  connection: number | VoiceConnection,
   sessionId: string,
-  language: string | undefined,
-  onEvent: (event: VoiceStreamEvent) => void,
-  onError?: (error: Error) => void,
-): () => void {
-  const url = voiceUrl(
+  language?: string,
+): Promise<void> {
+  const response = await postVoiceStreamCommand(
     connection,
-    `/v1/voice/stream/${encodeURIComponent(sessionId)}/subscribe`,
-    language ? { language } : undefined,
+    sessionId,
+    "start",
+    language ? { language } : {},
   );
 
-  const eventSource = new EventSource(url);
-
-  eventSource.onmessage = (e) => {
-    const event = JSON.parse(e.data as string) as VoiceStreamEvent;
-    onEvent(event);
-    if (event.type === "ended") {
-      eventSource.close();
-    }
-  };
-
-  eventSource.onerror = () => {
-    onError?.(new Error("Stream connection error"));
-    eventSource.close();
-  };
-
-  return () => eventSource.close();
+  if (!response.ok) {
+    const error = await response.text();
+    throw new Error(error || "Failed to start voice session");
+  }
 }
 
 export async function sendVoiceChunk(
-  connection: PortOrConnection,
+  connection: number | VoiceConnection,
   sessionId: string,
   audioData: string,
   isFinal: boolean,
-  language?: string,
 ): Promise<void> {
-  const response = await fetch(
-    voiceUrl(
-      connection,
-      `/v1/voice/stream/${encodeURIComponent(sessionId)}/chunk`,
-    ),
+  const response = await postVoiceStreamCommand(
+    connection,
+    sessionId,
+    "chunk",
     {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        audio_data: audioData,
-        is_final: isFinal,
-        language,
-      }),
+      audio_data: audioData,
+      is_final: isFinal,
     },
   );
 

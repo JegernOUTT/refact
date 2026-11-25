@@ -5,97 +5,21 @@ import { registerVisibleChatMount } from "../../features/Connection";
 import { useAllChatsSubscription } from "../../hooks/useAllChatsSubscription";
 import { createDefaultChatState, render, screen } from "../../utils/test-utils";
 import { ChatContent } from "./ChatContent";
+import { act as rawAct } from "@testing-library/react";
+import {
+  chatSnapshot,
+  chunkSnapshot,
+  mockChatBus,
+} from "../../__tests__/chatBusFixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../services/refact/eventBus/store";
+import type { act as ReactAct } from "react-dom/test-utils";
+
+const act = rawAct as typeof ReactAct;
 
 const MESSAGE_COUNT = 60;
-const CHUNK_SIZE = 8;
-
-function chunkedSnapshotStream(chatId: string): string {
-  const messages = Array.from({ length: MESSAGE_COUNT }, (_, i) =>
-    i % 2 === 0
-      ? { role: "user", content: `question ${i}`, message_id: `m-${i}` }
-      : { role: "assistant", content: `answer ${i}`, message_id: `m-${i}` },
-  );
-  const chunks: (typeof messages)[] = [];
-  for (let i = 0; i < messages.length; i += CHUNK_SIZE) {
-    chunks.push(messages.slice(i, i + CHUNK_SIZE));
-  }
-  const events = [
-    {
-      type: "snapshot",
-      seq: "1",
-      chat_id: chatId,
-      thread: {
-        id: chatId,
-        title: "Large chat",
-        model: "model",
-        mode: "agent",
-        tool_use: "agent",
-        boost_reasoning: false,
-        context_tokens_cap: null,
-        include_project_info: true,
-        checkpoints_enabled: false,
-        is_title_generated: false,
-      },
-      runtime: {
-        state: "idle",
-        paused: false,
-        error: null,
-        queue_size: 0,
-        pause_reasons: [],
-        queued_items: [],
-      },
-      messages: [],
-      background_agents: [],
-      snapshot_chunked: true,
-      chunk_count: chunks.length,
-      message_count: messages.length,
-    },
-    ...chunks.map((chunk, chunkIndex) => ({
-      type: "snapshot_chunk",
-      seq: "1",
-      chat_id: chatId,
-      chunk_index: chunkIndex,
-      chunk_count: chunks.length,
-      messages: chunk,
-    })),
-    {
-      type: "snapshot_end",
-      seq: "1",
-      chat_id: chatId,
-      chunk_count: chunks.length,
-      message_count: messages.length,
-    },
-  ];
-  return events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
-}
-
-function mockSseFetch(payload: string, realFetch: typeof fetch) {
-  const encoder = new TextEncoder();
-  return vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
-    if (!String(input).includes("/v1/chats/subscribe")) {
-      return realFetch(input, init);
-    }
-    return Promise.resolve({
-      ok: true,
-      body: {
-        getReader: () => {
-          let sent = false;
-          return {
-            read: () => {
-              if (sent) return new Promise<never>(() => undefined);
-              sent = true;
-              return Promise.resolve({
-                done: false,
-                value: encoder.encode(payload),
-              });
-            },
-          };
-        },
-      },
-    });
-  });
-}
-
 const SubscribedChat = () => {
   useAllChatsSubscription();
   return (
@@ -112,14 +36,15 @@ describe("ChatContent with a chunked snapshot", () => {
     const chat = createDefaultChatState();
     const chatId = chat.current_thread_id;
     chat.threads[chatId].snapshot_received = false;
-    vi.stubGlobal(
-      "fetch",
-      mockSseFetch(chunkedSnapshotStream(chatId), globalThis.fetch),
-    );
-
+    const bus = mockChatBus();
     const store = setUpStore({
       chat,
-      config: { host: "vscode", lspPort: 8001, themeProps: {} },
+      config: {
+        host: "web",
+        lspPort: 0,
+        lspUrl: "http://fixture.test",
+        themeProps: {},
+      },
     });
     const actionsAfterSnapshot: string[] = [];
     let snapshotApplied = false;
@@ -141,7 +66,34 @@ describe("ChatContent with a chunked snapshot", () => {
     }) as typeof store.dispatch;
     store.dispatch(registerVisibleChatMount({ chatId }));
 
-    render(<SubscribedChat />, { store });
+    store.dispatch(startEventBus());
+    const view = render(<SubscribedChat />, { store });
+    await vi.waitFor(() =>
+      expect(store.getState().eventBus.status).toBe("connected"),
+    );
+    const frames = chunkSnapshot(
+      {
+        ...chatSnapshot(chatId),
+        messages: Array.from({ length: MESSAGE_COUNT }, (_, i) =>
+          i % 2 === 0
+            ? { role: "user", content: `question ${i}`, message_id: `m-${i}` }
+            : {
+                role: "assistant",
+                content: `answer ${i}`,
+                message_id: `m-${i}`,
+              },
+        ),
+      },
+      bus.meta(chatId, "0"),
+      256,
+    );
+    await act(async () => {
+      for (const frame of frames.slice(0, -1)) bus.emit(frame);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(snapshotApplied).toBe(false);
+    expect(screen.queryAllByTestId("chat-virtuoso-item")).toHaveLength(0);
+    bus.emit(frames[frames.length - 1]);
 
     const firstItems = await screen.findAllByTestId("chat-virtuoso-item");
     listRendered = true;
@@ -158,5 +110,7 @@ describe("ChatContent with a chunked snapshot", () => {
           !type.includes("/executeQuery/"),
       ),
     ).toEqual([]);
+    view.unmount();
+    store.dispatch(stopEventBus());
   });
 });

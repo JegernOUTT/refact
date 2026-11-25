@@ -3,17 +3,16 @@ import { describe, expect, it, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { render } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
-import { setUpStore } from "../../app/store";
 import {
   isStackManifest,
+  useGetReviewStackByChatQuery,
   isPreparedStack,
   isReviewHandoff,
   isReviewStackCumulative,
-  reviewApi,
-  invalidateReviewForChat,
   type StackManifest,
   type StackMember,
 } from "../../services/refact/review";
+import { serveReviewBus, stopReviewBus } from "./reviewTestBus";
 import { ReviewStackNavigator } from "./ReviewStackNavigator";
 
 function member(id: string, parent: string | null = null): StackMember {
@@ -107,25 +106,29 @@ describe("Review stack DTO guards", () => {
   });
 
   it("returns structured shape errors without leaking response data", async () => {
-    server.use(
-      http.get("*/v1/review-stacks/by-chat/chat", () =>
-        HttpResponse.json({ private_payload: "secret-marker" }),
-      ),
+    const bus = serveReviewBus(({ topic }) =>
+      topic === "review.status"
+        ? { private_payload: "secret-marker" }
+        : undefined,
     );
-    const store = setUpStore();
-    const result = await store.dispatch(
-      reviewApi.endpoints.getReviewStackByChat.initiate({ chatId: "chat" }),
-    );
-    expect(result.error).toMatchObject({
-      status: "CUSTOM_ERROR",
-      data: { code: "invalid_review_response" },
-    });
-    expect(JSON.stringify(result.error)).not.toContain("secret-marker");
-    expect(invalidateReviewForChat("chat").payload).toEqual([
-      { type: "Review", id: "chat:chat" },
-      { type: "Review", id: "stack:chat" },
-    ]);
-    store.dispatch(reviewApi.util.resetApiState());
+    function Probe() {
+      const { error } = useGetReviewStackByChatQuery({ chatId: "chat" });
+      return error ? <p role="alert">{JSON.stringify(error)}</p> : null;
+    }
+    const { store } = render(<Probe />);
+    bus.start(store);
+    try {
+      const error = JSON.parse(
+        (await screen.findByRole("alert")).textContent ?? "null",
+      ) as unknown;
+      expect(error).toMatchObject({
+        status: "CUSTOM_ERROR",
+        data: { code: "invalid_review_response" },
+      });
+      expect(JSON.stringify(error)).not.toContain("secret-marker");
+    } finally {
+      stopReviewBus(store);
+    }
   });
 });
 

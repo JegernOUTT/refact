@@ -1,20 +1,24 @@
-use axum::extract::{Query, State};
 use refact_chat_api::{GoalStatus, SessionState};
-use serde::{Deserialize, Serialize};
-use crate::{app_state::AppState, custom_error::ScratchError};
-
-#[derive(Deserialize)]
-pub struct NativeWorkQuery {
-    after: Option<String>,
-}
+use serde::Serialize;
+use crate::app_state::AppState;
 
 #[derive(Serialize)]
 pub struct NativeWorkSnapshot {
-    schema_version: u16,
+    status: &'static str,
+    truncated: bool,
     project_root: String,
     coverage: &'static str,
     next_cursor: Option<String>,
     sessions: Vec<NativeWorkView>,
+    #[serde(skip)]
+    verification_deadline: Option<u64>,
+}
+
+
+impl NativeWorkSnapshot {
+    pub(crate) fn verification_deadline(&self) -> Option<u64> {
+        self.verification_deadline
+    }
 }
 
 #[derive(Serialize)]
@@ -133,69 +137,56 @@ fn project_session(session: &crate::chat::types::ChatSession) -> NativeWorkView 
     }
 }
 
-pub async fn handle_native_work(
-    State(app): State<AppState>,
-    Query(query): Query<NativeWorkQuery>,
-) -> Result<axum::Json<NativeWorkSnapshot>, ScratchError> {
-    let project_root = super::buddy_decisions::decision_root(&app).await?;
-    if query.after.as_ref().is_some_and(|after| after.len() > 256) {
-        return Err(ScratchError::new(
-            hyper::StatusCode::BAD_REQUEST,
-            "invalid native work cursor".into(),
-        ));
+/// Retain at most 100 loaded sessions and 192 KiB of rows; the GUI pages this locally.
+pub(crate) async fn build_native_work(app: &AppState, root: &str) -> NativeWorkSnapshot {
+    let mut snapshot = NativeWorkSnapshot {
+        status: if root.is_empty() { "unavailable" } else { "ready" },
+        truncated: false,
+        project_root: root.into(),
+        coverage: "loaded_native_sessions",
+        next_cursor: None,
+        sessions: Vec::new(),
+        verification_deadline: None,
+    };
+    if root.is_empty() {
+        return snapshot;
     }
-    let mut sessions: Vec<_> = app
-        .chat
-        .sessions
-        .read()
-        .await
-        .iter()
-        .filter(|(id, _)| query.after.as_ref().is_none_or(|after| *id > after))
-        .map(|(id, session)| (id.clone(), session.clone()))
-        .collect();
-    sessions.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut rows = super::buddy_decisions::loaded_sessions(app).await;
     let filter = crate::buddy::attribution::BuddyRootFilter::new(
-        app.gcx.clone(),
-        std::path::Path::new(&project_root),
-    )
-    .await;
-    let mut views = Vec::with_capacity(20);
-    let mut has_more = false;
-    let mut last_retained = None;
-    for (chat_id, session) in sessions {
+        app.gcx.clone(), std::path::Path::new(root),
+    ).await;
+    let mut bytes = 0;
+    for (chat_id, session) in rows.drain(..) {
         use super::buddy_decisions::NativeRow;
-        let guard = match super::buddy_decisions::next_native_row(
-            &app,
-            &filter,
-            &chat_id,
-            &session,
-            views.len(),
-            20,
-            std::time::Duration::from_millis(100),
-        )
-        .await
-        .map_err(|_| {
-            ScratchError::new(
-                hyper::StatusCode::SERVICE_UNAVAILABLE,
-                "native work is busy; refresh the snapshot".into(),
-            )
-        })? {
-            NativeRow::Take(guard) => guard,
-            NativeRow::Skip => continue,
-            NativeRow::More => {
-                has_more = true;
+        match super::buddy_decisions::next_native_row(app, &filter, &chat_id, &session,
+            snapshot.sessions.len(), 100, std::time::Duration::from_millis(100)).await
+        {
+            Ok(NativeRow::Take(guard)) => {
+                let view = project_session(&guard);
+                if !super::buddy_decisions::fits_budget(&view, &mut bytes) {
+                    snapshot.truncated = true;
+                    break;
+                }
+                if view.goal.as_ref().is_some_and(|goal| goal.verification_blocked) {
+                    snapshot.verification_deadline = snapshot.verification_deadline.into_iter()
+                        .chain(guard.goal_verification_blocked_until_ms).min();
+                }
+                snapshot.sessions.push(view);
+            }
+            Ok(NativeRow::Skip) => continue,
+            Ok(NativeRow::More) => {
+                snapshot.truncated = true;
                 break;
             }
-        };
-        views.push(project_session(&guard));
-        last_retained = Some(chat_id);
+            Err(()) => {
+                snapshot.status = "busy";
+                snapshot.sessions.clear();
+                return snapshot;
+            }
+        }
     }
-    let next_cursor = has_more.then_some(last_retained).flatten();
-    Ok(axum::Json(NativeWorkSnapshot {
-        schema_version: 1,
-        project_root,
-        coverage: "loaded_native_sessions",
-        next_cursor,
-        sessions: views,
-    }))
+    if snapshot.truncated {
+        snapshot.next_cursor = snapshot.sessions.last().map(|view| view.chat_id.clone());
+    }
+    snapshot
 }

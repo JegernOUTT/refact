@@ -338,29 +338,12 @@ pub const ORDINARY: &[(&str, &str)] = &[
     ("outbox_retention_secs", "outbox retention"),
     ("outbox_prune_interval_secs", "outbox pruning"),
     ("run_intent_retention_secs", "run intent retention"),
-    (
-        "provider_aimd_increase_after_successes",
-        "provider throttling step",
-    ),
-    (
-        "provider_aimd_decrease_cooldown_ms",
-        "provider throttling cooldown",
-    ),
-    ("provider_retry_jitter_per_mille", "provider retry jitter"),
-    (
-        "provider_pressure_max_buckets",
-        "provider throttling buckets",
-    ),
     ("metrics_max_series", "metric series kept"),
     ("metrics_max_explanations", "metric explanations kept"),
     ("metrics_max_label_chars", "metric label length"),
     (
         "event_channel_capacity",
         "restart only, so refused anyway; event buffer size",
-    ),
-    (
-        "trajectory_writer_enabled",
-        "restart only, so refused anyway; chat file writer",
     ),
     (
         "trajectory_index_coordinator_enabled",
@@ -487,23 +470,6 @@ pub const GUARDED: &[(&str, &[&str], &str)] = &[
             "team_max_count",
         ],
         "agents may nest deeper, run more steps or start more agents and sub-goals",
-    ),
-    (
-        "provider spend",
-        &[
-            "provider_retry_max_attempts",
-            "provider_max_concurrency",
-            "provider_pressure_enabled",
-            "provider_min_concurrency",
-            "provider_initial_concurrency",
-            "provider_interactive_reserved_slots",
-            "provider_breaker_failure_threshold",
-            "provider_breaker_cooldown_ms",
-            "provider_retry_base_backoff_ms",
-            "provider_retry_max_backoff_ms",
-            "provider_max_retry_after_ms",
-        ],
-        "model requests may be retried more often, run more at once or keep hitting a failing provider, spending more",
     ),
     (
         "waits and timeouts",

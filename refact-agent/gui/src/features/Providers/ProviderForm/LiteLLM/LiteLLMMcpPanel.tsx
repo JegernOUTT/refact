@@ -21,8 +21,6 @@ import {
 } from "./litellmFormat";
 import styles from "./LiteLLM.module.css";
 
-const MCP_POLL_MS = 30_000;
-
 function authBadge(server: LiteLLMMcpServer): {
   label: string;
   tone: LiteLLMTone;
@@ -251,10 +249,7 @@ export const LiteLLMMcpPanel: React.FC<{ providerName: string }> = ({
   providerName,
 }) => {
   const { currentData, isError, isFetching, isLoading, refetch } =
-    useGetLiteLLMMcpQuery(
-      { providerName },
-      { pollingInterval: MCP_POLL_MS, skipPollingIfUnfocused: true },
-    );
+    useGetLiteLLMMcpQuery({ providerName });
   const [rescan, { isLoading: isRescanning }] = useRescanLiteLLMMcpMutation();
   const [rescanError, setRescanError] = React.useState<string | null>(null);
   const fetchedAt = formatWhen(currentData?.fetched_at);

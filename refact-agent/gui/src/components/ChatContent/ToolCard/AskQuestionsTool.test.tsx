@@ -8,10 +8,7 @@ import {
 } from "../../../utils/test-utils";
 import { AskQuestionsTool } from "./AskQuestionsTool";
 import { setUpStore } from "../../../app/store";
-import {
-  backUpMessages,
-  clearSseRefreshRequest,
-} from "../../../features/Chat/Thread/actions";
+import { backUpMessages } from "../../../features/Chat/Thread/actions";
 import type {
   ChatMessage,
   PendingQuestionSet,
@@ -71,7 +68,6 @@ function snapshot(chatId: string, pendingQuestions: PendingQuestionSet[]) {
       boost_reasoning: false,
       context_tokens_cap: null,
       include_project_info: true,
-      checkpoints_enabled: true,
       is_title_generated: false,
     },
     runtime: {
@@ -307,7 +303,6 @@ describe("AskQuestionsTool", () => {
             boost_reasoning: false,
             context_tokens_cap: null,
             include_project_info: true,
-            checkpoints_enabled: true,
             is_title_generated: false,
           },
           runtime: {
@@ -703,7 +698,7 @@ describe("AskQuestionsTool", () => {
       ).toBeNull();
     });
 
-    test("requests one SSE refresh while the question set is still syncing", () => {
+    test("waits for the bus while the question set is still syncing without refreshing", () => {
       const chat = createDefaultChatState();
       const threadId = chat.current_thread_id;
       const runtime = chat.threads[threadId];
@@ -718,9 +713,8 @@ describe("AskQuestionsTool", () => {
       expect(screen.getByTestId("transcript-status-pill")).toHaveTextContent(
         "Syncing",
       );
-      expect(store.getState().chat.sse_refresh_requested).toBe(threadId);
+      expect(store.getState().chat.sse_refresh_requested).toBeNull();
 
-      store.dispatch(clearSseRefreshRequest());
       store.dispatch(
         backUpMessages({ id: threadId, messages: [toolMessage()] }),
       );

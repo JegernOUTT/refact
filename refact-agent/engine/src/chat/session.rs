@@ -477,6 +477,7 @@ pub struct SessionStore(
     ARwLock<HashMap<String, Arc<AMutex<ChatSession>>>>,
     pub(crate) Arc<crate::coordination::catalog_cache::SessionPublications>,
     pub(crate) super::session_runtime::RestoreTasks,
+    pub(super) super::persistence::Registry,
 );
 
 impl SessionStore {
@@ -529,6 +530,7 @@ impl Drop for SessionStoreWrite<'_> {
         for (id, session) in self.0.iter() {
             if let Ok(mut session) = session.try_lock() {
                 session.work_catalog_publisher = Arc::downgrade(&self.1);
+                self.1.activity.publish(&session);
                 self.1.record_source_root(
                     id,
                     crate::coordination::scope::session_source_root(&session),
@@ -536,11 +538,12 @@ impl Drop for SessionStoreWrite<'_> {
             }
         }
         self.1.retain_source_roots(|id| self.0.contains_key(id));
+        self.1.activity.retain(|id| self.0.contains_key(id));
         self.1.invalidate();
     }
 }
 
-pub(crate) struct NativeMutationGuard(Arc<std::sync::atomic::AtomicUsize>);
+pub(crate) struct NativeMutationGuard(Arc<std::sync::atomic::AtomicUsize>, Arc<Notify>);
 
 impl NativeMutationGuard {
     pub(crate) fn enter_locked(
@@ -553,13 +556,14 @@ impl NativeMutationGuard {
         session
             .native_commands_in_flight
             .fetch_add(1, Ordering::SeqCst);
-        Ok(Self(session.native_commands_in_flight.clone()))
+        Ok(Self(session.native_commands_in_flight.clone(), session.state_changed.clone()))
     }
 }
 
 impl Drop for NativeMutationGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        self.1.notify_waiters();
     }
 }
 
@@ -899,10 +903,20 @@ impl ChatSession {
 impl ChatSession {
     /// Rotate at a whole-turn boundary; never clear a flag retained by an old job.
     pub(crate) fn begin_execution_origin(&mut self) {
-        self.execution_abort = Arc::new(AtomicBool::new(self.abort_flag.load(Ordering::SeqCst)));
+        let aborted = self.abort_flag.load(Ordering::SeqCst);
+        self.execution_abort = Arc::new(AtomicBool::new(aborted));
+        self.execution_cancellation = tokio_util::sync::CancellationToken::new();
+        if aborted {
+            self.execution_cancellation.cancel();
+        }
     }
 
-    fn command_queue_at_capacity(&self) -> bool {
+    pub(crate) fn cancel_execution(&self) {
+        self.execution_abort.store(true, Ordering::SeqCst);
+        self.execution_cancellation.cancel();
+    }
+
+    pub(super) fn command_queue_at_capacity(&self) -> bool {
         #[cfg(test)]
         if let Some(capacity) = self.test_queue_capacity {
             return self.command_queue.len() >= capacity;
@@ -925,7 +939,10 @@ impl ChatSession {
             #[cfg(test)]
             test_queue_capacity: None,
             delivery_save_id: Uuid::new_v4(),
+            settings: Default::default(),
             chat_id: chat_id.clone(),
+            instant_enrichment_epoch: 0,
+            instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
@@ -940,6 +957,9 @@ impl ChatSession {
                 ..Default::default()
             },
             messages: Vec::new(),
+            persistence_history: Default::default(),
+            persistence_source: None,
+            persistence_binding: None,
             runtime: RuntimeState::default(),
             planner_pause: None,
             planner_pause_revision: 0,
@@ -963,11 +983,10 @@ impl ChatSession {
             active_compression_attempt: None,
             compression_attempt_started_at_ms: None,
             compression_abort_flag: None,
+            compression_abort_token: None,
             draft_message: None,
             draft_usage: None,
             command_queue: VecDeque::new(),
-            queued_user_merge_targets: HashMap::new(),
-            queued_user_restart_target: None,
             event_seq: 0,
             event_tx,
             trajectory_events_tx: None,
@@ -975,16 +994,22 @@ impl ChatSession {
             recent_request_ids_set: HashSet::new(),
             abort_flag: Arc::new(AtomicBool::new(false)),
             execution_abort: Arc::new(AtomicBool::new(false)),
-            abort_notify: Arc::new(Notify::new()),
+            execution_cancellation: tokio_util::sync::CancellationToken::new(),
+            delivery_capacity: Arc::new(Notify::new()),
+            state_changed: Arc::new(Notify::new()),
+            idle_cleanup_scheduled: false,
+            observations: Default::default(),
             interruptible_waits: 0,
             wait_delivery_boundary: false,
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
+            wait_interrupt_token: tokio_util::sync::CancellationToken::new(),
             user_interrupt_flag: Arc::new(AtomicBool::new(false)),
             queue_processor_running: Arc::new(AtomicBool::new(false)),
             queue_notify: Arc::new(Notify::new()),
             queue_processor_counters: Arc::new(QueueProcessorCounters::default()),
             last_activity: Instant::now(),
+            task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
             work_provenance: Default::default(),
@@ -1099,7 +1124,10 @@ impl ChatSession {
             #[cfg(test)]
             test_queue_capacity: None,
             delivery_save_id: Uuid::new_v4(),
+            settings: Default::default(),
             chat_id,
+            instant_enrichment_epoch: 0,
+            instant_enrichment_results: VecDeque::new(),
             runner_lease: None,
             runner_message_digest: None,
             native_commands_in_flight: Default::default(),
@@ -1110,6 +1138,9 @@ impl ChatSession {
             recovery_policy_source: refact_core::recovery::RecoveryPolicySource::Global,
             recovery_notify: Arc::new(Notify::new()),
             thread,
+            persistence_history: super::persistence::history::History::from_slice(&messages),
+            persistence_source: None,
+            persistence_binding: None,
             messages,
             runtime,
             planner_pause: None,
@@ -1134,11 +1165,10 @@ impl ChatSession {
             active_compression_attempt: None,
             compression_attempt_started_at_ms: None,
             compression_abort_flag: None,
+            compression_abort_token: None,
             draft_message: None,
             draft_usage: None,
             command_queue: VecDeque::new(),
-            queued_user_merge_targets: HashMap::new(),
-            queued_user_restart_target: None,
             event_seq: 0,
             event_tx,
             trajectory_events_tx: None,
@@ -1146,16 +1176,22 @@ impl ChatSession {
             recent_request_ids_set: HashSet::new(),
             abort_flag: Arc::new(AtomicBool::new(false)),
             execution_abort: Arc::new(AtomicBool::new(false)),
-            abort_notify: Arc::new(Notify::new()),
+            execution_cancellation: tokio_util::sync::CancellationToken::new(),
+            delivery_capacity: Arc::new(Notify::new()),
+            state_changed: Arc::new(Notify::new()),
+            idle_cleanup_scheduled: false,
+            observations: Default::default(),
             interruptible_waits: 0,
             wait_delivery_boundary: false,
             wait_tool_window_active: false,
             wait_interrupt_flag: Arc::new(AtomicBool::new(false)),
+            wait_interrupt_token: tokio_util::sync::CancellationToken::new(),
             user_interrupt_flag: Arc::new(AtomicBool::new(false)),
             queue_processor_running: Arc::new(AtomicBool::new(false)),
             queue_notify: Arc::new(Notify::new()),
             queue_processor_counters: Arc::new(QueueProcessorCounters::default()),
             last_activity: Instant::now(),
+            task_monitor_changed: None,
             work_project_root: None,
             restored_planner_path: None,
             work_provenance,
@@ -1232,6 +1268,9 @@ impl ChatSession {
     }
 
     fn publish_work_metadata(&mut self) {
+        if let Some(publisher) = self.work_catalog_publisher.upgrade() {
+            publisher.activity.publish(self);
+        }
         let signature = serde_json::json!([
             self.work_project_root,
             self.thread.worktree,
@@ -1249,7 +1288,8 @@ impl ChatSession {
             self.waiting_for_card_ids,
             self.pending_questions,
             self.goal.as_ref().map(|goal| format!("{:?}", goal.status)),
-            self.work_provenance.signature()
+            self.work_provenance.signature(),
+            self.trajectory_dirty
         ])
         .to_string();
         if signature != self.work_catalog_signature {
@@ -1264,12 +1304,34 @@ impl ChatSession {
         }
     }
 
+    pub(crate) fn refresh_persistence_message(&mut self, index: usize) {
+        self.persistence_history.replace(index, &self.messages[index]);
+    }
+
+    pub(crate) fn refresh_persistence_history(&mut self) {
+        self.persistence_history = super::persistence::history::History::from_slice(&self.messages);
+    }
+
+    pub(crate) fn remove_persistence_message(&mut self, index: usize) {
+        self.persistence_history.remove(index);
+    }
+
+    pub(crate) fn insert_persistence_message(&mut self, index: usize, message: &ChatMessage) {
+        self.persistence_history.insert(index, message);
+    }
+
     pub fn increment_version(&mut self) {
-        self.publish_work_metadata();
         self.trajectory_version += 1;
+        self.state_changed.notify_waiters();
+        let was_dirty = self.trajectory_dirty;
         self.trajectory_dirty = true;
-        if self.trajectory_save_in_flight {
-            self.trajectory_save_queued = true;
+        if let Some(source) = &self.persistence_source {
+            source.mark_dirty(self.trajectory_version);
+        }
+        // Observers must never see this change without its pending persistence.
+        self.publish_work_metadata();
+        if !was_dirty && !self.messages.is_empty() && self.thread.buddy_meta.is_none() {
+            self.emit_trajectory_title_change(self.thread.title.clone());
         }
     }
 
@@ -1289,8 +1351,14 @@ impl ChatSession {
         if !self.trajectory_commit_can_write(version) {
             return false;
         }
+        let changed = self.trajectory_committed_version != version
+            || self.trajectory_dirty != (self.trajectory_version != version);
         self.trajectory_committed_version = version;
         self.trajectory_dirty = self.trajectory_version != version;
+        if changed {
+            self.state_changed.notify_waiters();
+            self.publish_work_metadata();
+        }
         true
     }
 
@@ -2025,6 +2093,9 @@ impl ChatSession {
         self.runtime.compression_phase = None;
         self.compression_reason = None;
         self.runtime.compression_reason = None;
+        if let Some(token) = self.compression_abort_token.take() {
+            token.cancel();
+        }
         if let Some(abort_flag) = self.compression_abort_flag.take() {
             abort_flag.store(true, Ordering::SeqCst);
         }
@@ -2034,6 +2105,8 @@ impl ChatSession {
     }
 
     pub fn replace_messages(&mut self, messages: Vec<ChatMessage>) {
+        self.invalidate_instant_enrichment();
+        self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         self.refresh_work_provenance();
         self.rebuild_goal_projection_from_messages();
@@ -2049,6 +2122,16 @@ impl ChatSession {
 
     pub fn touch(&mut self) {
         self.last_activity = Instant::now();
+        self.state_changed.notify_waiters();
+        self.signal_task_monitor();
+    }
+
+    pub(crate) fn signal_task_monitor(&self) {
+        if self.thread.task_meta.is_some() {
+            if let Some(changed) = &self.task_monitor_changed {
+                super::task_agent_monitor::signal(changed);
+            }
+        }
     }
 
     pub fn reset_cache_guard_snapshot(&mut self) {
@@ -2062,6 +2145,7 @@ impl ChatSession {
         self.last_tool_started_at = Some(now);
         self.last_tool_progress_at = None;
         self.last_activity = now;
+        self.state_changed.notify_waiters();
     }
 
     pub fn stamp_tool_call_timing(
@@ -2074,7 +2158,7 @@ impl ChatSession {
             return false;
         };
         let mut updated_message = None;
-        for message in self.messages[start..].iter_mut().rev() {
+        for (offset, message) in self.messages[start..].iter_mut().enumerate().rev() {
             let Some(tool_call) = message
                 .tool_calls
                 .as_mut()
@@ -2092,13 +2176,14 @@ impl ChatSession {
                 changed = true;
             }
             if changed {
-                updated_message = Some(message.clone());
+                updated_message = Some((start + offset, message.clone()));
             }
             break;
         }
-        let Some(message) = updated_message else {
+        let Some((index, message)) = updated_message else {
             return false;
         };
+        self.refresh_persistence_message(index);
         self.increment_version();
         self.touch();
         self.emit(ChatEvent::MessageUpdated {
@@ -2113,6 +2198,8 @@ impl ChatSession {
         self.live_diagnostics.chat_progress = Some(now);
         self.last_tool_progress_at = Some(now);
         self.last_activity = now;
+        self.state_changed.notify_waiters();
+        self.signal_task_monitor();
     }
 
     fn mark_stream_delta(&mut self) {
@@ -2123,6 +2210,8 @@ impl ChatSession {
         let now = Instant::now();
         self.last_stream_delta_at = Some(now);
         self.last_activity = now;
+        self.state_changed.notify_waiters();
+        self.signal_task_monitor();
     }
 
     pub(crate) fn mark_persisted_runtime_changed(&mut self) {
@@ -2146,7 +2235,7 @@ impl ChatSession {
     }
 
     pub fn is_idle_for_cleanup(&self) -> bool {
-        self.is_idle_to_close() && self.last_activity.elapsed() > session_idle_timeout()
+        self.is_idle_to_close() && tokio::time::Instant::now().saturating_duration_since(self.last_activity.into()) >= session_idle_timeout()
     }
 
     /// What the idle cleanup requires of a chat besides its inactivity timeout.
@@ -2248,6 +2337,7 @@ impl ChatSession {
             .is_some_and(|(owner, _)| owner == token)
         {
             self.runner_lease = None;
+            self.state_changed.notify_waiters();
             self.runner_message_digest = None;
             if self.runtime.state == SessionState::Generating
                 && !self.runtime.paused
@@ -2283,6 +2373,7 @@ impl ChatSession {
                 }
             }
         }
+        self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if self.runner_lease.is_some() && self.refresh_runner_history().is_err() {
             self.runner_message_digest = None;
@@ -2294,10 +2385,15 @@ impl ChatSession {
     }
 
     pub fn close_event_channel(&mut self) {
-        self.execution_abort.store(true, Ordering::SeqCst);
+        self.settings.get_mut().unwrap().cancel_prompt_hooks();
+        self.invalidate_instant_enrichment();
+        self.cancel_execution();
         self.live_diagnostics.clear_accepted();
         self.pending_context_rebuild = None;
         self.pending_mode_handoff = None;
+        if let Some(token) = &self.compression_abort_token {
+            token.cancel();
+        }
         if let Some(flag) = &self.compression_abort_flag {
             flag.store(true, Ordering::SeqCst);
         }
@@ -2306,6 +2402,8 @@ impl ChatSession {
         self.release_turn_only_state();
         self.invalidate_review_readiness();
         self.closed = true;
+        self.state_changed.notify_waiters();
+        self.delivery_capacity.notify_waiters();
         self.publish_work_metadata();
         self.runtime.interruption = None;
         self.closed_flag.store(true, Ordering::Relaxed);
@@ -2340,7 +2438,13 @@ impl ChatSession {
         );
     }
 
-    pub fn emit(&mut self, event: ChatEvent) {
+    pub fn emit(&mut self, mut event: ChatEvent) {
+        if let ChatEvent::ThreadUpdated {
+            params,
+        } = &mut event
+        {
+            super::handlers::instant_settings::project_thread_event(self, params);
+        }
         match &event {
             ChatEvent::MessageAdded {
                 message, ..
@@ -2370,7 +2474,10 @@ impl ChatSession {
             }
             _ => {}
         }
-        if !matches!(&event, ChatEvent::StreamDelta { .. }) {
+        if !matches!(
+            &event,
+            ChatEvent::StreamDelta { .. } | ChatEvent::TurnProgressUpdated { .. }
+        ) {
             self.publish_work_metadata();
         }
         if self.event_tx.receiver_count() == 0 {
@@ -2546,19 +2653,28 @@ impl ChatSession {
         runtime.compression_reason = self.compression_reason;
         runtime.queued_items = self.build_queued_items();
         runtime.queue_size = runtime.queued_items.len();
+        // The frozen provider request is runtime/persistence state, not a client setting.
+        let thread = ThreadParams {
+            frozen_request_prefix: None,
+            ..self.thread.clone()
+        };
         ChatEvent::Snapshot {
             goal: self.goal.clone(),
             pending_questions: self.pending_questions.clone(),
-            thread: self.thread.clone(),
+            thread,
+            settings_revision: Some(self.settings_revision()),
+            admission_window: Some(self.send_admission_window()),
             runtime,
             messages,
             background_agents,
             browser: None,
+            turn_progress: self.turn_progress(),
+            submissions: self.submission_projections(),
         }
     }
 
     pub fn is_duplicate_request(&mut self, request_id: &str) -> bool {
-        if self.recent_request_ids_set.contains(request_id) {
+        if self.has_seen_request(request_id) {
             return true;
         }
         self.remember_request_id(request_id);
@@ -2629,132 +2745,6 @@ impl ChatSession {
         outcome
     }
 
-    fn queued_user_merge_target(&self) -> Option<String> {
-        if self.runner_lease.is_some()
-            || self.runtime.interruption.is_some()
-            || self.planner_paused()
-            || self.pending_context_rebuild.is_some()
-            || self.pending_mode_handoff.is_some()
-            || crate::chat::context_rebuild::compression_attempt_active(self)
-            || !(self.runtime.state == SessionState::Generating
-                || (self.runtime.state == SessionState::Idle
-                    && self.queued_user_restart_target.is_some()))
-            || self
-                .draft_message
-                .as_ref()
-                .is_some_and(has_actual_assistant_output)
-        {
-            return None;
-        }
-        let start =
-            refact_core::active_context::active_context_mutable_start(&self.messages).ok()?;
-        for message in self.messages.iter().skip(start).rev() {
-            match message.role.as_str() {
-                "user" => {
-                    if delivery_id_of_message(message).is_some() {
-                        return None;
-                    }
-                    if self
-                        .queued_user_restart_target
-                        .as_ref()
-                        .is_some_and(|id| id != &message.message_id)
-                    {
-                        return None;
-                    }
-                    return Some(message.message_id.clone());
-                }
-                "assistant" if has_actual_assistant_output(message) => return None,
-                "tool" | "diff" => return None,
-                _ => {}
-            }
-        }
-        None
-    }
-
-    pub(crate) fn add_or_merge_queued_user_message(
-        &mut self,
-        request_id: &str,
-        message: ChatMessage,
-    ) {
-        let target = self.queued_user_merge_targets.remove(request_id);
-        let start = refact_core::active_context::active_context_mutable_start(&self.messages).ok();
-        let index = target.as_ref().and_then(|id| {
-            self.messages.iter().position(|existing| {
-                &existing.message_id == id
-                    && existing.role == "user"
-                    && delivery_id_of_message(existing).is_none()
-            })
-        });
-        if let Some(index) = index.filter(|index| {
-            start.is_some_and(|start| *index >= start)
-                && !self.messages.iter().skip(*index + 1).any(|message| {
-                    message.role == "user"
-                        || message.role == "tool"
-                        || message.role == "diff"
-                        || (message.role == "assistant" && has_actual_assistant_output(message))
-                })
-        }) {
-            let mut merged = self.messages[index].clone();
-            let text = format!(
-                "{}\n{}",
-                merged.content.content_text_only(),
-                message.content.content_text_only()
-            );
-            let mut elements = Vec::new();
-            for content in [&merged.content, &message.content] {
-                if let ChatContent::Multimodal(parts) = content {
-                    elements.extend(parts.iter().filter(|part| part.m_type != "text").cloned());
-                }
-            }
-            merged.content = if elements.is_empty() {
-                ChatContent::SimpleText(text)
-            } else {
-                elements.insert(
-                    0,
-                    crate::call_validation::MultimodalElement {
-                        m_type: "text".into(),
-                        m_content: text,
-                    },
-                );
-                ChatContent::Multimodal(elements)
-            };
-            merged.checkpoints.extend(message.checkpoints);
-            let id = merged.message_id.clone();
-            self.update_message(&id, merged);
-        } else {
-            self.add_message(message);
-        }
-    }
-
-    pub(crate) fn add_queued_user_context(&mut self, request_id: &str, message: ChatMessage) {
-        let index = self
-            .queued_user_merge_targets
-            .get(request_id)
-            .and_then(|target| {
-                self.messages
-                    .iter()
-                    .position(|message| {
-                        &message.message_id == target
-                            && message.role == "user"
-                            && delivery_id_of_message(message).is_none()
-                    })
-                    .filter(|index| {
-                        self.mutable_message_start()
-                            .is_some_and(|start| *index >= start)
-                            && !self.messages.iter().skip(*index + 1).any(|message| {
-                                matches!(message.role.as_str(), "user" | "tool" | "diff")
-                                    || (message.role == "assistant"
-                                        && has_actual_assistant_output(message))
-                            })
-                    })
-            });
-        if let Some(index) = index {
-            self.insert_message(index, message);
-        } else {
-            self.add_message(message);
-        }
-    }
-
     pub(crate) fn invalidate_review_readiness(&mut self) {
         if let Some(pending) = self.review_readiness_pending.take() {
             pending.cancelled.store(true, Ordering::SeqCst);
@@ -2766,41 +2756,64 @@ impl ChatSession {
         self.verifier_readiness_resume_nonce = None;
     }
 
+    /// Generic command admission. A Send is never admitted here: it requires an `AdmittedSend`.
     pub fn enqueue_accepted_command(&mut self, request: CommandRequest) -> EnqueueCommandOutcome {
-        if let Err(error) = super::queue::prepare_guarded_command(self, &request) {
+        if let Err(outcome) = self.preflight_enqueue_command(&request) {
+            return outcome;
+        }
+        self.commit_enqueue(request);
+        EnqueueCommandOutcome::Accepted
+    }
+
+    /// The only way to queue a runnable Send: its settings pin and input digest travel with it.
+    pub(crate) fn enqueue_admitted_send(
+        &mut self,
+        admitted: super::handlers::instant_settings::AdmittedSend,
+    ) {
+        let (request, pin, digest) = admitted.into_parts();
+        let client_message_id = match &request.command {
+            ChatCommand::UserMessage { client_message_id, .. } => client_message_id.clone(),
+            _ => None,
+        };
+        {
+            let state = self.settings.get_mut().unwrap();
+            state.sends.remember_digest(
+                &request.client_request_id,
+                digest,
+                pin.revision,
+                client_message_id,
+            );
+            state.queued.insert(request.client_request_id.clone(), pin);
+        }
+        self.commit_enqueue(request);
+        self.increment_version();
+    }
+
+    pub(crate) fn preflight_enqueue_command(
+        &mut self,
+        request: &CommandRequest,
+    ) -> Result<(), EnqueueCommandOutcome> {
+        if matches!(request.command, ChatCommand::UserMessage { .. }) {
+            return Err(EnqueueCommandOutcome::Rejected);
+        }
+        if let Err(error) = super::queue::prepare_guarded_command(self, request) {
             super::queue::reject_guard(self, &request.client_request_id, error);
-            return EnqueueCommandOutcome::Rejected;
+            return Err(EnqueueCommandOutcome::Rejected);
         }
         if self.command_queue_at_capacity() && !self.command_is_critical_for_queue(&request.command)
         {
-            return EnqueueCommandOutcome::Full;
+            return Err(EnqueueCommandOutcome::Full);
         }
+        Ok(())
+    }
 
+    fn commit_enqueue(&mut self, request: CommandRequest) {
         // Human/control work supersedes a parked pre-model attempt, even before
         // its queued message changes the trajectory frontier.
         self.invalidate_review_readiness();
         if request.priority {
-            self.enqueue_accepted_priority_command(request)
+            self.commit_priority_command(request);
         } else {
-            if matches!(request.command, ChatCommand::UserMessage { .. }) {
-                if let Some(message_id) = self.queued_user_merge_target() {
-                    self.queued_user_restart_target = Some(message_id.clone());
-                    self.delivery_wake_sources.insert("queue-boundary".into());
-                    self.queued_user_merge_targets
-                        .insert(request.client_request_id.clone(), message_id);
-                    let accepted = (
-                        self.live_diagnostics.accepted_at,
-                        self.live_diagnostics.accepted_count,
-                        self.live_diagnostics.phase,
-                    );
-                    self.abort_stream();
-                    (
-                        self.live_diagnostics.accepted_at,
-                        self.live_diagnostics.accepted_count,
-                        self.live_diagnostics.phase,
-                    ) = accepted;
-                }
-            }
             self.begin_queue_diagnostics_episode();
             self.command_enqueued_at
                 .insert(request.client_request_id.clone(), Instant::now());
@@ -2809,7 +2822,6 @@ impl ChatSession {
             self.touch();
             self.emit_queue_update();
             self.queue_notify.notify_one();
-            EnqueueCommandOutcome::Accepted
         }
     }
 
@@ -2856,13 +2868,16 @@ impl ChatSession {
 
     pub(crate) fn clear_discarded_queue_timestamps(&mut self) {
         self.command_enqueued_at.clear();
-        self.queued_user_merge_targets.clear();
-        self.queued_user_restart_target = None;
+        self.settings.get_mut().unwrap().queued.clear();
     }
 
     pub(crate) fn clear_queue_timestamp(&mut self, client_request_id: &str) {
         self.command_enqueued_at.remove(client_request_id);
-        self.queued_user_merge_targets.remove(client_request_id);
+        self.settings
+            .get_mut()
+            .unwrap()
+            .queued
+            .remove(client_request_id);
     }
 
     fn begin_queue_diagnostics_episode(&mut self) {
@@ -2912,6 +2927,10 @@ impl ChatSession {
         self.messages.last().cloned()
     }
 
+    pub(crate) fn append_admitted_input(&mut self, message: ChatMessage) {
+        self.add_message_at_boundary(message);
+    }
+
     fn add_message_at_boundary(&mut self, mut message: ChatMessage) {
         super::tools::redact_tool_message_urls(&mut message);
         if message.message_id.is_empty() {
@@ -2932,6 +2951,7 @@ impl ChatSession {
             self.goal_turn_evidence = true;
         }
         let index = self.messages.len();
+        self.persistence_history.insert(index, &message);
         self.messages.push(message.clone());
         if affects_goal {
             self.rebuild_goal_projection_from_messages();
@@ -3041,6 +3061,7 @@ impl ChatSession {
     pub fn begin_interruptible_wait(&mut self) {
         if self.interruptible_waits == 0 {
             self.wait_interrupt_flag.store(false, Ordering::SeqCst);
+            self.wait_interrupt_token = tokio_util::sync::CancellationToken::new();
         }
         self.interruptible_waits += 1;
         self.wait_tool_window_active = true;
@@ -3068,23 +3089,31 @@ impl ChatSession {
         {
             self.wait_delivery_boundary = true;
             self.wait_interrupt_flag.store(true, Ordering::SeqCst);
-            self.abort_notify.notify_waiters();
+            self.wait_interrupt_token.cancel();
         }
     }
 
     pub(crate) fn yield_to_queued_commands_at_boundary(&mut self) -> bool {
+        // Each admitted Send gets its own model request; a later Send never preempts it unsent.
+        let current_send_unsent = {
+            let settings = self.settings.lock().unwrap();
+            settings.awaiting_dispatch.is_some() && !settings.dispatched
+        };
         if self.command_queue.is_empty()
             || !(self.wait_delivery_boundary
-                || self.command_queue.iter().any(|request| {
-                    !request.priority && matches!(request.command, ChatCommand::UserMessage { .. })
-                })
+                || (!current_send_unsent
+                    && self.command_queue.iter().any(|request| {
+                        !request.priority
+                            && matches!(request.command, ChatCommand::UserMessage { .. })
+                    }))
                 || self.command_queue.iter().any(|request| {
                     request.priority
-                        && matches!(
-                            request.command,
-                            ChatCommand::AnswerQuestions { .. }
-                                | ChatCommand::SubmitQuestionResponse { .. }
-                        )
+                        && (self.has_queued_settings_pin(&request.client_request_id)
+                            || matches!(
+                                request.command,
+                                ChatCommand::AnswerQuestions { .. }
+                                    | ChatCommand::SubmitQuestionResponse { .. }
+                            ))
                 }))
             || self.draft_message.is_some()
             || self.has_pending_tool_result_window()
@@ -3127,6 +3156,66 @@ impl ChatSession {
                     && (self.turn_finished() || self.wait_delivery_boundary)
             }
         }
+    }
+
+    pub(crate) fn instant_enrichment_epoch(&self) -> u64 {
+        self.instant_enrichment_epoch
+    }
+
+    pub(crate) fn invalidate_instant_enrichment(&mut self) {
+        self.instant_enrichment_epoch = self.instant_enrichment_epoch.wrapping_add(1);
+        self.instant_enrichment_results.clear();
+    }
+
+    pub(crate) fn accept_instant_enrichment(
+        &mut self,
+        app: &crate::app_state::AppState,
+        ticket: &super::instant_enrichment::InstantEnrichmentTicket,
+        result: super::instant_enrichment::InstantEnrichmentResult,
+    ) -> bool {
+        const CAPACITY: usize = 8;
+        if self.instant_enrichment_results.len() >= CAPACITY || !ticket.is_current(app, self) {
+            return false;
+        }
+        self.instant_enrichment_results
+            .push_back((ticket.clone(), result));
+        self.drain_instant_enrichment(app)
+    }
+
+    pub(crate) fn drain_instant_enrichment(&mut self, app: &crate::app_state::AppState) -> bool {
+        if !self.turn_finished()
+            || self.runtime.interruption.is_some()
+            || self.planner_paused()
+            || !self.delivery_boundary_open(PushMode::Append)
+        {
+            return false;
+        }
+        let mut appended = false;
+        while let Some((ticket, result)) = self.instant_enrichment_results.pop_front() {
+            if !ticket.is_current(app, self) {
+                continue;
+            }
+            let id = format!(
+                "background-result:{}:{}",
+                ticket.operation_id(),
+                result.kind()
+            );
+            if self.messages.iter().any(|message| message.message_id == id) {
+                continue;
+            }
+            let mut message = event(
+                EventSubkind::BackgroundResult,
+                "chat.enrichment",
+                json!({ "operation_id": ticket.operation_id(), "kind": result.kind(),
+                    "prompt_id": ticket.prompt_id(), "included_in_request": false }),
+                result.ui_summary(),
+            );
+            message.message_id = id;
+            message.extra.insert("_ui_only".into(), json!(true));
+            self.add_message_at_boundary(message);
+            appended = true;
+        }
+        appended
     }
 
     pub fn queue_post_tool_delivery(
@@ -3184,7 +3273,7 @@ impl ChatSession {
         self.delivery_boundary_open(delivery.push)
     }
 
-    fn knows_delivery_id(&self, id: &str) -> bool {
+    pub(super) fn knows_delivery_id(&self, id: &str) -> bool {
         self.delivered_delivery_ids.contains(id)
             || self.dropped_deliveries.iter().any(|known| known.id == id)
             || self
@@ -3203,7 +3292,7 @@ impl ChatSession {
         self.live_diagnostics.queue_progress = Some(Instant::now());
         if let Some(patch) = &delivery.thread_patch {
             let old_mode = self.thread.mode.clone();
-            let (changed, sanitized) = super::queue::apply_setparams_patch(&mut self.thread, patch);
+            let (changed, sanitized) = super::queue::apply_live_setparams_patch(self, patch);
             if changed {
                 self.emit(ChatEvent::ThreadUpdated {
                     params: sanitized,
@@ -3251,10 +3340,9 @@ impl ChatSession {
         if !had_draft && !was_active {
             return;
         }
-        self.execution_abort.store(true, Ordering::SeqCst);
         self.abort_flag.store(true, Ordering::SeqCst);
+        self.cancel_execution();
         self.user_interrupt_flag.store(true, Ordering::SeqCst);
-        self.abort_notify.notify_waiters();
         if let Some(draft) = self.draft_message.take() {
             self.emit(ChatEvent::StreamFinished {
                 message_id: draft.message_id.clone(),
@@ -3403,6 +3491,7 @@ impl ChatSession {
             let Some(delivery) = self.pending_deliveries.remove(index) else {
                 break;
             };
+            self.delivery_capacity.notify_waiters();
             if self.delivered_delivery_ids.contains(&delivery.id) {
                 continue;
             }
@@ -3444,6 +3533,7 @@ impl ChatSession {
         }
         self.pending_deliveries
             .retain(|pending| !expired.contains(&pending.id));
+        self.delivery_capacity.notify_waiters();
         for id in expired {
             self.record_dropped_delivery(id, DeliveryStatus::Expired);
         }
@@ -3467,6 +3557,7 @@ impl ChatSession {
         }
         self.pending_deliveries
             .retain(|pending| !superseded.contains(&pending.id));
+        self.delivery_capacity.notify_waiters();
         for id in superseded {
             self.record_dropped_delivery(id, DeliveryStatus::Superseded);
         }
@@ -3554,6 +3645,7 @@ impl ChatSession {
                 );
             }
             self.pending_deliveries.remove(index);
+            self.delivery_capacity.notify_waiters();
             self.record_dropped_delivery(delivery_id, DeliveryStatus::Failed);
             self.emit_queue_update();
             self.mark_persisted_runtime_changed();
@@ -3584,6 +3676,9 @@ impl ChatSession {
         }
         if !deliveries.is_empty() {
             self.begin_queue_diagnostics_episode();
+        }
+        if deliveries.len() < self.runner_pending_deliveries.len() {
+            self.delivery_capacity.notify_waiters();
         }
         self.runner_pending_deliveries = deliveries;
         self.interrupt_wait_for_delivery();
@@ -3840,6 +3935,7 @@ impl ChatSession {
         }
         let affects_goal = message_affects_goal_projection(&message);
         let insert_idx = index.min(self.messages.len());
+        self.persistence_history.insert(insert_idx, &message);
         self.messages.insert(insert_idx, message.clone());
         if affects_goal {
             self.rebuild_goal_projection_from_messages();
@@ -3870,6 +3966,7 @@ impl ChatSession {
         )
         .map_err(|error| error.to_string())?;
         let affects_goal = message_affects_goal_projection(&message);
+        self.persistence_history = super::persistence::history::History::from_slice(&messages);
         self.messages = messages;
         if affects_goal {
             self.rebuild_goal_projection_from_messages();
@@ -3918,8 +4015,14 @@ impl ChatSession {
             if idx < start {
                 return None;
             }
+            if super::generation::is_prompt_turn_message(&self.messages[idx])
+                || super::generation::is_prompt_turn_message(&message)
+            {
+                self.invalidate_instant_enrichment();
+            }
             let affects_goal = message_affects_goal_projection(&self.messages[idx])
                 || message_affects_goal_projection(&message);
+            self.persistence_history.replace(idx, &message);
             self.messages[idx] = message.clone();
             if affects_goal {
                 self.rebuild_goal_projection_from_messages();
@@ -3949,6 +4052,9 @@ impl ChatSession {
             if idx < start {
                 return None;
             }
+            if super::generation::is_prompt_turn_message(&self.messages[idx]) {
+                self.invalidate_instant_enrichment();
+            }
             let msg = &self.messages[idx];
             let affects_goal = message_affects_goal_projection(msg);
             let role = msg.role.clone();
@@ -3958,6 +4064,7 @@ impl ChatSession {
                 .map(|tcs| tcs.iter().map(|tc| tc.id.clone()).collect())
                 .unwrap_or_default();
 
+            self.persistence_history.remove(idx);
             self.messages.remove(idx);
             if affects_goal {
                 self.rebuild_goal_projection_from_messages();
@@ -3980,6 +4087,7 @@ impl ChatSession {
                     .collect();
 
                 for tool_idx in tool_indices.into_iter().rev() {
+                    self.persistence_history.remove(tool_idx);
                     let message = self.messages.remove(tool_idx);
                     self.emit(ChatEvent::MessageRemoved {
                         message_id: message.message_id,
@@ -3996,6 +4104,8 @@ impl ChatSession {
 
     pub fn truncate_messages(&mut self, from_index: usize) {
         if from_index < self.messages.len() {
+            self.invalidate_instant_enrichment();
+            self.persistence_history.truncate(from_index);
             self.messages.truncate(from_index);
             self.rebuild_goal_projection_from_messages();
             self.thread.previous_response_id = None;
@@ -4074,6 +4184,9 @@ impl ChatSession {
             self.live_diagnostics.clear_accepted();
         }
         let old_state = self.runtime.state;
+        if old_state != state {
+            self.state_changed.notify_waiters();
+        }
         let old_error = self.runtime.error.clone();
         let should_clear_terminal_stream =
             is_terminal_runtime_state(state) && self.stream_started_at.is_some();
@@ -4123,6 +4236,9 @@ impl ChatSession {
             self.release_turn_only_state();
         }
         if should_clear_terminal_compression {
+            if let Some(token) = self.compression_abort_token.take() {
+                token.cancel();
+            }
             if let Some(abort_flag) = self.compression_abort_flag.take() {
                 abort_flag.store(true, Ordering::SeqCst);
             }
@@ -4201,6 +4317,7 @@ impl ChatSession {
                 task_context_from_task_meta(self.thread.task_meta.as_ref());
             let event = TrajectoryEvent {
                 event_type: "updated".to_string(),
+                persistence_pending: None,
                 id: self.chat_id.clone(),
                 updated_at: None,
                 title: None,
@@ -4291,8 +4408,6 @@ impl ChatSession {
         };
         request.priority = priority;
         if priority {
-            self.queued_user_merge_targets.remove(client_request_id);
-            self.queued_user_restart_target = None;
             let insert_pos = self
                 .command_queue
                 .iter()
@@ -4328,6 +4443,9 @@ impl ChatSession {
         mut request: CommandRequest,
     ) -> EnqueueCommandOutcome {
         request.priority = true;
+        if matches!(request.command, ChatCommand::UserMessage { .. }) {
+            return EnqueueCommandOutcome::Rejected;
+        }
         if let Err(error) = super::queue::prepare_guarded_command(self, &request) {
             super::queue::reject_guard(self, &request.client_request_id, error);
             return EnqueueCommandOutcome::Rejected;
@@ -4345,11 +4463,21 @@ impl ChatSession {
         {
             return EnqueueCommandOutcome::Full;
         }
-        let interrupts_active_loop = Self::command_interrupts_active_loop(&request.command);
-        if interrupts_active_loop {
-            self.queued_user_restart_target = None;
-            self.queued_user_merge_targets.clear();
+        self.commit_priority_command(request);
+        EnqueueCommandOutcome::Accepted
+    }
+
+    fn commit_priority_command(&mut self, request: CommandRequest) {
+        if matches!(request.command, ChatCommand::Regenerate {})
+            && self.command_queue.iter().any(|queued| {
+                queued.priority && matches!(queued.command, ChatCommand::Regenerate {})
+            })
+        {
+            self.touch();
+            self.queue_notify.notify_one();
+            return;
         }
+        let interrupts_active_loop = Self::command_interrupts_active_loop(&request.command);
         let active = matches!(
             self.runtime.state,
             SessionState::Generating | SessionState::ExecutingTools
@@ -4376,7 +4504,6 @@ impl ChatSession {
         self.touch();
         self.emit_queue_update();
         self.queue_notify.notify_one();
-        EnqueueCommandOutcome::Accepted
     }
 
     pub fn set_paused_with_reasons_and_auto_approved(
@@ -4456,7 +4583,6 @@ impl ChatSession {
             return None;
         }
         self.wait_delivery_boundary = false;
-        self.queued_user_restart_target = None;
         self.wait_tool_window_active = false;
         self.delivery_wake_sources.remove("queue-boundary");
         self.abort_flag.store(false, Ordering::SeqCst);
@@ -4635,6 +4761,9 @@ impl ChatSession {
                 }
             }
             self.mark_stream_delta();
+            if meaningful && self.persistence_source.is_some() {
+                self.increment_version();
+            }
         }
     }
 
@@ -4738,6 +4867,7 @@ impl ChatSession {
                 self.messages[index]
                     .extra
                     .insert("recovery_run_id".into(), serde_json::json!(record.run_id));
+                self.refresh_persistence_message(index);
                 self.increment_version();
                 let message = self.messages[index].clone();
                 self.emit(ChatEvent::MessageUpdated {
@@ -4852,6 +4982,7 @@ impl ChatSession {
         let index =
             refact_chat_api::diagnostics::append_error_message_deduped(&mut self.messages, message);
         if index < previous_len {
+            self.refresh_persistence_message(index);
             let message = self.messages[index].clone();
             self.increment_version();
             self.emit(ChatEvent::MessageUpdated {
@@ -4892,8 +5023,7 @@ impl ChatSession {
     }
 
     pub(crate) fn apply_priority_abort(&mut self) {
-        self.queued_user_restart_target = None;
-        self.queued_user_merge_targets.clear();
+        self.settings.get_mut().unwrap().cancel_prompt_hooks();
         if let Some(budget) = &self.recovery_budget {
             budget.cancel();
         }
@@ -4918,18 +5048,36 @@ impl ChatSession {
         self.stop_goal_on_manual_abort();
     }
 
-    pub fn abort_stream(&mut self) {
-        self.invalidate_review_readiness();
-        self.live_diagnostics.clear_accepted();
-        self.pending_context_rebuild = None;
-        self.pending_mode_handoff = None;
+    pub(super) fn signal_priority_abort(&mut self) {
+        self.settings.get_mut().unwrap().cancel_prompt_hooks();
+        if let Some(budget) = &self.recovery_budget {
+            budget.cancel();
+        }
+        self.signal_stream_abort();
+    }
+
+    fn signal_stream_abort(&mut self) {
+        self.settings.get_mut().unwrap().cancel_preparing_hook();
+        self.drop_turn_settings();
+        if let Some(token) = &self.compression_abort_token {
+            token.cancel();
+        }
         if let Some(flag) = &self.compression_abort_flag {
             flag.store(true, Ordering::SeqCst);
         }
-        self.execution_abort.store(true, Ordering::SeqCst);
         self.abort_flag.store(true, Ordering::SeqCst);
+        self.cancel_execution();
         self.user_interrupt_flag.store(true, Ordering::SeqCst);
-        self.abort_notify.notify_waiters();
+    }
+
+    pub fn abort_stream(&mut self) {
+        self.invalidate_instant_enrichment();
+        self.invalidate_review_readiness();
+        self.advance_current_turn_progress(refact_chat_api::TurnProgressStage::Cancelled);
+        self.live_diagnostics.clear_accepted();
+        self.pending_context_rebuild = None;
+        self.pending_mode_handoff = None;
+        self.signal_stream_abort();
         self.refresh_goal_runtime_mirror();
         if let Some(draft) = self.draft_message.take() {
             self.emit(ChatEvent::StreamFinished {
@@ -4972,11 +5120,12 @@ impl ChatSession {
                 } else {
                     Some(retained_tool_calls)
                 };
-                updated_message = Some(message.clone());
+                updated_message = Some((assistant_index, message.clone()));
             }
         }
 
-        if let Some(message) = updated_message {
+        if let Some((index, message)) = updated_message {
+            self.refresh_persistence_message(index);
             self.increment_version();
             self.emit(ChatEvent::MessageUpdated {
                 message_id: message.message_id.clone(),
@@ -5017,7 +5166,7 @@ impl ChatSession {
         self.emit_trajectory_title_change(title);
     }
 
-    fn emit_trajectory_title_change(&self, title: String) {
+    pub(super) fn emit_trajectory_title_change(&self, title: String) {
         if let Some(ref tx) = self.trajectory_events_tx {
             let effective_root = self
                 .thread
@@ -5028,6 +5177,7 @@ impl ChatSession {
                 task_context_from_task_meta(self.thread.task_meta.as_ref());
             let event = TrajectoryEvent {
                 event_type: "updated".to_string(),
+                persistence_pending: Some(self.trajectory_dirty),
                 id: self.chat_id.clone(),
                 updated_at: Some(chrono::Utc::now().to_rfc3339()),
                 title: Some(trajectory_meta_title(&title)),
@@ -5290,6 +5440,23 @@ mod tests {
         assert!(origin.load(Ordering::SeqCst));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stale_execution_stop_does_not_cancel_the_next_execution() {
+        let mut session = make_session();
+        session.begin_execution_origin();
+        let stale = session.execution_cancellation.clone();
+        session.begin_execution_origin();
+        let current = session.execution_cancellation.clone();
+        stale.cancel();
+        assert!(stale.is_cancelled());
+        assert!(!current.is_cancelled());
+        let stopped = current.cancelled();
+        tokio::pin!(stopped);
+        assert!(futures::poll!(&mut stopped).is_pending());
+        session.abort_stream();
+        stopped.await;
+    }
+
     #[test]
     fn execution_origin_later_stop_does_not_cancel_earlier_background_work() {
         let mut session = make_session();
@@ -5381,130 +5548,44 @@ mod tests {
     }
 
     #[test]
-    fn queued_send_cancels_empty_draft_and_repeated_sends_merge_same_multimodal_turn() {
+    fn queued_sends_never_merge_or_cancel_the_running_turn() {
         let mut session = make_session();
-        let user = ChatMessage {
+        session.add_message(ChatMessage {
             message_id: "original-user".into(),
             role: "user".into(),
-            content: ChatContent::Multimodal(vec![
-                crate::call_validation::MultimodalElement {
-                    m_type: "text".into(),
-                    m_content: "first".into(),
-                },
-                crate::call_validation::MultimodalElement {
-                    m_type: "image/png".into(),
-                    m_content: "old-image".into(),
-                },
-            ]),
-            extra: serde_json::Map::from_iter([
-                (
-                    "privacy".into(),
-                    json!({"files":[{"path":"secret.rs","zone":"restricted","attribution":"declared"}]}),
-                ),
-                (CLIENT_MESSAGE_ID_EXTRA_KEY.into(), json!("original-client")),
-            ]),
+            content: ChatContent::SimpleText("first".into()),
             ..Default::default()
-        };
-        session.add_message(user.clone());
+        });
         session.start_stream().unwrap();
         session.turn_depth = 1;
-        let request = |id: &str| CommandRequest {
-            client_request_id: id.into(),
-            priority: false,
-            command: ChatCommand::UserMessage {
-                content: json!(id),
-                attachments: vec![],
-                context_files: vec![],
-                suppress_auto_enrichment: false,
-                client_message_id: None,
-                app_context_ids: Vec::new(),
-            },
-            native_approval_guard: None,
-            supervision_guard: None,
-        };
-        assert_eq!(
-            session.enqueue_command(request("second")),
-            EnqueueCommandOutcome::Accepted
-        );
-        assert!(session.abort_flag.load(Ordering::SeqCst));
-        assert!(session.draft_message.is_none());
-        assert_eq!(
-            session.enqueue_command(request("third")),
-            EnqueueCommandOutcome::Accepted
-        );
-        assert_eq!(
-            session.enqueue_command(request("third")),
-            EnqueueCommandOutcome::Duplicate
-        );
-        assert!(session
-            .queued_user_merge_targets
-            .values()
-            .all(|id| id == "original-user"));
-        session.add_or_merge_queued_user_message(
-            "second",
-            ChatMessage {
-                role: "user".into(),
-                content: ChatContent::Multimodal(vec![
-                    crate::call_validation::MultimodalElement {
-                        m_type: "text".into(),
-                        m_content: "second".into(),
-                    },
-                    crate::call_validation::MultimodalElement {
-                        m_type: "image/png".into(),
-                        m_content: "new-image".into(),
-                    },
-                ]),
-                extra: serde_json::Map::from_iter([(
-                    CLIENT_MESSAGE_ID_EXTRA_KEY.into(),
-                    json!("incoming-client"),
-                )]),
-                ..Default::default()
-            },
-        );
-        session.add_or_merge_queued_user_message(
-            "third",
-            ChatMessage {
-                role: "user".into(),
-                content: ChatContent::SimpleText("third".into()),
-                ..Default::default()
-            },
-        );
+        for id in ["second", "third"] {
+            crate::chat::enqueue_test_send(
+                &mut session,
+                crate::chat::queued_user_message(id, json!({"content": id})),
+            );
+        }
+        assert!(!session.abort_flag.load(Ordering::SeqCst));
+        assert!(session.draft_message.is_some());
         assert_eq!(session.messages.len(), 1);
-        assert_eq!(session.messages[0].message_id, "original-user");
         assert_eq!(
-            session.messages[0].content.content_text_only(),
-            "first\nsecond\nthird"
-        );
-        let ChatContent::Multimodal(parts) = &session.messages[0].content else {
-            panic!("attachments lost")
-        };
-        assert_eq!(
-            parts
+            session
+                .command_queue
                 .iter()
-                .skip(1)
-                .map(|part| part.m_content.as_str())
+                .map(|request| request.client_request_id.as_str())
                 .collect::<Vec<_>>(),
-            ["old-image", "new-image"]
+            ["second", "third"]
         );
-        assert_eq!(session.messages[0].extra, user.extra);
-        assert!(session.queued_user_merge_targets.is_empty());
+        assert!(
+            session.has_queued_settings_pin("second") && session.has_queued_settings_pin("third")
+        );
         assert_eq!(
-            session.enqueue_command(request("preparing")),
-            EnqueueCommandOutcome::Accepted
+            session.enqueue_command(crate::chat::queued_user_message(
+                "raw",
+                json!({"content": "raw"})
+            )),
+            EnqueueCommandOutcome::Rejected
         );
-        session.add_or_merge_queued_user_message(
-            "preparing",
-            ChatMessage {
-                role: "user".into(),
-                content: ChatContent::SimpleText("preparing".into()),
-                ..Default::default()
-            },
-        );
-        assert_eq!(session.messages.len(), 1);
-        assert_eq!(
-            session.messages[0].content.content_text_only(),
-            "first\nsecond\nthird\npreparing"
-        );
+        assert_eq!(session.command_queue.len(), 2);
     }
 
     #[test]
@@ -5520,10 +5601,9 @@ mod tests {
             text: " ".into(),
         }]);
         let draft = session.draft_message.clone().unwrap();
-        let request: CommandRequest = serde_json::from_value(json!({"client_request_id":"next", "type":"user_message", "content":"next", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            EnqueueCommandOutcome::Accepted
+        crate::chat::enqueue_test_send(
+            &mut session,
+            crate::chat::queued_user_message("next", json!({"content": "next"})),
         );
         assert!(!session.abort_flag.load(Ordering::SeqCst));
         assert_eq!(
@@ -5557,61 +5637,68 @@ mod tests {
     }
 
     #[test]
-    fn queued_merge_revalidates_target_after_intervening_output() {
-        let mut session = make_session();
-        session.add_message(ChatMessage {
-            message_id: "first".into(),
-            role: "user".into(),
-            content: ChatContent::SimpleText("first".into()),
-            ..Default::default()
-        });
-        session.start_stream().unwrap();
-        let request: CommandRequest = serde_json::from_value(json!({"client_request_id":"next", "type":"user_message", "content":"next", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            EnqueueCommandOutcome::Accepted
-        );
-        session.add_message(ChatMessage {
-            role: "assistant".into(),
-            reasoning_content: Some("intervening thinking".into()),
-            ..Default::default()
-        });
-        session.add_or_merge_queued_user_message(
-            "next",
+    fn priority_send_yields_only_at_a_closed_tool_window_never_into_one() {
+        fn assistant_call(id: &str, name: &str) -> ChatMessage {
             ChatMessage {
-                role: "user".into(),
-                content: ChatContent::SimpleText("next".into()),
+                role: "assistant".into(),
+                tool_calls: Some(vec![serde_json::from_value(json!({
+                    "id": id, "type": "function", "function": {"name": name, "arguments": "{}"}
+                }))
+                .unwrap()]),
                 ..Default::default()
-            },
-        );
-        assert_eq!(session.messages.len(), 3);
-        assert_eq!(session.messages[0].content.content_text_only(), "first");
-        assert_eq!(session.messages[2].content.content_text_only(), "next");
-    }
-
-    #[test]
-    fn queued_send_does_not_merge_into_delivery_stamped_user() {
-        let mut session = make_session();
-        let delivery = PendingDelivery::new(
-            vec![ChatMessage::new("user".into(), "scheduled prompt".into())],
-            PushMode::Append,
-            "scheduler",
-            false,
-        );
-        session.enqueue_delivery(delivery).unwrap();
-        assert!(delivery_id_of_message(&session.messages[0]).is_some());
-        session.start_stream().unwrap();
-        let request: CommandRequest = serde_json::from_value(json!({"client_request_id":"next", "type":"user_message", "content":"next", "priority":false})).unwrap();
-        assert_eq!(
-            session.enqueue_command(request),
-            EnqueueCommandOutcome::Accepted
-        );
-        assert!(!session.abort_flag.load(Ordering::SeqCst));
-        assert!(session.queued_user_merge_targets.is_empty());
-        assert_eq!(
-            session.messages[0].content.content_text_only(),
-            "scheduled prompt"
-        );
+            }
+        }
+        fn tool_result(id: &str) -> ChatMessage {
+            ChatMessage {
+                role: "tool".into(),
+                tool_call_id: id.into(),
+                content: ChatContent::SimpleText("result".into()),
+                ..Default::default()
+            }
+        }
+        for (history, closes_with) in [
+            (vec![assistant_call("call_123", "cat")], Some("call_123")),
+            (
+                vec![
+                    assistant_call("call_reused", "cat"),
+                    tool_result("call_reused"),
+                    ChatMessage::new("user".into(), "second".into()),
+                    assistant_call("call_reused", "cat"),
+                ],
+                Some("call_reused"),
+            ),
+            (
+                vec![assistant_call("srvtoolu_123", "web_search")],
+                Some("srvtoolu_123"),
+            ),
+        ] {
+            let mut session = make_session();
+            session.add_message(ChatMessage::new("user".into(), "hello".into()));
+            for message in history {
+                session.add_message(message);
+            }
+            session.runtime.state = SessionState::ExecutingTools;
+            session.wait_tool_window_active = true;
+            crate::chat::enqueue_test_send(
+                &mut session,
+                crate::chat::queued_user_message(
+                    "priority",
+                    json!({"content": "urgent", "priority": true}),
+                ),
+            );
+            assert!(!session.abort_flag.load(Ordering::SeqCst));
+            assert!(!session.yield_to_queued_commands_at_boundary());
+            assert_eq!(session.messages.last().unwrap().role, "assistant");
+            if let Some(id) = closes_with {
+                session.add_message(tool_result(id));
+            }
+            assert!(session.yield_to_queued_commands_at_boundary());
+            assert!(session
+                .messages
+                .iter()
+                .all(|m| m.content.content_text_only() != "urgent"));
+            assert_eq!(session.command_queue.len(), 1);
+        }
     }
 
     fn question_set(tool_call_id: &str) -> PendingQuestionSet {
@@ -9475,20 +9562,21 @@ mod tests {
             ..Default::default()
         });
 
-        session.enqueue_priority_command(CommandRequest {
-            native_approval_guard: None,
-            supervision_guard: None,
-            client_request_id: "priority-user".into(),
-            priority: false,
-            command: ChatCommand::UserMessage {
-                content: json!("interrupt"),
-                attachments: vec![],
-                context_files: vec![],
-                suppress_auto_enrichment: false,
-                client_message_id: None,
-                app_context_ids: Vec::new(),
-            },
-        });
+        assert_eq!(
+            session.enqueue_priority_command(crate::chat::queued_user_message(
+                "raw-priority-user",
+                json!({"content": "interrupt"}),
+            )),
+            EnqueueCommandOutcome::Rejected
+        );
+        assert!(!session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
+        crate::chat::enqueue_test_send(
+            &mut session,
+            crate::chat::queued_user_message(
+                "priority-user",
+                json!({"content": "interrupt", "priority": true}),
+            ),
+        );
 
         assert!(session.abort_flag.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!(session.runtime.state, SessionState::Idle);
@@ -10865,6 +10953,43 @@ mod tests {
 
         assert_eq!(session.thread.reactive_compact_attempts, None);
         assert!(session.pending_max_new_tokens_boost.is_none());
+    }
+}
+
+#[cfg(test)]
+mod work_metadata_commit_tests {
+    use super::*;
+
+    #[test]
+    fn work_metadata_publishes_pending_persistence_before_and_commit_after() {
+        let publications =
+            Arc::new(crate::coordination::catalog_cache::SessionPublications::default());
+        let mut session = ChatSession::new("metadata-commit".into());
+        session.work_catalog_publisher = Arc::downgrade(&publications);
+        session.publish_work_metadata();
+        let committed = session.work_catalog_signature.clone();
+        assert!(!session.trajectory_dirty);
+
+        session.increment_version();
+        let pending = session.work_catalog_signature.clone();
+        assert!(session.trajectory_dirty);
+        assert_ne!(
+            pending, committed,
+            "the change must publish together with its pending persistence"
+        );
+        assert!(pending.ends_with("true]"), "{pending}");
+
+        let version = session.trajectory_version;
+        assert!(session.complete_trajectory_commit(version));
+        assert!(!session.trajectory_dirty);
+        assert_eq!(
+            session.work_catalog_signature, committed,
+            "the durable commit must publish again"
+        );
+        assert_eq!(
+            publications.source_root_hint(&session.chat_id),
+            Some(crate::coordination::scope::session_source_root(&session))
+        );
     }
 }
 

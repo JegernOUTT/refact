@@ -1,3 +1,10 @@
+use super::handlers::instant_settings::{ProviderScope, SETTINGS_DISPATCH_REFUSED};
+use super::perf_diagnostics;
+use super::stream_core::{CountHandoff, LlmStreamError, ABORT_ERROR_MESSAGE};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, ACCEPT, CONTENT_TYPE};
@@ -10,11 +17,36 @@ use crate::caps::BaseModelRecord;
 use crate::global_context::SharedGlobalContext;
 use crate::llm::adapter::{AdapterSettings, HttpParts, LlmWireAdapter};
 use crate::llm::LlmRequest;
-use crate::privacy::destinations::clear_for_model;
+use crate::privacy::{classification_cache::ClearanceStamp, destinations::clear_for_model_at_handoff};
+use crate::providers::oauth_refresh::resolve_live_oauth_model;
 use refact_core::model_caps::{ANTHROPIC_CLOUD_TOKENIZER, CLAUDE_CLOUD_TOKENIZER_ALIAS};
-use super::perf_diagnostics;
 
 const CLOUD_TOKEN_COUNT_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOUD_TOKEN_COUNT_FALLBACK_WAIT: Duration = Duration::from_millis(200);
+
+pub(crate) async fn finish_input_token_count(
+    task: Option<tokio_util::task::AbortOnDropHandle<Option<CloudInputTokenCount>>>,
+    stream_has_usage: bool,
+    abort_token: tokio_util::sync::CancellationToken,
+) -> Option<CloudInputTokenCount> {
+    let mut task = task?;
+    if stream_has_usage {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        result = tokio::task::unconstrained(&mut task) => match result {
+            Ok(usage) => usage,
+            Err(err) if !err.is_cancelled() => {
+                warn!(error = %err, "cloud token count task failed");
+                None
+            }
+            _ => None,
+        },
+        _ = super::stream_core::wait_for_abort_signal(Some(abort_token)) => None,
+        _ = tokio::time::sleep(CLOUD_TOKEN_COUNT_FALLBACK_WAIT) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CloudTokenizerKind {
@@ -27,21 +59,44 @@ pub struct CloudInputTokenCount {
     pub output_token_reserve: usize,
 }
 
-pub fn spawn_input_token_count_task(
+pub(super) struct ScopedCount {
+    pub(super) scope: ProviderScope,
+    pub(super) wake: tokio::sync::oneshot::Receiver<()>,
+    pub(super) handoff: CountHandoff,
+}
+
+pub(super) fn spawn_input_token_count_task(
     gcx: SharedGlobalContext,
     client: reqwest::Client,
     req: &LlmRequest,
     model_rec: &BaseModelRecord,
     chat_id: Option<String>,
+    admission: Option<ScopedCount>,
+    abort: Arc<AtomicBool>,
 ) -> Option<JoinHandle<Option<CloudInputTokenCount>>> {
     let cloud_tokenizer_kind = cloud_tokenizer_kind(&model_rec.tokenizer)?;
+    if admission.is_some()
+        && model_rec.credential.is_some()
+        && model_rec.tokenizer_api_key.is_empty()
+    {
+        return None;
+    }
     let started_at = perf_diagnostics::is_enabled().then(std::time::Instant::now);
     let req = req.clone();
     let model_rec = model_rec.clone();
     Some(tokio::spawn(async move {
+        let scoped = if let Some(admission) = admission {
+            admission.wake.await.ok()?;
+            Some((admission.scope, admission.handoff))
+        } else {
+            None
+        };
+        if abort.load(Ordering::Acquire) {
+            return None;
+        }
         let result = match cloud_tokenizer_kind {
             CloudTokenizerKind::Anthropic => {
-                try_count_input_tokens(&gcx, &client, &req, &model_rec).await
+                try_count_input_tokens(&gcx, &client, &req, &model_rec, scoped, &abort).await
             }
         };
         if let Some(started_at) = started_at {
@@ -138,29 +193,28 @@ fn anthropic_count_http_parts(
     req: &LlmRequest,
     model_rec: &BaseModelRecord,
     settings: &AdapterSettings,
-) -> Result<(HttpParts, usize), String> {
+) -> Result<(HttpParts, usize, ClearanceStamp), String> {
     if settings.api_key.is_empty() && settings.auth_token.is_empty() {
         return Err("Anthropic cloud token count requires an API key or auth token".to_string());
     }
     let count_url = anthropic_count_url(&settings.endpoint)
         .ok_or_else(|| "Anthropic cloud token count requires a /messages endpoint".to_string())?;
 
-    let cleared_req = clear_for_model(gcx, req.clone(), model_rec)
-        .map_err(|refusal| refusal.model_facing().to_string())?;
+    let (cleared_req, privacy) = clear_for_model_at_handoff(gcx, req.clone(), model_rec)?;
     let mut http =
         crate::llm::adapters::anthropic::AnthropicAdapter.build_http(&cleared_req, settings)?;
     let output_token_reserve =
         body_usize(&http.body, "max_tokens").unwrap_or(req.params.max_tokens);
     http.url = count_url;
     strip_anthropic_count_unsupported_fields(&mut http.body);
-    Ok((http, output_token_reserve))
+    Ok((http, output_token_reserve, privacy))
 }
 
 fn cloud_count_http_parts(
     gcx: &SharedGlobalContext,
     req: &LlmRequest,
     model_rec: &BaseModelRecord,
-) -> Result<Option<(HttpParts, usize)>, String> {
+) -> Result<Option<(HttpParts, usize, ClearanceStamp)>, String> {
     if model_rec
         .extra_headers
         .contains_key(refact_core::claude_backend::CLAUDE_TRANSPORT_HEADER)
@@ -212,6 +266,8 @@ fn header_names(headers: &HeaderMap) -> Vec<String> {
 async fn send_cloud_count_request(
     client: &reqwest::Client,
     http_parts: &HttpParts,
+    scope: Option<&ProviderScope>,
+    check: impl FnOnce() -> Result<(), LlmStreamError>,
 ) -> Result<usize, String> {
     let mut request = client
         .post(&http_parts.url)
@@ -223,8 +279,12 @@ async fn send_cloud_count_request(
     if !http_parts.headers.contains_key(CONTENT_TYPE) {
         request = request.header(CONTENT_TYPE, "application/json");
     }
-    let response = request
-        .send()
+    let request = request
+        .build()
+        .map_err(|err| err.without_url().to_string())?;
+    check_count_handoff(scope, check).await?;
+    let response = client
+        .execute(request)
         .await
         .map_err(|err| format!("cloud token count request failed: {err}"))?;
     let status = response.status();
@@ -244,13 +304,76 @@ async fn send_cloud_count_request(
         .ok_or_else(|| format!("cloud token count response missing input_tokens: {body}"))
 }
 
-pub async fn try_count_input_tokens(
+async fn check_count_handoff(
+    scope: Option<&ProviderScope>,
+    check: impl FnOnce() -> Result<(), LlmStreamError>,
+) -> Result<(), LlmStreamError> {
+    let Some(scope) = scope else {
+        return check();
+    };
+    let live = scope.session.lock().await;
+    if scope.execution_abort.load(Ordering::Acquire)
+        || live.user_interrupt_flag.load(Ordering::Acquire)
+        || !Arc::ptr_eq(&scope.execution_abort, &live.execution_abort)
+    {
+        return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+    }
+    let refused = || SETTINGS_DISPATCH_REFUSED.to_owned();
+    scope
+        .pin
+        .verify(&scope.app, &scope.session, &live)
+        .map_err(|_| refused())?;
+    {
+        let settings = live.settings.try_lock().map_err(|_| refused())?;
+        if !scope.admitted.load(Ordering::Acquire)
+            || !settings.dispatched
+            || settings.awaiting_dispatch.as_ref().is_none_or(|pin| {
+                pin.request_id != scope.pin.request_id
+                    || !Arc::ptr_eq(&pin.compression_cap, &scope.pin.compression_cap)
+            })
+            || settings.awaiting_message_id.as_ref().is_some_and(|id| {
+                live.messages
+                    .iter()
+                    .rev()
+                    .find(|msg| msg.role == "user")
+                    .is_none_or(|msg| &msg.message_id != id)
+            })
+        {
+            return Err(refused().into());
+        }
+    }
+    check()
+}
+
+async fn try_count_input_tokens(
     gcx: &SharedGlobalContext,
     client: &reqwest::Client,
     req: &LlmRequest,
     model_rec: &BaseModelRecord,
+    scoped: Option<(ProviderScope, CountHandoff)>,
+    abort: &AtomicBool,
 ) -> Option<CloudInputTokenCount> {
-    let (parts, output_token_reserve) = match cloud_count_http_parts(gcx, req, model_rec) {
+    let provider = model_rec.id.split('/').next().unwrap_or_default();
+    let revision = gcx
+        .providers
+        .read()
+        .await
+        .instance_revisions()
+        .get(provider)
+        .copied();
+    let (scope, handoff) = match scoped {
+        Some((scope, handoff)) => (Some(scope), Some(handoff)),
+        None => (None, None),
+    };
+    let live_model = match resolve_live_oauth_model(gcx, model_rec).await {
+        Ok(model) => model,
+        Err(err) => {
+            debug!(model = %model_rec.id, error = %err, "cloud token count not available");
+            return None;
+        }
+    };
+    let model_rec = live_model.as_ref().unwrap_or(model_rec);
+    let (parts, output_token_reserve, privacy) = match cloud_count_http_parts(gcx, req, model_rec) {
         Ok(Some(parts)) => parts,
         Ok(None) => return None,
         Err(err) => {
@@ -266,7 +389,31 @@ pub async fn try_count_input_tokens(
         "cloud token count request"
     );
 
-    match send_cloud_count_request(client, &parts).await {
+    let auth_epoch = crate::providers::oauth_refresh::model_oauth_auth_epoch(model_rec);
+    let check = || {
+        if abort.load(Ordering::Acquire) {
+            return Err(ABORT_ERROR_MESSAGE.to_owned().into());
+        }
+        let providers = gcx
+            .providers
+            .try_read()
+            .map_err(|_| "Cloud count provider changed".to_owned())?;
+        if providers.instance_revisions().get(provider).copied() != revision
+            || auth_epoch.is_some_and(|epoch| providers.auth_epoch(provider) != Some(epoch))
+        {
+            return Err("Cloud count provider changed".to_owned().into());
+        }
+        let _privacy = privacy
+            .try_commit_scope(gcx)
+            .ok_or_else(|| refact_privacy::gate::PRIVACY_CONTEXT_CHANGED.to_owned())?;
+        drop(providers);
+        drop(_privacy);
+        if let Some(handoff) = &handoff {
+            handoff.verify()?;
+        }
+        Ok(())
+    };
+    match send_cloud_count_request(client, &parts, scope.as_ref(), check).await {
         Ok(input_tokens) => Some(CloudInputTokenCount {
             usage: ChatUsage {
                 prompt_tokens: input_tokens,
@@ -309,10 +456,149 @@ pub fn cloud_context_limit_message(
 mod tests {
     use super::*;
     use crate::call_validation::ChatMessage;
-    use crate::llm::ReasoningIntent;
     use crate::llm::WireFormat;
     use refact_privacy::PrivacyPolicy;
-    use serde_json::json;
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_cloud_count_is_preserved_on_stop() {
+
+        let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+            Some(CloudInputTokenCount {
+                usage: ChatUsage {
+                    prompt_tokens: 42,
+                    total_tokens: 42,
+                    ..Default::default()
+                },
+                output_token_reserve: 8,
+            })
+        }));
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let started = tokio::time::Instant::now();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        cancellation.cancel();
+        let usage = finish_input_token_count(Some(task), false, cancellation)
+        .await
+        .expect("Stop must preserve a completed count");
+        assert_eq!(usage.usage.prompt_tokens, 42);
+        assert_eq!(usage.output_token_reserve, 8);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_cloud_count_does_not_delay_stream_usage_or_stop() {
+        for (stream_usage, stopped, expected_ms) in
+            [(true, false, 0), (false, true, 0), (false, false, 200)]
+        {
+            let task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                None
+            }));
+            let started = tokio::time::Instant::now();
+            let cancellation = tokio_util::sync::CancellationToken::new();
+            if stopped {
+                cancellation.cancel();
+            }
+            assert!(super::finish_input_token_count(Some(task), stream_usage, cancellation)
+            .await
+            .is_none());
+            assert_eq!(
+                started.elapsed(),
+                std::time::Duration::from_millis(expected_ms)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_count_sends_the_current_oauth_token() {
+        use crate::providers::claude_code::{ClaudeCodeProvider, CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER};
+        use crate::providers::oauth_refresh::OAUTH_AUTH_EPOCH_HEADER;
+        use axum::http::{header::AUTHORIZATION, StatusCode};
+        use axum::{routing::post, Json, Router};
+
+        let gcx = crate::global_context::tests::make_test_gcx().await;
+        let mut provider = ClaudeCodeProvider::default();
+        provider.oauth_tokens.access_token = "old-test-token".into();
+        provider.oauth_tokens.expires_at = i64::MAX;
+        let epoch = {
+            let mut registry = gcx.providers.write().await;
+            registry.add(Box::new(provider));
+            registry.auth_epoch("claude_code").unwrap()
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut model = base_model(
+            ANTHROPIC_CLOUD_TOKENIZER,
+            WireFormat::AnthropicMessages,
+            &format!("http://{}/v1/messages", listener.local_addr().unwrap()),
+        );
+        model.id = "claude_code/test".into();
+        model.auth_token = "old-test-token".into();
+        model
+            .extra_headers
+            .insert(OAUTH_AUTH_EPOCH_HEADER.into(), epoch.to_string());
+        model.extra_headers.insert(
+            CLAUDE_CODE_OAUTH_EXPIRES_AT_HEADER.into(),
+            i64::MAX.to_string(),
+        );
+        let mut request = req();
+        request.model_id = model.id.clone();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        {
+            let mut registry = gcx.providers.write().await;
+            let live = registry.get_mut("claude_code").unwrap();
+            live.as_any_mut()
+                .downcast_mut::<ClaudeCodeProvider>()
+                .unwrap()
+                .oauth_tokens
+                .access_token = "current-test-token".into();
+        }
+        let task = spawn_input_token_count_task(
+            gcx.clone(),
+            client,
+            &request,
+            &model,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+
+        let server = Router::new().route(
+            "/v1/messages/count_tokens",
+            post(|headers: axum::http::HeaderMap| async move {
+                let status = if headers.get(AUTHORIZATION).and_then(|h| h.to_str().ok())
+                    == Some("Bearer current-test-token")
+                {
+                    StatusCode::OK
+                } else {
+                    StatusCode::UNAUTHORIZED
+                };
+                (status, Json(serde_json::json!({"input_tokens": 42})))
+            }),
+        );
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+            axum::Server::from_tcp(listener)
+                .unwrap()
+                .serve(server.into_make_service()),
+        ));
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            tokio_util::task::AbortOnDropHandle::new(task),
+        )
+        .await
+        .expect("count request did not reach the loopback stub");
+        assert_eq!(
+            result
+                .unwrap()
+                .expect("count did not use current OAuth")
+                .usage
+                .prompt_tokens,
+            42
+        );
+    }
 
     fn req() -> LlmRequest {
         LlmRequest::new(
@@ -333,7 +619,7 @@ mod tests {
         for enabled in [false, true] {
             let mut request = req();
             request.native_web_search_enabled = enabled;
-            let (count, _) = cloud_count_http_parts(&gcx, &request, &model)
+            let (count, _, _) = cloud_count_http_parts(&gcx, &request, &model)
                 .unwrap()
                 .unwrap();
             let mut settings = test_settings(&model);

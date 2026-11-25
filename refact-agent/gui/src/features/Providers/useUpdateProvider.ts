@@ -58,12 +58,7 @@ export const useUpdateProvider = ({
       return;
     }
 
-    dispatch(
-      providersApi.util.invalidateTags([{ type: "PROVIDERS", id: "LIST" }]),
-    );
-    setTimeout(() => {
-      setProviderUpdating(providerKey, false);
-    }, 500);
+    setProviderUpdating(providerKey, false);
   }, [
     dispatch,
     getProviderData,

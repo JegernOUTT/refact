@@ -1,13 +1,16 @@
 import { http, HttpResponse } from "msw";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
+import {
+  daemonEventBus,
+  daemonKey,
+} from "../../../__fixtures__/daemonEventBus";
 import { setUpStore } from "../../../app/store";
 import type { DaemonWorker } from "../../../services/refact/daemon";
 import { server } from "../../../utils/mockServer";
 import { render, screen, waitFor, within } from "../../../utils/test-utils";
 import { ProjectsPage } from "./ProjectsPage";
 import { splitProjectWorkers } from "./projectOrdering";
-import { fetchReadyProjectStatuses } from "./projectRagStatus";
 
 const config = {
   apiKey: "",
@@ -45,48 +48,35 @@ function worker(
   };
 }
 
-const ragStatus = {
-  ast: null,
-  ast_alive: "",
-  codegraph: {
-    counts: { nodes: 10, edges: 9, files: 3, fts_docs: 2 },
-    queued: 0,
-    state: "working",
-    error: "",
-  },
-  codegraph_alive: "true",
-  codegraph_error: "",
-};
+const workersKey = daemonKey("daemon.workers");
 
-function renderProjects() {
-  return render(<ProjectsPage />, {
-    store: setUpStore({ config }),
-  });
+function renderProjects(workers: DaemonWorker[] | "denied" = []) {
+  const bus = daemonEventBus();
+  const store = setUpStore({ config });
+  if (workers === "denied") bus.deny(workersKey);
+  else bus.snapshot(workersKey, workers);
+  bus.start(store);
+  return { ...render(<ProjectsPage />, { store }), bus };
 }
 
 describe("Projects dashboard", () => {
   it("renders workers without querying waking project proxy endpoints", async () => {
-    const ragRequests: string[] = [];
+    const legacyRequests: string[] = [];
     server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([
-          worker("ready-project", "ready", { pinned: true }),
-          worker("crashed-project", "crashed", {
-            last_error: "worker exited",
-          }),
-          worker("stopped-project", "stopped"),
-        ]),
-      ),
-      http.get(
-        "https://daemon.example.test/p/:projectId/v1/rag-status",
-        ({ params }) => {
-          ragRequests.push(String(params.projectId));
-          return HttpResponse.json(ragStatus);
+      http.all(
+        /^https:\/\/daemon\.example\.test\/(?:daemon\/v1\/workers$|p\/)/,
+        ({ request }) => {
+          legacyRequests.push(request.url);
+          return new HttpResponse(null, { status: 410 });
         },
       ),
     );
 
-    renderProjects();
+    const { bus } = renderProjects([
+      worker("ready-project", "ready", { pinned: true }),
+      worker("crashed-project", "crashed", { last_error: "worker exited" }),
+      worker("stopped-project", "stopped"),
+    ]);
 
     const readyCard = await screen.findByLabelText("ready-project project");
     const crashedCard = screen.getByLabelText("crashed-project project");
@@ -104,51 +94,12 @@ describe("Projects dashboard", () => {
     expect(within(readyCard).getByText("Busy chats 1")).toBeInTheDocument();
     expect(within(readyCard).getByText("Exec 3")).toBeInTheDocument();
     expect(within(readyCard).queryByLabelText(/index status/i)).toBeNull();
-    expect(ragRequests).toEqual([]);
-  });
-
-  it("limits ready-worker index requests to three at a time", async () => {
-    let activeRequests = 0;
-    let maxActiveRequests = 0;
-    let releaseRequests: (() => void) | undefined;
-    const blocked = new Promise<void>((resolve) => {
-      releaseRequests = resolve;
-    });
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => {
-        activeRequests += 1;
-        maxActiveRequests = Math.max(maxActiveRequests, activeRequests);
-        await blocked;
-        activeRequests -= 1;
-        return new Response(JSON.stringify(ragStatus), {
-          headers: { "Content-Type": "application/json" },
-          status: 200,
-        });
-      }),
-    );
-
-    const request = fetchReadyProjectStatuses(
-      "https://daemon.example.test",
-      Array.from({ length: 5 }, (_, index) =>
-        worker(`ready-${String(index)}`, "ready"),
-      ),
-    );
-    await waitFor(() => expect(maxActiveRequests).toBe(3));
-    releaseRequests?.();
-    await request;
-
-    expect(maxActiveRequests).toBe(3);
-    vi.unstubAllGlobals();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.has(workersKey)).toBe(true);
+    expect(legacyRequests).toEqual([]);
   });
 
   it("shows the first-project hero for an empty registry", async () => {
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([]),
-      ),
-    );
-
     renderProjects();
 
     expect(
@@ -159,13 +110,21 @@ describe("Projects dashboard", () => {
     ).toBeInTheDocument();
   });
 
+  it("does not mistake denied workers for an empty registry", async () => {
+    renderProjects("denied");
+
+    expect(
+      await screen.findByText("Projects are unavailable"),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText("Add your first project"),
+    ).not.toBeInTheDocument();
+  });
+
   it("browses, selects, and opens a project", async () => {
     const browsePaths: (string | undefined)[] = [];
     let openedRoot = "";
     server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([]),
-      ),
       http.post(
         "https://daemon.example.test/daemon/v1/fs/browse",
         async ({ request }) => {
@@ -237,19 +196,17 @@ describe("Projects dashboard", () => {
     expect(screen.getByText("Starting")).toBeInTheDocument();
     expect(browsePaths).toEqual([undefined, "/home/refact"]);
     expect(openedRoot).toBe("/home/refact");
+
+    view.bus.snapshot(workersKey, [
+      worker("project-1", "ready", { slug: "refact", root: openedRoot }),
+    ]);
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Starting")).not.toBeInTheDocument();
+    expect(view.bus.controls).toHaveLength(1);
   });
 
   it("renders the pin control as an icon-only button with an accessible label", async () => {
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([worker("ready-project", "ready")]),
-      ),
-      http.get("https://daemon.example.test/p/:projectId/v1/rag-status", () =>
-        HttpResponse.json(ragStatus),
-      ),
-    );
-
-    renderProjects();
+    renderProjects([worker("ready-project", "ready")]);
 
     const card = await screen.findByLabelText("ready-project project");
     const pinButton = within(card).getByRole("button", {
@@ -305,20 +262,12 @@ describe("Missing projects", () => {
     const missingWorkers = Array.from({ length: 41 }, (_, index) =>
       worker(`unittest-${String(index)}`, "stopped", { root_exists: false }),
     );
-    server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([
-          ...missingWorkers.slice(0, 20),
-          ...realWorkers,
-          ...missingWorkers.slice(20),
-        ]),
-      ),
-      http.get("https://daemon.example.test/p/:projectId/v1/rag-status", () =>
-        HttpResponse.json(ragStatus),
-      ),
-    );
 
-    renderProjects();
+    renderProjects([
+      ...missingWorkers.slice(0, 20),
+      ...realWorkers,
+      ...missingWorkers.slice(20),
+    ]);
 
     await screen.findByLabelText("real-0 project");
     expect(screen.getAllByLabelText(/ project$/)).toHaveLength(8);
@@ -335,14 +284,6 @@ describe("Missing projects", () => {
   it("expands missing projects and bulk-forgets them sequentially after confirmation", async () => {
     const forgotten: string[] = [];
     server.use(
-      http.get("https://daemon.example.test/daemon/v1/workers", () =>
-        HttpResponse.json([
-          worker("real-project", "stopped"),
-          worker("unittest-2", "stopped", { root_exists: false }),
-          worker("unittest-0", "stopped", { root_exists: false }),
-          worker("unittest-1", "stopped", { root_exists: false }),
-        ]),
-      ),
       http.delete(
         "https://daemon.example.test/daemon/v1/projects/:projectId",
         ({ params }) => {
@@ -352,7 +293,12 @@ describe("Missing projects", () => {
       ),
     );
 
-    const view = renderProjects();
+    const view = renderProjects([
+      worker("real-project", "stopped"),
+      worker("unittest-2", "stopped", { root_exists: false }),
+      worker("unittest-0", "stopped", { root_exists: false }),
+      worker("unittest-1", "stopped", { root_exists: false }),
+    ]);
 
     const toggle = await screen.findByRole("button", {
       name: /Missing projects \(3\)/,
@@ -380,5 +326,9 @@ describe("Missing projects", () => {
     await waitFor(() =>
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
     );
+    view.bus.snapshot(workersKey, [worker("real-project", "stopped")]);
+    await waitFor(() => expect(toggle).not.toBeInTheDocument());
+    expect(screen.getByLabelText("real-project project")).toBeInTheDocument();
+    expect(view.bus.controls).toHaveLength(1);
   });
 });

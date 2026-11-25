@@ -271,11 +271,8 @@ export function useLinksFromLsp() {
         if (lastMsg.role === "user") {
           const content =
             typeof lastMsg.content === "string" ? lastMsg.content : "";
-          void setParams({ mode: link.link_payload.chat_meta.chat_mode }).then(
-            () => {
-              void submit(content);
-            },
-          );
+          setParams({ mode: link.link_payload.chat_meta.chat_mode });
+          void submit(content);
         }
         return;
       }

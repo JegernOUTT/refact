@@ -9,18 +9,18 @@ import {
   getEngineEndpointIdentity,
   hasUsableEngineEndpoint,
 } from "../../../services/refact/apiUrl";
-import { killExec, readExec } from "../../../services/refact/exec";
+import { killExec, useExecProcessTopic } from "../../../services/refact/exec";
 import type { ToolEnrichmentReference } from "../../../services/refact/types";
 import { ideOpenFile } from "../../../hooks/useEventBusForIDE";
 import { usePostMessage } from "../../../hooks/usePostMessage";
 
 type ActionState = {
   source: object;
-  loading?: boolean;
   stopping?: boolean;
-  content?: string;
   error?: string;
 };
+
+export const MAX_TRANSCRIPT_CHARS = 30_000;
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
@@ -103,34 +103,51 @@ export function useExecProcessActions(
     [canOpenInIde, postMessage],
   );
 
-  const readTranscript = useCallback(async () => {
-    if (!canReadTranscript || !processId || current?.loading) return;
-    setState({ source, loading: true });
-    try {
-      const response = await readExec(
-        processId,
-        0,
-        config,
-        threadId,
-        config.apiKey ?? undefined,
-      );
-      if (sourceRef.current !== source) return;
-      setState({
-        source,
-        content: response.chunks.map((chunk) => chunk.text).join(""),
-      });
-    } catch (cause) {
-      if (sourceRef.current !== source) return;
-      setState({ source, error: errorText(cause) });
-    }
-  }, [
-    canReadTranscript,
-    config,
-    current?.loading,
+  const [openedSource, setOpenedSource] = useState<object | null>(null);
+  const [transcriptState, setTranscript] = useState<{
+    source: object;
+    content?: string;
+    error?: string;
+  } | null>(null);
+  const transcriptOpen = openedSource === source && canReadTranscript;
+  const transcript =
+    transcriptOpen && transcriptState?.source === source
+      ? transcriptState
+      : null;
+  const busError = useAppSelector((state) => state.eventBus.error);
+  useExecProcessTopic(
     processId,
-    source,
     threadId,
-  ]);
+    "transcript",
+    transcriptOpen ? source : null,
+    {
+      onChunks(chunks) {
+        const output = chunks.map((chunk) => chunk.text).join("");
+        setTranscript((previous) => ({
+          source,
+          content: (
+            (previous?.source === source ? previous.content ?? "" : "") + output
+          ).slice(-MAX_TRANSCRIPT_CHARS),
+        }));
+      },
+      onError(error) {
+        if (error)
+          setTranscript((previous) => ({
+            source,
+            error,
+            content: previous?.source === source ? previous.content : undefined,
+          }));
+      },
+    },
+  );
+  const closeTranscript = () => {
+    setTranscript(null);
+    setOpenedSource(null);
+  };
+  const toggleTranscript = () => {
+    if (transcriptOpen) closeTranscript();
+    else setOpenedSource(source);
+  };
 
   const stop = useCallback(async () => {
     if (!canReadTranscript || !processId || current?.stopping) return;
@@ -157,7 +174,14 @@ export function useExecProcessActions(
     state: current,
     openLog,
     openPath,
-    readTranscript,
+    transcriptOpen,
+    transcriptContent:
+      !transcript?.error && !busError ? transcript?.content : undefined,
+    transcriptError: transcriptOpen
+      ? transcript?.error ?? busError?.message
+      : undefined,
+    toggleTranscript,
+    closeTranscript,
     stop,
   };
 }

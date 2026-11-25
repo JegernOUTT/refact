@@ -3,7 +3,7 @@ use refact_core::claude_backend::{ClaudeBackend, ClaudeTransportConfig, CLAUDE_T
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
-#[serial_test::serial(provider_pressure, coordination_metrics, runtime_settings)]
+#[serial_test::serial(coordination_metrics, runtime_settings)]
 async fn custom_bearer_full_request_omits_internal_config_and_subscription_mutations() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -60,12 +60,11 @@ async fn custom_bearer_full_request_omits_internal_config_and_subscription_mutat
         chat_id: None,
         allow_websocket: false,
         abort_flag: None,
-        abort_notify: None,
+        abort_token: None,
         supports_tools: true,
         supports_reasoning: false,
         reasoning_type: None,
         supports_temperature: true,
-        priority: RequestPriority::Interactive,
     };
     let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
     let mut collector = ReplayCollector::default();
@@ -88,26 +87,29 @@ async fn cloud_retry_rechecks_sealed_privacy_before_preparation() {
         chat_id: None,
         allow_websocket: false,
         abort_flag: None,
-        abort_notify: None,
+        abort_token: None,
         supports_tools: false,
         supports_reasoning: false,
         reasoning_type: None,
         supports_temperature: true,
-        priority: RequestPriority::Interactive,
     };
     let prepared = PreparedLlmStreamRequest {
         client: reqwest::Client::new(),
         wire_format: model.wire_format,
         adapter: get_adapter(model.wire_format),
         adapter_settings: tests::adapter_settings(&model),
-        http_parts: HttpParts {
+        http_parts: Arc::new(HttpParts {
             url: "http://127.0.0.1:1".into(),
             headers: Default::default(),
             body: json!({}),
-        },
+        }),
+        http_body: hyper::body::Bytes::from_static(b"{}"),
         command_credential: None,
         snapshot_for_commit: None,
-        header_retry_config: Some((Duration::from_secs(1), 2)),
+        header_deadline: Some(Duration::from_secs(1)),
+        request_model_id: String::new(),
+        request_message_count: 0,
+        fence: None,
     };
     let config = ClaudeTransportConfig {
         backend: ClaudeBackend::Bedrock,
@@ -153,6 +155,35 @@ fn frame(event: &str) -> Vec<u8> {
     bytes.extend(payload);
     bytes.extend(crc(&bytes).to_be_bytes());
     bytes
+}
+
+#[tokio::test(start_paused = true)]
+async fn ndjson_stream_keeps_original_idle_origin_after_noop_records_and_live_update() {
+    for (bedrock, frame, format) in [
+        (true, frame(r#"{"type":"ping"}"#), WireFormat::AnthropicMessages),
+        (false, b"{\"done\":false}\n".to_vec(), WireFormat::OllamaNative),
+    ] {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (settings, deadlines) = tokio::sync::watch::channel((Duration::from_secs(30), Duration::from_secs(8)));
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|bytes| (Ok(hyper::body::Bytes::from(bytes)), rx))
+        });
+        let mut collector = ReplayCollector::default();
+        let consume = consume_llm_ndjson_frames(stream, get_adapter(format), "", None, None, &mut collector, None, None, bedrock, deadlines);
+        tokio::pin!(consume);
+        let start = tokio::time::Instant::now();
+        assert!(futures::poll!(&mut consume).is_pending());
+        tokio::time::advance(Duration::from_secs(7)).await;
+        tx.send(frame).unwrap();
+        assert!(futures::poll!(&mut consume).is_pending());
+        settings.send_replace((Duration::from_secs(30), Duration::from_secs(12)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures::poll!(&mut consume).is_pending());
+        settings.send_replace((Duration::from_secs(30), Duration::from_secs(9)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(consume.await.err().as_deref(), Some("LLM stream stalled"));
+        assert_eq!(start.elapsed(), Duration::from_secs(9));
+    }
 }
 
 async fn response(bytes: Vec<u8>) -> reqwest::Response {
@@ -240,7 +271,7 @@ async fn bedrock_errors_retain_partial_output_and_cancel_is_terminal() {
     let mut tracking = PartialOutputCollector {
         collector: &mut collector,
         partial_output_emitted: &mut partial,
-        progress_events: Arc::new(AtomicU64::new(0)),
+        made_progress: false,
     };
     let result = run_llm_ndjson_request(
         response([text, error].concat()).await,
@@ -375,12 +406,11 @@ fn retry_params(config: Option<ClaudeTransportConfig>) -> StreamRunParams {
         chat_id: None,
         allow_websocket: false,
         abort_flag: None,
-        abort_notify: None,
+        abort_token: None,
         supports_tools: false,
         supports_reasoning: false,
         reasoning_type: None,
         supports_temperature: true,
-        priority: RequestPriority::Interactive,
     }
 }
 
@@ -390,14 +420,18 @@ fn retry_prepared(params: &StreamRunParams) -> PreparedLlmStreamRequest {
         wire_format: params.model_rec.wire_format,
         adapter: get_adapter(params.model_rec.wire_format),
         adapter_settings: tests::adapter_settings(&params.model_rec),
-        http_parts: HttpParts {
+        http_parts: Arc::new(HttpParts {
             url: params.model_rec.endpoint.clone(),
             headers: Default::default(),
             body: json!({}),
-        },
+        }),
+        http_body: hyper::body::Bytes::from_static(b"{}"),
         command_credential: None,
         snapshot_for_commit: None,
-        header_retry_config: Some((Duration::from_secs(1), 1)),
+        header_deadline: Some(Duration::from_secs(1)),
+        request_model_id: String::new(),
+        request_message_count: 0,
+        fence: None,
     }
 }
 
@@ -432,13 +466,16 @@ async fn console_oauth_rejection_refreshes_transport_and_retries_default_endpoin
         reqwest::StatusCode::FORBIDDEN,
     ] {
         let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
+        app.model.providers.write().await.add(Box::new(
+            crate::providers::claude_code::ClaudeCodeProvider::default(),
+        ));
         let mut params = retry_params(Some(console_config()));
         let budget = Arc::new(refact_core::recovery::RecoveryBudget::new(
             Default::default(),
         ));
         params.recovery_budget = Some(budget.clone());
         assert!(params.model_rec.auth_token.is_empty());
-        let prepared = retry_prepared(&params);
+        let mut prepared = retry_prepared(&params);
         let responses = [
             status_response(status).await,
             status_response(reqwest::StatusCode::OK).await,
@@ -458,14 +495,10 @@ async fn console_oauth_rejection_refreshes_transport_and_retries_default_endpoin
                                 responses,
                             }),
                             async {
-                                let (response, _) = send_http_stream_request(
-                                    &app,
-                                    &params,
-                                    &prepared,
-                                    "claude_code",
-                                )
-                                .await
-                                .unwrap();
+                                let (response, _) =
+                                    send_http_stream_request(&app, &params, &mut prepared)
+                                        .await
+                                        .unwrap();
                                 assert_eq!(response.status(), reqwest::StatusCode::OK);
                                 assert_eq!(budget.sends_used(), 2);
                                 REQUEST_HOOK.with(|hook| {
@@ -527,7 +560,7 @@ async fn non_console_cloud_rejection_does_not_refresh_and_console_base_override_
     ] {
         let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
         let params = retry_params(Some(config.clone()));
-        let prepared = retry_prepared(&params);
+        let mut prepared = retry_prepared(&params);
         let responses = [status_response(reqwest::StatusCode::UNAUTHORIZED).await].into();
         REFRESH_HOOK
             .scope(
@@ -543,15 +576,10 @@ async fn non_console_cloud_rejection_does_not_refresh_and_console_base_override_
                                 responses,
                             }),
                             async {
-                                let error = send_http_stream_request(
-                                    &app,
-                                    &params,
-                                    &prepared,
-                                    "claude_code",
-                                )
-                                .await
-                                .err()
-                                .unwrap();
+                                let error = send_http_stream_request(&app, &params, &mut prepared)
+                                    .await
+                                    .err()
+                                    .unwrap();
                                 if is_claude_console_oauth(&config) {
                                     assert!(error.message.contains("default Anthropic endpoint"));
                                     REQUEST_HOOK
@@ -600,6 +628,9 @@ async fn subscription_oauth_rejection_still_retries_bearer_without_cloud_transpo
         }
     });
     let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
+    app.model.providers.write().await.add(Box::new(
+        crate::providers::claude_code::ClaudeCodeProvider::default(),
+    ));
     let mut params = retry_params(None);
     let budget = Arc::new(refact_core::recovery::RecoveryBudget::new(
         Default::default(),
@@ -607,7 +638,7 @@ async fn subscription_oauth_rejection_still_retries_bearer_without_cloud_transpo
     params.recovery_budget = Some(budget.clone());
     params.model_rec.endpoint = format!("http://{address}");
     let mut prepared = retry_prepared(&params);
-    set_bearer_authorization_header(&mut prepared.http_parts.headers, "subscription-rejected")
+    set_bearer_authorization_header(&mut Arc::get_mut(&mut prepared.http_parts).unwrap().headers, "subscription-rejected")
         .unwrap();
     let mut provider = crate::providers::claude_code::ClaudeCodeProvider::default();
     provider.oauth_tokens.access_token = "subscription-fresh".into();
@@ -619,10 +650,9 @@ async fn subscription_oauth_rejection_still_retries_bearer_without_cloud_transpo
                 calls: vec![],
             }),
             async {
-                let (response, _) =
-                    send_http_stream_request(&app, &params, &prepared, "claude_code")
-                        .await
-                        .unwrap();
+                let (response, _) = send_http_stream_request(&app, &params, &mut prepared)
+                    .await
+                    .unwrap();
                 assert_eq!(response.status(), reqwest::StatusCode::OK);
                 assert_eq!(budget.sends_used(), 2);
                 REFRESH_HOOK
@@ -637,7 +667,7 @@ async fn subscription_oauth_rejection_still_retries_bearer_without_cloud_transpo
 async fn console_oauth_retry_rejects_provider_mode_switch() {
     let app = tests::app_with_privacy_policy(tests::privacy_policy("claude_code")).await;
     let params = retry_params(Some(console_config()));
-    let prepared = retry_prepared(&params);
+    let mut prepared = retry_prepared(&params);
     let responses = [status_response(reqwest::StatusCode::UNAUTHORIZED).await].into();
     REFRESH_HOOK
         .scope(
@@ -653,11 +683,10 @@ async fn console_oauth_retry_rejects_provider_mode_switch() {
                             responses,
                         }),
                         async {
-                            let error =
-                                send_http_stream_request(&app, &params, &prepared, "claude_code")
-                                    .await
-                                    .err()
-                                    .unwrap();
+                            let error = send_http_stream_request(&app, &params, &mut prepared)
+                                .await
+                                .err()
+                                .unwrap();
                             assert!(error.message.contains("mode changed"));
                             REQUEST_HOOK.with(|hook| assert_eq!(hook.borrow().requests.len(), 1));
                         },

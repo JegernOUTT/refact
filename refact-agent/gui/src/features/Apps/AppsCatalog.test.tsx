@@ -10,7 +10,9 @@ import { AppRail } from "./AppRail";
 import * as workspace from "../Workspace/workspaceSlice";
 import { trajectoriesApi } from "../../services/refact/trajectories";
 import { openRailApp } from "./appsSlice";
-import { publishAppEvent } from "./appStream";
+import { appViews, appViewsBusFixture } from "./appViewsBusFixture";
+import { stopEventBus } from "../../services/refact/eventBus/store";
+import { openRequestedApp } from "./appWorkspacePersistence";
 import { Dock } from "../Workspace/Dock/Dock";
 import {
   hydrateWorkspace,
@@ -22,12 +24,12 @@ import {
   isDockSectionAvailable,
 } from "../Workspace/workspaceAvailability";
 
-vi.mock("./useAppsStream", () => ({ useAppsStream: vi.fn() }));
 const stores: ReturnType<typeof setUpStore>[] = [];
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   for (const store of stores.splice(0)) {
+    store.dispatch(stopEventBus());
     store.dispatch(appsApi.util.resetApiState());
     store.dispatch(trajectoriesApi.util.resetApiState());
   }
@@ -55,9 +57,14 @@ function setup(
     app("timer", "Focus timer"),
     app("board", "Planning board", false),
   ],
+  hostSnapshot = appViews(),
 ) {
   let apps = initial;
-  let reads = 0;
+  const bus = appViewsBusFixture(
+    () => ({ apps, diagnostics: [] }),
+    true,
+    hostSnapshot,
+  );
   const commands: Record<string, unknown>[] = [];
   const metadataReads: string[] = [];
   server.use(
@@ -69,10 +76,6 @@ function setup(
         model: "test",
         mode: "AGENT",
       });
-    }),
-    http.get("*/v1/apps", () => {
-      reads++;
-      return HttpResponse.json({ apps, diagnostics: [] });
     }),
     http.post("*/v1/apps/commands", async ({ request }) => {
       const command = (await request.json()) as Record<string, unknown>;
@@ -105,40 +108,44 @@ function setup(
           coverage: { complete: false, errors: 1 },
         });
       apps = apps.filter((item) => item.manifest.app_id !== command.app_id);
+      bus.pushCatalog();
       return HttpResponse.json({ removed: true });
     }),
   );
   const store = setUpStore();
   store.dispatch(
-    updateConfig({ host: "web", lspUrl: "http://127.0.0.1:8001" }),
+    updateConfig({ host: "web", lspUrl: "http://127.0.0.1:9494" }),
   );
   stores.push(store);
+  bus.start(store);
   const dispatch = vi.spyOn(store, "dispatch");
   store.dispatch(setDockSection("apps"));
   store.dispatch(setDockOpen(false));
-  const view = render(
+  const panes = (showRail: boolean) => (
     <>
-      <AppRail />
+      {showRail && <AppRail />}
       <Dock />
-    </>,
-    { store },
+    </>
   );
+  const view = render(panes(true), { store });
   return {
     ...view,
+    showRail: (show: boolean) => view.rerender(panes(show)),
     store,
     dispatch,
     commands,
     metadataReads,
-    reads: () => reads,
+    bus,
+    resets: () => bus.controls.flatMap(({ reset }) => reset ?? []).length,
     setApps: (value: CatalogApp[]) => {
       apps = value;
+      bus.pushCatalog();
     },
   };
 }
 
 it("has a single Apps launcher and named grid; opening dispatches the coordinator intent and keeps the desktop dock", async () => {
   const view = setup();
-  await waitFor(() => expect(view.reads()).toBe(1));
   expect(screen.getAllByRole("button")).toHaveLength(1);
   expect(
     screen.queryByRole("button", { name: "Open Focus timer" }),
@@ -150,7 +157,7 @@ it("has a single Apps launcher and named grid; opening dispatches the coordinato
     "apps",
   );
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  expect(screen.getByRole("list", { name: "Apps" })).toHaveTextContent(
+  expect(await screen.findByRole("list", { name: "Apps" })).toHaveTextContent(
     "Focus timer",
   );
   expect(
@@ -232,29 +239,86 @@ it("keeps tile actions icon-only, decorative and keyboard accessible with draft 
   expect(view.dispatch).not.toHaveBeenCalledWith(
     openRailApp({ appId: "board", name: "Planning board" }),
   );
-  const before = view.reads();
+  const before = view.resets();
   await view.user.click(screen.getByRole("button", { name: "Refresh apps" }));
-  await waitFor(() => expect(view.reads()).toBeGreaterThan(before));
+  await waitFor(() => expect(view.resets()).toBeGreaterThan(before));
 });
 
 it("keeps the launcher enabled for an empty catalog and handles tool open requests while closed", async () => {
-  const view = setup([]);
-  await waitFor(() => expect(view.reads()).toBe(1));
+  const historic = {
+    generation: "generation",
+    seq: 1,
+    kind: "view_request",
+    data: { method: "open", app_id: "historic" },
+  };
+  const view = setup([], appViews([historic]));
   const button = screen.getByRole("button", { name: "Apps" });
   expect(button).toBeEnabled();
+  await waitFor(() =>
+    expect(view.bus.viewInterest(undefined, false)).toBeDefined(),
+  );
+  const live = {
+    ...historic,
+    seq: 2,
+    data: { method: "open", app_id: "tool-app" },
+  };
+  act(() => {
+    view.bus.pushOpen(live);
+    view.bus.pushViews({ ...appViews(), open_watermark: 2 }, undefined, false);
+    view.bus.pushOpen(live);
+  });
+  await waitFor(() =>
+    expect(
+      view.dispatch.mock.calls
+        .filter(([action]) => openRequestedApp.match(action))
+        .map(([action]) => action),
+    ).toEqual([openRequestedApp({ appId: "tool-app", name: "App" })]),
+  );
+  await view.user.click(button);
+  expect(await screen.findByText(/No apps yet/)).toBeInTheDocument();
+});
+
+it("ignores a retained open delta when the rail remounts", async () => {
+  const view = setup([]);
+  await waitFor(() =>
+    expect(view.bus.viewInterest(undefined, false)).toBeDefined(),
+  );
+  const event = {
+    generation: "opens",
+    seq: 1,
+    kind: "view_request",
+    data: { method: "open", app_id: "one" },
+  };
+  act(() => view.bus.pushOpen(event));
+  await waitFor(() =>
+    expect(view.dispatch).toHaveBeenCalledWith(
+      openRequestedApp({ appId: "one", name: "App" }),
+    ),
+  );
+  view.showRail(false);
+  await waitFor(() =>
+    expect(view.bus.viewInterest(undefined, false)).toBeUndefined(),
+  );
+  view.dispatch.mockClear();
+  view.showRail(true);
+  await waitFor(() =>
+    expect(view.bus.viewInterest(undefined, false)).toBeDefined(),
+  );
+  expect(view.dispatch).not.toHaveBeenCalledWith(
+    openRequestedApp({ appId: "one", name: "App" }),
+  );
   act(() =>
-    publishAppEvent({
-      generation: "generation",
-      seq: 1,
-      kind: "view_request",
-      data: { method: "open", app_id: "tool-app" },
+    view.bus.pushOpen({
+      ...event,
+      seq: 2,
+      data: { method: "open", app_id: "two" },
     }),
   );
-  expect(
-    view.dispatch.mock.calls.some(([action]) => typeof action === "function"),
-  ).toBe(true);
-  await view.user.click(button);
-  expect(screen.getByText(/No apps yet/)).toBeInTheDocument();
+  await waitFor(() =>
+    expect(view.dispatch).toHaveBeenCalledWith(
+      openRequestedApp({ appId: "two", name: "App" }),
+    ),
+  );
 });
 
 it("shows safe details, files, connectors and connected chats without tokens or payloads", async () => {
@@ -319,17 +383,7 @@ it("cancels without mutation and confirms the selected immutable draft revision 
   view.setApps([
     { ...app("timer", "Changed name"), revision: "changed-draft" },
   ]);
-  await act(async () => {
-    await view.store
-      .dispatch(
-        appsApi.endpoints.getApps.initiate(
-          view.store.getState().chat.current_thread_id,
-          { forceRefetch: true },
-        ),
-      )
-      .unwrap();
-  });
-  const before = view.reads();
+  const before = view.resets();
   await view.user.click(
     screen.getByRole("button", { name: "Confirm removal" }),
   );
@@ -340,7 +394,7 @@ it("cancels without mutation and confirms the selected immutable draft revision 
       expected_revision: "draft-timer",
     }),
   );
-  await waitFor(() => expect(view.reads()).toBeGreaterThan(before));
+  expect(view.resets()).toBe(before);
   expect(await screen.findByText(/No apps yet/)).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Refresh apps" })).toHaveFocus();
 });
@@ -358,14 +412,14 @@ it("keeps failed removals honest and retryable without invalidating the catalog"
   await view.user.click(
     await screen.findByRole("button", { name: "Remove Focus timer" }),
   );
-  const before = view.reads();
+  const before = view.resets();
   await view.user.click(
     screen.getByRole("button", { name: "Confirm removal" }),
   );
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "could not be confirmed",
   );
-  expect(view.reads()).toBe(before);
+  expect(view.resets()).toBe(before);
   await view.user.click(screen.getByRole("button", { name: "Retry removal" }));
   await waitFor(() => expect(attempts).toBe(2));
   await view.user.click(screen.getByRole("button", { name: "Cancel" }));
@@ -431,22 +485,26 @@ it("uses the existing narrow dock Sheet and closes it when opening an app", asyn
   );
 });
 
-it("uses the focused workspace chat instead of the current thread for both catalog readers", async () => {
+it("subscribes to a single project-wide catalog across focused chats", async () => {
   vi.spyOn(workspace, "selectFocusedWorkspaceChatId").mockReturnValue(
     "focused-agent",
   );
   const view = setup();
-  await waitFor(() => expect(view.reads()).toBe(1));
   expect(view.store.getState().chat.current_thread_id).not.toBe(
     "focused-agent",
   );
   await view.user.click(screen.getByRole("button", { name: "Apps" }));
   await screen.findByRole("button", { name: "Details for Focus timer" });
   expect(
-    appsApi.endpoints.getApps.select("focused-agent")(view.store.getState())
-      .isSuccess,
-  ).toBe(true);
-  expect(view.reads()).toBe(1);
+    view.bus.controls
+      .flatMap(({ replace }) => replace ?? [])
+      .filter(({ topic }) => topic === "apps.catalog"),
+  ).toEqual([
+    {
+      topic: "apps.catalog",
+      scope: { kind: "project", project_id: "project-test" },
+    },
+  ]);
 });
 
 it("keeps the narrow details panel open while navigation is pending or fails and closes only on success", async () => {

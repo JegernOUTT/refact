@@ -149,6 +149,11 @@ export const StreamRow: React.FC<StreamRowProps> = ({
         ) : (
           <span className={styles.title}>{item.title}</span>
         )}
+        {isChat && item.persistencePending && (
+          <span className={styles.chip} title="Chat changes are not saved yet">
+            Unsaved
+          </span>
+        )}
         {item.familyChildCount > 0 && (
           <span
             role="button"

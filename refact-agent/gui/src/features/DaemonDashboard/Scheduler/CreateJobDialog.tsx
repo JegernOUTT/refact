@@ -23,7 +23,6 @@ type CreateJobDialogProps = {
   workers: DaemonWorker[];
   taskCounts: Record<string, number | undefined>;
   wakingProjectId: string | null;
-  onCreated: (projectId: string) => void;
   onWake: (projectId: string) => void;
 };
 
@@ -41,7 +40,6 @@ export function CreateJobDialog({
   workers,
   taskCounts,
   wakingProjectId,
-  onCreated,
   onWake,
 }: CreateJobDialogProps) {
   const [projectId, setProjectId] = useState("");
@@ -70,7 +68,6 @@ export function CreateJobDialog({
         ...request,
         chat_id: "",
       });
-      onCreated(selected.project_id);
       onOpenChange(false);
     } catch (error) {
       setCreateError(error instanceof Error ? error.message : "Create failed");

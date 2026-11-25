@@ -119,14 +119,10 @@ fn runner(
                 "assistant".into(),
                 format!("generation {} done", record.run_generation),
             ));
-            let thread = session.lock().await.thread.clone();
-            crate::chat::trajectories::save_trajectory_as(app.gcx.clone(), &thread, &messages)
-                .await;
             crate::subchat::mirror_subchat_messages_into_session(&app, child, &messages).await;
+            session.lock().await.increment_version();
             crate::subchat::finish_stateful_subchat_session(&app, child, &config).await;
-            crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                .await
-                .unwrap();
+            crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
             if fail_first && record.run_generation == 1 {
                 return Err("recoverable interruption".into());
             }
@@ -615,13 +611,10 @@ async fn completed_child_continuation_lifetime_and_recovery() {
                     ));
                     None
                 };
-                let thread = session.lock().await.thread.clone();
-                crate::chat::trajectories::save_trajectory_as(gcx, &thread, &messages).await;
                 crate::subchat::mirror_subchat_messages_into_session(&app, child, &messages).await;
+                session.lock().await.increment_version();
                 crate::subchat::finish_stateful_subchat_session(&app, child, &config).await;
-                crate::chat::trajectories::flush_trajectory_for_session(app.clone(), session)
-                    .await
-                    .unwrap();
+                crate::chat::trajectories::wait_live_writer_for_test(&app, &session).await;
                 if let Some(error) = error {
                     return Err(error);
                 }

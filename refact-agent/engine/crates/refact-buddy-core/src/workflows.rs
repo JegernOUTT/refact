@@ -260,8 +260,8 @@ pub struct WorkflowTranscript {
 
 const MAX_ENTRIES: usize = 100;
 
-pub async fn append_workflow_entry(path: &Path, output_summary: &str, success: bool) {
-    append_workflow_entry_with_failure(path, output_summary, success, None).await;
+pub async fn append_workflow_entry(path: &Path, output_summary: &str, success: bool) -> bool {
+    append_workflow_entry_with_failure(path, output_summary, success, None).await
 }
 
 pub async fn append_workflow_entry_with_failure(
@@ -269,7 +269,7 @@ pub async fn append_workflow_entry_with_failure(
     output_summary: &str,
     success: bool,
     failure: Option<(&WorkflowFailureCategory, &str)>,
-) {
+) -> bool {
     let entry = WorkflowEntry {
         timestamp: Utc::now().to_rfc3339(),
         input_summary: String::new(),
@@ -303,7 +303,9 @@ pub async fn append_workflow_entry_with_failure(
             "buddy: failed to write workflow transcript {:?}: {}",
             path, e
         );
+        return false;
     }
+    true
 }
 
 #[cfg(test)]
@@ -359,16 +361,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workflow.json");
 
-        append_workflow_entry_with_failure(
-            &path,
-            "model unavailable: refact/gpt-4.1-nano",
-            false,
-            Some((
-                &WorkflowFailureCategory::ModelUnavailable,
-                "Model unavailable",
-            )),
-        )
-        .await;
+        assert!(
+            append_workflow_entry_with_failure(
+                &path,
+                "model unavailable: refact/gpt-4.1-nano",
+                false,
+                Some((
+                    &WorkflowFailureCategory::ModelUnavailable,
+                    "Model unavailable",
+                )),
+            )
+            .await
+        );
 
         let value: serde_json::Value =
             serde_json::from_str(&tokio::fs::read_to_string(path).await.unwrap()).unwrap();

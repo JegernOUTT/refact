@@ -1,4 +1,4 @@
-schema_version: 28
+schema_version: 29
 id: setup_modes
 title: Setup Modes
 description: Guided setup for project-specific chat modes
@@ -7,7 +7,6 @@ specific: true
 
 thread_defaults:
   include_project_info: true
-  checkpoints_enabled: false
   auto_approve_editing_tools: false
   auto_approve_dangerous_commands: false
 
@@ -68,7 +67,7 @@ prompt: |
   - `plan_template: |` — optional template for a goal-owned plan; not a standalone plan document or separate plan authority.
   - `tools: [<tool>, ...]` — the exact tool allowlist for the mode.
   - `allow_integrations: <bool>`, `allow_mcp: <bool>`, `allow_subagents: <bool>` — permissions for additional tool categories (default false), not absolute denial of explicitly listed native tools; listing builtin `subagent` can expose it even when `allow_subagents` is false. Narrow the exact tools and child tools deliberately.
-  - `thread_defaults:` — `include_project_info`, `checkpoints_enabled`, `auto_approve_editing_tools`, `auto_approve_dangerous_commands` (all optional bools).
+  - `thread_defaults:` — `include_project_info`, `auto_approve_editing_tools`, `auto_approve_dangerous_commands` (all optional bools).
   - `ui:` — `order: <int>` (sort position) and `tags: [..]`.
   - `model_defaults:` — optional per-preset model prefs under `default:`, `light:`, `thinking:`, each accepting
     `model`, `max_new_tokens`, `temperature`, `top_p`, `boost_reasoning`, `reasoning_effort`, `thinking_budget`,
@@ -139,7 +138,6 @@ prompt: |
   specific: false
   thread_defaults:
     include_project_info: true
-    checkpoints_enabled: false
     auto_approve_editing_tools: false
     auto_approve_dangerous_commands: false
   ui:

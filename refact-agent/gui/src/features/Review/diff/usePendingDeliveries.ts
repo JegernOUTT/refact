@@ -8,12 +8,7 @@ export function usePendingDeliveries(
     { reviewId },
     { skip: !enabled },
   );
-  const pending = new Set(
+  return new Set(
     (data ?? []).filter((d) => !d.delivered).map((d) => d.contribution_id),
   );
-  useGetReviewDeliveriesQuery(
-    { reviewId },
-    { skip: !enabled || pending.size === 0, pollingInterval: 3000 },
-  );
-  return pending;
 }

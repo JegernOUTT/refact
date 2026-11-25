@@ -1,3 +1,4 @@
+import { useBusProjection } from "./eventBus/store";
 import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
 import { RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
@@ -88,24 +89,7 @@ export const projectInformationApi = createApi({
       return headers;
     },
   }),
-  tagTypes: ["ProjectInformation"],
   endpoints: (builder) => ({
-    getProjectInformation: builder.query<ProjectInformationConfig, undefined>({
-      queryFn: async (_args, api, _opts, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: buildApiUrlFromState(state, "/v1/project-information"),
-        });
-        if (result.error) {
-          return { error: result.error };
-        }
-        return {
-          data:
-            (result.data as ProjectInformationConfig | null) ?? DEFAULT_CONFIG,
-        };
-      },
-      providesTags: ["ProjectInformation"],
-    }),
     saveProjectInformation: builder.mutation<
       undefined,
       ProjectInformationConfig
@@ -121,24 +105,6 @@ export const projectInformationApi = createApi({
           return { error: result.error };
         }
         return { data: undefined };
-      },
-      // Optimistically write the saved config into the cached query so the
-      // dialog never has to refetch (and never flashes) after a save.
-      onQueryStarted: async (config, { dispatch, queryFulfilled }) => {
-        const patch = dispatch(
-          projectInformationApi.util.updateQueryData(
-            "getProjectInformation",
-            undefined,
-            (draft) => {
-              Object.assign(draft, config);
-            },
-          ),
-        );
-        try {
-          await queryFulfilled;
-        } catch {
-          patch.undo();
-        }
       },
     }),
     getProjectInformationPreview: builder.mutation<
@@ -162,7 +128,15 @@ export const projectInformationApi = createApi({
 });
 
 export const {
-  useGetProjectInformationQuery,
   useSaveProjectInformationMutation,
   useGetProjectInformationPreviewMutation,
 } = projectInformationApi;
+
+export function useGetProjectInformationQuery(
+  _arg?: undefined,
+  options?: { skip?: boolean },
+) {
+  return useBusProjection<ProjectInformationConfig>(
+    options?.skip ? undefined : { topic: "settings.project-information" },
+  );
+}

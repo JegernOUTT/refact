@@ -6,16 +6,82 @@ import {
   INTEGRATION_GET_URL,
   INTEGRATION_MCP_LOGS_PATH,
   INTEGRATION_SAVE_URL,
-  INTEGRATIONS_URL,
 } from "./consts";
 import { isDetailMessage } from "./commands";
-import { buildApiUrlFromState } from "./apiUrl";
+import {
+  buildApiUrlFromState,
+  getEngineEndpointIdentity,
+  hasUsableEngineEndpoint,
+} from "./apiUrl";
 import { invalidatePrivacyPolicyAfter } from "./privacy";
+import { selectBusProjection, useBusProjection } from "./eventBus/store";
+import type { ProjectConfigEntry } from "./mcpMarketplace";
+
+type GetIntegrationState = () => RootState;
+const integrationScopes = new WeakMap<
+  GetIntegrationState,
+  {
+    config: RootState["config"];
+    project: RootState["current_project"];
+    identity: RootState["eventBus"]["identity"];
+    source: string;
+    generation: number;
+    usable: boolean;
+  }
+>();
+
+export function getIntegrationScope(getState: GetIntegrationState) {
+  const {
+    config,
+    current_project: project,
+    eventBus: { identity },
+  } = getState();
+  const previous = integrationScopes.get(getState);
+  if (
+    previous?.config === config &&
+    previous.project === project &&
+    previous.identity === identity
+  ) {
+    return previous.usable ? previous.generation : null;
+  }
+
+  const source = JSON.stringify([
+    getEngineEndpointIdentity(config),
+    identity,
+    config.host,
+    config.currentWorkspaceName,
+    project.projectRoot,
+    project.workspaceRoots,
+    project.name,
+  ]);
+  const generation =
+    previous?.source === source &&
+    (previous.config.apiKey ?? "") === (config.apiKey ?? "")
+      ? previous.generation
+      : (previous?.generation ?? 0) + 1;
+  const usable = hasUsableEngineEndpoint(config);
+  integrationScopes.set(getState, {
+    config,
+    project,
+    identity,
+    source,
+    generation,
+    usable,
+  });
+
+  return usable ? generation : null;
+}
+
+type ScopedIntegrationPath = { configPath: string; scope: number };
+
+export const STALE_INTEGRATION_SCOPE = "Integration attachment changed";
+const staleIntegrationScope = () => ({
+  error: { status: "CUSTOM_ERROR" as const, error: STALE_INTEGRATION_SCOPE },
+});
 
 // TODO: Cache invalidation logic.
 export const integrationsApi = createApi({
   reducerPath: "integrationsApi",
-  tagTypes: ["INTEGRATIONS", "INTEGRATION", "MCP_OAUTH"],
   baseQuery: fetchBaseQuery({
     prepareHeaders: (headers, api) => {
       const getState = api.getState as () => RootState;
@@ -28,48 +94,29 @@ export const integrationsApi = createApi({
     },
   }),
   endpoints: (builder) => ({
-    getAllIntegrations: builder.query<IntegrationWithIconResponse, undefined>({
-      providesTags: ["INTEGRATIONS"],
-      async queryFn(_arg, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, INTEGRATIONS_URL);
-        const response = await baseQuery({
-          url,
-          ...extraOptions,
-        });
-
-        if (response.error) {
-          return { error: response.error };
-        }
-
-        if (!isIntegrationWithIconResponse(response.data)) {
-          return {
-            error: {
-              status: "CUSTOM_ERROR",
-              error: "Failed to parse integrations response",
-              data: response.data,
-            },
-          };
-        }
-        return { data: response.data };
-      },
-    }),
-
-    getMCPLogsByPath: builder.query<MCPLogsResponse, string>({
-      providesTags: (_result, _error, arg) => [
-        { type: "INTEGRATION", id: arg },
-      ],
-      async queryFn(pathArg, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
+    getMCPLogsByPath: builder.mutation<MCPLogsResponse, ScopedIntegrationPath>({
+      async queryFn(
+        { configPath, scope },
+        { getState },
+        extraOptions,
+        baseQuery,
+      ) {
+        const getIntegrationState = getState as GetIntegrationState;
+        if (getIntegrationScope(getIntegrationState) !== scope)
+          return staleIntegrationScope();
+        const state = getIntegrationState();
         const url = buildApiUrlFromState(state, INTEGRATION_MCP_LOGS_PATH);
         const response = await baseQuery({
           url,
           method: "POST",
           body: {
-            config_path: pathArg,
+            config_path: configPath,
           },
           ...extraOptions,
         });
+
+        if (getIntegrationScope(getIntegrationState) !== scope)
+          return staleIntegrationScope();
 
         if (response.error) {
           return { error: response.error };
@@ -89,7 +136,7 @@ export const integrationsApi = createApi({
           return {
             error: {
               status: "CUSTOM_ERROR",
-              error: "Failed to get MCP logs for integration: " + pathArg,
+              error: "Failed to get MCP logs for integration: " + configPath,
               data: response.data,
             },
           };
@@ -101,21 +148,41 @@ export const integrationsApi = createApi({
       },
     }),
 
-    getIntegrationByPath: builder.query<Integration, string>({
-      providesTags: (_result, _error, arg) => [
-        { type: "INTEGRATION", id: arg },
-      ],
-      async queryFn(pathArg, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
+    getIntegrationByPath: builder.query<
+      Integration,
+      string | ScopedIntegrationPath
+    >({
+      keepUnusedDataFor: 0,
+      async queryFn(
+        arg,
+        { getState },
+        extraOptions,
+        baseQuery,
+      ): Promise<
+        | { data: Integration }
+        | { error: import("@reduxjs/toolkit/query").FetchBaseQueryError }
+      > {
+        const path = typeof arg === "string" ? arg : arg.configPath;
+        const getIntegrationState = getState as GetIntegrationState;
+        const isCurrent = () =>
+          typeof arg === "string" ||
+          getIntegrationScope(getIntegrationState) === arg.scope;
+        if (!isCurrent()) return staleIntegrationScope();
+        const state = getIntegrationState();
+        const catalog = selectBusProjection<IntegrationCatalog>(state, {
+          topic: "integrations.catalog",
+        });
         const url = buildApiUrlFromState(state, INTEGRATION_GET_URL);
         const response = await baseQuery({
           url,
           method: "POST",
           body: {
-            integr_config_path: pathArg,
+            integr_config_path: path,
           },
           ...extraOptions,
         });
+
+        if (!isCurrent()) return staleIntegrationScope();
 
         if (response.error) {
           return { error: response.error };
@@ -125,14 +192,23 @@ export const integrationsApi = createApi({
           return {
             error: {
               status: "CUSTOM_ERROR",
-              error: "Failed to parse integration response for: " + pathArg,
+              error: "Failed to parse integration response for: " + path,
               data: response.data,
             },
           };
         }
 
+        const detail = response.data;
         return {
-          data: response.data,
+          data: {
+            ...detail,
+            catalog_revision:
+              catalog?.integrations.find(
+                (row) =>
+                  row.integr_config_path === path ||
+                  row.integr_config_path === detail.integr_config_path,
+              )?.revision ?? null,
+          },
         };
       },
     }),
@@ -141,9 +217,6 @@ export const integrationsApi = createApi({
       unknown,
       { filePath: string; values: Integration["integr_values"] }
     >({
-      invalidatesTags: (_result, _error, args) => [
-        { type: "INTEGRATION", id: args.filePath },
-      ],
       async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
         await invalidatePrivacyPolicyAfter(queryFulfilled, dispatch);
       },
@@ -164,9 +237,6 @@ export const integrationsApi = createApi({
       },
     }),
     deleteIntegration: builder.query<unknown, string>({
-      providesTags: (_result, _error, arg) => [
-        { type: "INTEGRATION", id: arg },
-      ],
       async onQueryStarted(_arg, { dispatch, queryFulfilled }) {
         await invalidatePrivacyPolicyAfter(queryFulfilled, dispatch);
       },
@@ -224,7 +294,6 @@ export const integrationsApi = createApi({
       { success: boolean },
       { session_id: string; code: string }
     >({
-      invalidatesTags: [{ type: "MCP_OAUTH" }],
       async queryFn(arg, api, extraOptions, baseQuery) {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, "/v1/mcp/oauth/exchange");
@@ -243,9 +312,6 @@ export const integrationsApi = createApi({
       { success: boolean },
       { config_path: string }
     >({
-      invalidatesTags: (_result, _error, arg) => [
-        { type: "MCP_OAUTH", id: arg.config_path },
-      ],
       async queryFn(arg, api, extraOptions, baseQuery) {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, "/v1/mcp/oauth/logout");
@@ -264,7 +330,6 @@ export const integrationsApi = createApi({
       { cancelled: boolean },
       { session_id: string }
     >({
-      invalidatesTags: ["MCP_OAUTH"],
       async queryFn(arg, api, extraOptions, baseQuery) {
         const state = api.getState() as RootState;
         const url = buildApiUrlFromState(state, "/v1/mcp/oauth/cancel");
@@ -276,21 +341,6 @@ export const integrationsApi = createApi({
         });
         if (response.error) return { error: response.error };
         return { data: response.data as { cancelled: boolean } };
-      },
-    }),
-
-    mcpOauthStatus: builder.query<MCPOAuthStatusResponse, string>({
-      providesTags: (_result, _error, configPath) => [
-        { type: "MCP_OAUTH", id: configPath },
-      ],
-      async queryFn(configPath, api, extraOptions, baseQuery) {
-        const state = api.getState() as RootState;
-        const url = buildApiUrlFromState(state, "/v1/mcp/oauth/status", {
-          config_path: configPath,
-        });
-        const response = await baseQuery({ ...extraOptions, url });
-        if (response.error) return { error: response.error };
-        return { data: response.data as MCPOAuthStatusResponse };
       },
     }),
   }),
@@ -329,6 +379,7 @@ export type IntegrationFieldValue =
   | ToolConfirmation;
 
 export type Integration = {
+  catalog_revision?: string | null;
   project_path: string;
   integr_name: string;
   integr_config_path: string;
@@ -580,6 +631,8 @@ export type IntegrationWithIconRecord = {
   when_isolated: boolean;
   // unparsed: unknown;
   wasOpenedThroughChat?: boolean;
+  revision?: string;
+  oauth_resource_id?: string;
 };
 
 export type IntegrationWithIconRecordAndAddress = IntegrationWithIconRecord & {
@@ -596,7 +649,8 @@ export type NotConfiguredIntegrationWithIconRecord = {
   on_your_laptop: boolean;
   when_isolated: boolean;
   commandName?: string;
-  wasOpenedThroughChat?: boolean; // to manage buttons, we need to address rather intermediate page was opened through chat or not
+  wasOpenedThroughChat?: boolean;
+  revision?: string; // to manage buttons, we need to address rather intermediate page was opened through chat or not
   // unparsed: unknown;
 };
 
@@ -698,8 +752,19 @@ function isYamlError(json: unknown): json is YamlError {
 
 export type IntegrationWithIconResponse = {
   integrations: IntegrationWithIconRecord[];
-  error_log: YamlError[];
+  error_log?: YamlError[];
 };
+
+export type IntegrationCatalog = IntegrationWithIconResponse & {
+  project_configs: ProjectConfigEntry[];
+  truncated: boolean;
+};
+
+export function useIntegrationCatalog(enabled = true) {
+  return useBusProjection<IntegrationCatalog>(
+    enabled ? { topic: "integrations.catalog" } : undefined,
+  );
+}
 
 export function isIntegrationWithIconResponse(
   json: unknown,

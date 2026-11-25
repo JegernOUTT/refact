@@ -7,7 +7,7 @@ import {
 } from "../../../hooks/useProvidersQuery";
 
 import { setInformation } from "../../Errors/informationSlice";
-import { providersApi, ProviderListItem } from "../../../services/refact";
+import type { ProviderListItem } from "../../../services/refact";
 
 import { getProviderName } from "../getProviderName";
 
@@ -40,14 +40,7 @@ export function useProviderPreview(
         setIsSavingProvider(false);
         return;
       }
-      const actions = [
-        setInformation(`Provider ${providerName} updated successfully`),
-        providersApi.util.invalidateTags([
-          "PROVIDER",
-          { type: "PROVIDERS", id: "LIST" },
-        ]),
-      ];
-      actions.forEach((action) => dispatch(action));
+      dispatch(setInformation(`Provider ${providerName} updated successfully`));
       setIsSavingProvider(false);
     },
     [dispatch, updateProvider],
@@ -69,7 +62,6 @@ export function useProviderPreview(
             providerName,
           )}'s Provider configuration was deleted successfully`,
         ),
-        providersApi.util.resetApiState(),
       ];
 
       actions.forEach((action) => dispatch(action));

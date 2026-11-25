@@ -202,6 +202,7 @@ pub struct FileIndexStatus {
 pub struct FileIndex {
     entries: StdRwLock<HashMap<PathBuf, Option<FileFacts>>>,
     identities: StdRwLock<HashMap<(u64, u64), Vec<PathBuf>>>,
+    file_count: AtomicUsize,
     bytes: AtomicU64,
     cap_bytes: AtomicU64,
     state: AtomicU8,
@@ -217,8 +218,10 @@ pub struct FileIndex {
     subtree_scan_hook: std::sync::Mutex<Option<SubtreeScanHook>>,
     generation: AtomicU64,
     built_roots: StdRwLock<Vec<PathBuf>>,
+    attempt_roots: StdRwLock<Vec<PathBuf>>,
     pending_watcher_drops: AtomicU64,
     processed_watcher_drops: AtomicU64,
+    status_changed: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for FileIndex {
@@ -232,6 +235,7 @@ impl FileIndex {
         Self {
             entries: StdRwLock::new(HashMap::new()),
             identities: StdRwLock::new(HashMap::new()),
+            file_count: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
             cap_bytes: AtomicU64::new(cap_bytes),
             state: AtomicU8::new(FileIndexState::Cold.as_u8()),
@@ -247,8 +251,16 @@ impl FileIndex {
             subtree_scan_hook: std::sync::Mutex::new(None),
             generation: AtomicU64::new(0),
             built_roots: StdRwLock::new(Vec::new()),
+            attempt_roots: StdRwLock::new(Vec::new()),
             pending_watcher_drops: AtomicU64::new(0),
             processed_watcher_drops: AtomicU64::new(0),
+            status_changed: tokio::sync::watch::channel(()).0,
+        }
+    }
+
+    pub(crate) fn notify_status_changed(&self) {
+        if self.status_changed.receiver_count() != 0 {
+            self.status_changed.send_replace(());
         }
     }
 
@@ -258,6 +270,7 @@ impl FileIndex {
 
     fn set_state(&self, state: FileIndexState) {
         self.state.store(state.as_u8(), Ordering::Relaxed);
+        crate::event_bus::workspace_topics::file_inventory_changed();
     }
 
     pub fn get(&self, path: &Path) -> Option<FileFacts> {
@@ -315,17 +328,32 @@ impl FileIndex {
         {
             self.skipped_over_cap.fetch_add(1, Ordering::Relaxed);
             self.set_state(FileIndexState::Degraded);
+            self.notify_status_changed();
             return false;
         } else {
             guard.insert(path.to_path_buf(), facts);
             self.bytes.fetch_add(cost, Ordering::Relaxed);
             None
         };
+        match (previous.flatten().is_some(), facts.is_some()) {
+            (false, true) => { self.file_count.fetch_add(1, Ordering::Relaxed); }
+            (true, false) => { self.file_count.fetch_sub(1, Ordering::Relaxed); }
+            _ => {}
+        }
+        let hard_link = |facts: Option<FileFacts>| {
+            facts.filter(|facts| facts.nlink > 1).map(|facts| (facts.dev, facts.ino))
+        };
+        let status_changed = previous.is_none()
+            || previous.flatten().is_some() != facts.is_some()
+            || hard_link(previous.flatten()) != hard_link(facts);
         if let Some(Some(previous)) = previous {
             self.identity_forget(path, &previous);
         }
         if let Some(facts) = facts {
             self.identity_record(path, &facts);
+        }
+        if status_changed {
+            self.notify_status_changed();
         }
         true
     }
@@ -337,8 +365,10 @@ impl FileIndex {
             let cost = entry_cost(path).min(self.bytes.load(Ordering::Relaxed));
             self.bytes.fetch_sub(cost, Ordering::Relaxed);
             if let Some(facts) = facts {
+                self.file_count.fetch_sub(1, Ordering::Relaxed);
                 self.identity_forget(path, &facts);
             }
+            self.notify_status_changed();
         }
     }
 
@@ -373,6 +403,7 @@ impl FileIndex {
         let _entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.set_state(FileIndexState::Degraded);
+        self.notify_status_changed();
     }
 
     pub fn observe_watcher_drops(&self, dropped: u64) -> bool {
@@ -383,6 +414,7 @@ impl FileIndex {
         self.pending_watcher_drops.store(dropped, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.set_state(FileIndexState::Degraded);
+        self.notify_status_changed();
         true
     }
 
@@ -524,7 +556,11 @@ impl FileIndex {
         if roots.is_empty() {
             return;
         }
-        self.lock_schedule().wanted.get_or_insert(roots);
+        let mut schedule = self.lock_schedule();
+        if schedule.wanted.is_none() {
+            schedule.wanted = Some(roots);
+            self.notify_status_changed();
+        }
     }
 
     #[cfg(test)]
@@ -598,26 +634,24 @@ impl FileIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.entries
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .values()
-            .filter(|facts| facts.is_some())
-            .count()
+        self.file_count.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn begin_build(&self) {
+    fn begin_build_for_roots(&self, roots: &[PathBuf]) {
         let _entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        *self.attempt_roots.write().unwrap_or_else(|p| p.into_inner()) = roots.to_vec();
+        self.last_attempt_outcome.store(0, Ordering::Relaxed);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.set_state(FileIndexState::Building);
         self.skipped_over_cap.store(0, Ordering::Relaxed);
         self.scanned.store(0, Ordering::Relaxed);
         self.started_at_ms.store(now_ms(), Ordering::Relaxed);
         self.finished_at_ms.store(0, Ordering::Relaxed);
+        self.notify_status_changed();
     }
 
     pub fn finish_build(&self) {
@@ -627,6 +661,7 @@ impl FileIndex {
             self.set_state(FileIndexState::Ready);
         }
         self.finished_at_ms.store(now_ms(), Ordering::Relaxed);
+        self.notify_status_changed();
     }
 
     fn end_attempt(&self, outcome: FileIndexWalkOutcome) {
@@ -634,6 +669,7 @@ impl FileIndex {
         self.last_attempt_outcome
             .store(outcome.as_u8(), Ordering::Relaxed);
         self.finished_at_ms.store(now_ms(), Ordering::Relaxed);
+        self.notify_status_changed();
     }
 
     fn last_attempt_outcome(&self) -> FileIndexWalkOutcome {
@@ -652,11 +688,17 @@ impl FileIndex {
         }
         let mut schedule = self.lock_schedule();
         schedule.wanted = Some(roots);
-        Self::take_due_walk(&mut schedule, now_ms)
+        let due = Self::take_due_walk(&mut schedule, now_ms);
+        self.notify_status_changed();
+        due
     }
 
     pub(crate) fn poll_walk_at(&self, now_ms: u64) -> Option<Vec<PathBuf>> {
-        Self::take_due_walk(&mut self.lock_schedule(), now_ms)
+        let due = Self::take_due_walk(&mut self.lock_schedule(), now_ms);
+        if due.is_some() {
+            self.notify_status_changed();
+        }
+        due
     }
 
     fn take_due_walk(schedule: &mut WalkSchedule, now_ms: u64) -> Option<Vec<PathBuf>> {
@@ -700,25 +742,74 @@ impl FileIndex {
             outcome,
         });
         schedule.running = false;
-        if shutdown {
-            return None;
-        }
-        Self::take_due_walk(&mut schedule, ended_ms)
+        let next = if shutdown {
+            None
+        } else {
+            Self::take_due_walk(&mut schedule, ended_ms)
+        };
+        self.notify_status_changed();
+        next
     }
 
     pub fn status(&self) -> FileIndexStatus {
+        self.status_for_roots(None).expect("unscoped status is available")
+    }
+
+    fn status_for_roots(&self, roots: Option<&[PathBuf]>) -> Option<FileIndexStatus> {
+        let entries = self.entries.read().unwrap_or_else(|p| p.into_inner());
+        let same_roots = |a: &[PathBuf], b: &[PathBuf]| {
+            a.len() == b.len() && a.iter().all(|root| b.contains(root))
+        };
+        let (file_count, hard_linked_identities, bytes) = if let Some(roots) = roots {
+            let attempted = self.attempt_roots.read().unwrap_or_else(|p| p.into_inner());
+            if roots.is_empty() || !same_roots(roots, &attempted) {
+                return None;
+            }
+            let mut files = 0;
+            let mut bytes = 0;
+            let mut identities = std::collections::HashSet::new();
+            for (path, facts) in entries.iter() {
+                if !roots.iter().any(|root| path.starts_with(root)) {
+                    continue;
+                }
+                bytes += entry_cost(path);
+                if let Some(facts) = facts {
+                    files += 1;
+                    if facts.nlink > 1 {
+                        identities.insert((facts.dev, facts.ino));
+                    }
+                }
+            }
+            (files, identities.len(), bytes)
+        } else {
+            (
+                self.len(),
+                self.identities.read().unwrap_or_else(|p| p.into_inner()).len(),
+                self.bytes.load(Ordering::Relaxed),
+            )
+        };
         let skipped = self.skipped_over_cap.load(Ordering::Relaxed);
         let state = self.state();
         let complete = skipped == 0 && state == FileIndexState::Ready;
         let (last_outcome, last_duration, consecutive, running, pending, not_before) = {
             let schedule = self.lock_schedule();
+            let last = schedule.last.as_ref().filter(|last| {
+                roots.is_none_or(|roots| same_roots(roots, &last.roots))
+            });
+            let outcome = if roots.is_some() {
+                FileIndexWalkOutcome::from_u8(self.last_attempt_outcome.load(Ordering::Relaxed))
+            } else {
+                last.map(|last| last.outcome)
+            };
             (
-                schedule.last.as_ref().map(|last| last.outcome),
-                schedule.last.as_ref().map_or(0, |last| last.duration_ms),
-                schedule.consecutive_incomplete,
-                schedule.running,
-                schedule.wanted.is_some(),
-                schedule.not_before_ms(),
+                outcome,
+                last.map_or(0, |last| last.duration_ms),
+                last.map_or(0, |_| schedule.consecutive_incomplete),
+                schedule.running && (roots.is_none() || state == FileIndexState::Building),
+                schedule.wanted.as_ref().is_some_and(|wanted| {
+                    roots.is_none_or(|roots| same_roots(roots, wanted))
+                }),
+                last.map_or(0, |_| schedule.not_before_ms()),
             )
         };
         let incomplete_reason = if complete {
@@ -739,15 +830,11 @@ impl FileIndex {
                 Some(FileIndexWalkOutcome::Shutdown) => FileIndexIncompleteReason::Shutdown,
             })
         };
-        FileIndexStatus {
+        Some(FileIndexStatus {
             state,
-            entries: self.len(),
-            hard_linked_identities: self
-                .identities
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .len(),
-            bytes: self.bytes.load(Ordering::Relaxed),
+            entries: file_count,
+            hard_linked_identities,
+            bytes,
             cap_bytes: self.cap_bytes.load(Ordering::Relaxed),
             scanned: self.scanned.load(Ordering::Relaxed),
             skipped_over_cap: skipped,
@@ -761,8 +848,52 @@ impl FileIndex {
             walk_running: running,
             rebuild_pending: pending,
             next_walk_not_before_ms: not_before,
-        }
+        })
     }
+}
+
+pub(crate) fn start_status_projection(gcx: &Arc<crate::global_context::GlobalContext>) {
+    let context = Arc::downgrade(gcx);
+    let closed = gcx.client_state.cancellation();
+    let mut changed = gcx.file_index.status_changed.subscribe();
+    let mut workspace = gcx.client_state.watch_indexing_workspace();
+    tokio::spawn(async move {
+        let mut roots = None;
+        let mut roots_generation = None;
+        loop {
+            {
+                let Some(gcx) = context.upgrade() else { return };
+                let generation = *workspace.borrow_and_update();
+                if roots_generation != Some(generation) {
+                    roots = Some(crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await);
+                    roots_generation = Some(generation);
+                }
+                let index = gcx.file_index.clone();
+                let check_roots = roots.clone();
+                let sample = tokio::task::spawn_blocking(move || {
+                    index.status_for_roots(check_roots.as_deref())
+                });
+                let status = tokio::select! {
+                    _ = closed.cancelled() => return,
+                    status = sample => status.ok().flatten(),
+                };
+                gcx.client_state.project_file_index(generation, status);
+            }
+            tokio::select! {
+                _ = closed.cancelled() => return,
+                result = workspace.changed() => {
+                    if result.is_err() { return }
+                    continue;
+                },
+                result = changed.changed() => if result.is_err() { return },
+            }
+            tokio::select! {
+                _ = closed.cancelled() => return,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+            }
+            changed.borrow_and_update();
+        }
+    });
 }
 
 /// A subtree scan runs only on a real directory whose canonical path equals the requested path
@@ -964,7 +1095,7 @@ fn build_attempt(
         index.merge_batch(batch);
     }
 
-    index.begin_build();
+    index.begin_build_for_roots(roots);
     index.set_touched_tracking(true);
     let generation = index.generation();
     let watcher_drops = index.pending_watcher_drops.load(Ordering::Relaxed);
@@ -1033,7 +1164,8 @@ fn build_attempt(
             FileIndexWalkOutcome::Invalidated
         }
     };
-    let cap_limited = staged.skipped_over_cap.load(Ordering::Relaxed) > 0;
+    let skipped = staged.skipped_over_cap.load(Ordering::Relaxed);
+    let cap_limited = skipped > 0;
     if walk_error || staged.state() == FileIndexState::Degraded {
         let mut entries = index.entries.write().unwrap_or_else(|p| p.into_inner());
         if generation != index.generation() {
@@ -1058,10 +1190,13 @@ fn build_attempt(
             entries.insert(path.clone(), facts);
             index.bytes.fetch_add(cost, Ordering::Relaxed);
             if let Some(facts) = facts {
+                index.file_count.fetch_add(1, Ordering::Relaxed);
                 index.identity_record(&path, &facts);
             }
         }
         index.generation.fetch_add(1, Ordering::SeqCst);
+        index.scanned.store(staged.scanned.load(Ordering::Relaxed), Ordering::Relaxed);
+        index.skipped_over_cap.fetch_max(skipped, Ordering::Relaxed);
         index.set_state(FileIndexState::Degraded);
         drop(entries);
         index.end_attempt(
@@ -1110,6 +1245,7 @@ fn build_attempt(
         .identities
         .into_inner()
         .unwrap_or_else(|p| p.into_inner());
+    index.file_count.store(staged.file_count.load(Ordering::Relaxed), Ordering::Relaxed);
     index
         .bytes
         .store(staged.bytes.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -1242,6 +1378,33 @@ fn spawn_walk_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_capped_new_walk_does_not_publish_previous_workspace_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let a = std::fs::canonicalize(a).unwrap();
+        let b = std::fs::canonicalize(b).unwrap();
+        let old_file = a.join("old.rs");
+        let cap = entry_cost(&a) + entry_cost(&old_file);
+        std::fs::write(&old_file, "fn old() {}\n").unwrap();
+        std::fs::write(b.join("the-new-file-is-longer-than-the-cap-allows.rs"), "fn new() {}\n").unwrap();
+        let index = FileIndex::new(cap);
+        let shutdown = AtomicBool::new(false);
+        build_blocking(&index, std::slice::from_ref(&a), &shutdown);
+        assert_eq!(index.status_for_roots(Some(std::slice::from_ref(&a))).unwrap().entries, 1);
+        build_blocking(&index, std::slice::from_ref(&b), &shutdown);
+        let next = index.status_for_roots(Some(&[b])).unwrap();
+        assert_eq!(next.state, FileIndexState::Degraded);
+        assert_eq!(next.incomplete_reason, Some(FileIndexIncompleteReason::CapLimited));
+        assert_eq!(next.entries, 0);
+        assert!(next.skipped_over_cap > 0);
+        assert!(index.status_for_roots(Some(&[a])).is_none());
+        assert_eq!(index.status().entries, 1);
+    }
 
     #[test]
     fn cap_is_reported_instead_of_silently_dropping_and_lookup_still_works() {

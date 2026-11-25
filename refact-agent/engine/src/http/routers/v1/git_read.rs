@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use axum::extract::{Query, RawQuery, State};
+use axum::extract::{Query, State};
 use axum::response::Json;
 use git2::Repository;
 use hyper::StatusCode;
@@ -29,38 +29,14 @@ pub struct RootQuery {
     pub root: Option<String>,
 }
 
-#[derive(Debug, Default)]
-pub struct DiffQuery {
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DiffQuery {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<String>,
     pub paths: Vec<String>,
     pub staged: bool,
     pub against_head: bool,
-}
-
-fn parse_query_bool(value: &str) -> Result<bool, String> {
-    match value {
-        "true" | "1" => Ok(true),
-        "false" | "0" | "" => Ok(false),
-        _ => Err(format!("Invalid boolean query value: {}", value)),
-    }
-}
-
-fn parse_diff_query(raw: Option<&str>) -> Result<DiffQuery, String> {
-    let mut query = DiffQuery::default();
-    for (key, value) in url::form_urlencoded::parse(raw.unwrap_or_default().as_bytes()) {
-        match key.as_ref() {
-            "root" => query.root = Some(value.into_owned()),
-            "path" => query.paths.push(value.into_owned()),
-            "staged" => query.staged = parse_query_bool(&value)?,
-            "against" => match value.as_ref() {
-                "head" | "HEAD" => query.against_head = true,
-                "index" | "" => query.against_head = false,
-                other => return Err(format!("Unsupported diff base: {}", other)),
-            },
-            _ => {}
-        }
-    }
-    Ok(query)
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,7 +188,7 @@ fn registered_worktree_root(
     requested: &Path,
 ) -> Option<PathBuf> {
     let worktrees_dir = dunce::canonicalize(cache_dir.join("worktrees")).ok()?;
-    crate::files_correction::registered_worktree_path_mappings(cache_dir)
+    crate::files_correction::registered_worktree_path_mappings_uncached(cache_dir)
         .iter()
         .filter_map(|mapping| {
             let root = dunce::canonicalize(&mapping.root).ok()?;
@@ -226,7 +202,7 @@ fn registered_worktree_root(
         .max_by_key(|root| root.components().count())
 }
 
-fn linked_checkout_matches(root: &Path, source: &Path) -> bool {
+pub(crate) fn linked_checkout_matches(root: &Path, source: &Path) -> bool {
     let (Ok(worktree), Ok(source_repository)) =
         (Repository::open(root), Repository::discover(source))
     else {
@@ -243,7 +219,7 @@ fn linked_checkout_matches(root: &Path, source: &Path) -> bool {
         && worktree_common_dir == common_dir(&source_repository)
 }
 
-pub(super) async fn selected_roots(
+pub(crate) async fn selected_roots(
     gcx: Arc<GlobalContext>,
     requested: Option<String>,
 ) -> Result<Vec<PathBuf>, (StatusCode, Json<Value>)> {
@@ -396,14 +372,48 @@ pub async fn handle_v1_git_status(
     collect_roots(roots, status_for_repo).await
 }
 
-pub async fn handle_v1_git_diff(
-    State(app): State<AppState>,
-    RawQuery(raw): RawQuery,
-) -> ApiResult<RootsResponse<GitDiffRoot>> {
-    let query = parse_diff_query(raw.as_deref())
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    validate_diff_paths(&query.paths).map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    let roots = selected_roots(app.gcx.clone(), query.root).await?;
+pub(crate) async fn project_git_status(
+    gcx: Arc<GlobalContext>,
+    selected: Vec<String>,
+) -> Result<RootsResponse<GitStatusRoot>, StatusCode> {
+    let mut roots = Vec::new();
+    if selected.is_empty() {
+        roots = selected_roots(gcx, None)
+            .await
+            .map_err(|(status, _)| status)?;
+    } else {
+        for requested in selected {
+            for root in selected_roots(gcx.clone(), Some(requested))
+                .await
+                .map_err(|(status, _)| status)?
+            {
+                if !roots.contains(&root) {
+                    roots.push(root);
+                }
+            }
+        }
+    }
+    collect_roots(roots, status_for_repo)
+        .await
+        .map(|Json(data)| data)
+        .map_err(|(status, _)| status)
+}
+
+#[derive(Serialize)]
+pub(crate) struct GitDiffProjection {
+    #[serde(flatten)]
+    diff: GitDiffRoot,
+    file_identities: std::collections::BTreeMap<String, super::git_write::DiffFileIdentity>,
+}
+
+pub(crate) async fn project_git_diff(
+    gcx: Arc<GlobalContext>,
+    query: DiffQuery,
+) -> Result<RootsResponse<GitDiffProjection>, StatusCode> {
+    validate_diff_paths(&query.paths).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let roots = selected_roots(gcx, query.root)
+        .await
+        .map_err(|(status, _)| status)?;
     let paths = query.paths;
     let base = if query.against_head {
         DiffBase::HeadToWorkdir
@@ -411,9 +421,29 @@ pub async fn handle_v1_git_diff(
         DiffBase::from(query.staged)
     };
     collect_roots(roots, move |root| {
-        diff_for_repo(root, paths.iter().map(String::as_str), base)
+        let file_identities = super::git_write::diff_file_identities(root, &paths)?;
+        let diff = diff_for_repo(root, paths.iter().map(String::as_str), base)?;
+        Ok(GitDiffProjection {
+            diff,
+            file_identities,
+        })
     })
     .await
+    .map(|Json(data)| data)
+    .map_err(|(status, _)| status)
+}
+
+pub(crate) async fn project_git_branches(
+    gcx: Arc<GlobalContext>,
+    root: Option<String>,
+) -> Result<RootsResponse<GitBranchesRoot>, StatusCode> {
+    let roots = selected_roots(gcx, root)
+        .await
+        .map_err(|(status, _)| status)?;
+    collect_roots(roots, branches_for_repo)
+        .await
+        .map(|Json(data)| data)
+        .map_err(|(status, _)| status)
 }
 
 pub async fn handle_v1_git_log(

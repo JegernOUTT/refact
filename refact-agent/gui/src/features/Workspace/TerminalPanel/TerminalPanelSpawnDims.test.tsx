@@ -3,6 +3,11 @@ import { http, HttpResponse } from "msw";
 import { useEffect } from "react";
 import { describe, expect, test, vi } from "vitest";
 
+import { execEventBus, execRow } from "../../../__fixtures__/execEventBus";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { server } from "../../../utils/mockServer";
 import { render } from "../../../utils/test-utils";
 import { TerminalPanel } from "./TerminalPanel";
@@ -32,6 +37,7 @@ const CONFIG_STATE = {
   config: {
     host: "web" as const,
     lspPort: 8001,
+    engineServed: true,
     apiKey: null,
     themeProps: {},
   },
@@ -41,20 +47,14 @@ describe("TerminalPanel spawn dimensions", () => {
   test("spawn body carries the current fitted rows and cols", async () => {
     const spawnBodies: unknown[] = [];
     server.use(
-      http.get("*/v1/exec/list", () =>
-        HttpResponse.json({
-          processes: [
-            {
-              process_id: "seed-1234567",
-              status: "running",
-              command_preview: "/bin/zsh",
-              created_at_ms: 1,
-              tty: true,
-              service_name: null,
-            },
-          ],
-        }),
-      ),
+      ...execEventBus((key) =>
+        key.topic === "exec.list"
+          ? {
+              type: "snapshot",
+              payload: { processes: [execRow("seed-1234567")] },
+            }
+          : undefined,
+      ).handlers,
       http.post("*/v1/exec/spawn", async ({ request }) => {
         spawnBodies.push(await request.json());
         return HttpResponse.json({
@@ -91,6 +91,7 @@ describe("TerminalPanel spawn dimensions", () => {
       }),
     );
     store.dispatch(openTab(makeSurfaceKey("chat", "chat-a")));
+    store.dispatch(startEventBus());
     const seedTab = await screen.findByRole("tab", {
       name: /\/bin\/zsh · seed-123/i,
     });
@@ -110,5 +111,6 @@ describe("TerminalPanel spawn dimensions", () => {
         cols: 132,
       },
     ]);
+    store.dispatch(stopEventBus());
   });
 });

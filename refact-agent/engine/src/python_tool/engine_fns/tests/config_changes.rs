@@ -23,13 +23,16 @@ async fn install(app: &AppState) {
         );
     }
     caps.defaults.chat_default_model = "model".into();
-    let mut state = app.gcx.caps_state.write().await;
-    state.caps = Some(Arc::new(caps));
-    state.last_attempted_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
+    crate::global_context::tests::install_stamped_caps(
+        &app.gcx,
+        Arc::new(caps),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600,
+    )
+    .await;
 }
 
 async fn approve(

@@ -45,7 +45,6 @@ type ExecToolCardProps = {
 };
 
 const MAX_LISTED_PROCESSES = 20;
-const MAX_TRANSCRIPT_CHARS = 30_000;
 
 function useRunningNowMs(isBusy: boolean): number {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -117,7 +116,8 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
   );
   const listed = metadata?.processes?.slice(0, MAX_LISTED_PROCESSES) ?? [];
   const hiddenProcesses = (metadata?.processes?.length ?? 0) - listed.length;
-  const transcript = actions.state?.content;
+  const transcript = actions.transcriptContent;
+  const actionError = actions.state?.error ?? actions.transcriptError;
 
   const summary: TranscriptFact[] = [];
   if (process.command) {
@@ -189,15 +189,18 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
           )}
         </ul>
       )}
+      {actions.transcriptOpen &&
+        transcript === undefined &&
+        !actions.transcriptError && (
+          <p className={styles.note}>Loading transcript…</p>
+        )}
       {transcript !== undefined && (
         <TranscriptClamp>
           <p className={styles.note}>
-            Retained in-memory transcript (up to 10,000 chunks). Not the full
-            disk log.
+            Live, bounded in-memory transcript. Not the full disk log.
           </p>
           <pre className={styles.outputPre}>
-            {transcript.slice(0, MAX_TRANSCRIPT_CHARS) ||
-              "No retained output returned."}
+            {transcript || "No retained output returned."}
           </pre>
         </TranscriptClamp>
       )}
@@ -284,7 +287,8 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
       )}
       {process.processId && (
         <Button
-          disabled={!actions.canReadTranscript || actions.state?.loading}
+          disabled={!actions.canReadTranscript}
+          aria-expanded={actions.transcriptOpen}
           size="sm"
           title={
             actions.canReadTranscript
@@ -292,10 +296,10 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
               : "Requires a process ID, owning chat, and connected engine endpoint"
           }
           variant="soft"
-          onClick={() => void actions.readTranscript()}
+          onClick={actions.toggleTranscript}
         >
-          {actions.state?.loading
-            ? "Reading transcript…"
+          {actions.transcriptOpen
+            ? "Hide process transcript"
             : "Read process transcript"}
         </Button>
       )}
@@ -329,11 +333,7 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
       artifacts={artifacts}
       data-exec-process-id={process.processId}
       data-testid="exec-tool-card"
-      error={
-        actions.state?.error
-          ? `Transcript/log unavailable: ${actions.state.error}`
-          : null
-      }
+      error={actionError ? `Transcript/log unavailable: ${actionError}` : null}
       data-exec-status={status}
       icon={
         toolName === "process_list" ? (
@@ -343,6 +343,9 @@ export const ExecToolCard: React.FC<ExecToolCardProps> = ({
         )
       }
       meta={meta}
+      onOpenChange={(open) => {
+        if (!open) actions.closeTranscript();
+      }}
       openKey={toolCall.id ? `tc:${toolCall.id}` : undefined}
       output={output}
       quickAction={stopButton}

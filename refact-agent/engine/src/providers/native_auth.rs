@@ -8,7 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
-use tokio::sync::Mutex;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
 const LIMIT: usize = 16;
@@ -22,6 +22,7 @@ struct Session {
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<State>>,
     worker: JoinHandle<()>,
+    completed: watch::Receiver<Option<bool>>,
 }
 
 struct State {
@@ -304,9 +305,11 @@ async fn start_command(
     let worker_state = state.clone();
     let worker_stop = stop.clone();
     let backend = config.backend;
+    let (completed_tx, completed) = watch::channel(None);
     let worker = tokio::spawn(async move {
         let _host_dir = host_dir;
-        run(child, backend, worker_state, worker_stop, shutdown, ttl).await;
+        let ok = run(child, backend, worker_state, worker_stop, shutdown, ttl).await;
+        completed_tx.send_replace(Some(ok));
     });
     let id = uuid::Uuid::new_v4().to_string();
     entries.insert(
@@ -318,6 +321,7 @@ async fn start_command(
             stop,
             state,
             worker,
+            completed,
         },
     );
     Ok(
@@ -353,7 +357,7 @@ async fn run(
     stop: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     ttl: Duration,
-) {
+) -> bool {
     let mut stdout = child.stdout.take();
     let mut stderr = child.stderr.take();
     let mut out = [0u8; 1024];
@@ -441,6 +445,7 @@ async fn run(
         }
     };
     state.output.push_str(&message);
+    state.status == "completed"
 }
 
 async fn capture(state: &Mutex<State>, backend: ClaudeBackend, line: &mut Vec<u8>, bytes: &[u8]) {
@@ -534,6 +539,18 @@ fn safe_output(backend: ClaudeBackend, text: &str) -> String {
         }
     }
     result.join("\n")
+}
+
+pub(crate) async fn completion(
+    provider: &str,
+    config: &ClaudeTransportConfig,
+    session_id: &str,
+) -> Option<watch::Receiver<Option<bool>>> {
+    let entries = sessions().lock().await;
+    entries
+        .get(session_id)
+        .filter(|session| session.provider == provider && &session.config == config)
+        .map(|session| session.completed.clone())
 }
 
 pub async fn poll(

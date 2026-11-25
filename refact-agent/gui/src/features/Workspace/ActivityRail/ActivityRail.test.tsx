@@ -1,8 +1,9 @@
 import { workspaceExample } from "../../../services/refact/pythonWorkspace.fixture";
 import { applyChatEvent } from "../../Chat/Thread/actions";
-import { pythonWorkspaceApi } from "../../../services/refact/pythonWorkspace";
+import { coreBusFixture } from "../../../__tests__/coreBusFixture";
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import type { BackgroundAgentSummary } from "../../../services/refact";
 import { type AppStore, setUpStore } from "../../../app/store";
@@ -26,6 +27,11 @@ import {
   setDockSection,
   setPanelsForced,
 } from "../workspaceSlice";
+import { activityBusFixture, activityTestConfig } from "../activitySse.fixture";
+import {
+  startEventBus,
+  stopEventBus,
+} from "../../../services/refact/eventBus/store";
 import { makeSurfaceKey } from "../surfaceKey";
 import { ActivityRail } from "./ActivityRail";
 import { daemonConsoleUrl } from "./daemonConsoleUrl";
@@ -78,7 +84,10 @@ function chatStateWithAgents(agents: BackgroundAgentSummary[]) {
 }
 
 function createRailStore(agents: BackgroundAgentSummary[] = []): AppStore {
-  const store = setUpStore({ chat: chatStateWithAgents(agents) });
+  const store = setUpStore({
+    chat: chatStateWithAgents(agents),
+    config: activityTestConfig,
+  });
   store.dispatch(createChatWithId({ id: chatId, title: "Chat Alpha" }));
   store.dispatch(openTab(makeSurfaceKey("chat", chatId)));
   store.dispatch(setActiveTab(makeSurfaceKey("chat", chatId)));
@@ -89,16 +98,41 @@ function renderRail(store: AppStore) {
   return render(<ActivityRail />, { store });
 }
 
+let busStore: AppStore | undefined;
+function start(store: AppStore) {
+  busStore = store;
+  store.dispatch(startEventBus());
+}
+afterEach(() => {
+  busStore?.dispatch(stopEventBus());
+  busStore = undefined;
+});
+
 describe("ActivityRail", () => {
-  it("does not query Python workspace for a chat with no Python activity", async () => {
+  const pythonInterests = (bus: ReturnType<typeof coreBusFixture>) =>
+    bus.controls
+      .flatMap((control) => control.replace ?? [])
+      .filter((key) => key.topic === "python.workspace");
+  const expectedPythonInterest = {
+    topic: "python.workspace",
+    scope: { kind: "project", project_id: "project-test", chat_id: chatId },
+  };
+  it("does not subscribe to Python workspace for a chat with no Python activity", async () => {
+    const bus = activityBusFixture([]);
+    server.use(...bus.handlers);
     const store = createRailStore();
     renderRail(store);
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(
-      Object.keys(store.getState()[pythonWorkspaceApi.reducerPath].queries),
-    ).toHaveLength(0);
+    start(store);
+    await waitFor(() =>
+      expect(
+        bus.controls.flatMap((control) => control.replace ?? []),
+      ).toContainEqual(expect.objectContaining({ topic: "chat.activity" })),
+    );
+    expect(pythonInterests(bus)).toHaveLength(0);
   });
-  it("queries for a finished Python result after transient state is pruned", async () => {
+  it("subscribes for a finished Python result after transient state is pruned", async () => {
+    const bus = activityBusFixture([]);
+    server.use(...bus.handlers);
     const store = createRailStore();
     store.dispatch(
       applyChatEvent({
@@ -143,34 +177,39 @@ describe("ActivityRail", () => {
       }),
     );
     renderRail(store);
+    start(store);
     await waitFor(() =>
-      expect(
-        Object.keys(store.getState()[pythonWorkspaceApi.reducerPath].queries),
-      ).toHaveLength(1),
+      expect(pythonInterests(bus)).toContainEqual(expectedPythonInterest),
     );
   });
   it.each(["started", "finished"] as const)(
-    "queries after a %s Python run in this session",
+    "subscribes after a %s Python run in this session",
     async (kind) => {
+      const bus = activityBusFixture([]);
+      server.use(...bus.handlers);
       const store = createRailStore();
-      store.dispatch(
-        applyChatEvent({
-          type: "python_run_update",
-          chat_id: chatId,
-          seq: "1",
-          tool_call_id: "t",
-          run_id: "r",
-          update:
-            kind === "started"
-              ? { kind, background: false }
-              : { kind, status: "completed" },
-        }),
-      );
       renderRail(store);
+      act(() => start(store));
       await waitFor(() =>
-        expect(
-          Object.keys(store.getState()[pythonWorkspaceApi.reducerPath].queries),
-        ).toHaveLength(1),
+        expect(store.getState().eventBus.status).toBe("connected"),
+      );
+      act(() => {
+        store.dispatch(
+          applyChatEvent({
+            type: "python_run_update",
+            chat_id: chatId,
+            seq: "1",
+            tool_call_id: "t",
+            run_id: "r",
+            update:
+              kind === "started"
+                ? { kind, background: false }
+                : { kind, status: "completed" },
+          }),
+        );
+      });
+      await waitFor(() =>
+        expect(pythonInterests(bus)).toContainEqual(expectedPythonInterest),
       );
     },
   );
@@ -213,11 +252,6 @@ describe("ActivityRail", () => {
   });
 
   beforeEach(() => {
-    server.use(
-      http.get("*/v1/python/workspace", () =>
-        HttpResponse.json({ ...workspaceExample, artifacts: [] }),
-      ),
-    );
     server.use(
       http.get("*/v1/git/status", () => HttpResponse.json({ roots: [] })),
     );
@@ -643,76 +677,90 @@ describe("ActivityRail", () => {
     ).toHaveAccessibleDescription("1 active agent");
   });
   it("badges the Active chats slot from the shared engine activity feed", async () => {
-    server.use(
-      http.get("*/v1/chats/activity", () =>
-        HttpResponse.json({
-          chats: [
-            {
-              id: "a",
-              title: "Alpha",
-              updated_at_ms: Date.now(),
-              session_state: "generating",
-              recovery_state: null,
-              schedule_count: 0,
-              paused_schedule_count: 0,
-            },
-            {
-              id: "b",
-              title: "Beta",
-              updated_at_ms: Date.now(),
-              session_state: null,
-              recovery_state: "needs_action",
-              schedule_count: 1,
-              paused_schedule_count: 1,
-            },
-            {
-              id: "c",
-              title: "Idle",
-              updated_at_ms: 3,
-              session_state: "idle",
-              recovery_state: null,
-              schedule_count: 0,
-              paused_schedule_count: 0,
-            },
-          ],
-        }),
-      ),
-    );
+    const feed = activityBusFixture();
+    server.use(...feed.handlers);
     const store = createRailStore();
     store.dispatch(setPanelsForced(true));
-    renderRail(store);
-
+    const view = renderRail(store);
     const button = screen.getByRole("button", { name: "Active chats" });
-    await waitFor(() =>
-      expect(button).toHaveAccessibleDescription(
-        "2 active chats, needs attention",
-      ),
-    );
-    const slot = button.closest("div");
-    expect(slot?.querySelector(`.${styles.badge}`)).toHaveTextContent("2");
+
+    try {
+      start(store);
+      await waitFor(() =>
+        expect(
+          feed.controls.some(
+            (control) =>
+              control.replace?.some((key) => key.topic === "chat.activity"),
+          ),
+        ).toBe(true),
+      );
+      expect(feed.requests[0].headers.get("accept")).toBe("text/event-stream");
+      feed.activity([
+        {
+          id: "a",
+          title: "Alpha",
+          updated_at_ms: Date.now(),
+          session_state: "generating",
+          recovery_state: null,
+          schedule_count: 0,
+          paused_schedule_count: 0,
+        },
+        {
+          id: "b",
+          title: "Beta",
+          updated_at_ms: Date.now(),
+          session_state: null,
+          recovery_state: "needs_action",
+          schedule_count: 1,
+          paused_schedule_count: 1,
+        },
+        {
+          id: "c",
+          title: "Idle",
+          updated_at_ms: 3,
+          session_state: "idle",
+          recovery_state: null,
+          schedule_count: 0,
+          paused_schedule_count: 0,
+        },
+      ]);
+      await waitFor(() =>
+        expect(button).toHaveAccessibleDescription(
+          "2 active chats, needs attention",
+        ),
+      );
+      const slot = button.closest("div");
+      expect(slot?.querySelector(`.${styles.badge}`)).toHaveTextContent("2");
+
+      feed.activity([]);
+      await waitFor(() => {
+        expect(button).not.toHaveAccessibleDescription();
+        expect(slot?.querySelector(`.${styles.badge}`)).toBeNull();
+      });
+      expect(feed.requests).toHaveLength(1);
+    } finally {
+      view.unmount();
+      feed.close();
+    }
   });
 
   it("labels a last-known Active chats badge as stale while offline", async () => {
-    server.use(
-      http.get("*/v1/chats/activity", () =>
-        HttpResponse.json({
-          chats: [
-            {
-              id: "a",
-              title: "Alpha",
-              updated_at_ms: Date.now(),
-              session_state: "generating",
-              recovery_state: null,
-              schedule_count: 0,
-              paused_schedule_count: 0,
-            },
-          ],
-        }),
-      ),
-    );
+    const feed = activityBusFixture([
+      {
+        id: "a",
+        title: "Alpha",
+        updated_at_ms: Date.now(),
+        session_state: "generating",
+        recovery_state: null,
+        schedule_count: 0,
+        paused_schedule_count: 0,
+      },
+    ]);
+    server.use(...feed.handlers);
     const store = createRailStore();
     store.dispatch(setPanelsForced(true));
     renderRail(store);
+    start(store);
 
     const button = screen.getByRole("button", { name: "Active chats" });
     await waitFor(() =>
@@ -726,14 +774,9 @@ describe("ActivityRail", () => {
     );
   });
 
-  it("does not poll chat activity when the dock is unavailable", async () => {
-    let calls = 0;
-    server.use(
-      http.get("*/v1/chats/activity", () => {
-        calls += 1;
-        return HttpResponse.json({ chats: [] });
-      }),
-    );
+  it("does not subscribe to chat activity when the dock is unavailable", async () => {
+    const feed = activityBusFixture([]);
+    server.use(...feed.handlers);
     const store = createRailStore();
     store.dispatch(updateConfig({ host: "vscode" }));
     renderRail(store);
@@ -742,19 +785,25 @@ describe("ActivityRail", () => {
       screen.getByRole("button", { name: "Active chats" }),
     ).toBeInTheDocument();
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(calls).toBe(0);
+    expect(
+      feed.controls
+        .flatMap((control) => control.replace ?? [])
+        .some((key) => key.topic === "chat.activity"),
+    ).toBe(false);
   });
 });
 
 it("selects, toggles and badges Python for the focused chat", async () => {
+  const bus = coreBusFixture([
+    { topic: "python.workspace", chat_id: chatId, payload: workspaceExample },
+  ]);
   server.use(
+    ...bus.handlers,
     http.get("*/v1/git/status", () => HttpResponse.json({ roots: [] })),
-    http.get("*/v1/python/workspace", () =>
-      HttpResponse.json(workspaceExample),
-    ),
   );
   const store = createRailStore();
   const view = renderRail(store);
+  start(store);
   const button = screen.getByRole("button", { name: "Python workspace" });
   await view.user.click(button);
   await waitFor(() => expect(button).toHaveAccessibleDescription("1 artifact"));

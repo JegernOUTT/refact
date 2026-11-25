@@ -1,5 +1,3 @@
-import { SnapshotVisibilityError } from "./snapshotError";
-
 export const causalKinds = [
   "delivery",
   "spawn",
@@ -154,21 +152,6 @@ export function parseCausalPage(value: unknown): CausalPage | null {
   return value as CausalPage;
 }
 
-export function causalSequence(
-  previous: CausalPage | null,
-  next: CausalPage,
-): "accept" | "duplicate" | "reset" {
-  if (!previous) return "accept";
-  if (
-    previous.snapshot_id !== next.snapshot_id ||
-    previous.project !== next.project ||
-    previous.root !== next.root
-  )
-    return "reset";
-  if (next.seq <= previous.seq) return "duplicate";
-  return next.seq === previous.seq + 1 ? "accept" : "reset";
-}
-
 export function causeIds(event: CausalEvent): string[] {
   return event.causes.flatMap((cause) =>
     cause === "unknown" ? [] : [cause.event],
@@ -183,29 +166,4 @@ export function hasUnknownCause(event: CausalEvent): boolean {
 export function missingCauses(page: CausalPage, event: CausalEvent): string[] {
   const held = new Set(page.events.map((held) => held.event_id));
   return causeIds(event).filter((id) => !held.has(id));
-}
-
-export function parseCausalFrame(block: string): CausalPage | null {
-  let event = "";
-  const data: string[] = [];
-  for (const line of block.split("\n")) {
-    if (line.startsWith("event:")) event = line.slice(6).trim();
-    if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-  }
-  if (event === "work_error")
-    throw new SnapshotVisibilityError(
-      "Trace visibility changed or service became unavailable",
-      data.join("\n"),
-    );
-  if (data.length === 0) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(data.join("\n"));
-  } catch {
-    throw new Error("Invalid causal trace snapshot");
-  }
-  const page = parseCausalPage(parsed);
-  if (!page || event !== "snapshot")
-    throw new Error("Invalid causal trace snapshot");
-  return page;
 }

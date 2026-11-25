@@ -1,10 +1,17 @@
-import { http, HttpResponse } from "msw";
-import { setupListeners } from "@reduxjs/toolkit/query";
+import {
+  act,
+  installNativeBuddyBus,
+  nativeBuddyConfig,
+  nativeBuddySnapshot,
+  renderNativeBuddy,
+} from "./__tests__/nativeBuddyBusFixture";
+import { BuddyNativeApprovals } from "./BuddyNativeApprovals";
+import { BuddyNativeDecisions } from "./BuddyNativeDecisions";
+import { BuddyNativeWork } from "./BuddyNativeWork";
+import { useBuddyAttention } from "./Companion/useBuddyAttention";
+import { resetBuddyPersistentState } from "./ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { setUpStore } from "../../app/store";
-import { act } from "react-dom/test-utils";
 import { fireEvent, render, screen, waitFor } from "../../utils/test-utils";
-import { server } from "../../utils/mockServer";
 import { BuddyCanvas } from "./BuddyCanvas";
 import { BuddyWorld } from "./BuddyWorld";
 import { BuddyPresenceProvider } from "./BuddyPresenceProvider";
@@ -15,27 +22,20 @@ import { PALETTES, STAGES } from "./constants";
 
 const PROJECT_ROOT = "/fixture";
 
-function installPresenceHandlers() {
-  server.use(
-    http.get("*/v1/buddy/native-work", () =>
-      HttpResponse.json({
-        schema_version: 1,
-        project_root: PROJECT_ROOT,
-        coverage: "loaded_native_sessions",
-        next_cursor: null,
-        sessions: [],
-      }),
-    ),
-    http.get("*/v1/buddy/decisions/current", () =>
-      HttpResponse.json({
-        schema_version: 1,
-        project_root: PROJECT_ROOT,
-        coverage: "loaded_native_sessions",
-        truncated: false,
-        questions: [],
-      }),
-    ),
-  );
+const project = {
+  project_root: PROJECT_ROOT,
+  coverage: "loaded_native_sessions",
+};
+const work = { ...project, next_cursor: null, sessions: [] };
+const decisions = { ...project, questions: [] };
+const presenceFrames = [
+  nativeBuddySnapshot("buddy.work", work),
+  nativeBuddySnapshot("buddy.decisions", decisions),
+];
+
+function AttentionProbe() {
+  const { count } = useBuddyAttention(nativeBuddyConfig, PROJECT_ROOT);
+  return <output data-testid="attention-probe">{count}</output>;
 }
 
 function setHidden(value: boolean) {
@@ -116,7 +116,7 @@ const sceneProps = {
 
 describe("BuddyPresenceProvider wiring", () => {
   beforeEach(() => {
-    installPresenceHandlers();
+    resetBuddyPersistentState();
     setHidden(false);
   });
   afterEach(() => {
@@ -127,7 +127,8 @@ describe("BuddyPresenceProvider wiring", () => {
   });
 
   it("enables presence and derives a live work state from native facts", async () => {
-    render(
+    installNativeBuddyBus(presenceFrames);
+    renderNativeBuddy(
       <BuddyPresenceProvider>
         <PresenceProbe />
       </BuddyPresenceProvider>,
@@ -139,90 +140,125 @@ describe("BuddyPresenceProvider wiring", () => {
     await waitFor(() => expect(probe).toHaveTextContent("idle"));
   });
 
-  it("pauses provider polling while hidden and resumes immediately when visible", async () => {
-    let nativeReads = 0;
-    let decisionReads = 0;
-    server.use(
-      http.get("*/v1/buddy/native-work", () => {
-        nativeReads += 1;
-        return HttpResponse.json({
-          schema_version: 1,
-          project_root: PROJECT_ROOT,
-          coverage: "loaded_native_sessions",
-          next_cursor: null,
-          sessions: [],
-        });
-      }),
-      http.get("*/v1/buddy/decisions/current", () => {
-        decisionReads += 1;
-        return HttpResponse.json({
-          schema_version: 1,
-          project_root: PROJECT_ROOT,
-          coverage: "loaded_native_sessions",
-          truncated: false,
-          questions: [],
-        });
-      }),
-    );
+  it("makes zero Buddy HTTP requests during five idle minutes, including hide and resume", async () => {
     vi.useFakeTimers();
-    const store = setUpStore({
-      config: { host: "vscode" as const, lspPort: 8001, themeProps: {} },
-    });
-    const stopListeners = setupListeners(store.dispatch);
-    const view = render(
+    const activeDecisions = {
+      ...decisions,
+      questions: [
+        {
+          project_root: PROJECT_ROOT,
+          chat_id: "chat-a",
+          question: {
+            tool_call_id: "ask-1",
+            asked_at_ms: 1,
+            status: "pending",
+            questions: [{ id: "continue", type: "yes_no", text: "Continue?" }],
+          },
+        },
+      ],
+    };
+    const bus = installNativeBuddyBus(
+      [
+        nativeBuddySnapshot("buddy.work", work),
+        nativeBuddySnapshot("buddy.decisions", activeDecisions),
+        nativeBuddySnapshot("buddy.approvals", {
+          ...project,
+          engine_identity: "fixture-engine",
+          warnings: [],
+          sessions: [
+            {
+              chat_id: "chat-a",
+              source_version: "a".repeat(64),
+              browser_request_id: null,
+              warnings: [],
+              tools: [
+                {
+                  type: "confirmation",
+                  tool_call_id: "tool-1",
+                  tool_name: "shell",
+                  command: "cat private",
+                  rule: "Privacy approval required",
+                },
+              ],
+            },
+          ],
+        }),
+        nativeBuddySnapshot("buddy.attention", {
+          ...project,
+          engine_identity: "fixture-engine",
+          partial: false,
+          busy_chat_ids: [],
+          rows: [
+            {
+              id: "attention-1",
+              kind: "question",
+              chat_id: "chat-a",
+              reason: "User response required",
+              effect: "Waiting for answer",
+              actionable: true,
+              source_version: null,
+              literal_command: null,
+              display_command: null,
+              cwd: null,
+              tool_call_id: "ask-1",
+              parent_chat_id: null,
+              expires_at: null,
+              run_generation: null,
+              question: null,
+            },
+          ],
+        }),
+      ],
+      { heartbeat: true },
+    );
+    renderNativeBuddy(
       <BuddyPresenceProvider>
         <PresenceProbe />
+        <AttentionProbe />
+        <BuddyNativeApprovals />
+        <BuddyNativeDecisions />
+        <BuddyNativeWork />
       </BuddyPresenceProvider>,
-      { store },
     );
-    try {
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(10);
-      });
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(12500);
-      });
-      const visibleNativeReads = nativeReads;
-      const visibleDecisionReads = decisionReads;
-      expect(visibleNativeReads).toBeGreaterThanOrEqual(3);
-      expect(visibleDecisionReads).toBeGreaterThanOrEqual(3);
-
-      setHidden(true);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(0);
-      });
-      const hiddenNativeReads = nativeReads;
-      const hiddenDecisionReads = decisionReads;
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(15000);
-      });
-      expect(nativeReads).toBe(hiddenNativeReads);
-      expect(decisionReads).toBe(hiddenDecisionReads);
-      expect(hiddenNativeReads).toBeLessThanOrEqual(visibleNativeReads + 1);
-      expect(hiddenDecisionReads).toBeLessThanOrEqual(visibleDecisionReads + 1);
-
-      setHidden(false);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(nativeReads).toBe(visibleNativeReads + 1);
-      expect(decisionReads).toBe(visibleDecisionReads + 1);
-      expect(decisionReads).toBe(visibleDecisionReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(50);
-      });
-      expect(nativeReads).toBe(visibleNativeReads + 1);
-      expect(decisionReads).toBe(visibleDecisionReads + 1);
-      await act(async () => {
-        await vi.advanceTimersByTimeAsync(5000);
-      });
-      expect(nativeReads).toBe(visibleNativeReads + 2);
-      expect(decisionReads).toBe(visibleDecisionReads + 2);
-    } finally {
-      stopListeners();
-      view.unmount();
-      vi.useRealTimers();
-    }
+    fireEvent.click(screen.getByRole("button", { name: /Background work/ }));
+    await vi.waitFor(() => {
+      expect(screen.getByTestId("presence-probe")).toHaveTextContent(
+        "awaiting_decision",
+      );
+      expect(screen.getByRole("radio", { name: "Yes" })).toBeEnabled();
+      expect(
+        screen.getByRole("radio", { name: "Accept this request" }),
+      ).toBeEnabled();
+      expect(screen.getByTestId("attention-probe")).toHaveTextContent("1");
+      expect(
+        screen.getByText("No background work in open chats."),
+      ).toBeTruthy();
+    });
+    const subscriptions = bus.controls.flatMap(
+      ({ replace }) => replace?.map(({ topic }) => topic) ?? [],
+    );
+    expect(subscriptions).toEqual(
+      expect.arrayContaining([
+        "buddy.approvals",
+        "buddy.attention",
+        "buddy.decisions",
+        "buddy.work",
+      ]),
+    );
+    const controlCount = bus.controls.length;
+    expect(bus.buddyRequests).toEqual([]);
+    await act(async () => vi.advanceTimersByTimeAsync(150_000));
+    setHidden(true);
+    await act(async () => vi.advanceTimersByTimeAsync(150_000));
+    setHidden(false);
+    await act(async () => vi.advanceTimersByTimeAsync(100));
+    expect(bus.buddyRequests).toEqual([]);
+    expect(bus.requests).toHaveLength(1);
+    expect(bus.controls).toHaveLength(controlCount);
+    expect(screen.getByTestId("presence-probe")).toHaveTextContent(
+      "awaiting_decision",
+    );
+    expect(screen.getByTestId("attention-probe")).toHaveTextContent("1");
   });
 
   it.each(["avatar", "scene"] as const)(

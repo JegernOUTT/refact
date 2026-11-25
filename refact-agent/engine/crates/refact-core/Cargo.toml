@@ -16,6 +16,7 @@ image.workspace = true
 itertools.workspace = true
 md5.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["rt"] }
 regex.workspace = true
 ropey.workspace = true
 tokenizers.workspace = true

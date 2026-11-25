@@ -3,19 +3,13 @@ import type {
   OpenRouterHealthResponse,
   ProviderDefaults,
   ProviderListItem,
-  ProviderListResponse,
 } from "../../../services/refact/providers";
 import { providerSupportsAccountInfo } from "../../../services/refact/providers";
-import {
-  projectApiUrl,
-  type DaemonWorker,
-} from "../../../services/refact/daemon";
-import { isReadyWorker } from "../Projects/projectRagStatus";
+import { projectApiUrl } from "../../../services/refact/daemon";
 import { resolveServerFixAction } from "./fixActions";
 
 const MAX_CONCURRENT_PROJECTS = 3;
 const REQUEST_TIMEOUT_MS = 5_000;
-const MAX_MODEL_PROVIDERS = 5;
 const MAX_HEALTH_CHECKS_PER_PROJECT = 3;
 const MAX_ACCOUNT_INFO_CHECKS_PER_PROJECT = 3;
 
@@ -65,7 +59,7 @@ export type DoctorProject = {
   projectSlug: string;
 };
 
-type ServerFinding = {
+export type ServerFinding = {
   id: string;
   severity: string;
   message: string;
@@ -99,18 +93,6 @@ async function fetchJson(url: string, signal?: AbortSignal): Promise<unknown> {
   const response = await fetchWithTimeout(url, signal);
   if (!response.ok) throw new Error("Request failed");
   return (await response.json()) as unknown;
-}
-
-export function providerItems(data: unknown): ProviderListItem[] {
-  if (
-    data &&
-    typeof data === "object" &&
-    "providers" in data &&
-    Array.isArray(data.providers)
-  ) {
-    return (data as ProviderListResponse).providers;
-  }
-  return [];
 }
 
 export function collectProviderModels(
@@ -221,7 +203,7 @@ export function checkFailedFinding(
     severity: "info",
     message: `Check failed: ${checkName} on ${project.projectSlug}`,
     detail:
-      "The check could not complete. The project worker may be busy or unreachable — run checks again.",
+      "This check is unavailable. The project worker may be busy or unreachable.",
     fix: null,
   };
 }
@@ -230,18 +212,9 @@ function normalizeSeverity(severity: string): DoctorSeverity {
   return severity === "critical" || severity === "warning" ? severity : "info";
 }
 
-export async function fetchServerFindings(
-  daemonBase: string,
-  signal?: AbortSignal,
-): Promise<DoctorFinding[]> {
-  const data = await fetchJson(`${daemonBase}/daemon/v1/doctor`, signal);
-  const findings =
-    data &&
-    typeof data === "object" &&
-    "findings" in data &&
-    Array.isArray(data.findings)
-      ? (data.findings as ServerFinding[])
-      : [];
+export function normalizeServerFindings(
+  findings: ServerFinding[],
+): DoctorFinding[] {
   return findings.map((finding) => ({
     id: `server:${finding.id}`,
     severity: normalizeSeverity(finding.severity),
@@ -251,78 +224,44 @@ export async function fetchServerFindings(
   }));
 }
 
+export async function fetchServerFindings(
+  daemonBase: string,
+  signal: AbortSignal,
+): Promise<DoctorFinding[]> {
+  const data = await fetchJson(`${daemonBase}/daemon/v1/doctor`, signal);
+  if (
+    !data ||
+    typeof data !== "object" ||
+    !("findings" in data) ||
+    !Array.isArray(data.findings)
+  ) {
+    throw new Error("Invalid daemon doctor report");
+  }
+  return normalizeServerFindings(data.findings as ServerFinding[]);
+}
+
+export type ConfiguredProject = {
+  project: DoctorProject;
+  configured: ProviderListItem[];
+};
+
+function isAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
 async function checkProject(
   daemonBase: string,
-  worker: DaemonWorker,
+  { project, configured }: ConfiguredProject,
   findings: DoctorFinding[],
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<void> {
-  const project: DoctorProject = {
-    projectId: worker.project_id,
-    projectSlug: worker.slug,
-  };
-  let providers: ProviderListItem[] = [];
-  try {
-    providers = providerItems(
-      await fetchJson(
-        projectApiUrl(daemonBase, project.projectId, "/providers"),
-        signal,
-      ),
-    );
-  } catch {
-    if (!signal?.aborted) {
-      findings.push(checkFailedFinding(project, "provider list"));
-    }
-    return;
-  }
-  const configured = providers.filter(
-    (provider) =>
-      provider.status === "configured" || provider.status === "active",
-  );
-
-  try {
-    const defaults = (await fetchJson(
-      projectApiUrl(daemonBase, project.projectId, "/defaults"),
-      signal,
-    )) as ProviderDefaults;
-    const availableModels: string[] = [];
-    let modelListingFailed = false;
-    for (const provider of configured.slice(0, MAX_MODEL_PROVIDERS)) {
-      try {
-        const data = await fetchJson(
-          projectApiUrl(
-            daemonBase,
-            project.projectId,
-            `/models?provider-name=${encodeURIComponent(provider.name)}`,
-          ),
-          signal,
-        );
-        availableModels.push(...collectProviderModels(provider.name, data));
-      } catch {
-        modelListingFailed = true;
-      }
-    }
-    if (modelListingFailed) {
-      if (!signal?.aborted) {
-        findings.push(checkFailedFinding(project, "default models"));
-      }
-    } else {
-      findings.push(
-        ...staleDefaultModelFindings(project, defaults, availableModels),
-      );
-    }
-  } catch {
-    if (!signal?.aborted) {
-      findings.push(checkFailedFinding(project, "default models"));
-    }
-  }
-
   const healthProviders = configured
     .filter((provider) =>
       HEALTH_CAPABLE_BASE_PROVIDERS.has(provider.base_provider),
     )
     .slice(0, MAX_HEALTH_CHECKS_PER_PROJECT);
   for (const provider of healthProviders) {
+    if (isAborted(signal)) return;
     try {
       const response = await fetchWithTimeout(
         projectApiUrl(
@@ -344,7 +283,7 @@ async function checkProject(
       });
       if (finding) findings.push(finding);
     } catch {
-      if (!signal?.aborted) {
+      if (!isAborted(signal)) {
         findings.push(
           checkFailedFinding(project, `${provider.name} provider health`),
         );
@@ -356,6 +295,7 @@ async function checkProject(
     .filter((provider) => providerSupportsAccountInfo(provider.base_provider))
     .slice(0, MAX_ACCOUNT_INFO_CHECKS_PER_PROJECT);
   for (const provider of accountInfoProviders) {
+    if (signal.aborted) return;
     try {
       const info = (await fetchJson(
         projectApiUrl(
@@ -375,15 +315,14 @@ async function checkProject(
 
 export async function runClientChecks(
   daemonBase: string,
-  workers: DaemonWorker[],
-  signal?: AbortSignal,
+  projects: ConfiguredProject[],
+  signal: AbortSignal,
 ): Promise<DoctorFinding[]> {
-  const projects = workers.filter(isReadyWorker);
   const findings: DoctorFinding[] = [];
   let nextIndex = 0;
 
   async function runWorker() {
-    while (nextIndex < projects.length && !signal?.aborted) {
+    while (nextIndex < projects.length && !signal.aborted) {
       const worker = projects[nextIndex];
       nextIndex += 1;
       await checkProject(daemonBase, worker, findings, signal);

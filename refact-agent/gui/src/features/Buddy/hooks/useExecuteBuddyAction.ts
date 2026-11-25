@@ -1,9 +1,8 @@
 import { useCallback } from "react";
-import { useAppDispatch, useAppSelector } from "../../../hooks";
-import {
-  buddyOperatorIdentity,
-  buddyOperatorApi,
-} from "../../../services/refact/buddyOperator";
+import { useAppDispatch } from "../../../hooks";
+import type { AppStore } from "../../../app/store";
+import { useStore } from "react-redux";
+import { selectBuddyOperatorStatus } from "../bus/operatorStatus";
 import { push } from "../../Pages/pagesSlice";
 import { navigateFromBuddyPage, routeDraftByKind } from "../executeBuddyAction";
 import {
@@ -11,11 +10,7 @@ import {
   useDismissOpportunityMutation,
 } from "../../../services/refact/buddy";
 import { openBuddyChat, newBuddyChatAction } from "../../Chat/Thread";
-import {
-  recordVerdictReaction,
-  setActiveSpeech,
-  setBuddySnapshot,
-} from "../buddySlice";
+import { recordVerdictReaction, setActiveSpeech } from "../buddySlice";
 import type {
   BuddyAction,
   BuddyOpportunity,
@@ -105,7 +100,7 @@ export function formatOpportunityActionError(error: unknown): string {
 
 export function useExecuteBuddyAction() {
   const dispatch = useAppDispatch();
-  const identity = useAppSelector(buddyOperatorIdentity);
+  const store = useStore.withTypes<AppStore>()();
   const [acceptOpportunity] = useAcceptOpportunityMutation();
   const [dismissOpportunity] = useDismissOpportunityMutation();
 
@@ -130,14 +125,9 @@ export function useExecuteBuddyAction() {
         };
       }
 
-      const authority = await dispatch(
-        buddyOperatorApi.endpoints.getBuddyOperatorStatus.initiate(identity, {
-          subscribe: false,
-          forceRefetch: true,
-        }),
-      );
       if (!isCurrent()) return { status: "ignored", reason: "stale" };
-      if (Boolean(authority.error) || authority.data?.mode !== "disabled") {
+      const authority = selectBuddyOperatorStatus(store.getState());
+      if (authority.failed || authority.status?.mode !== "disabled") {
         return {
           status: "unsupported",
           message:
@@ -147,12 +137,11 @@ export function useExecuteBuddyAction() {
 
       if (action.kind === "dismiss") {
         try {
-          const response = await dismissOpportunity({
+          await dismissOpportunity({
             id: opp.id,
             never: options?.never === true,
           }).unwrap();
           if (!isCurrent()) return { status: "ignored", reason: "stale" };
-          dispatch(setBuddySnapshot(response.snapshot));
           dispatch(recordVerdictReaction("dismiss"));
         } catch (error) {
           return {
@@ -176,7 +165,6 @@ export function useExecuteBuddyAction() {
         };
       }
       if (!isCurrent()) return { status: "ignored", reason: "stale" };
-      dispatch(setBuddySnapshot(response.snapshot));
       dispatch(recordVerdictReaction("accept"));
 
       const result = response.action_result;
@@ -246,6 +234,6 @@ export function useExecuteBuddyAction() {
       }
       return BUDDY_ACTION_SUCCESS;
     },
-    [dispatch, acceptOpportunity, dismissOpportunity, identity],
+    [dispatch, acceptOpportunity, dismissOpportunity, store],
   );
 }

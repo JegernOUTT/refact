@@ -7,7 +7,8 @@ Requires Python 3.11+, git, aiohttp and pytest-asyncio. No live daemon or creden
 """
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,12 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 
+from event_bus_test_client import AsyncBus, MAX_RECORD_BYTES, open_chat
+from owned_chat_sessions import Chat
 from owned_engine import HTTP, owns_listener, until, verified_copy, write_fixture
 from test_planner_board_ownership import (
-    PlannerProvider, assert_owner, init_git, native_call, open_bound_chat, update_card,
+    PlannerProvider, assert_owner, board_checkpoint, init_git, native_call, next_board,
+    open_bound_chat, task_board, update_card,
 )
 
 
@@ -44,6 +48,37 @@ async def request(session, method, url, *, body=None, expected=200):
         # Do not print bodies: the preview returns a single-use confirmation.
         assert response.status == expected, (method, url, response.status, expected)
         return await response.json()
+
+
+@asynccontextmanager
+async def project_bus(session, origin, *, timeout=30):
+    async with asyncio.timeout(timeout):
+        async with session.get(origin + "/v1/event-bus", allow_redirects=False,
+                               read_bufsize=MAX_RECORD_BYTES + 16) as response:
+            assert response.status == 200 and response.content_type == "text/event-stream"
+            bus = AsyncBus(session, origin, response)
+            bus.feed(await bus.raw())
+            assert bus.identity["kind"] == "daemon"
+            assert bus.identity["project_id"] == origin.rsplit("/", 1)[-1]
+            yield bus
+
+
+class DaemonChat(Chat):
+    @asynccontextmanager
+    async def subscribe(self):
+        assert self.bus is None, "chat already subscribed"
+        await open_chat(self.session, self.engine.base_url, self.id)
+        async with project_bus(self.session, self.engine.base_url, timeout=300) as bus:
+            await bus.subscribe(("chat.thread", self.id))
+            async with aclosing(bus.chat_events(self.id)) as feed:
+                self.bus, self.feed = bus, feed
+                try:
+                    yield self
+                finally:
+                    self.bus = self.feed = None
+
+
+open_daemon_chat = partial(open_bound_chat, chat_type=DaemonChat)
 
 
 @asynccontextmanager
@@ -127,35 +162,35 @@ async def test_deleted_owner_recovery_and_worker_custody(tmp_path):
             assert task["base_commit"] == head
             tid = task["id"]
             chats = f"/tasks/{tid}/planner-chats"
-            board = f"/tasks/{tid}/board"
-            recovery = http.base + board + "/owner-recovery"
+            recovery = http.base + f"/tasks/{tid}/board/owner-recovery"
             preview = recovery + "/preview"
             stop = base + f"/daemon/v1/projects/{project}/stop"
             a = (await http.request("POST", chats, {"mode": "task_planner"}))["chat_id"]
-            initial = await http.request("GET", board)
-            epoch = initial["owner_epoch"]
-            assert_owner(initial, a, epoch)
-            for suffix in ["", "?force=true"]:
-                rejected = await request(session, "DELETE", http.base + chats + f"/{a}" + suffix, expected=409)
-                assert rejected["code"] == "board_owner_delete_blocked"
-            b = (await http.request("POST", chats, {"mode": "task_planner"}))["chat_id"]
-            linked = (await http.request("POST", chats, {"mode": "agent"}))["chat_id"]
-            ident = {"expected_owner_chat_id": a, "expected_owner_epoch": epoch, "target_chat_id": b}
-            assert (await request(session, "GET", recovery))["owner_state"] == "available"
-            assert (await request(session, "POST", preview, body=ident, expected=409))["code"] == "owner_not_recoverable"
-            assert await http.request("GET", board) == initial
+            async with task_board(http, tid, connect=project_bus) as board:
+                initial = await next_board(board, tid, at_least=1)
+                epoch = initial["owner_epoch"]
+                assert_owner(initial, a, epoch)
+                for suffix in ["", "?force=true"]:
+                    rejected = await request(session, "DELETE", http.base + chats + f"/{a}" + suffix, expected=409)
+                    assert rejected["code"] == "board_owner_delete_blocked"
+                b = (await http.request("POST", chats, {"mode": "task_planner"}))["chat_id"]
+                linked = (await http.request("POST", chats, {"mode": "agent"}))["chat_id"]
+                ident = {"expected_owner_chat_id": a, "expected_owner_epoch": epoch, "target_chat_id": b}
+                assert (await request(session, "GET", recovery))["owner_state"] == "available"
+                assert (await request(session, "POST", preview, body=ident, expected=409))["code"] == "owner_not_recoverable"
+                assert await board_checkpoint(http, board, tid) == initial
 
-            planner = await open_bound_chat(engine, http, a, tid, "task_planner", "planner")
-            for label, tool, args in [
-                ("create", "board_create", {"card_id": "T-1", "title": "Held worker"}),
-                ("spawn", "spawn_agent", {"card_id": "T-1"}),
-            ]:
-                result = await native_call(planner, provider, label, tool, **args)
-                assert not result.get("tool_failed"), result["content"]
-            await asyncio.wait_for(provider.worker_seen.wait(), 20)
-            card, = (await http.request("GET", board))["cards"]
-            agent_id = card["agent_chat_id"]
-            assert card["column"] == "doing" and agent_id
+                planner = await open_daemon_chat(engine, http, a, tid, "task_planner", "planner")
+                for label, tool, args in [
+                    ("create", "board_create", {"card_id": "T-1", "title": "Held worker"}),
+                    ("spawn", "spawn_agent", {"card_id": "T-1"}),
+                ]:
+                    result = await native_call(planner, provider, label, tool, **args)
+                    assert not result.get("tool_failed"), result["content"]
+                await asyncio.wait_for(provider.worker_seen.wait(), 20)
+                card, = (await next_board(board, tid, at_least=initial["rev"] + 2))["cards"]
+                agent_id = card["agent_chat_id"]
+                assert card["column"] == "doing" and agent_id
 
             await request(session, "POST", stop, body={})
             assert not owns_listener(first["pid"], first["http_port"])
@@ -166,41 +201,44 @@ async def test_deleted_owner_recovery_and_worker_custody(tmp_path):
 
             same, second, engine, http = await open_worker(base, session, workspace, cli)
             assert same == project and first["pid"] != second["pid"]
-            agent = await open_bound_chat(engine, http, agent_id, tid, "task_agent", "agents")
+            agent = await open_daemon_chat(engine, http, agent_id, tid, "task_agent", "agents")
             assert (await agent.snapshot())["thread"]["task_meta"]["planner_chat_id"] == a
-            snapshot = await http.request("GET", board)
-            assert_owner(snapshot, a, epoch)
-            assert (await request(session, "GET", recovery)) == {"owner_chat_id": a, "owner_epoch": epoch, "owner_state": "missing"}
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as guest:
-                await request(guest, "POST", preview, body=ident, expected=401)
-            assert (await request(session, "POST", preview, body={**ident, "target_chat_id": linked}, expected=400))["code"] == "invalid_target"
-            assert (await request(session, "POST", recovery, body={**ident, "confirmation_token": "not-issued"}, expected=403))["code"] == "confirmation_required"
-            saved = await request(session, "POST", preview, body=ident)
-            stale = await request(session, "POST", preview, body=ident)
-            for key, value in ident.items():
-                assert saved[key] == stale[key] == value
-            assert await http.request("GET", board) == snapshot
-            recovered = await request(session, "POST", recovery, body=saved)
-            assert_owner(recovered, b, epoch + 1)
-            assert recovered["cards"] == snapshot["cards"]
-            assert recovered["rev"] == snapshot["rev"] + 1
-            assert recovered["owner_custody"][-1]["from"] == a
-            assert recovered["owner_custody"][-1]["to"] == b
-            assert (await request(session, "POST", recovery, body=stale, expected=409))["code"] == "owner_changed"
-            assert (await request(session, "POST", recovery, body=saved, expected=403))["code"] == "confirmation_required"
-            assert (await agent.snapshot())["thread"]["task_meta"]["planner_chat_id"] == b
+            async with task_board(http, tid, connect=project_bus) as board:
+                snapshot = await next_board(board, tid)
+                assert_owner(snapshot, a, epoch)
+                assert (await request(session, "GET", recovery)) == {"owner_chat_id": a, "owner_epoch": epoch, "owner_state": "missing"}
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as guest:
+                    await request(guest, "POST", preview, body=ident, expected=401)
+                assert (await request(session, "POST", preview, body={**ident, "target_chat_id": linked}, expected=400))["code"] == "invalid_target"
+                assert (await request(session, "POST", recovery, body={**ident, "confirmation_token": "not-issued"}, expected=403))["code"] == "confirmation_required"
+                saved = await request(session, "POST", preview, body=ident)
+                stale = await request(session, "POST", preview, body=ident)
+                for key, value in ident.items():
+                    assert saved[key] == stale[key] == value
+                assert await board_checkpoint(http, board, tid) == snapshot
+                recovered = await request(session, "POST", recovery, body=saved)
+                assert_owner(recovered, b, epoch + 1)
+                assert await next_board(board, tid, at_least=recovered["rev"]) == recovered
+                assert recovered["cards"] == snapshot["cards"]
+                assert recovered["rev"] == snapshot["rev"] + 1
+                assert recovered["owner_custody"][-1]["from"] == a
+                assert recovered["owner_custody"][-1]["to"] == b
+                assert (await request(session, "POST", recovery, body=stale, expected=409))["code"] == "owner_changed"
+                assert (await request(session, "POST", recovery, body=saved, expected=403))["code"] == "confirmation_required"
+                assert (await agent.snapshot())["thread"]["task_meta"]["planner_chat_id"] == b
 
             await request(session, "POST", stop, body={})
             same, third, engine, http = await open_worker(base, session, workspace, cli)
             assert same == project and second["pid"] != third["pid"]
-            restored = await http.request("GET", board)
-            assert_owner(restored, b, epoch + 1)
-            assert restored["cards"][0]["agent_chat_id"] == agent_id
-            agent = await open_bound_chat(engine, http, agent_id, tid, "task_agent", "agents")
-            assert (await agent.snapshot())["thread"]["task_meta"]["planner_chat_id"] == b
-            new = await open_bound_chat(engine, http, b, tid, "task_planner", "planner")
-            await update_card(new, provider, "owner-write", "Recovery verified", accepted=True)
-            assert (await http.request("GET", board))["cards"][0]["title"] == "Recovery verified"
+            async with task_board(http, tid, connect=project_bus) as board:
+                restored = await next_board(board, tid)
+                assert_owner(restored, b, epoch + 1)
+                assert restored["cards"][0]["agent_chat_id"] == agent_id
+                agent = await open_daemon_chat(engine, http, agent_id, tid, "task_agent", "agents")
+                assert (await agent.snapshot())["thread"]["task_meta"]["planner_chat_id"] == b
+                new = await open_daemon_chat(engine, http, b, tid, "task_planner", "planner")
+                await update_card(new, provider, "owner-write", "Recovery verified", accepted=True)
+                assert (await next_board(board, tid, at_least=restored["rev"] + 1))["cards"][0]["title"] == "Recovery verified"
     finally:
         provider.release.set()
         await provider.stop()

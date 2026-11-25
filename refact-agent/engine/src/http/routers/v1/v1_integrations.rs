@@ -1,9 +1,9 @@
 use std::path::PathBuf;
-use axum::extract::State;
-use axum::http::{Response, StatusCode};
+use std::net::SocketAddr;
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, Response, StatusCode};
 use hyper::Body;
 use serde::Deserialize;
-use regex::Regex;
 use axum::extract::Path;
 use axum::extract::Query;
 use rust_embed::RustEmbed;
@@ -12,99 +12,6 @@ use crate::custom_error::ScratchError;
 use crate::integrations::mcp::management::delete_integration_config;
 use crate::integrations::mcp::session_mcp::SessionMCP;
 
-pub async fn handle_v1_integrations(
-    State(app): State<AppState>,
-    _: hyper::body::Bytes,
-) -> axum::response::Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let integrations =
-        crate::integrations::setting_up_integrations::integrations_all(gcx.clone(), true).await;
-    let payload = serde_json::to_string_pretty(&integrations).map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to serialize payload: {}", e),
-        )
-    })?;
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(payload))
-        .unwrap())
-}
-
-pub async fn handle_v1_integrations_filtered(
-    State(app): State<AppState>,
-    Path(integr_name): Path<String>,
-) -> axum::response::Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let integrations_result: crate::integrations::setting_up_integrations::IntegrationResult =
-        crate::integrations::setting_up_integrations::integrations_all(gcx.clone(), true).await;
-    let mut filtered_integrations = Vec::new();
-
-    for integration in &integrations_result.integrations {
-        let pattern = integration.integr_name.replace("_TEMPLATE", "_.*");
-        match Regex::new(&pattern) {
-            Ok(re) => {
-                if re.is_match(&integr_name) {
-                    let mut integration_copy = integration.clone();
-                    integration_copy.integr_name = integr_name.clone();
-                    if let Some(pos) = integration
-                        .integr_config_path
-                        .rfind(&integration.integr_name)
-                    {
-                        let (start, end) = integration.integr_config_path.split_at(pos);
-                        integration_copy.integr_config_path = format!(
-                            "{}{}{}",
-                            start,
-                            integr_name,
-                            &end[integration.integr_name.len()..]
-                        );
-                    }
-                    if integration.integr_name.find("_TEMPLATE").is_some() {
-                        let config_path_exists =
-                            integrations_result
-                                .integrations
-                                .iter()
-                                .any(|existing_integration| {
-                                    existing_integration.integr_config_path
-                                        == integration_copy.integr_config_path
-                                });
-                        if config_path_exists {
-                            continue;
-                        }
-                    }
-                    filtered_integrations.push(integration_copy);
-                }
-            }
-            Err(e) => {
-                return Err(ScratchError::new(
-                    StatusCode::BAD_REQUEST,
-                    format!("Invalid regex pattern: {}", e),
-                ));
-            }
-        }
-    }
-
-    let payload = serde_json::to_string_pretty(
-        &crate::integrations::setting_up_integrations::IntegrationResult {
-            integrations: filtered_integrations,
-            error_log: integrations_result.error_log,
-        },
-    )
-    .map_err(|e| {
-        ScratchError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to serialize payload: {}", e),
-        )
-    })?;
-
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(payload))
-        .unwrap())
-}
-
 #[derive(Deserialize)]
 struct IntegrationGetPost {
     pub integr_config_path: String,
@@ -112,8 +19,15 @@ struct IntegrationGetPost {
 
 pub async fn handle_v1_integration_get(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
+    crate::integrations::mcp::event_state::authorize_operator(
+        &app,
+        &headers,
+        peer.map(|peer| peer.0),
+    )?;
     let gcx = app.gcx.clone();
     let post = serde_json::from_slice::<IntegrationGetPost>(&body_bytes).map_err(|e| {
         ScratchError::new(
@@ -143,6 +57,7 @@ pub async fn handle_v1_integration_get(
     Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
+        .header("Cache-Control", "private, no-store")
         .body(Body::from(payload))
         .unwrap())
 }
@@ -304,9 +219,16 @@ pub struct IntegrationsMcpLogsRequest {
 
 pub async fn handle_v1_integrations_mcp_logs(
     State(app): State<AppState>,
+    peer: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     body_bytes: hyper::body::Bytes,
 ) -> axum::response::Result<Response<Body>, ScratchError> {
     let gcx = app.gcx.clone();
+    crate::integrations::mcp::event_state::authorize_operator(
+        &app,
+        &headers,
+        peer.map(|peer| peer.0),
+    )?;
     let post = serde_json::from_slice::<IntegrationsMcpLogsRequest>(&body_bytes).map_err(|e| {
         ScratchError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -315,6 +237,12 @@ pub async fn handle_v1_integrations_mcp_logs(
     })?;
 
     let session_key = post.config_path;
+    if !crate::integrations::mcp::event_state::path_is_admitted(&gcx, &session_key) {
+        return Err(ScratchError::new(
+            StatusCode::NOT_FOUND,
+            "MCP server not found".into(),
+        ));
+    }
     let session = {
         let integration_sessions = gcx.integration_sessions.clone();
         let integration_sessions = integration_sessions.lock().await;
@@ -353,14 +281,22 @@ pub async fn handle_v1_integrations_mcp_logs(
         }
     }
 
-    return Ok(Response::builder()
+    let logs = logs_arc.lock().await.clone();
+    if !crate::integrations::mcp::event_state::path_is_admitted(&gcx, &session_key) {
+        return Err(ScratchError::new(
+            StatusCode::NOT_FOUND,
+            "MCP server not found".into(),
+        ));
+    }
+    Ok(Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "application/json")
+        .header("Cache-Control", "private, no-store")
         .body(Body::from(
             serde_json::json!({
-                "logs": logs_arc.lock().await.clone(),
+                "logs": logs,
             })
             .to_string(),
         ))
-        .unwrap());
+        .unwrap())
 }

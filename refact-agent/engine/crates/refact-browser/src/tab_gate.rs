@@ -40,16 +40,17 @@ pub enum EffectiveEmulation {
 
 impl EffectiveEmulation {
     pub(crate) fn dpr(self) -> Option<f64> {
-        match self {
-            Self::Unknown => None,
-            Self::Pane(pane) => pane.device_scale_factor,
+        let dpr = match self {
+            Self::Unknown => return None,
+            Self::Pane(pane) => pane.device_scale_factor?,
             Self::ToolContext {
                 dpr,
             }
             | Self::ToolTabDevice {
                 dpr,
-            } => (dpr.is_finite() && dpr > 0.0).then_some(dpr),
-        }
+            } => dpr,
+        };
+        (dpr.is_finite() && dpr > 0.0).then_some(dpr)
     }
 }
 
@@ -65,6 +66,8 @@ struct GateState {
     spatial_write: bool,
     emulation: EffectiveEmulation,
 }
+
+pub type SpatialWaker = Arc<dyn Fn() + Send + Sync>;
 
 const INPUT_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const INPUT_CAPACITY: usize = 64;
@@ -100,8 +103,8 @@ pub struct InputHealth {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct InputError {
-    code: &'static str,
-    detail: &'static str,
+    pub code: &'static str,
+    pub detail: &'static str,
 }
 
 const INPUT_UNCONFIRMED: InputError = InputError {
@@ -239,9 +242,19 @@ pub struct TabGate {
     released: Condvar,
     retired: std::sync::atomic::AtomicBool,
     waiters: std::sync::atomic::AtomicUsize,
+    spatial_waker: Mutex<Option<SpatialWaker>>,
+    release_waker: Mutex<Option<SpatialWaker>>,
+    mapping_waker: Mutex<Option<SpatialWaker>>,
     auxiliary: Arc<std::sync::atomic::AtomicBool>,
     title_probe: Arc<std::sync::atomic::AtomicBool>,
-    title_probe_after: Mutex<Option<Instant>>,
+}
+
+pub(crate) struct AuxiliaryPermit(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AuxiliaryPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct TabGateGuard {
@@ -277,6 +290,54 @@ impl TabGate {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 
+    pub fn set_spatial_waker(&self, waker: Option<SpatialWaker>) {
+        *self
+            .spatial_waker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = waker;
+    }
+
+    pub fn set_release_waker(&self, waker: Option<SpatialWaker>) {
+        *self.release_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
+    pub(crate) fn set_mapping_waker(&self, waker: Option<SpatialWaker>) {
+        *self.mapping_waker.lock().unwrap_or_else(|e| e.into_inner()) = waker;
+    }
+
+    pub fn request_frame_mapping(&self) {
+        let waker = self
+            .mapping_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
+    pub(crate) fn try_auxiliary(&self, title: bool) -> Option<AuxiliaryPermit> {
+        let flag = if title {
+            &self.title_probe
+        } else {
+            &self.auxiliary
+        };
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(AuxiliaryPermit(flag.clone()))
+    }
+
+    pub(crate) fn wake_spatial(&self) {
+        let waker = self
+            .spatial_waker
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+
     /// Waits until `deadline` for the gate; a frame never queues behind another frame. The
     /// error names the use that held the gate.
     pub fn acquire(
@@ -289,8 +350,13 @@ impl TabGate {
             match state.holder {
                 None => {
                     state.holder = Some(user);
-                    if matches!(user, GateUse::Tool | GateUse::Navigate) {
+                    let spatial = matches!(user, GateUse::Tool | GateUse::Navigate);
+                    if spatial {
                         state.begin_spatial_write();
+                    }
+                    drop(state);
+                    if spatial {
+                        self.wake_spatial();
                     }
                     return Ok(TabGateGuard {
                         gate: self.clone(),
@@ -321,8 +387,11 @@ impl TabGate {
         (!state.spatial_write && state.spatial_revision != 0).then_some(state.spatial_revision)
     }
 
-    pub(crate) fn display_revision(&self) -> u64 {
-        self.state().spatial_revision
+    pub fn spatial_since(&self, revision: u64) -> Option<SystemTime> {
+        let state = self.state();
+        (!state.spatial_write && state.spatial_revision == revision)
+            .then_some(state.spatial_since)
+            .flatten()
     }
 
     pub(crate) fn effective_emulation(&self, revision: u64) -> EffectiveEmulation {
@@ -334,18 +403,24 @@ impl TabGate {
         }
     }
 
-    pub(crate) fn invalidate_mapping(&self, revision: u64) -> Option<u64> {
+    pub fn set_effective_emulation(&self, emulation: EffectiveEmulation) {
         let mut state = self.state();
-        if state.spatial_revision != revision {
-            return None;
+        if state.emulation == emulation {
+            return;
         }
+        state.emulation = emulation;
+        state.view.applied_pane = match emulation {
+            EffectiveEmulation::Pane(pane) => Some(pane),
+            _ => None,
+        };
         state.invalidate_spatial();
-        Some(state.spatial_revision)
+        drop(state);
+        self.wake_spatial();
     }
 
-    pub(crate) fn refresh_mapping(&self, revision: u64, until: Instant) -> bool {
+    #[doc(hidden)]
+    pub fn refresh_mapping(&self, revision: u64, now: Instant, until: Instant) -> bool {
         let mut state = self.state();
-        let now = Instant::now();
         if state.spatial_write
             || state.spatial_revision != revision
             || until <= now
@@ -357,82 +432,81 @@ impl TabGate {
         true
     }
 
-    pub(crate) fn mapping_is_recent(&self, revision: u64, now: Instant) -> bool {
-        let state = self.state();
-        !state.spatial_write
-            && state.spatial_revision == revision
-            && state.mapping_until.is_some_and(|until| now < until)
-    }
-
-    pub(crate) fn try_schedule_title(
-        &self,
-        now: Instant,
-        cooldown: Duration,
-    ) -> Option<AuxiliaryPermit> {
-        let mut after = self.title_probe_after.lock().unwrap();
-        if after.is_some_and(|after| now < after) {
+    pub(crate) fn invalidate_mapping(&self, revision: u64) -> Option<u64> {
+        let mut state = self.state();
+        if state.spatial_write || state.spatial_revision != revision {
             return None;
         }
-        let permit = AuxiliaryPermit::acquire(&self.title_probe)?;
-        *after = Some(now + cooldown);
-        Some(permit)
+        let since = state.spatial_since;
+        state.invalidate_spatial();
+        state.spatial_since = since;
+        Some(state.spatial_revision)
     }
 
-    pub fn set_effective_emulation(&self, emulation: EffectiveEmulation) {
+    pub(crate) fn invalidate_mapping_if_present(&self) {
         let mut state = self.state();
-        if state.emulation != emulation {
-            state.emulation = emulation;
+        if state.mapping_until.is_some() {
             state.invalidate_spatial();
+            drop(state);
+            self.wake_spatial();
         }
-        if !matches!(emulation, EffectiveEmulation::Pane(_)) {
-            state.view.applied_pane = None;
-        }
     }
 
-    pub(crate) fn try_auxiliary(&self) -> Option<AuxiliaryPermit> {
-        AuxiliaryPermit::acquire(&self.auxiliary)
-    }
-
-    pub fn spatial_since(&self, revision: u64) -> Option<SystemTime> {
-        let state = self.state();
-        (!state.spatial_write && state.spatial_revision == revision)
-            .then_some(state.spatial_since)
-            .flatten()
-    }
-
-    pub fn publish_spatial(&self, revision: u64) -> bool {
-        self.publish_spatial_inner(revision, false)
-    }
-
-    pub(crate) fn publish_recent_spatial(&self, revision: u64) -> bool {
-        self.publish_spatial_inner(revision, true)
-    }
-
-    fn publish_spatial_inner(&self, revision: u64, require_recent: bool) -> bool {
+    #[doc(hidden)]
+    pub fn with_publication<E>(
+        &self,
+        revision: u64,
+        spatial: bool,
+        live: bool,
+        now: impl Fn() -> Instant,
+        publish: impl FnOnce(bool) -> Result<bool, E>,
+    ) -> Result<bool, E> {
         let mut state = self.state();
-        if state.spatial_write
+        if self.retired.load(Ordering::Acquire)
+            || state.spatial_write
             || state.spatial_revision != revision
-            || (require_recent
-                && !state
-                    .mapping_until
-                    .is_some_and(|until| Instant::now() < until))
         {
+            return Ok(false);
+        }
+        let authorizing = spatial
+            && state.mapping_until.is_some_and(|until| now() < until)
+            && (live || state.published_revision == revision);
+        if !publish(authorizing)? {
+            return Ok(false);
+        }
+        if live {
+            state.published_revision =
+                if authorizing && state.mapping_until.is_some_and(|until| now() < until) {
+                    revision
+                } else {
+                    0
+                };
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn revoke_ambiguous_surface(&self, captured_at: Option<SystemTime>) -> bool {
+        let mut state = self.state();
+        if (state.published_revision != 0 || state.mapping_until.is_some())
+            && !captured_at
+                .zip(state.spatial_since)
+                .is_some_and(|(at, since)| at < since)
+        {
+            state.invalidate_spatial();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub fn publish_spatial(&self, revision: u64) -> bool {
+        let mut state = self.state();
+        if state.spatial_write || state.spatial_revision != revision {
             return false;
         }
         state.published_revision = revision;
+        state.mapping_until = Some(Instant::now() + Duration::from_secs(30));
         true
-    }
-
-    pub(crate) fn revoke_ambiguous_surface(&self, captured_at: Option<SystemTime>) {
-        let mut state = self.state();
-        if state.published_revision != 0 || state.mapping_until.is_some() {
-            if !captured_at
-                .zip(state.spatial_since)
-                .is_some_and(|(at, since)| at < since)
-            {
-                state.invalidate_spatial();
-            }
-        }
     }
 
     pub(crate) fn admit_surface(
@@ -440,38 +514,59 @@ impl TabGate {
         captured_at: Option<SystemTime>,
         baseline_revision: Option<u64>,
         changed: bool,
-    ) -> Option<u64> {
+        raster: &Mutex<u64>,
+    ) -> (Option<(u64, u64)>, bool) {
         let mut state = self.state();
-        let since = state.spatial_since?;
+        if self.retired.load(Ordering::Acquire) || state.spatial_write {
+            return (None, false);
+        }
+        let Some(since) = state.spatial_since else {
+            return (None, false);
+        };
         let has_current_baseline = baseline_revision == Some(state.spatial_revision);
-        match captured_at {
-            Some(captured) if captured < since => None,
+        let (admitted, invalidated) = match captured_at {
+            Some(captured) if captured < since => (None, false),
             Some(captured) => {
                 if has_current_baseline && changed {
                     state.invalidate_spatial();
                     state.spatial_since = Some(captured);
                 }
-                Some(state.spatial_revision)
+                (
+                    Some(state.spatial_revision),
+                    has_current_baseline && changed,
+                )
             }
-            None if has_current_baseline && !changed => Some(state.spatial_revision),
+            None if has_current_baseline && !changed => (Some(state.spatial_revision), false),
             None => {
                 if has_current_baseline {
                     state.invalidate_spatial();
                 }
-                None
+                (None, has_current_baseline)
             }
-        }
+        };
+        let admitted = admitted.map(|revision| {
+            let mut raster = raster.lock().unwrap_or_else(|e| e.into_inner());
+            *raster += 1;
+            (revision, *raster)
+        });
+        (admitted, invalidated)
     }
 
     pub fn invalidate_spatial(&self) {
         self.state().invalidate_spatial();
+        self.wake_spatial();
     }
 
-    pub(crate) fn invalidate_spatial_at(&self, cutoff: SystemTime) {
+    pub fn invalidate_spatial_at(&self, cutoff: SystemTime) {
         let mut state = self.state();
+        if self.retired.load(Ordering::Acquire) {
+            return;
+        }
         let since = state.spatial_since;
         state.invalidate_spatial();
         state.spatial_since = Some(since.map_or(cutoff, |since| since.max(cutoff)));
+        drop(state);
+        self.wake_spatial();
     }
 
     pub(crate) fn retire(&self) {
@@ -495,6 +590,31 @@ impl TabGate {
         ledger.health(now, epoch)
     }
 
+    pub fn input_status(
+        &self,
+        now: Instant,
+        epoch: u64,
+        connected: bool,
+    ) -> (InputHealth, Option<Instant>) {
+        let mut ledger = self.input_ledger();
+        ledger.drain(now, connected);
+        let mut health = ledger.health(now, epoch);
+        let deadline = ledger
+            .pending
+            .front()
+            .map(|oldest| oldest.sent_at + INPUT_ACK_TIMEOUT);
+        health.oldest_pending_ms = deadline.map(|_| {
+            if ledger.reason == Some(InputReason::AckTimeout) {
+                INPUT_ACK_TIMEOUT.as_millis() as u64
+            } else {
+                0
+            }
+        });
+        let next = deadline
+            .filter(|deadline| *deadline > now && !ledger.closed && !ledger.connection_lost);
+        (health, next)
+    }
+
     #[doc(hidden)]
     pub fn waiting_dispatches(&self) -> usize {
         self.waiters.load(std::sync::atomic::Ordering::Acquire)
@@ -502,6 +622,10 @@ impl TabGate {
 
     pub fn holder(&self) -> Option<GateUse> {
         self.state().holder
+    }
+
+    pub fn applied_pane(&self) -> Option<crate::PaneMetrics> {
+        self.state().view.applied_pane
     }
 }
 
@@ -515,15 +639,23 @@ impl TabGateGuard {
         connected: bool,
     ) -> Result<(), InputHealth> {
         let mut ledger = self.gate.input_ledger();
+        let previous = (ledger.revision, ledger.pending.len());
         ledger.drain(now, connected);
         if ledger.reason.is_none() && ledger.pending.len() + count > INPUT_CAPACITY {
             ledger.backlog = true;
             ledger.set_reason(Some(InputReason::Backlog));
         }
-        if ledger.reason.is_some() {
-            return Err(ledger.health(now, epoch));
+        let outcome = if ledger.reason.is_some() {
+            Err(ledger.health(now, epoch))
+        } else {
+            Ok(())
+        };
+        let changed = previous != (ledger.revision, ledger.pending.len());
+        drop(ledger);
+        if changed {
+            crate::changes::notify(crate::changes::BrowserChange::Input);
         }
-        Ok(())
+        outcome
     }
 
     pub fn track_input(&self, kind: &'static str, sent_at: Instant, reply: InputReply) {
@@ -533,6 +665,8 @@ impl TabGateGuard {
         }
         if ledger.connection_lost {
             ledger.mark_unconfirmed();
+            drop(ledger);
+            crate::changes::notify(crate::changes::BrowserChange::Input);
             return;
         }
         debug_assert!(ledger.pending.len() < INPUT_CAPACITY);
@@ -544,12 +678,16 @@ impl TabGateGuard {
             sent_at,
             reply,
         });
+        drop(ledger);
+        crate::changes::notify(crate::changes::BrowserChange::Input);
     }
 
     pub fn mark_input_unconfirmed(&self) {
         let mut ledger = self.gate.input_ledger();
         if !ledger.closed {
             ledger.mark_unconfirmed();
+            drop(ledger);
+            crate::changes::notify(crate::changes::BrowserChange::Input);
         }
     }
 
@@ -557,19 +695,28 @@ impl TabGateGuard {
         let mut state = self.gate.state();
         state.begin_spatial_write();
         state.emulation = EffectiveEmulation::Unknown;
+        state.view.applied_pane = None;
+        drop(state);
+        self.gate.wake_spatial();
         PaneWrite(self)
     }
 
     pub fn accepts_spatial(&self, revision: &str) -> bool {
-        self.accepts_spatial_at(revision, Instant::now())
+        self.accepts_spatial_with_clock(revision, Instant::now)
     }
 
+    #[cfg(test)]
     fn accepts_spatial_at(&self, revision: &str, now: Instant) -> bool {
+        self.accepts_spatial_with_clock(revision, || now)
+    }
+
+    fn accepts_spatial_with_clock(&self, revision: &str, now: impl FnOnce() -> Instant) -> bool {
         let state = self.gate.state();
-        !state.spatial_write
+        !self.gate.retired.load(Ordering::Acquire)
+            && !state.spatial_write
             && state.published_revision != 0
             && state.published_revision == state.spatial_revision
-            && state.mapping_until.is_none_or(|until| now < until)
+            && state.mapping_until.is_some_and(|until| now() < until)
             && state.published_revision.to_string() == revision
     }
 
@@ -582,44 +729,43 @@ impl TabGateGuard {
     }
 }
 
-pub(crate) struct AuxiliaryPermit(Arc<std::sync::atomic::AtomicBool>);
-
-impl AuxiliaryPermit {
-    fn acquire(flag: &Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()?;
-        Some(Self(flag.clone()))
-    }
-}
-
-impl Drop for AuxiliaryPermit {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 impl PaneWrite<'_> {
-    pub fn acknowledge(&self, size: crate::PaneMetrics) {
+    pub fn acknowledge(&self, pane: crate::PaneMetrics) {
         self.0
             .gate
-            .set_effective_emulation(EffectiveEmulation::Pane(size));
+            .set_effective_emulation(EffectiveEmulation::Pane(pane));
     }
 }
 
 impl Drop for PaneWrite<'_> {
     fn drop(&mut self) {
         self.0.gate.state().finish_spatial_write();
+        self.0.gate.wake_spatial();
     }
 }
 
 impl Drop for TabGateGuard {
     fn drop(&mut self) {
         let mut state = self.gate.state();
-        if state.spatial_write {
+        let spatial = state.spatial_write;
+        if spatial {
             state.finish_spatial_write();
         }
         state.holder = None;
         self.gate.released.notify_all();
+        drop(state);
+        let waker = self
+            .gate
+            .release_waker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+        if spatial {
+            self.gate.wake_spatial();
+        }
     }
 }
 
@@ -778,82 +924,24 @@ pub fn gate_use_label(user: GateUse) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn retired_input_ledger_drops_waiters_and_rejects_stale_insertions() {
+    fn a_blocked_pane_observer_wakes_when_input_releases_the_gate() {
         let gate = Arc::new(TabGate::default());
-        let now = Instant::now();
-        let input = gate.acquire(GateUse::Input, now).unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
-        input.admit_input(2, now, 4, true).unwrap();
-        input.track_input(
-            "test",
-            now,
-            Box::new(move || {
-                assert!(rx.try_recv().is_err());
-                Poll::Pending
-            }),
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        gate.set_release_waker(Some(Arc::new({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        })));
+        let input = gate.acquire(GateUse::Input, Instant::now()).unwrap();
+        assert_eq!(
+            gate.acquire(GateUse::Resize, Instant::now()).err(),
+            Some(GateUse::Input)
         );
-        assert_eq!(gate.input_health(now, 4, true).pending_events, 1);
-        gate.retire();
-        input.track_input(
-            "stale",
-            now,
-            Box::new(move || {
-                assert!(stale_rx.try_recv().is_err());
-                Poll::Pending
-            }),
-        );
-        assert!(tx.send(()).is_err());
-        assert!(stale_tx.send(()).is_err());
-        let health = input.admit_input(1, now, 4, true).unwrap_err();
-        assert_eq!(health.state, InputState::Unavailable);
-        assert_eq!(health.reason, Some(InputReason::ConnectionLost));
-        assert_eq!(health.pending_events, 0);
-        assert_eq!(health.last_error, Some(INPUT_UNCONFIRMED));
-        let new_gate = TabGate::default();
-        let fresh = new_gate.input_health(now, 5, true);
-        assert_eq!(fresh.state, InputState::Ready);
-        assert_eq!(fresh.connection_epoch, 5);
-        assert_eq!(fresh.last_error, None);
-    }
-
-    #[test]
-    fn lost_transport_drops_outstanding_replies_and_cannot_recover_in_the_same_gate() {
-        let gate = Arc::new(TabGate::default());
-        let now = Instant::now();
-        let input = gate.acquire(GateUse::Input, now).unwrap();
-        input.admit_input(1, now, 4, true).unwrap();
-        input.track_input(
-            "test",
-            now,
-            Box::new(|| Poll::Ready(InputAcknowledgment::ConnectionLost)),
-        );
-        let lost = gate.input_health(now, 4, true);
-        assert_eq!(lost.state, InputState::Unavailable);
-        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
-        assert_eq!(lost.pending_events, 0);
-        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
-        assert_eq!(input.admit_input(1, now, 4, true), Err(lost));
-    }
-
-    #[test]
-    fn confirmed_reply_does_not_clear_warning_when_the_connection_is_lost() {
-        let gate = Arc::new(TabGate::default());
-        let now = Instant::now();
-        let input = gate.acquire(GateUse::Input, now).unwrap();
-        input.mark_input_unconfirmed();
-        input.admit_input(1, now, 4, true).unwrap();
-        input.track_input(
-            "test",
-            now,
-            Box::new(|| Poll::Ready(InputAcknowledgment::Confirmed)),
-        );
-
-        let lost = gate.input_health(now, 4, false);
-        assert_eq!(lost.state, InputState::Unavailable);
-        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
-        assert_eq!(lost.pending_events, 0);
-        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        drop(input);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(gate.acquire(GateUse::Resize, Instant::now()).is_ok());
     }
 
     #[test]
@@ -878,19 +966,115 @@ mod tests {
     }
 
     #[test]
-    fn published_spatial_token_hard_expires_independent_of_stream_polling() {
+    fn only_an_admitted_live_publish_authorizes_and_expired_checkpoints_cannot_renew() {
         let gate = Arc::new(TabGate::default());
         gate.invalidate_spatial();
-        let rev = gate.display_revision();
+        let revision = gate.spatial_revision().unwrap();
         let now = Instant::now();
-        let deadline = now + Duration::from_secs(3);
-        assert!(!gate.publish_recent_spatial(rev));
-        assert!(gate.refresh_mapping(rev, deadline));
-        assert!(gate.publish_recent_spatial(rev));
-        let guard = gate.acquire(GateUse::Input, now).unwrap();
-        assert!(guard.accepts_spatial_at(&rev.to_string(), now));
-        assert!(!guard.accepts_spatial_at(&rev.to_string(), deadline));
-        assert!(!guard.accepts_spatial_at(&rev.to_string(), deadline + Duration::from_secs(1)));
+        let until = now + Duration::from_secs(1);
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        let token = revision.to_string();
+        assert!(gate.refresh_mapping(revision, now, until));
+        assert_eq!(
+            gate.with_publication(
+                revision,
+                true,
+                true,
+                || now,
+                |authorized| {
+                    assert!(authorized);
+                    Err("hub rejected")
+                }
+            ),
+            Err("hub rejected")
+        );
+        assert!(!input.accepts_spatial_at(&token, now));
+        assert!(gate
+            .with_publication(
+                revision,
+                true,
+                false,
+                || now,
+                |authorized| {
+                    assert!(!authorized);
+                    Ok::<_, ()>(true)
+                }
+            )
+            .unwrap());
+        assert!(!input.accepts_spatial_at(&token, now));
+        assert!(gate
+            .with_publication(
+                revision,
+                true,
+                true,
+                || now,
+                |authorized| {
+                    assert!(authorized);
+                    Ok::<_, ()>(true)
+                }
+            )
+            .unwrap());
+        assert!(input.accepts_spatial_at(&token, now));
+        assert!(!input.accepts_spatial_at("", now));
+        assert!(!input.accepts_spatial_at(&token, until));
+        assert!(!gate.refresh_mapping(revision, until, until + Duration::from_secs(1)));
+        assert!(gate
+            .with_publication(
+                revision,
+                true,
+                false,
+                || until,
+                |authorized| {
+                    assert!(!authorized);
+                    Ok::<_, ()>(true)
+                }
+            )
+            .unwrap());
+        assert!(!input.accepts_spatial_at(&token, until));
+        gate.retire();
+        assert!(!gate
+            .with_publication(
+                revision,
+                false,
+                true,
+                || now,
+                |_| -> Result<bool, ()> {
+                    panic!("retired tab must not republish a retained raster")
+                }
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn spatial_input_samples_expiry_under_the_gate() {
+        let gate = Arc::new(TabGate::default());
+        gate.invalidate_spatial();
+        let revision = gate.spatial_revision().unwrap();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(1);
+        assert!(gate.refresh_mapping(revision, now, until));
+        assert!(gate
+            .with_publication(
+                revision,
+                true,
+                true,
+                || now,
+                |spatial| {
+                    assert!(spatial);
+                    Ok::<_, ()>(true)
+                }
+            )
+            .unwrap());
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        let token = revision.to_string();
+        assert!(input.accepts_spatial_at(&token, now));
+        assert!(!input.accepts_spatial_with_clock(&token, || {
+            assert!(matches!(
+                gate.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+            until
+        }));
     }
 
     use super::*;
@@ -990,5 +1174,129 @@ mod tests {
         assert!(error.contains("nothing was dispatched"), "{error}");
         assert!(!dispatched);
         drop(frame);
+    }
+    #[test]
+    fn retired_input_ledger_drops_waiters_and_rejects_stale_insertions() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (stale_tx, stale_rx) = std::sync::mpsc::channel();
+        input.admit_input(2, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(move || {
+                assert!(rx.try_recv().is_err());
+                Poll::Pending
+            }),
+        );
+        assert_eq!(gate.input_health(now, 4, true).pending_events, 1);
+        gate.retire();
+        input.track_input(
+            "stale",
+            now,
+            Box::new(move || {
+                assert!(stale_rx.try_recv().is_err());
+                Poll::Pending
+            }),
+        );
+        assert!(tx.send(()).is_err());
+        assert!(stale_tx.send(()).is_err());
+        let health = input.admit_input(1, now, 4, true).unwrap_err();
+        assert_eq!(health.state, InputState::Unavailable);
+        assert_eq!(health.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(health.pending_events, 0);
+        assert_eq!(health.last_error, Some(INPUT_UNCONFIRMED));
+        let new_gate = TabGate::default();
+        let fresh = new_gate.input_health(now, 5, true);
+        assert_eq!(fresh.state, InputState::Ready);
+        assert_eq!(fresh.connection_epoch, 5);
+        assert_eq!(fresh.last_error, None);
+    }
+
+    #[test]
+    fn lost_transport_drops_outstanding_replies_and_cannot_recover_in_the_same_gate() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        input.admit_input(1, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(|| Poll::Ready(InputAcknowledgment::ConnectionLost)),
+        );
+        let lost = gate.input_health(now, 4, true);
+        assert_eq!(lost.state, InputState::Unavailable);
+        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(lost.pending_events, 0);
+        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
+        assert_eq!(input.admit_input(1, now, 4, true), Err(lost));
+    }
+
+    #[test]
+    fn confirmed_reply_does_not_clear_warning_when_the_connection_is_lost() {
+        let gate = Arc::new(TabGate::default());
+        let now = Instant::now();
+        let input = gate.acquire(GateUse::Input, now).unwrap();
+        input.mark_input_unconfirmed();
+        input.admit_input(1, now, 4, true).unwrap();
+        input.track_input(
+            "test",
+            now,
+            Box::new(|| Poll::Ready(InputAcknowledgment::Confirmed)),
+        );
+
+        let lost = gate.input_health(now, 4, false);
+        assert_eq!(lost.state, InputState::Unavailable);
+        assert_eq!(lost.reason, Some(InputReason::ConnectionLost));
+        assert_eq!(lost.pending_events, 0);
+        assert_eq!(lost.last_error, Some(INPUT_UNCONFIRMED));
+    }
+
+    #[test]
+    fn input_status_arms_one_deadline_until_ack_without_other_browser_events() {
+        use std::sync::atomic::AtomicBool;
+
+        let now = Instant::now();
+        let gate = Arc::new(TabGate::default());
+        let guard = gate.acquire(GateUse::Input, now).unwrap();
+        let is_acked = Arc::new(AtomicBool::new(false));
+        let ack = is_acked.clone();
+        assert_eq!(gate.input_status(now, 1, true).1, None);
+        guard.admit_input(1, now, 1, true).unwrap();
+        guard.track_input(
+            "click",
+            now,
+            Box::new(move || {
+                if ack.load(Ordering::Acquire) {
+                    Poll::Ready(InputAcknowledgment::Confirmed)
+                } else {
+                    Poll::Pending
+                }
+            }),
+        );
+        drop(guard);
+        let (sent, deadline) = gate.input_status(now, 1, true);
+        assert_eq!(sent.pending_events, 1);
+        assert_eq!(deadline, Some(now + INPUT_ACK_TIMEOUT));
+        assert_eq!(
+            gate.input_status(now + Duration::from_secs(1), 1, true),
+            (sent, deadline)
+        );
+        let (stalled, deadline) = gate.input_status(now + INPUT_ACK_TIMEOUT, 1, true);
+        assert_eq!(stalled.reason, Some(InputReason::AckTimeout));
+        assert!(stalled.revision > sent.revision);
+        assert_eq!(deadline, None);
+        assert_eq!(
+            gate.input_status(now + Duration::from_secs(9), 1, true),
+            (stalled, None)
+        );
+        is_acked.store(true, Ordering::Release);
+        let (ready, deadline) = gate.input_status(now + Duration::from_secs(10), 1, true);
+        assert_eq!(ready.state, InputState::Ready);
+        assert_eq!(ready.pending_events, 0);
+        assert!(ready.revision > stalled.revision);
+        assert_eq!(deadline, None);
     }
 }

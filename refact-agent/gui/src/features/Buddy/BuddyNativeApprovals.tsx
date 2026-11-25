@@ -1,25 +1,25 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { v4 as uuidv4 } from "uuid";
 import { RefreshCw, ShieldCheck } from "lucide-react";
 import { Button, IconButton, Text } from "../../components/ui";
 import { useAppDispatch, useAppSelector } from "../../hooks";
-import { useIsDocumentVisible } from "../../hooks/useIsDocumentVisible";
 import { buddyOperatorIdentity } from "../../services/refact/buddyOperator";
-import { useGetBuddyNativeWorkQuery } from "../../services/refact/buddyNativeWork";
 import {
-  useGetBuddyNativeApprovalsQuery,
+  useBuddyNativeApprovals,
+  useBuddyNativeWork,
+  type parseNativeApprovalsBody,
+} from "./bus/native";
+import { useNativeApprovalWarnings } from "./bus/useNativeApprovalWarnings";
+import {
   useRespondBuddyNativeApprovalMutation,
   type ApprovalResponse,
   type NativeApprovalSession,
-  type NativeApprovalsSnapshot,
 } from "../../services/refact/buddyApprovals";
 import { BUDDY_TERMS, BuddyErrorCallout, BuddySection } from "./ui";
 import styles from "./BuddyNativeApprovals.module.css";
 import { humanizeIdentifier } from "../../utils/displayNames";
 import { openBuddyChat } from "../Chat/Thread";
 import { push } from "../Pages/pagesSlice";
-
-const APPROVAL_POLLING_INTERVAL_MS = 5000;
 
 const warningText = {
   native_provider_error:
@@ -48,14 +48,12 @@ function ApprovalSession({
   identity,
   chatTitle,
   disabled,
-  refresh,
 }: {
   session: NativeApprovalSession;
-  snapshot: NativeApprovalsSnapshot;
+  snapshot: ReturnType<typeof parseNativeApprovalsBody>;
   identity: string;
   chatTitle?: string;
   disabled: boolean;
-  refresh: () => void;
 }) {
   const dispatch = useAppDispatch();
   const [respond] = useRespondBuddyNativeApprovalMutation();
@@ -64,7 +62,15 @@ function ApprovalSession({
   >({});
   const [browserSelection, setBrowserSelection] = useState<BrowserChoice[]>([]);
   const [browserConfirmed, setBrowserConfirmed] = useState(false);
-  const [sent, setSent] = useState(false);
+  const [request, setRequest] = useState<string>();
+  const receipt = snapshot.receipts.find(
+    (row) =>
+      row.chat_id === session.chat_id && row.client_request_id === request,
+  );
+  const sent = request !== undefined;
+  const applied = receipt?.status === "applied";
+  const unconfirmed =
+    receipt?.status === "stale" || receipt?.status === "rejected";
   const [sending, setSending] = useState(false);
   const [failed, setFailed] = useState(false);
   const lock = useRef(false);
@@ -80,6 +86,7 @@ function ApprovalSession({
     if (lock.current || blocked) return;
     lock.current = true;
     setSending(true);
+    const requestId = uuidv4();
     try {
       await respond({
         endpoint_identity: identity,
@@ -87,16 +94,15 @@ function ApprovalSession({
         project_root: snapshot.project_root,
         engine_identity: snapshot.engine_identity,
         source_version: session.source_version,
-        client_request_id: uuidv4(),
+        client_request_id: requestId,
         response,
       }).unwrap();
-      setSent(true);
+      setRequest(requestId);
     } catch {
       setFailed(true);
     } finally {
       setSending(false);
       lock.current = false;
-      refresh();
     }
   };
   return (
@@ -269,12 +275,17 @@ function ApprovalSession({
           Submitting to the chat…
         </Text>
       )}
-      {sent && (
+      {sent && !applied && !unconfirmed && (
         <Text as="p" size="1" role="status" className={styles.note}>
           Response queued, not resolved. Waiting for the chat to confirm.
         </Text>
       )}
-      {failed && (
+      {applied && (
+        <Text as="p" size="1" role="status" className={styles.note}>
+          Response confirmed by the chat.
+        </Text>
+      )}
+      {(failed || unconfirmed) && (
         <div role="alert" className={styles.errorRow}>
           <Text as="p" size="1" className={styles.alert}>
             {chatTitle
@@ -308,33 +319,12 @@ function Approvals({
   identity: string;
   hideError: boolean;
 }) {
-  const [halted, setHalted] = useState(false);
-  const refetchRef = useRef<() => void>(() => undefined);
-  const visible = useIsDocumentVisible(() => refetchRef.current());
-  const query = useGetBuddyNativeApprovalsQuery(
-    { endpoint_identity: identity },
-    {
-      pollingInterval: visible && !halted ? APPROVAL_POLLING_INTERVAL_MS : 0,
-      skipPollingIfUnfocused: true,
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
-  refetchRef.current = () => {
-    if (!halted && !query.error) void query.refetch();
-  };
-  const work = useGetBuddyNativeWorkQuery(
-    { endpoint_identity: identity },
-    {
-      refetchOnMountOrArgChange: true,
-      refetchOnFocus: true,
-      refetchOnReconnect: true,
-    },
-  );
+  const query = useBuddyNativeApprovals();
+  const work = useBuddyNativeWork();
+  const globalWarnings = useNativeApprovalWarnings();
   const chatTitles = useMemo(() => {
     const titles = new Map<string, string>();
-    const nativeWork = work.currentData;
+    const nativeWork = work.currentData?.body;
     if (!nativeWork) return titles;
     for (const session of nativeWork.sessions) {
       const title = session.title.trim();
@@ -346,11 +336,8 @@ function Approvals({
     }
     return titles;
   }, [work.currentData]);
-  const snapshot = query.currentData;
+  const snapshot = query.currentData?.body;
   const failed = Boolean(query.error);
-  useEffect(() => {
-    setHalted(failed);
-  }, [failed]);
   const sessions =
     snapshot?.sessions.filter(
       (session) =>
@@ -358,7 +345,9 @@ function Approvals({
         Boolean(session.browser_request_id) ||
         session.warnings.length > 0,
     ) ?? [];
-  const warnings = failed ? [] : snapshot?.warnings ?? [];
+  const warnings = failed
+    ? []
+    : [...new Set([...globalWarnings, ...(snapshot?.warnings ?? [])])];
   const truncated = !failed && Boolean(snapshot?.truncated);
   if (!failed && !truncated && !warnings.length && !sessions.length)
     return null;
@@ -375,7 +364,7 @@ function Approvals({
           variant="ghost"
           icon={RefreshCw}
           aria-label="Refresh approvals"
-          onClick={() => void query.refetch()}
+          onClick={query.refetch}
         />
       }
     >
@@ -385,7 +374,7 @@ function Approvals({
           thing="approvals"
           error={query.error}
           retrying={query.isFetching}
-          onRetry={() => void query.refetch()}
+          onRetry={query.refetch}
         />
       )}
       {truncated && (
@@ -422,9 +411,6 @@ function Approvals({
                 JSON.stringify([snapshot.project_root, session.chat_id]),
               )}
               disabled={failed || query.isFetching}
-              refresh={() => {
-                void query.refetch();
-              }}
             />
           ))}
         </ul>

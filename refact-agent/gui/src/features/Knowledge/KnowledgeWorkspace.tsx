@@ -1,8 +1,9 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { X } from "lucide-react";
 
 import {
   Button,
+  FieldError,
   IconButton,
   LoadingState,
   Select,
@@ -11,6 +12,7 @@ import {
   Tabs,
 } from "../../components/ui";
 import {
+  knowledgeGraphApi,
   useGetKnowledgeGraphQuery,
   useRelinkMemoriesMutation,
 } from "../../services/refact/knowledgeGraphApi";
@@ -18,6 +20,7 @@ import type {
   KnowledgeGraphNode,
   KnowledgeMemoRecord,
 } from "../../services/refact/types";
+import { useAppDispatch } from "../../hooks/useAppDispatch";
 import { KnowledgeGraphView } from "./KnowledgeGraphView";
 import { isActiveKnowledgeDocNode } from "./knowledgeGraphFilters";
 import { MemoryDetailsEditor } from "./MemoryDetailsEditor";
@@ -35,11 +38,14 @@ const sortLabels: Record<MemorySortKey, string> = {
   tagCount: "Tag count",
 };
 
-function nodeToRecord(node: KnowledgeGraphNode): KnowledgeMemoRecord {
+function nodeToRecord(
+  node: KnowledgeGraphNode,
+  content = "",
+): KnowledgeMemoRecord {
   return {
     memid: node.id,
     tags: node.tags ?? [],
-    content: node.content ?? "",
+    content,
     title: node.title ?? node.label,
     kind: node.kind ?? node.node_type.replace("doc_", ""),
     file_path: node.file_path,
@@ -89,13 +95,16 @@ function sortMemories(memories: KnowledgeMemoRecord[], sortKey: MemorySortKey) {
 }
 
 export function KnowledgeWorkspace() {
-  const {
-    data: graph,
-    isLoading,
-    error,
-  } = useGetKnowledgeGraphQuery({ includeContent: true });
+  const dispatch = useAppDispatch();
+  const { data: graph, isLoading, error } = useGetKnowledgeGraphQuery();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
+  const [details, setDetails] = useState<{
+    id: string;
+    memory: KnowledgeMemoRecord | null;
+    error?: true;
+  } | null>(null);
+  const detailRequest = useRef<{ abort: () => void } | null>(null);
+  useEffect(() => () => detailRequest.current?.abort(), []);
   const [activeTab, setActiveTab] = useState<KnowledgeTab>("memories");
   const [sortKey, setSortKey] = useState<MemorySortKey>("date");
   const [selectedTags, setSelectedTags] = useState<Set<string>>(
@@ -111,7 +120,7 @@ export function KnowledgeWorkspace() {
   }, [graph]);
 
   const memoryRecords = useMemo(
-    () => allDocNodes.map(nodeToRecord),
+    () => allDocNodes.map((node) => nodeToRecord(node)),
     [allDocNodes],
   );
 
@@ -159,17 +168,40 @@ export function KnowledgeWorkspace() {
     [filteredDocNodes, linkedIds],
   );
 
-  const editingMemory = useMemo((): KnowledgeMemoRecord | null => {
-    if (!editingId) return null;
-    const node = allDocNodes.find((n) => n.id === editingId);
-    return node ? nodeToRecord(node) : null;
-  }, [editingId, allDocNodes]);
-
   const activeTabIndex = activeTab === "memories" ? 0 : 1;
 
+  const detailNode = details
+    ? allDocNodes.find((node) => node.id === details.id)
+    : undefined;
+
   const handleOpenMemory = (id: string) => {
+    const node = allDocNodes.find((candidate) => candidate.id === id);
+    if (!node) return;
     setSelectedId(id);
-    setEditingId(id);
+    detailRequest.current?.abort();
+    detailRequest.current = null;
+    if (!node.file_path) {
+      setDetails({ id, memory: null, error: true });
+      return;
+    }
+    setDetails({ id, memory: null });
+    const request = dispatch(
+      knowledgeGraphApi.endpoints.readMemory.initiate(
+        { file_path: node.file_path },
+        { track: false },
+      ),
+    );
+    detailRequest.current = request;
+    void request
+      .unwrap()
+      .then(({ content }) => {
+        if (detailRequest.current === request)
+          setDetails({ id, memory: nodeToRecord(node, content) });
+      })
+      .catch(() => {
+        if (detailRequest.current === request)
+          setDetails({ id, memory: null, error: true });
+      });
   };
 
   const handleSelectNode = (id: string | null) => {
@@ -177,11 +209,13 @@ export function KnowledgeWorkspace() {
   };
 
   const handleCloseDetails = () => {
-    setEditingId(null);
+    detailRequest.current?.abort();
+    detailRequest.current = null;
+    setDetails(null);
   };
 
   const handleMemoryDeleted = () => {
-    setEditingId(null);
+    handleCloseDetails();
     setSelectedId(null);
   };
 
@@ -320,7 +354,7 @@ export function KnowledgeWorkspace() {
       </Tabs>
 
       <Sheet
-        open={editingMemory !== null}
+        open={detailNode !== undefined}
         onOpenChange={(open) => {
           if (!open) handleCloseDetails();
         }}
@@ -333,7 +367,7 @@ export function KnowledgeWorkspace() {
         >
           <div className={styles.detailsHeader}>
             <Sheet.Title className={styles.detailsTitle}>
-              {editingMemory?.title ?? "Memory"}
+              {detailNode?.title ?? detailNode?.label ?? "Memory"}
             </Sheet.Title>
             <Sheet.Close asChild>
               <IconButton
@@ -345,10 +379,28 @@ export function KnowledgeWorkspace() {
             </Sheet.Close>
           </div>
           <div className={styles.detailsBody}>
-            <MemoryDetailsEditor
-              memory={editingMemory}
-              onMemoryDeleted={handleMemoryDeleted}
-            />
+            {details?.error ? (
+              <>
+                <FieldError>Failed to load memory content</FieldError>
+                {detailNode?.file_path && (
+                  <Button
+                    onClick={() => handleOpenMemory(detailNode.id)}
+                    size="sm"
+                    variant="soft"
+                  >
+                    Retry
+                  </Button>
+                )}
+              </>
+            ) : details?.memory &&
+              details.memory.file_path === detailNode?.file_path ? (
+              <MemoryDetailsEditor
+                memory={details.memory}
+                onMemoryDeleted={handleMemoryDeleted}
+              />
+            ) : (
+              <LoadingState label="Loading memory content..." />
+            )}
           </div>
         </Sheet.Content>
       </Sheet>

@@ -722,12 +722,15 @@ mod tests {
                 );
             }
             {
-                let mut state = gcx.caps_state.write().await;
-                state.caps = Some(std::sync::Arc::new(caps));
-                state.last_attempted_ts = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs();
+                crate::global_context::tests::install_stamped_caps(
+                    &gcx,
+                    std::sync::Arc::new(caps),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs(),
+                )
+                .await;
             }
             let app = AppState::from_gcx(gcx.clone()).await;
             let mut parent = crate::chat::types::ChatSession::new("parent".into());
@@ -801,7 +804,7 @@ mod tests {
                         attribution: refact_privacy::Attribution::Declared,
                     }],
                 );
-                crate::chat::trajectories::save_trajectory_as_with_intent(
+                crate::chat::trajectories::save_trajectory_as(
                     gcx.clone(),
                     &child.thread,
                     &[
@@ -811,7 +814,6 @@ mod tests {
                             finding.clone(),
                         ),
                     ],
-                    crate::chat::types::TrajectoryCommitIntent::Required,
                 )
                 .await;
             }

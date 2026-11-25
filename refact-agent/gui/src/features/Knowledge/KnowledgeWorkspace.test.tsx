@@ -1,4 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { http, HttpResponse } from "msw";
+import { server } from "../../utils/mockServer";
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Provider } from "react-redux";
@@ -13,7 +15,7 @@ const mockGraphData: KnowledgeGraphResponse = {
       node_type: "doc_code",
       label: "Code Memory 1",
       title: "Code Memory 1",
-      content: "This is code memory content",
+
       tags: ["rust", "backend"],
       created: "2024-01-10T10:00:00Z",
       file_path: "/path/to/memory1.md",
@@ -24,7 +26,7 @@ const mockGraphData: KnowledgeGraphResponse = {
       node_type: "doc_decision",
       label: "Decision Memory 2",
       title: "Decision Memory 2",
-      content: "This is decision memory content",
+
       tags: ["architecture"],
       created: "2024-01-09T10:00:00Z",
       file_path: "/path/to/memory2.md",
@@ -35,7 +37,7 @@ const mockGraphData: KnowledgeGraphResponse = {
       node_type: "doc_preference",
       label: "Preference Memory 3",
       title: "Preference Memory 3",
-      content: "This is preference memory content",
+
       tags: ["style"],
       created: "2024-01-08T10:00:00Z",
       file_path: "/path/to/memory3.md",
@@ -69,7 +71,10 @@ HTMLElement.prototype.hasPointerCapture = () => false;
 HTMLElement.prototype.setPointerCapture = () => undefined;
 HTMLElement.prototype.releasePointerCapture = () => undefined;
 
-vi.mock("../../services/refact/knowledgeGraphApi", () => ({
+vi.mock("../../services/refact/knowledgeGraphApi", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("../../services/refact/knowledgeGraphApi")
+  >()),
   useGetKnowledgeGraphQuery: () => ({
     data: mockGraphResponse,
     isLoading: mockIsLoading,
@@ -118,7 +123,7 @@ interface MockGraphViewProps {
 }
 
 interface MockDetailsEditorProps {
-  memory: { title: string } | null;
+  memory: { title: string; content: string } | null;
   onMemoryDeleted: () => void;
 }
 
@@ -171,6 +176,7 @@ vi.mock("./MemoryDetailsEditor", () => ({
   }: MockDetailsEditorProps) => (
     <div data-testid="details-editor">
       <div>Memory: {memory ? memory.title : "none"}</div>
+      <div>Body: {memory?.content}</div>
       <button onClick={onMemoryDeleted}>Delete</button>
     </div>
   ),
@@ -211,6 +217,11 @@ function memoryListButtons() {
   return within(screen.getByTestId("memory-list")).getAllByRole("button");
 }
 
+const readMemory = vi.fn(async ({ request }: { request: Request }) => {
+  const { file_path } = (await request.json()) as { file_path: string };
+  return HttpResponse.json({ content: `Document body for ${file_path}` });
+});
+
 function renderWorkspace() {
   return render(
     <Provider store={setUpStore()}>
@@ -221,6 +232,8 @@ function renderWorkspace() {
 
 describe("KnowledgeWorkspace", () => {
   beforeEach(() => {
+    readMemory.mockClear();
+    server.use(http.post("*/v1/knowledge/read-memory", readMemory));
     mockGraphResponse = mockGraphData;
     mockIsLoading = false;
     mockError = null;
@@ -272,10 +285,38 @@ describe("KnowledgeWorkspace", () => {
     const user = userEvent.setup();
     renderWorkspace();
 
+    expect(readMemory).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
 
     expect(screen.getByText("Selected: doc1")).toBeInTheDocument();
-    expect(screen.getByText("Memory: Code Memory 1")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Memory: Code Memory 1"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Body: Document body for /path/to/memory1.md"),
+    ).toBeInTheDocument();
+    expect(readMemory).toHaveBeenCalledTimes(1);
+  });
+
+  it("never opens an editor with a blank body after a failed explicit read", async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(
+        "*/v1/knowledge/read-memory",
+        () => new HttpResponse(null, { status: 404 }),
+      ),
+    );
+    renderWorkspace();
+    await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
+    expect(
+      await screen.findByText("Failed to load memory content"),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId("details-editor")).not.toBeInTheDocument();
+    server.use(http.post("*/v1/knowledge/read-memory", readMemory));
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText("Body: Document body for /path/to/memory1.md"),
+    ).toBeInTheDocument();
   });
 
   it("updates editor when a different memory is opened", async () => {
@@ -283,7 +324,9 @@ describe("KnowledgeWorkspace", () => {
     renderWorkspace();
 
     await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
-    expect(screen.getByText("Memory: Code Memory 1")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Memory: Code Memory 1"),
+    ).toBeInTheDocument();
 
     await user.click(
       screen.getByRole("button", { name: "Close memory details" }),
@@ -293,7 +336,9 @@ describe("KnowledgeWorkspace", () => {
     await user.click(
       screen.getByRole("button", { name: /Decision Memory 2/i }),
     );
-    expect(screen.getByText("Memory: Decision Memory 2")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Memory: Decision Memory 2"),
+    ).toBeInTheDocument();
   });
 
   it("closes the details sheet when a memory is deleted", async () => {
@@ -301,7 +346,9 @@ describe("KnowledgeWorkspace", () => {
     renderWorkspace();
 
     await user.click(screen.getByRole("button", { name: /Code Memory 1/i }));
-    expect(screen.getByText("Memory: Code Memory 1")).toBeInTheDocument();
+    expect(
+      await screen.findByText("Memory: Code Memory 1"),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /Delete/i }));
 
@@ -333,7 +380,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Zebra Memory",
           title: "Zebra Memory",
-          content: "Z",
+
           tags: [],
           created: "2024-01-10T10:00:00Z",
           kind: "code",
@@ -343,7 +390,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Alpha Memory",
           title: "Alpha Memory",
-          content: "A",
+
           tags: [],
           created: "2024-01-09T10:00:00Z",
           kind: "code",
@@ -447,7 +494,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc",
           label: "Plain Doc Memory",
           title: "Plain Doc Memory",
-          content: "This is a plain doc memory",
+
           tags: ["test"],
           created: "2024-01-10T10:00:00Z",
           file_path: "/path/to/plain.md",
@@ -458,7 +505,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Code Memory",
           title: "Code Memory",
-          content: "This is code memory",
+
           tags: ["test"],
           created: "2024-01-10T10:00:00Z",
           file_path: "/path/to/code.md",
@@ -502,7 +549,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Linked A",
           title: "Linked A",
-          content: "",
+
           tags: [],
           created: "2024-01-10T10:00:00Z",
           kind: "code",
@@ -512,7 +559,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Linked B",
           title: "Linked B",
-          content: "",
+
           tags: [],
           created: "2024-01-09T10:00:00Z",
           kind: "code",
@@ -522,7 +569,7 @@ describe("KnowledgeWorkspace", () => {
           node_type: "doc_code",
           label: "Isolated C",
           title: "Isolated C",
-          content: "",
+
           tags: [],
           created: "2024-01-08T10:00:00Z",
           kind: "code",

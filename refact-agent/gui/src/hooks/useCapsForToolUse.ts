@@ -8,7 +8,10 @@ import { useThreadId } from "../features/Chat/Thread";
 import { useGetChatModesQuery } from "../services/refact/chatModes";
 
 import { setChatModel } from "../features/Chat";
-import { isLegacyRefactModel } from "../utils/modelProviders";
+import {
+  enabledChatModels,
+  resolveNewChatModel,
+} from "../features/Chat/Thread/composerModel";
 
 export const PAID_AGENT_LIST = [
   "gpt-4o",
@@ -34,7 +37,31 @@ export function useCapsForToolUse() {
   const selectedModel = useAppSelector((state) =>
     selectModelById(state, chatId),
   );
-  const currentModel = selectedModel || defaultCap;
+  const isNewChat = useAppSelector((state) => {
+    const runtime = state.chat.threads[chatId];
+    return runtime?.locally_created === true && !runtime.thread.messages.length;
+  });
+  const usableModels = useMemo(
+    () => (caps.data ? enabledChatModels(caps.data) : []),
+    [caps.data],
+  );
+  const resolution =
+    isNewChat && caps.data
+      ? resolveNewChatModel(caps.data, selectedModel, usableModels)
+      : { model: selectedModel || defaultCap };
+  const currentModel = resolution.model;
+  const providerSeparator = currentModel.indexOf("/");
+  const currentModelDiscoveryPending =
+    caps.data !== undefined &&
+    providerSeparator > 0 &&
+    providerSeparator < currentModel.length - 1 &&
+    !Object.prototype.hasOwnProperty.call(
+      caps.data.chat_models,
+      currentModel,
+    ) &&
+    caps.data.metadata?.pending_model_discovery?.includes(
+      currentModel.slice(0, providerSeparator),
+    ) === true;
 
   const modeInfo = useMemo(() => {
     if (!modesQuery.data?.modes) return null;
@@ -99,11 +126,6 @@ export function useCapsForToolUse() {
       .map(([key]) => key);
   }, [caps.data?.chat_models]);
 
-  const usableModels = useMemo(() => {
-    const models = caps.data?.chat_models ?? {};
-    return Object.keys(models).filter((model) => !isLegacyRefactModel(model));
-  }, [caps.data?.chat_models]);
-
   const usableModelsForPlan = useMemo(() => {
     return usableModels.map((model) => {
       return {
@@ -118,6 +140,9 @@ export function useCapsForToolUse() {
     usableModels,
     usableModelsForPlan,
     currentModel,
+    preselectModel: resolution.preselect,
+    modelSelectionRequired: isNewChat && !currentModel,
+    currentModelDiscoveryPending,
     setCapModel,
     isMultimodalitySupportedForCurrentModel,
     loading: !caps.data && (caps.isFetching || caps.isLoading),

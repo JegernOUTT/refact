@@ -1,17 +1,16 @@
 import React from "react";
-import { describe, expect, test, beforeEach, vi } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { http, HttpResponse } from "msw";
 import { screen, waitFor } from "../../utils/test-utils";
-import { render } from "../../utils/test-utils";
 import { server } from "../../utils/mockServer";
 import { createDefaultChatState } from "../../utils/test-utils";
+import { composerRenderer } from "./composerBusFixture";
 import { ModeSelect } from "./ModeSelect";
 import type { ChatModeInfo } from "../../services/refact/chatModes";
 import type { Page } from "../../features/Pages/pagesSlice";
 
 const modeDefaults = {
   include_project_info: true,
-  checkpoints_enabled: true,
   auto_approve_editing_tools: false,
   auto_approve_dangerous_commands: false,
 };
@@ -30,10 +29,12 @@ const modes: ChatModeInfo[] = [
     title: "Ask",
     description: "Quick answers without edits",
     tools_count: 0,
-    thread_defaults: { ...modeDefaults, checkpoints_enabled: false },
+    thread_defaults: { ...modeDefaults, include_project_info: false },
     ui: { order: 2, tags: ["chat"] },
   },
 ];
+
+const render = composerRenderer({ modes });
 
 const config = {
   apiKey: "test",
@@ -42,14 +43,6 @@ const config = {
   themeProps: {},
   lspPort: 8001,
 };
-
-function useChatModes(modesResponse = modes) {
-  server.use(
-    http.get("*/v1/chat-modes", () =>
-      HttpResponse.json({ modes: modesResponse, errors: [] }),
-    ),
-  );
-}
 
 function renderModeSelect(
   ui: React.ReactElement,
@@ -88,10 +81,6 @@ function taskChatStateWithMessages() {
 }
 
 describe("ModeSelect", () => {
-  beforeEach(() => {
-    useChatModes();
-  });
-
   test("lists modes with descriptions, tags, tool counts, synthetic task planner, and create action", async () => {
     const { user } = renderModeSelect(
       <ModeSelect selectedMode="agent" onModeChange={vi.fn()} />,
@@ -118,7 +107,7 @@ describe("ModeSelect", () => {
 
     expect(onModeChange).toHaveBeenCalledWith("ask", {
       ...modeDefaults,
-      checkpoints_enabled: false,
+      include_project_info: false,
     });
   });
 

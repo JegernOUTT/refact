@@ -1,10 +1,7 @@
+import { useIndexingStatus } from "../../../../../services/refact/ragStatus";
 import { Badge, Surface } from "../../../../../components/ui";
 import type { DaemonWorker } from "../../../../../services/refact/daemon";
-import {
-  isRagStatus,
-  type CodeIntelOverview,
-  type RagStatus,
-} from "../../../../../services/refact/types";
+import type { CodeIntelOverview } from "../../../../../services/refact/types";
 import { workerPresentation } from "../../projectRagStatus";
 import { codeIntelData, useProjectResource } from "../projectResource";
 import { WorkerGate } from "../WorkerGate";
@@ -12,14 +9,8 @@ import { Fact, ResourceView } from "./shared";
 import styles from "../ProjectDetail.module.css";
 
 type OverviewTabProps = {
-  daemonBase: string;
   worker: DaemonWorker;
-  onMutated: () => void;
 };
-
-function parseRagStatus(data: unknown): RagStatus | null {
-  return isRagStatus(data) ? data : null;
-}
 
 function parseOverview(data: unknown): CodeIntelOverview | null {
   return codeIntelData<CodeIntelOverview>(data);
@@ -39,31 +30,14 @@ function formatUptime(totalSeconds: number): string {
   return hours > 0 ? `${hours}h ${minutes}m` : `${minutes}m`;
 }
 
-function codegraphStateLabel(status: RagStatus): string {
-  const codegraph = status.codegraph;
-  if (!codegraph) return "unavailable";
-  return codegraph.state === "indexing"
-    ? `indexing · ${codegraph.queued} queued`
-    : codegraph.state;
-}
-
-function IndexBrain({
-  daemonBase,
-  projectId,
-}: {
-  daemonBase: string;
-  projectId: string;
-}) {
-  const ragStatus = useProjectResource(
-    daemonBase,
-    projectId,
-    "/rag-status",
-    parseRagStatus,
-  );
+function IndexBrain({ projectId }: { projectId: string }) {
+  const indexing = useIndexingStatus(projectId);
   const overview = useProjectResource(
-    daemonBase,
-    projectId,
-    "/code-intel/overview",
+    {
+      topic: "codeintel.status",
+      project_id: projectId,
+      variant: "overview-e30",
+    },
     parseOverview,
   );
 
@@ -71,34 +45,33 @@ function IndexBrain({
     <>
       <Surface className={styles.section} radius="card" variant="glass">
         <h3 className={styles.sectionTitle}>Index brain</h3>
-        <ResourceView
-          errorText="Index status is unavailable."
-          resource={ragStatus.resource}
-        >
-          {(status) => (
-            <dl className={styles.factGrid}>
-              <Fact label="CodeGraph" value={codegraphStateLabel(status)} />
-              <Fact
-                label="Nodes"
-                value={status.codegraph?.counts.nodes ?? "—"}
-              />
-              <Fact
-                label="Edges"
-                value={status.codegraph?.counts.edges ?? "—"}
-              />
-              <Fact
-                label="Files"
-                value={status.codegraph?.counts.files ?? "—"}
-              />
-            </dl>
-          )}
-        </ResourceView>
+        {indexing.status === "ready" ? (
+          <dl className={styles.factGrid}>
+            <Fact
+              label="CodeGraph"
+              value={
+                indexing.data.state === "indexing"
+                  ? `indexing · ${indexing.data.queued} queued`
+                  : indexing.data.state
+              }
+            />
+            <Fact label="Nodes" value={indexing.data.counts?.nodes ?? "—"} />
+            <Fact label="Edges" value={indexing.data.counts?.edges ?? "—"} />
+            <Fact label="Files" value={indexing.data.counts?.files ?? "—"} />
+          </dl>
+        ) : indexing.status === "unavailable" ? (
+          <p className={styles.muted} role="status">
+            Index status is unavailable.
+          </p>
+        ) : (
+          <p className={styles.muted}>Loading…</p>
+        )}
       </Surface>
       <Surface className={styles.section} radius="card" variant="glass">
         <h3 className={styles.sectionTitle}>Code graph</h3>
         <ResourceView
           errorText="Code graph overview is unavailable."
-          resource={overview.resource}
+          resource={overview}
         >
           {(data) => (
             <dl className={styles.factGrid}>
@@ -115,11 +88,7 @@ function IndexBrain({
   );
 }
 
-export function OverviewTab({
-  daemonBase,
-  worker,
-  onMutated,
-}: OverviewTabProps) {
+export function OverviewTab({ worker }: OverviewTabProps) {
   const presentation = workerPresentation(worker);
 
   return (
@@ -161,8 +130,8 @@ export function OverviewTab({
           <p className={styles.workerError}>{worker.last_error}</p>
         ) : null}
       </Surface>
-      <WorkerGate onMutated={onMutated} worker={worker}>
-        <IndexBrain daemonBase={daemonBase} projectId={worker.project_id} />
+      <WorkerGate worker={worker}>
+        <IndexBrain projectId={worker.project_id} />
       </WorkerGate>
     </div>
   );

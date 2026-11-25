@@ -2,9 +2,6 @@ import { expect, test } from "@playwright/test";
 
 const PROVIDER_KEY = "fixture-provider-secret-not-for-daemon";
 const DAEMON_ORIGIN = "http://127.0.0.1:19488";
-const DAEMON_PATHS = ["status", "workers", "settings", "update/status"].map(
-  (path) => `/daemon/v1/${path}`,
-);
 
 test.use({ serviceWorkers: "block" });
 
@@ -46,12 +43,15 @@ for (const host of ["vscode", "jetbrains"]) {
             const request = route.request();
             const url = new URL(request.url());
             const isWorker = /^\/(?:p\/[^/]+\/)?v1(?:\/|$)/.test(url.pathname);
-            const isDaemon = url.pathname.startsWith("/daemon/v1/");
+            const isDaemon =
+              url.origin === DAEMON_ORIGIN ||
+              url.pathname.startsWith("/daemon/v1/");
             const identity = `${request.method()} ${url.origin}${url.pathname}`;
             if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) {
               mutations.push(identity);
             }
             if (isWorker) workerRequests.push(identity);
+            if (isDaemon) daemonRequests.push(identity);
             credentialInspections.push(
               request.allHeaders().then((headers) => {
                 if (
@@ -64,46 +64,11 @@ for (const host of ["vscode", "jetbrains"]) {
                   credentialLeaks.push(identity);
               }),
             );
-            if (url.origin !== DAEMON_ORIGIN || !isDaemon) {
-              if (url.origin === baseURL && !isWorker && !isDaemon) {
-                await route.continue();
-              } else {
-                unexpectedRequests.push(identity);
-                await route.abort();
-              }
-              return;
-            }
-            if (
-              !DAEMON_PATHS.includes(url.pathname) ||
-              request.method() !== "GET"
-            ) {
+            if (url.origin === baseURL && !isWorker && !isDaemon) {
+              await route.continue();
+            } else {
               unexpectedRequests.push(identity);
               await route.abort();
-              return;
-            }
-            daemonRequests.push(url.pathname);
-            const headers = { "access-control-allow-origin": "*" };
-            if (url.pathname === "/daemon/v1/status") {
-              await route.fulfill({
-                headers,
-                json: {
-                  pid: 42,
-                  port: 19488,
-                  version: "diagnostics-fixture",
-                  started_at_ms: 1794400000000,
-                  uptime_secs: 60,
-                  workers: 0,
-                  cron_pending: {},
-                },
-              });
-            } else if (url.pathname === "/daemon/v1/workers") {
-              await route.fulfill({ headers, json: [] });
-            } else {
-              await route.fulfill({
-                headers,
-                status: 401,
-                json: { error: "Unauthorized" },
-              });
             }
           });
           await page.goto(
@@ -172,32 +137,30 @@ for (const host of ["vscode", "jetbrains"]) {
           await expect(
             page.getByRole("heading", { name: "Refact Daemon", exact: true }),
           ).toBeVisible();
-          const daemonStatus = page
-            .getByRole("heading", { name: "Daemon status", exact: true })
-            .locator("xpath=ancestor::*[dl][1]");
           await expect(
-            daemonStatus.getByText("diagnostics-fixture", { exact: true }),
+            page.getByRole("heading", { name: "Daemon dashboard required" }),
           ).toBeVisible();
+          const dashboard = page.getByRole("link", {
+            name: "Open daemon dashboard",
+            exact: true,
+          });
+          await expect(dashboard).toBeVisible();
+          await expect(dashboard).toHaveAttribute("href", `${DAEMON_ORIGIN}/`);
+          await expect(dashboard).toHaveAttribute("target", "_blank");
+          await expect(dashboard).toHaveAttribute("rel", "noopener noreferrer");
+          await expect(
+            page.getByRole("heading", { name: "Daemon status", exact: true }),
+          ).toHaveCount(0);
           await page
             .getByRole("button", { name: "Component versions", exact: true })
             .click();
+          await expect(versionRow("Running daemon")).toContainText("8.6.3");
           await expect(versionRow("Running daemon")).toContainText(
-            "diagnostics-fixture",
+            "Last observed",
           );
-          await expect(versionRow("Running daemon")).not.toContainText("8.6.3");
           await expect(versionRow("Installed runtime")).toContainText(
             "Not detected",
           );
-          await expect(
-            page.getByText("http://127.0.0.1:19488", { exact: true }).first(),
-          ).toBeVisible();
-          await expect
-            .poll(() =>
-              ["status", "workers", "settings", "update/status"].every((path) =>
-                daemonRequests.includes(`/daemon/v1/${path}`),
-              ),
-            )
-            .toBe(true);
           await expect
             .poll(() =>
               page.evaluate(
@@ -218,6 +181,7 @@ for (const host of ["vscode", "jetbrains"]) {
           await Promise.all(credentialInspections);
           expect(mutations).toEqual([]);
           expect(workerRequests).toEqual([]);
+          expect(daemonRequests).toEqual([]);
           expect(unexpectedRequests).toEqual([]);
           expect(credentialLeaks).toEqual([]);
         });

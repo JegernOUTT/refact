@@ -197,29 +197,13 @@ pub async fn handle_v1_project_configs_bootstrap(
     }
 }
 
-pub async fn handle_v1_project_configs_get(
-    State(app): State<AppState>,
-) -> Result<Response<Body>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let dirs = get_project_dirs(gcx.clone()).await;
-
-    let project_root = match dirs.first() {
-        Some(dir) => dir.clone(),
-        None => {
-            return Ok(Response::builder()
-                .status(StatusCode::OK)
-                .header("Content-Type", "application/json")
-                .body(Body::from(r#"{"modes":[],"subagents":[],"toolbox_commands":[],"code_lens":[],"errors":[]}"#))
-                .unwrap());
-        }
-    };
-
-    let config_dir = gcx.config_dir.clone();
-    let _ = global_configs_try_create_all(&config_dir).await;
-    let _ = project_configs_ensure_dirs(&project_root).await;
-    let registry = load_merged_registry(&config_dir, Some(&project_root)).await;
-
-    let response = ProjectConfigsResponse {
+pub(crate) fn project_configs_projection(
+    registry: Option<&crate::yaml_configs::customization_types::ProjectRegistry>,
+    include_errors: bool,
+) -> ProjectConfigsResponse {
+    let empty = crate::yaml_configs::customization_types::ProjectRegistry::default();
+    let registry = registry.unwrap_or(&empty);
+    let mut projection = ProjectConfigsResponse {
         modes: registry
             .modes
             .values()
@@ -259,19 +243,19 @@ pub async fn handle_v1_project_configs_get(
                 label: c.label.clone(),
             })
             .collect(),
-        errors: registry
+        errors: if include_errors { registry
             .errors
             .iter()
             .map(|e| RegistryErrorResponse {
                 file_path: e.file_path.clone(),
                 error: e.error.clone(),
             })
-            .collect(),
+            .collect() } else { Vec::new() },
     };
 
-    Ok(Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "application/json")
-        .body(Body::from(serde_json::to_string(&response).unwrap()))
-        .unwrap())
+    projection.modes.sort_by(|a, b| a.id.cmp(&b.id));
+    projection.subagents.sort_by(|a, b| a.id.cmp(&b.id));
+    projection.toolbox_commands.sort_by(|a, b| a.id.cmp(&b.id));
+    projection.code_lens.sort_by(|a, b| a.id.cmp(&b.id));
+    projection
 }

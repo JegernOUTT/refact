@@ -1,7 +1,17 @@
-import { createApi, fetchBaseQuery } from "@reduxjs/toolkit/query/react";
+import {
+  createApi,
+  fetchBaseQuery,
+  skipToken,
+} from "@reduxjs/toolkit/query/react";
 
-import type { RootState } from "../../app/store";
+import type { AppDispatch, RootState } from "../../app/store";
 import { buildApiUrlFromState } from "./apiUrl";
+import {
+  subscribeToBus,
+  useBusProjection,
+  type ProjectInterest,
+} from "./eventBus/store";
+import { encodeVariant } from "./eventBus/variant";
 
 export type GitFileStatus =
   | "ADDED"
@@ -122,6 +132,10 @@ export type GitDiffRoot = {
   root: string;
   patch: string;
   truncated: boolean;
+  file_identities?: Record<
+    string,
+    { head: string | null; index: string | null; worktree: string | null }
+  >;
 };
 
 export type GitRefKind = "head" | "local" | "remote" | "tag";
@@ -304,11 +318,7 @@ export type GitFileRequest = {
   root: string;
   path: string;
   rev: GitFileRevision;
-  /**
-   * Cache key only (never sent): the HEAD oid the HEAD/INDEX sides were read
-   * against, so moving HEAD outside the app refetches them.
-   */
-  headOid?: string | null;
+  fileIdentity?: string | null;
 };
 
 export type GitFileResponse = {
@@ -431,44 +441,11 @@ function gitUrl(
   return buildApiUrlFromState(state, `/v1${path}`, query);
 }
 
-function rootTag(root: string) {
-  return { type: "GitStatus" as const, id: root };
-}
-
-function diffTag(root: string) {
-  return { type: "GitDiff" as const, id: root };
-}
-
-function fileTag(root: string) {
-  return { type: "GitFile" as const, id: root };
-}
-
-function worktreeTags(root: string) {
-  return [rootTag(root), diffTag(root), fileTag(root)];
-}
-
 function repositoryTags(root: string) {
   return [
-    ...worktreeTags(root),
     { type: "GitLog" as const, id: root },
-    { type: "GitBranches" as const, id: root },
     { type: "GitCommit" as const, id: root },
   ];
-}
-
-export function gitDiffQuery({
-  root,
-  path,
-  paths,
-  staged,
-  against,
-}: GitDiffRequest): URLSearchParams {
-  const query = new URLSearchParams({ root });
-  if (against) query.set("against", against);
-  else query.set("staged", String(staged ?? false));
-  if (path) query.append("path", path);
-  for (const item of paths ?? []) query.append("path", item);
-  return query;
 }
 
 export function gitLogQuery({
@@ -508,49 +485,8 @@ export const gitReadApi = createApi({
       return headers;
     },
   }),
-  tagTypes: [
-    "GitStatus",
-    "GitDiff",
-    "GitLog",
-    "GitBranches",
-    "GitCommit",
-    "GitFile",
-  ],
+  tagTypes: ["GitLog", "GitCommit"],
   endpoints: (builder) => ({
-    getGitStatus: builder.query<GitRootsResponse<GitStatusRoot>, string[]>({
-      queryFn: async (roots, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const query =
-          roots.length === 1
-            ? new URLSearchParams({ root: roots[0] })
-            : undefined;
-        const result = await baseQuery({
-          url: gitUrl(state, "/git/status", query),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as GitRootsResponse<GitStatusRoot> };
-      },
-      providesTags: (result, _error, roots) => [
-        { type: "GitStatus", id: "LIST" },
-        ...[
-          ...new Set([
-            ...roots,
-            ...(result?.roots.map((root) => root.root) ?? []),
-          ]),
-        ].map(rootTag),
-      ],
-    }),
-    getGitDiff: builder.query<GitRootsResponse<GitDiffRoot>, GitDiffRequest>({
-      queryFn: async (request, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: gitUrl(state, "/git/diff", gitDiffQuery(request)),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as GitRootsResponse<GitDiffRoot> };
-      },
-      providesTags: (_result, _error, { root }) => [diffTag(root)],
-    }),
     getGitFile: builder.query<GitFileResponse, GitFileRequest>({
       queryFn: async ({ root, path, rev }, api, _options, baseQuery) => {
         const state = api.getState() as RootState;
@@ -564,7 +500,6 @@ export const gitReadApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as GitFileResponse };
       },
-      providesTags: (_result, _error, { root }) => [fileTag(root)],
     }),
     getGitLog: builder.query<GitRootsResponse<GitLogRoot>, GitLogRequest>({
       queryFn: async (request, api, _options, baseQuery) => {
@@ -577,19 +512,6 @@ export const gitReadApi = createApi({
       },
       providesTags: (_result, _error, { root }) => [
         { type: "GitLog", id: root },
-      ],
-    }),
-    getGitBranches: builder.query<GitRootsResponse<GitBranchesRoot>, string>({
-      queryFn: async (root, api, _options, baseQuery) => {
-        const state = api.getState() as RootState;
-        const result = await baseQuery({
-          url: gitUrl(state, "/git/branches", new URLSearchParams({ root })),
-        });
-        if (result.error) return { error: result.error };
-        return { data: result.data as GitRootsResponse<GitBranchesRoot> };
-      },
-      providesTags: (_result, _error, root) => [
-        { type: "GitBranches", id: root },
       ],
     }),
     getGitCommitDetails: builder.query<
@@ -619,7 +541,6 @@ export const gitReadApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as GitStageResponse };
       },
-      invalidatesTags: (_result, _error, { root }) => worktreeTags(root),
     }),
     unstageGitPaths: builder.mutation<GitUnstageResponse, GitPathsRequest>({
       queryFn: async (body, api, _options, baseQuery) => {
@@ -632,7 +553,6 @@ export const gitReadApi = createApi({
         if (result.error) return { error: result.error };
         return { data: result.data as GitUnstageResponse };
       },
-      invalidatesTags: (_result, _error, { root }) => worktreeTags(root),
     }),
     commitGitPaths: builder.mutation<GitCommitResponse, GitCommitRequest>({
       queryFn: async (body, api, _options, baseQuery) => {
@@ -659,7 +579,6 @@ export const gitReadApi = createApi({
           if (result.error) return { error: result.error };
           return { data: result.data as GitRollbackResponse };
         },
-        invalidatesTags: (_result, _error, { root }) => worktreeTags(root),
       },
     ),
     checkoutGitRef: builder.mutation<GitCheckoutResponse, GitCheckoutRequest>({
@@ -782,13 +701,9 @@ export const gitReadApi = createApi({
 });
 
 export const {
-  useGetGitStatusQuery,
-  useGetGitDiffQuery,
-  useLazyGetGitDiffQuery,
   useGetGitFileQuery,
   useGetGitLogQuery,
   useLazyGetGitLogQuery,
-  useGetGitBranchesQuery,
   useGetGitCommitDetailsQuery,
   useStageGitPathsMutation,
   useUnstageGitPathsMutation,
@@ -803,3 +718,171 @@ export const {
   usePullGitRemoteMutation,
   usePushGitRemoteMutation,
 } = gitReadApi;
+
+export function useGetGitStatusQuery(roots: string[] | typeof skipToken) {
+  const requested = roots === skipToken ? [] : roots;
+  const variant = requested.length
+    ? encodeVariant("status", { roots: requested })
+    : undefined;
+  const tooLong = requested.length > 0 && !variant;
+  const projection = useBusProjection<GitRootsResponse<GitStatusRoot>>(
+    roots === skipToken || tooLong
+      ? undefined
+      : { topic: "workspace.git", variant },
+  );
+  return tooLong
+    ? {
+        ...projection,
+        isError: true,
+        error: {
+          code: "invalid_scope",
+          message: "The Git root selector is too long.",
+        },
+      }
+    : projection;
+}
+
+export function useGetGitBranchesQuery(
+  root: string,
+  options?: { skip?: boolean },
+) {
+  const active = options?.skip !== true;
+  const variant = active
+    ? encodeVariant("branches", { root: root || undefined })
+    : undefined;
+  const projection = useBusProjection<GitRootsResponse<GitBranchesRoot>>(
+    variant ? { topic: "workspace.git", variant } : undefined,
+  );
+  return active && !variant
+    ? {
+        ...projection,
+        isError: true,
+        error: {
+          code: "invalid_scope",
+          message: "The Git root selector is too long.",
+        },
+      }
+    : projection;
+}
+
+function gitDiffInterest(request: GitDiffRequest): ProjectInterest | undefined {
+  const variant = encodeVariant("diff", {
+    root: request.root,
+    paths: [...(request.path ? [request.path] : []), ...(request.paths ?? [])],
+    staged: request.against ? false : request.staged ?? false,
+    against_head: request.against === "head",
+  });
+  return variant ? { topic: "workspace.git", variant } : undefined;
+}
+
+export function useGetGitDiffQuery(args: GitDiffRequest | typeof skipToken) {
+  const interest = args === skipToken ? undefined : gitDiffInterest(args);
+  const projection = useBusProjection<GitRootsResponse<GitDiffRoot>>(interest);
+  return args !== skipToken && !interest
+    ? {
+        ...projection,
+        isError: true,
+        error: {
+          code: "invalid_scope",
+          message: "The selected Git paths are too long to request a diff.",
+        },
+      }
+    : projection;
+}
+
+export function readWorkspaceProjection<T>(
+  dispatch: AppDispatch,
+  interest: ProjectInterest,
+  signal?: AbortSignal,
+): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Workspace request cancelled."));
+      return;
+    }
+    const lifecycle: { dispose?: () => void; settled: boolean } = {
+      settled: false,
+    };
+    const finish = () => {
+      lifecycle.settled = true;
+      clearTimeout(deadline);
+      signal?.removeEventListener("abort", abort);
+      lifecycle.dispose?.();
+    };
+    const abort = () => {
+      finish();
+      reject(new Error("Workspace request cancelled."));
+    };
+    const deadline = setTimeout(() => {
+      finish();
+      reject(new Error("The workspace snapshot did not arrive."));
+    }, 10_000);
+    signal?.addEventListener("abort", abort, { once: true });
+    const dispose = dispatch(
+      subscribeToBus(interest, (frame) => {
+        finish();
+        if (frame.type === "unavailable")
+          reject(new Error("The workspace snapshot is unavailable."));
+        else resolve(frame.payload as T);
+      }),
+    );
+    lifecycle.dispose = dispose;
+    if (lifecycle.settled) dispose();
+  });
+}
+
+export async function readGitDiff(
+  dispatch: AppDispatch,
+  request: GitDiffRequest,
+  signal?: AbortSignal,
+) {
+  const { root, staged, against } = request;
+  const paths = [
+    ...new Set([
+      ...(request.path ? [request.path] : []),
+      ...(request.paths ?? []),
+    ]),
+  ];
+  const scopes: ProjectInterest[] = [];
+  let batch: string[] = [];
+  const select = (paths: string[]) =>
+    gitDiffInterest({ root, staged, against, paths });
+  for (const path of paths) {
+    const next = [...batch, path];
+    if (next.length <= 32 && select(next)) {
+      batch = next;
+    } else {
+      const interest = select(batch);
+      if (interest && batch.length) scopes.push(interest);
+      batch = [path];
+      if (!select(batch))
+        throw new Error(
+          `The selected Git path is too long to request a diff: ${path}`,
+        );
+    }
+  }
+  const final = select(batch);
+  if (!final)
+    throw new Error("The selected Git root is too long to request a diff.");
+  scopes.push(final);
+  const roots = new Map<string, GitDiffRoot>();
+  for (const interest of scopes) {
+    const snapshot = await readWorkspaceProjection<
+      GitRootsResponse<GitDiffRoot>
+    >(dispatch, interest, signal);
+    for (const entry of snapshot.roots) {
+      const previous = roots.get(entry.root);
+      roots.set(
+        entry.root,
+        previous
+          ? {
+              root: entry.root,
+              patch: [previous.patch, entry.patch].filter(Boolean).join("\n"),
+              truncated: previous.truncated || entry.truncated,
+            }
+          : entry,
+      );
+    }
+  }
+  return { roots: [...roots.values()] };
+}

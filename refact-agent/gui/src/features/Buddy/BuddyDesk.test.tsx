@@ -1,5 +1,6 @@
 import { http, HttpResponse } from "msw";
-import { beforeEach, describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   render,
   screen,
@@ -23,7 +24,15 @@ import {
   buddyOperatorApi,
   type DeskAction,
 } from "../../services/refact/buddyOperator";
-import { useGetBuddySnapshotQuery } from "../../services/refact/buddy";
+import { useBuddyOperatorInvalidation } from "./bus/useBuddyOperatorInvalidation";
+import { useBuddyOperatorStatus } from "./bus/operatorStatus";
+import {
+  buddyBusConfig,
+  installBuddyBus,
+  operatorFrame,
+  startBuddyBus,
+  stopBuddyBuses,
+} from "./__tests__/buddyBusFixture";
 
 const project = { project_id: "project", canonical_root: "/scratch/project" };
 const config = {
@@ -96,10 +105,56 @@ const isUnreadLookup = (request: Request) =>
   new URL(request.url).searchParams.get("attention") === "unread" &&
   new URL(request.url).searchParams.get("limit") === "200";
 
-function BuddySnapshotProbe() {
-  useGetBuddySnapshotQuery(undefined);
+function OperatorProbe() {
+  useBuddyOperatorInvalidation(true);
+  useBuddyOperatorStatus();
   return null;
 }
+const operatorStatus = {
+  schema_version: 1,
+  mode: "enabled",
+  project,
+  worker: { worker_id: "w", engine_instance_id: "e", epoch: 1 },
+  features: {
+    storage: true,
+    supervision: false,
+    editorial: false,
+    actions: true,
+    improvement: false,
+  },
+};
+function operatorChange(seq: number) {
+  return operatorFrame(
+    operatorStatus,
+    {
+      change_seq: seq,
+      changes_floor: 1,
+      recent_changes: seq > 1 ? [{ work_id: item.id, change_seq: seq }] : [],
+    },
+    seq,
+  );
+}
+function deskWithOperator() {
+  const bus = installBuddyBus([operatorChange(1)]);
+  const view = render(
+    <>
+      <OperatorProbe />
+      <BuddyDesk />
+    </>,
+    { preloadedState: { config: buddyBusConfig } },
+  );
+  act(() => startBuddyBus(view.store));
+  return { ...view, bus };
+}
+const waitForOperator = (store: ReturnType<typeof render>["store"]) =>
+  waitFor(() =>
+    expect(
+      Object.values(store.getState().eventBus.byKey).some(
+        (entry) => entry?.frame?.topic === "buddy.operator",
+      ),
+    ).toBe(true),
+  );
+afterEach(stopBuddyBuses);
 
 const envelope = <T,>(data: T, next_cursor: number | null = null) => ({
   schema_version: 1,
@@ -469,7 +524,6 @@ describe("BuddyDesk", () => {
 
   it("refetches the active list once after snoozing and keeps the report open", async () => {
     let listRequests = 0;
-    let snapshotRequests = 0;
     let snoozed = false;
     const snoozeRecord = {
       schema_version: 1,
@@ -480,10 +534,6 @@ describe("BuddyDesk", () => {
       until: "2099-01-01T00:00:00Z",
     };
     server.use(
-      http.get("*/v1/buddy", () => {
-        snapshotRequests += 1;
-        return HttpResponse.json({});
-      }),
       http.get("*/v1/buddy/work", ({ request }) => {
         if (isUnreadLookup(request)) return HttpResponse.json(envelope([]));
         listRequests += 1;
@@ -504,14 +554,9 @@ describe("BuddyDesk", () => {
         return HttpResponse.json(envelope(snoozed ? snoozeRecord : null));
       }),
     );
-    render(
-      <>
-        <BuddySnapshotProbe />
-        <BuddyDesk />
-      </>,
-      { preloadedState: config },
-    );
-    await waitFor(() => expect(snapshotRequests).toBe(1));
+    const { bus, store } = deskWithOperator();
+    await waitForOperator(store);
+    expect(bus.requests).toHaveLength(1);
     fireEvent.click(
       await screen.findByRole("button", {
         name: /Provider setup diagnosis/,
@@ -525,6 +570,8 @@ describe("BuddyDesk", () => {
     await waitFor(() => expect(snooze).toBeEnabled());
     fireEvent.click(snooze);
     expect(await screen.findByText(/Snoozed until/)).toBeTruthy();
+    expect(listRequests).toBe(1);
+    act(() => bus.push(operatorChange(2)));
     await waitFor(() => expect(listRequests).toBe(2));
     await waitFor(() =>
       expect(
@@ -535,16 +582,19 @@ describe("BuddyDesk", () => {
       ).toBeNull(),
     );
     expect(listRequests).toBe(2);
-    expect(snapshotRequests).toBe(1);
+    expect(bus.requests).toHaveLength(1);
     expect(
       screen.queryByText("That report is no longer in this view."),
     ).toBeNull();
     expect(screen.getByRole("article")).toBeTruthy();
     expect(screen.getByRole("heading", { name: artifact.title })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "End snooze" }));
+    await waitFor(() => expect(snoozed).toBe(false));
+    expect(listRequests).toBe(2);
+    act(() => bus.push(operatorChange(3)));
     await waitFor(() => expect(listRequests).toBe(3));
     expect(listRequests).toBe(3);
-    expect(snapshotRequests).toBe(1);
+    expect(bus.requests).toHaveLength(1);
     expect(
       await screen.findByRole("button", {
         name: /Provider setup diagnosis/,
@@ -1496,7 +1546,8 @@ describe("BuddyDesk", () => {
         return HttpResponse.json(envelope(saved));
       }),
     );
-    render(<BuddyDesk />, { preloadedState: config });
+    const { bus, store } = deskWithOperator();
+    await waitForOperator(store);
     fireEvent.click(
       await screen.findByRole("button", {
         name: /Provider setup diagnosis/,
@@ -1521,6 +1572,7 @@ describe("BuddyDesk", () => {
         screen.getByRole("region", { name: "Report reading status" }),
       ).getByText("Read", { exact: true }),
     ).toBeTruthy();
+    act(() => bus.push(operatorChange(2)));
     fireEvent.click(screen.getByRole("button", { name: "Back to reports" }));
     fireEvent.click(
       screen.getByRole("button", {
@@ -1811,7 +1863,8 @@ describe("BuddyDesk", () => {
         },
       ),
     );
-    const { store } = render(<BuddyDesk />, { preloadedState: config });
+    const { store, bus } = deskWithOperator();
+    await waitForOperator(store);
     const button = await openReport();
     fireEvent.click(button);
     fireEvent.click(button);
@@ -1834,6 +1887,7 @@ describe("BuddyDesk", () => {
       screen.getByText("Findings are not independently verified."),
     ).toBeTruthy();
     expect(store.getState().pages.at(-1)?.name).toBe("login page");
+    act(() => bus.push(operatorChange(2)));
     fireEvent.click(screen.getByRole("button", { name: "Back to reports" }));
     await openReport();
     expect(
@@ -1946,7 +2000,8 @@ describe("BuddyDesk", () => {
           },
         ),
       );
-      render(<BuddyDesk />, { preloadedState: config });
+      const { store, bus } = deskWithOperator();
+      await waitForOperator(store);
       const dismissed = await screen.findByRole("button", {
         name: /Dismissed finding/,
         hidden: true,
@@ -2001,6 +2056,8 @@ describe("BuddyDesk", () => {
         await waitFor(() => expect(document.activeElement).toBe(browse));
       }
       expect(executions).toBe(1);
+      expect(workRequests).toBe(requestsBeforeRefresh + 1);
+      act(() => bus.push(operatorChange(2)));
       await waitFor(() => expect(workRequests).toBe(requestsBeforeRefresh + 2));
     },
   );
@@ -2038,7 +2095,8 @@ describe("BuddyDesk", () => {
         },
       ),
     );
-    render(<BuddyDesk />, { preloadedState: config });
+    const { store, bus } = deskWithOperator();
+    await waitForOperator(store);
     fireEvent.click(
       await screen.findByRole("button", { name: "Browse reports" }),
     );
@@ -2083,6 +2141,8 @@ describe("BuddyDesk", () => {
     expect(
       screen.queryByText("That report is no longer in this view."),
     ).toBeNull();
+    expect(workRequests).toBe(requestsBeforeRefresh + 1);
+    act(() => bus.push(operatorChange(2)));
     await waitFor(() => expect(workRequests).toBe(requestsBeforeRefresh + 2));
   });
 
@@ -2112,7 +2172,8 @@ describe("BuddyDesk", () => {
         },
       ),
     );
-    render(<BuddyDesk />, { preloadedState: config });
+    const { store, bus } = deskWithOperator();
+    await waitForOperator(store);
     fireEvent.click(
       await screen.findByRole("button", {
         name: /Provider setup diagnosis/,
@@ -2130,6 +2191,8 @@ describe("BuddyDesk", () => {
         'Dismissed "Provider setup diagnosis". You can find it under Delivered.',
       ),
     ).toBeTruthy();
+    expect(workRequests).toBe(1);
+    act(() => bus.push(operatorChange(2)));
     await waitFor(() => expect(workRequests).toBe(2));
   });
 
@@ -2828,7 +2891,8 @@ describe("BuddyDesk", () => {
           },
         ),
       );
-      const { store } = render(<BuddyDesk />, { preloadedState: config });
+      const { store, bus } = deskWithOperator();
+      await waitForOperator(store);
       await waitFor(() => expect(batchRequests).toHaveLength(1));
       await openReport();
       await store.dispatch(
@@ -2844,6 +2908,8 @@ describe("BuddyDesk", () => {
           idempotency_key: "batch-invalidation",
         }),
       );
+      expect(batchRequests).toHaveLength(1);
+      act(() => bus.push(operatorChange(2)));
       await waitFor(() => expect(batchRequests).toHaveLength(2));
     });
   });

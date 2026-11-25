@@ -495,11 +495,7 @@ pub async fn apply(
     providers.add(configured(&path.name, updated)?);
     drop(providers);
     refact_providers::credential::invalidate(&path.name);
-    let mut caps = app.gcx.caps_state.write().await;
-    caps.caps = None;
-    caps.last_attempted_ts = 0;
-    drop(caps);
-    app.gcx.tool_catalog_generations.advance_capabilities();
+    super::http::invalidate_caps(app.gcx.clone()).await;
     Ok(Json(json!({"success":true,"model_ids":request.model_ids})))
 }
 

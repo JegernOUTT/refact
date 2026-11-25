@@ -260,6 +260,20 @@ impl HostFs {
     pub fn may_read(&self, p: &Path) -> bool {
         self.check(p, Access::Read).is_ok()
     }
+    fn pending_run_path(&self, path: &Path) -> bool {
+        let Some(run) = crate::protocol::python_run_directory(path) else {
+            return false;
+        };
+        if self.config.capture_dir.as_deref().and_then(Path::parent)
+            .and_then(|current| resolved_path(current).ok()).as_deref() == Some(run)
+        {
+            return false;
+        }
+        match fs::symlink_metadata(run.join(crate::protocol::RUN_PRIVACY_PENDING)) {
+            Ok(_) => true,
+            Err(error) => !matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory),
+        }
+    }
     /// `Some(checked path)` when an allow prefix authorized the write.
     fn check(&self, p: &Path, access: Access) -> io::Result<Option<PathBuf>> {
         let write = access != Access::Read;
@@ -268,6 +282,8 @@ impl HostFs {
             if access != Access::Remove {
                 reject_dangling_symlinks(p)?;
             }
+        } else if self.pending_run_path(&resolved_path(p)?) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Python run output is not published"));
         }
         let checked = self.judge(&self.rules(write), p, access)?;
         if access == Access::Content
@@ -1175,6 +1191,11 @@ impl HostFs {
     }
 }
 impl OsBackend for HostFs {
+    fn pending_run_output(&self, call: &OsFunctionCall) -> Option<PathBuf> {
+        let path = resolved_path(&self.resolve(call.fs_primary_path()?)).ok()?;
+        self.pending_run_path(&path).then_some(path)
+    }
+
     fn configure(
         &mut self,
         project_root: PathBuf,

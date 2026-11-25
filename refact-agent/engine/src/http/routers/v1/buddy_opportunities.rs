@@ -1,6 +1,5 @@
 use axum::extract::State;
 use axum::extract::Path;
-use axum::extract::Query;
 use axum::response::Result;
 use hyper::StatusCode;
 use serde::Deserialize;
@@ -30,13 +29,6 @@ use crate::ext::slash_commands::parse_frontmatter_and_body;
 use crate::files_correction::get_project_dirs;
 use crate::global_context::GlobalContext;
 use refact_chat_history::trajectory_snapshot::TrajectorySnapshot;
-
-#[derive(Debug, Deserialize)]
-pub struct OpportunitiesQuery {
-    pub status: Option<String>,
-    pub after: Option<u64>,
-    pub limit: Option<usize>,
-}
 
 #[derive(Debug, Deserialize, Default)]
 pub struct AcceptRequest {
@@ -128,56 +120,6 @@ async fn validate_existing_draft(
         .get_validated(draft_id, expected_kind, target)
         .map(|_| ())
         .map_err(draft_validation_error)
-}
-
-pub async fn handle_v1_buddy_opportunities_list(
-    State(app): State<AppState>,
-    Query(query): Query<OpportunitiesQuery>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let gcx = app.gcx.clone();
-    let buddy_arc = gcx.buddy.clone();
-    let lock = buddy_arc.lock().await;
-    let svc = lock.as_ref().ok_or_else(|| {
-        ScratchError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "buddy not initialized".into(),
-        )
-    })?;
-    let (mut opps, next_after, authority) = if svc.operator_features.storage {
-        drop(lock);
-        let runtime = crate::buddy::operator_runtime::runtime(
-            &app,
-            crate::buddy::operator_runtime::OperatorCapability::Storage,
-        )
-        .await
-        .map_err(|error| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error))?;
-        let after = query.after;
-        let limit = query.limit.unwrap_or(50).clamp(1, 200);
-        let (opportunities, next_after) = runtime
-            .with_store(move |store| {
-                crate::buddy::legacy_work::projection_page(store, after, limit)
-            })
-            .await
-            .map_err(|error| {
-                ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, error.to_string())
-            })?;
-        (opportunities, next_after, "work_items")
-    } else {
-        (svc.opportunity_queue.snapshot(), None, "legacy")
-    };
-    if let Some(status_filter) = &query.status {
-        let allowed: Vec<&str> = status_filter.split(',').map(|s| s.trim()).collect();
-        opps.retain(|o| {
-            let s = serde_json::to_value(&o.status)
-                .ok()
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .unwrap_or_default();
-            allowed.contains(&s.as_str())
-        });
-    }
-    Ok(axum::Json(
-        serde_json::json!({ "opportunities": opps, "next_after": next_after, "authority": authority }),
-    ))
 }
 
 pub async fn handle_v1_buddy_opportunity_accept(
@@ -324,52 +266,8 @@ pub async fn handle_v1_buddy_action_undo(
             VerdictOutcome::Undo,
         );
     }
+    let _ = app.buddy.buddy_events_tx.send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
     Ok(axum::Json(serde_json::json!({ "receipt": receipt })))
-}
-
-#[derive(Debug, Deserialize, Default)]
-pub struct HistoryQuery {
-    pub after: Option<u64>,
-    pub limit: Option<usize>,
-}
-
-pub async fn handle_v1_buddy_receipts(
-    State(app): State<AppState>,
-    Query(query): Query<HistoryQuery>,
-) -> Result<axum::Json<serde_json::Value>, ScratchError> {
-    let (enabled, project_root) = {
-        let lock = app.gcx.buddy.lock().await;
-        let svc = lock.as_ref().ok_or_else(|| {
-            ScratchError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "buddy not initialized".into(),
-            )
-        })?;
-        (svc.operator_features.storage, svc.project_root.clone())
-    };
-    if enabled {
-        let runtime = crate::buddy::operator_runtime::runtime(
-            &app,
-            crate::buddy::operator_runtime::OperatorCapability::Storage,
-        )
-        .await
-        .map_err(|e| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, e))?;
-        let (receipts, next_after) = runtime
-            .with_store(move |store| {
-                crate::buddy::legacy_work::receipt_history_page(
-                    store,
-                    query.after,
-                    query.limit.unwrap_or(50).clamp(1, 200),
-                )
-            })
-            .await
-            .map_err(|e| ScratchError::new(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
-        return Ok(axum::Json(serde_json::json!({
-            "receipts": receipts, "next_after": next_after, "authority": "work_items"
-        })));
-    }
-    let receipts = crate::buddy::receipts::load_receipts(&project_root).await;
-    Ok(axum::Json(serde_json::json!({ "receipts": receipts })))
 }
 
 pub async fn handle_v1_buddy_rule_unmute(
@@ -733,6 +631,7 @@ pub(crate) async fn dispatch_action(
                     )
                     .await
                     .map_err(|e| ScratchError::new(StatusCode::FORBIDDEN, e))?;
+                    let _ = app.buddy.buddy_events_tx.send(crate::buddy::events::BuddyEvent::ReceiptsChanged);
                     Ok(ActionOutcome {
                         result: serde_json::json!({
                             "kind": "config_patch_applied",
@@ -1351,8 +1250,8 @@ pub(crate) async fn read_recent_log_lines(
 ) -> Result<String, String> {
     let logs_to_file = app.runtime.cmdline.logs_to_file.clone();
     let cache_dir = app.paths.cache_dir.clone();
-    let log_path = if !logs_to_file.is_empty() {
-        PathBuf::from(logs_to_file)
+    let log_path = if !logs_to_file.as_os_str().is_empty() {
+        logs_to_file
     } else {
         // Route through the shared resolver so daemon worker-*.log and classic rustbinary.* are
         // both found; the joined filename is only an anchor whose parent is the resolved dir.
@@ -1490,6 +1389,7 @@ async fn create_investigation_chat(
     )
     .await;
     let snapshot = TrajectorySnapshot {
+        persistence: None,
         recovery: None,
         recovery_policy: None,
         pending_browser_decision: None,
@@ -1527,8 +1427,7 @@ async fn create_investigation_chat(
             },
         ],
         created_at: now,
-        boost_reasoning: false,
-        checkpoints_enabled: false,
+        boost_reasoning: Some(false),
         context_tokens_cap: None,
         auto_compression_cap: None,
         auto_compression_cap_pending: true,
@@ -1687,41 +1586,5 @@ mod tests {
             .opportunity_queue
             .snapshot()
             .is_empty());
-    }
-
-    #[tokio::test]
-    async fn enabled_legacy_list_does_not_fall_back_when_store_unavailable() {
-        let root = tempfile::tempdir().unwrap();
-        let gcx = crate::global_context::tests::make_test_gcx_with_dirs(
-            root.path().join("cache"),
-            root.path().join("config"),
-        )
-        .await;
-        let (events, _) = tokio::sync::broadcast::channel(8);
-        let mut service = crate::buddy::actor::BuddyService::new(
-            root.path().to_path_buf(),
-            crate::buddy::state::default_buddy_state(),
-            Default::default(),
-            vec![],
-            Default::default(),
-            events,
-            None,
-        );
-        service.operator_features.storage = true;
-        *gcx.buddy.lock().await = Some(service);
-        let app = AppState::from_gcx(gcx).await;
-        let result = handle_v1_buddy_opportunities_list(
-            State(app),
-            Query(OpportunitiesQuery {
-                status: None,
-                after: None,
-                limit: None,
-            }),
-        )
-        .await;
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("operator store unavailable"));
     }
 }

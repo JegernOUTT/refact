@@ -4,6 +4,10 @@ import {
   getEngineEndpointIdentity,
   hasReadyPluginBackend,
 } from "../../src/services/refact/apiUrl";
+import {
+  configureBuddyFixtureBus,
+  nativeBuddyBodies,
+} from "./buddy-event-bus-fixture";
 
 for (const host of ["web", "vscode", "jetbrains"] as const) {
   test(`${host} shared HTTP decision URL retains project proxy and native identity`, () => {
@@ -38,22 +42,44 @@ test("web decision acknowledgment is not resolution; native takeover and reconne
   baseURL,
 }) => {
   const origin = new URL(baseURL ?? "http://127.0.0.1:4173").origin;
-  let status = "pending";
   let posts = 0;
-  let unavailable = false;
+  const retired: string[] = [];
   const denied: string[] = [];
-  const question = () => ({
+  const question = {
     project_root: "/scratch/operator",
     chat_id: "chat-a",
     question: {
       tool_call_id: "tool-a",
       asked_at_ms: 123,
-      status,
+      status: "pending",
       questions: [
         { id: "proceed", type: "yes_no", text: "Proceed with scratch check?" },
       ],
     },
-  });
+  };
+  const native = nativeBuddyBodies(question.project_root, "scratch-engine");
+  const decisions = native["buddy.decisions"];
+  const cancelled = {
+    ...decisions,
+    recent: [
+      {
+        project_root: question.project_root,
+        chat_id: question.chat_id,
+        tool_call_id: question.question.tool_call_id,
+        asked_at_ms: question.question.asked_at_ms,
+        durable: true,
+        status: "cancelled",
+      },
+    ],
+  };
+  await configureBuddyFixtureBus(
+    page,
+    {
+      ...native,
+      "buddy.decisions": { ...decisions, questions: [question] },
+    },
+    "scratch",
+  );
   await page.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -62,35 +88,23 @@ test("web decision acknowledgment is not resolution; native takeover and reconne
       return route.abort();
     }
     if (!url.pathname.startsWith("/v1/")) return route.continue();
-    if (url.pathname === "/v1/buddy/decisions/current") {
-      return route.fulfill({
-        json: {
-          schema_version: 1,
-          project_root: "/scratch/operator",
-          coverage: "loaded_native_sessions",
-          truncated: false,
-          questions: [question()],
-        },
-      });
+    const questionPath = "/v1/buddy/decisions/questions/chat-a/tool-a";
+    if (
+      request.method() === "GET" &&
+      ["/v1/buddy/decisions/current", questionPath].includes(url.pathname)
+    ) {
+      retired.push(url.pathname);
+      return route.fulfill({ status: 410 });
     }
-    if (url.pathname === "/v1/buddy/decisions/questions/chat-a/tool-a") {
-      if (request.method() === "POST") {
-        posts += 1;
-        expect(request.postDataJSON()).toEqual({
-          project_root: "/scratch/operator",
-          asked_at_ms: 123,
-          client_request_id: expect.any(String),
-          answers: [{ id: "proceed", answer: true }],
-        });
-        return route.fulfill({ status: 202, json: { queued: true } });
-      }
-      expect(url.searchParams.get("project_root")).toBe("/scratch/operator");
-      if (unavailable)
-        return route.fulfill({
-          status: 503,
-          json: { error: "fixture disconnected" },
-        });
-      return route.fulfill({ json: question() });
+    if (url.pathname === questionPath && request.method() === "POST") {
+      posts += 1;
+      expect(request.postDataJSON()).toEqual({
+        project_root: "/scratch/operator",
+        asked_at_ms: 123,
+        client_request_id: expect.any(String),
+        answers: [{ id: "proceed", answer: true }],
+      });
+      return route.fulfill({ status: 202, json: { queued: true } });
     }
     return route.fulfill({
       status: 503,
@@ -113,26 +127,46 @@ test("web decision acknowledgment is not resolution; native takeover and reconne
     decision.getByText("Answered — confirmed by the chat."),
   ).toHaveCount(0);
   expect(posts).toBe(1);
-  unavailable = true;
+  await page.evaluate(() => {
+    window.buddyFixtureBus!.bodies["buddy.decisions"] = {
+      status: "unavailable",
+    };
+  });
   await decision
     .getByRole("button", { name: "Refresh decision status" })
     .click();
-  await expect(decision.getByRole("alert")).toBeVisible();
+  const panel = page.getByTestId("buddy-home-questions");
+  await expect(panel.getByRole("alert")).toBeVisible();
   await expect(
-    decision.getByRole("button", { name: "Submit answer", exact: true }),
-  ).toBeDisabled();
-  status = "cancelled";
-  unavailable = false;
-  await decision
-    .getByRole("button", { name: "Refresh decision status" })
-    .click();
+    panel.getByRole("button", { name: "Submit answer", exact: true }),
+  ).toHaveCount(0);
+  await page.evaluate((body) => {
+    window.buddyFixtureBus!.bodies["buddy.decisions"] = body;
+  }, cancelled);
+  await panel.getByRole("button", { name: "Retry", exact: true }).click();
   await expect(
     decision.getByText("Cancelled in the chat. No answer will be applied."),
   ).toBeVisible();
-  await page.reload();
+  await expect(
+    decision.getByRole("button", { name: "Submit answer", exact: true }),
+  ).toBeDisabled();
+  const firstConnection = await page.evaluate(
+    () => window.buddyFixtureBus!.controls[0].connection_id,
+  );
+  await page.evaluate(() => window.buddyFixtureBus!.disconnect!());
+  await page.waitForFunction(
+    (id) =>
+      window.buddyFixtureBus!.controls.some(
+        (control) =>
+          control.connection_id !== id &&
+          control.replace?.some(({ topic }) => topic === "buddy.decisions"),
+      ),
+    firstConnection,
+  );
   await expect(
     page.getByText("Cancelled in the chat. No answer will be applied."),
   ).toBeVisible();
   expect(posts).toBe(1);
+  expect(retired).toEqual([]);
   expect(denied).toEqual([]);
 });

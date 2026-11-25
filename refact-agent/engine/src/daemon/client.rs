@@ -3,7 +3,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use refact_runtime_api::event_bus::Identity;
 
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -138,36 +139,36 @@ impl DaemonPingStatus {
 }
 
 pub async fn ping_daemon(info: &DaemonInfo) -> DaemonPingStatus {
-    let response = match daemon_request(info, reqwest::Method::GET, "/daemon/v1/status")
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) if error.is_connect() => {
-            return DaemonPingStatus::NotRunning {
-                message: crate::daemon::auth::redact_daemon_query_token(&format!(
-                    "failed to contact daemon: {error}"
-                )),
-            };
-        }
-        Err(error) => {
-            return DaemonPingStatus::Error {
-                message: crate::daemon::auth::redact_daemon_query_token(&format!(
-                    "failed to contact daemon: {error}"
-                )),
-            };
-        }
-    };
-    if !response.status().is_success() {
-        let error = response_status_error(response).await;
+    let client = reqwest::Client::builder()
+        .connect_timeout(CONTROL_CONNECT_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build();
+    let Ok(client) = client else {
         return DaemonPingStatus::Error {
-            message: error.to_string(),
+            message: "failed to create daemon bus client".into(),
         };
-    }
-    match response.json::<Value>().await {
-        Ok(_) => DaemonPingStatus::Alive,
+    };
+    let url = format!(
+        "{}/daemon/v1/event-bus",
+        super::chat_client::daemon_base_url(info)
+    );
+    match super::chat_client::bus_hello(&client, &url, info.auth_token.as_deref()).await {
+        Ok(hello) => match hello.identity {
+            Identity::Daemon {
+                launch_nonce,
+                project_id: None,
+                ..
+            } if launch_nonce == info.launch_nonce => DaemonPingStatus::Alive,
+            _ => DaemonPingStatus::Error {
+                message: "daemon event-bus identity does not match discovery record".into(),
+            },
+        },
+        Err(error) if error.is_connect_refused() => DaemonPingStatus::NotRunning {
+            message: error.to_string(),
+        },
         Err(error) => DaemonPingStatus::Error {
-            message: format!("invalid daemon JSON: {error}"),
+            message: error.to_string(),
         },
     }
 }
@@ -176,7 +177,7 @@ pub async fn ensure_daemon_running() -> Result<DaemonInfo, String> {
     if let Some(info) = shutdown_for_upgrade_if_stale(crate::version::VERSION).await? {
         return Ok(info);
     }
-    ensure_daemon_running_with_starter(spawn_detached_daemon).await
+    ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), spawn_detached_daemon).await
 }
 
 pub async fn shutdown_for_upgrade_if_older(my_version: &str) -> Result<Option<DaemonInfo>, String> {
@@ -184,22 +185,7 @@ pub async fn shutdown_for_upgrade_if_older(my_version: &str) -> Result<Option<Da
 }
 
 pub async fn shutdown_for_upgrade_if_stale(my_version: &str) -> Result<Option<DaemonInfo>, String> {
-    let Some(mut info) = read_daemon_json()
-        .await
-        .map_err(|error| error.to_string())?
-    else {
-        return Ok(None);
-    };
-    if info.executable_sha256.is_none() {
-        if let Ok(live) = get_json::<Value>(&info, "/daemon/v1/status").await {
-            if let Some(version) = live.get("version").and_then(Value::as_str) {
-                info.version = version.to_string();
-            }
-            if let Some(hash) = live.get("executable_sha256").and_then(Value::as_str) {
-                info.executable_sha256 = Some(hash.to_string());
-            }
-        }
-    }
+    let Some(info) = read_daemon_json().await.map_err(|error| error.to_string())? else { return Ok(None); };
     if !daemon_needs_upgrade(&info, my_version) {
         return Ok(None);
     }
@@ -224,7 +210,7 @@ pub async fn shutdown_for_upgrade_if_stale(my_version: &str) -> Result<Option<Da
             return Err(format!("daemon reachable but unhealthy: {message}"));
         }
     }
-    let upgraded = ensure_daemon_running_with_starter(spawn_detached_daemon).await?;
+    let upgraded = ensure_daemon_running_with_starter(Some(uuid::Uuid::new_v4().to_string()), spawn_detached_daemon).await?;
     Ok(Some(upgraded))
 }
 
@@ -517,9 +503,9 @@ async fn response_status_error(response: reqwest::Response) -> DaemonClientError
     }
 }
 
-async fn ensure_daemon_running_with_starter<F>(starter: F) -> Result<DaemonInfo, String>
+async fn ensure_daemon_running_with_starter<F>(nonce: Option<String>, starter: F) -> Result<DaemonInfo, String>
 where
-    F: FnOnce() -> Result<(), String>,
+    F: FnOnce(Option<&str>) -> Result<Option<tokio::process::Child>, String>,
 {
     match read_daemon_json().await {
         Ok(Some(info)) => match ping_daemon(&info).await {
@@ -538,24 +524,51 @@ where
         Ok(None) => {}
         Err(error) => return Err(error.to_string()),
     }
-    starter()?;
-    poll_daemon(STARTUP_TIMEOUT).await
+    let path = crate::daemon::paths::daemon_json_path();
+    let (_watcher, mut revisions) = watch_discovery_file(&path).await?;
+    let mut child = starter(nonce.as_deref())?;
+    tokio::time::timeout(STARTUP_TIMEOUT, async {
+        loop {
+            if let Some(info) = read_daemon_json_path(&path).await.map_err(|error| error.to_string())? {
+                if nonce.is_none() || info.launch_nonce == nonce {
+                    return match ping_daemon(&info).await {
+                        DaemonPingStatus::Alive => Ok(info),
+                        failure => Err(failure.message().unwrap_or("daemon startup failed").to_owned()),
+                    };
+                }
+            }
+            tokio::select! {
+                result = revisions.changed() => { result.map_err(|_| "daemon discovery watcher closed".to_owned())?; }
+                result = async {
+                    match &mut child { Some(child) => child.wait().await, None => std::future::pending().await }
+                } => return Err(format!("daemon exited before publishing readiness: {result:?}")),
+            }
+        }
+    }).await.map_err(|_| "daemon did not become ready before timeout".to_owned())?
 }
 
-fn spawn_detached_daemon() -> Result<(), String> {
-    let exe =
-        std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
+async fn watch_discovery_file(path: &Path) -> Result<(notify::RecommendedWatcher, tokio::sync::watch::Receiver<u64>), String> {
+    use notify::Watcher;
+    let parent = path.parent().ok_or_else(|| "invalid daemon discovery path".to_owned())?;
+    tokio::fs::create_dir_all(parent).await.map_err(|e| e.to_string())?;
+    let expected = path.to_path_buf();
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| match event {
+        Ok(event) if event.paths.contains(&expected) => tx.send_modify(|n| *n = n.wrapping_add(1)),
+        Err(_) => tx.send_modify(|n| *n = n.wrapping_add(1)),
+        _ => {}
+    }).map_err(|e| format!("failed to initialize daemon discovery watcher: {e}"))?;
+    watcher.watch(parent, notify::RecursiveMode::NonRecursive).map_err(|e| format!("failed to watch daemon discovery file: {e}"))?;
+    Ok((watcher, rx))
+}
+
+fn spawn_detached_daemon(nonce: Option<&str>) -> Result<Option<tokio::process::Child>, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("failed to find current exe: {error}"))?;
     let mut command = Command::new(exe);
-    command
-        .arg("daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    command.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(nonce) = nonce { command.env("REFACT_DAEMON_LAUNCH_NONCE", nonce); }
     configure_detached(&mut command);
-    command
-        .spawn()
-        .map_err(|error| format!("failed to spawn daemon: {error}"))?;
-    Ok(())
+    tokio::process::Command::from(command).spawn().map(Some).map_err(|error| format!("failed to spawn daemon: {error}"))
 }
 
 #[cfg(unix)]
@@ -582,42 +595,16 @@ fn configure_detached(command: &mut Command) {
 #[cfg(not(any(unix, windows)))]
 fn configure_detached(_: &mut Command) {}
 
-async fn poll_daemon(timeout: Duration) -> Result<DaemonInfo, String> {
-    let started = Instant::now();
-    loop {
-        match read_daemon_json().await {
-            Ok(Some(info)) => match ping_daemon(&info).await {
-                DaemonPingStatus::Alive => {
-                    return Ok(info);
-                }
-                DaemonPingStatus::NotRunning {
-                    ..
-                } => {}
-                DaemonPingStatus::Error {
-                    message,
-                } => return Err(message),
-            },
-            Ok(None) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        if started.elapsed() >= timeout {
-            return Err("daemon did not become ready before timeout".to_string());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 async fn wait_until_dead(info: &DaemonInfo, timeout: Duration) -> Result<(), String> {
-    let started = Instant::now();
-    loop {
-        if ping_daemon(info).await.is_not_running() {
-            return Ok(());
+    let path = crate::daemon::paths::daemon_json_path();
+    let (_watcher, mut revisions) = watch_discovery_file(&path).await?;
+    tokio::time::timeout(timeout, async {
+        loop {
+            let current = read_daemon_json_path(&path).await.map_err(|error| error.to_string())?;
+            if current.is_none_or(|current| current.pid != info.pid || current.started_at_ms != info.started_at_ms || current.launch_nonce != info.launch_nonce) { return Ok(()); }
+            revisions.changed().await.map_err(|_| "daemon discovery watcher closed".to_owned())?;
         }
-        if started.elapsed() >= timeout {
-            return Err("daemon did not shut down before timeout".to_string());
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
+    }).await.map_err(|_| "daemon did not shut down before timeout".to_owned())?
 }
 
 async fn post_shutdown(info: &DaemonInfo, reason: &str) -> Result<(), String> {
@@ -813,6 +800,7 @@ mod tests {
             bind: "127.0.0.1".to_string(),
             version: crate::version::VERSION.to_string(),
             executable_sha256: None,
+            launch_nonce: None,
             auth_token: auth_token.map(str::to_string),
             started_at_ms: 0,
             hostname_local: "test.local".to_string(),
@@ -830,6 +818,14 @@ mod tests {
             .map(str::to_string)
     }
 
+    fn hello_fixture() -> axum::response::Response {
+        use axum::response::IntoResponse;
+        (
+            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+            "data:{\"v\":1,\"topic\":\"_bus\",\"type\":\"hello\",\"payload\":{\"connection_id\":\"test\",\"identity\":{\"kind\":\"daemon\",\"instance_id\":\"daemon-test\"},\"heartbeat_interval_ms\":15000,\"heartbeat_deadline_ms\":45000}}\n\n",
+        ).into_response()
+    }
+
     #[tokio::test]
     #[serial(daemon)]
     async fn auth_required_request_retries_once_after_daemon_json_token_refresh() {
@@ -841,15 +837,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let route_seen = seen.clone();
         let app = axum::Router::new()
-            .route(
-                "/daemon/v1/status",
-                axum::routing::get(|| async move {
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({"ok": true})),
-                    )
-                }),
-            )
+            .route("/daemon/v1/event-bus", axum::routing::get(|| async { hello_fixture() }))
             .route(
                 "/daemon/v1/projects/open",
                 axum::routing::post(move |headers: axum::http::HeaderMap| {
@@ -1105,25 +1093,26 @@ mod tests {
 
     #[tokio::test]
     async fn ping_daemon_sends_bearer_token() {
+        use axum::response::IntoResponse;
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let route_seen = seen.clone();
         let app = axum::Router::new().route(
-            "/daemon/v1/status",
-            axum::routing::get(|headers: axum::http::HeaderMap| async move {
-                if headers
-                    .get(axum::http::header::AUTHORIZATION)
-                    .and_then(|value| value.to_str().ok())
-                    == Some("Bearer secret")
-                {
-                    (
-                        axum::http::StatusCode::OK,
-                        axum::Json(serde_json::json!({"ok": true})),
-                    )
-                } else {
-                    (
-                        axum::http::StatusCode::UNAUTHORIZED,
-                        axum::Json(serde_json::json!({"error": "Unauthorized"})),
-                    )
+            "/daemon/v1/event-bus",
+            axum::routing::get(move |headers: axum::http::HeaderMap| {
+                let route_seen = route_seen.clone();
+                async move {
+                    let auth = auth_header(&headers);
+                    route_seen.lock().unwrap().push(auth.clone());
+                    match auth.as_deref() {
+                        Some("Bearer secret") => hello_fixture(),
+                        Some("Bearer unavailable") => {
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                        }
+                        _ => axum::http::StatusCode::UNAUTHORIZED.into_response(),
+                    }
                 }
             }),
         );
@@ -1135,9 +1124,79 @@ mod tests {
         assert!(ping_daemon(&daemon_info(port, Some("secret")))
             .await
             .is_alive());
-        let wrong = ping_daemon(&daemon_info(port, Some("wrong"))).await;
-        assert!(matches!(wrong, DaemonPingStatus::Error { .. }));
+        assert_eq!(
+            ping_daemon(&daemon_info(port, Some("wrong"))).await,
+            DaemonPingStatus::Error {
+                message: "request failed with status 401: ".into(),
+            },
+        );
+        assert_eq!(
+            ping_daemon(&daemon_info(port, Some("unavailable"))).await,
+            DaemonPingStatus::Error {
+                message: "request failed with status 503: ".into(),
+            },
+        );
+        let mut mismatched = daemon_info(port, Some("secret"));
+        mismatched.launch_nonce = Some("different-launch".into());
+        assert_eq!(
+            ping_daemon(&mismatched).await,
+            DaemonPingStatus::Error {
+                message: "daemon event-bus identity does not match discovery record".into(),
+            },
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["secret", "wrong", "unavailable", "secret"]
+                .map(|token| Some(format!("Bearer {token}"))),
+        );
         task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn ping_daemon_does_not_classify_post_connect_failures_as_stale() {
+        use crate::daemon::chat_client::CHAT_REQUEST_TIMEOUT;
+        use tokio::io::AsyncReadExt;
+
+        for keep_open in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut info = daemon_info(listener.local_addr().unwrap().port(), None);
+            info.pid = 0;
+            let probe = tokio::spawn(async move { ping_daemon(&info).await });
+            let socket = tokio::time::timeout(Duration::from_secs(5), async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                    assert!(request.len() <= 16 * 1024);
+                }
+                assert!(request.starts_with(b"GET /daemon/v1/event-bus HTTP/1.1\r\n"));
+                socket
+            })
+            .await
+            .expect("fixture must accept and read the probe request");
+
+            let status = if keep_open {
+                tokio::time::pause();
+                tokio::time::advance(CHAT_REQUEST_TIMEOUT).await;
+                let status = tokio::time::timeout(Duration::from_secs(5), probe)
+                    .await
+                    .expect("probe must time out while the peer is still connected")
+                    .unwrap();
+                tokio::time::resume();
+                drop(socket);
+                assert!(status.message().unwrap().contains("request timed out"));
+                status
+            } else {
+                drop(socket);
+                tokio::time::timeout(Duration::from_secs(5), probe)
+                    .await
+                    .unwrap()
+                    .unwrap()
+            };
+            assert!(matches!(status, DaemonPingStatus::Error { message }
+                if message.starts_with("failed to open event bus:")));
+        }
     }
 
     #[tokio::test]
@@ -1145,8 +1204,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let app = axum::Router::new().route(
-            "/daemon/v1/status",
-            axum::routing::get(|| async move { "not json" }),
+            "/daemon/v1/event-bus",
+            axum::routing::get(|| async move { "data:not json\n\n" }),
         );
         let server = axum::Server::from_tcp(listener.into_std().unwrap())
             .unwrap()
@@ -1159,7 +1218,7 @@ mod tests {
         assert!(status
             .message()
             .unwrap_or_default()
-            .contains("invalid daemon JSON"));
+            .contains("invalid event bus JSON"));
         task.abort();
     }
 
@@ -1174,7 +1233,7 @@ mod tests {
         let handle_slot = Arc::new(Mutex::new(None));
         let starter_paths = runtime_paths.clone();
         let handle_slot_for_start = handle_slot.clone();
-        let info = ensure_daemon_running_with_starter(move || {
+        let info = ensure_daemon_running_with_starter(None, move |_| {
             let config = crate::daemon::config::DaemonConfig {
                 bind: "127.0.0.1".to_string(),
                 port: 0,
@@ -1185,7 +1244,7 @@ mod tests {
                     .await
             });
             *handle_slot_for_start.lock().unwrap() = Some(handle);
-            Ok(())
+            Ok(None)
         })
         .await
         .unwrap();

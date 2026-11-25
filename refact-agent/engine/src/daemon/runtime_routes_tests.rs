@@ -403,16 +403,7 @@ async fn runtime_nonunix_mutations_fail_closed_without_files_or_network() {
             .unwrap()
             .contains("selection absent"));
     }
-    let response = send(
-        f.router(),
-        "GET",
-        "/daemon/v1/runtime/status",
-        &basic(),
-        Body::empty(),
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = value(response).await;
+    let response = observed(&f, &basic()).await;
     assert_eq!(response["status"]["selected"]["state"], "unknown");
     assert_eq!(response["status"]["installed"]["state"], "unknown");
     assert_eq!(response["status"]["staged"]["state"], "unknown");
@@ -423,6 +414,21 @@ async fn runtime_nonunix_mutations_fail_closed_without_files_or_network() {
     assert_eq!(std::fs::read_dir(f.dir.path()).unwrap().count(), before);
     assert_eq!(network.0.load(Ordering::SeqCst), 0);
     assert!(!f.state.is_shutting_down());
+}
+
+async fn observed(f: &Fixture, authorization: &str) -> serde_json::Value {
+    let mut headers = HeaderMap::new();
+    if !authorization.is_empty() {
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            authorization.parse().unwrap(),
+        );
+    }
+    serde_json::to_value(RuntimeStatusResponse {
+        observed: runtime_observation(&f.state, f.core.clone()).await.unwrap(),
+        actions: RuntimeActions::observe(&f.state, &headers),
+    })
+    .unwrap()
 }
 
 struct NoNetwork(AtomicUsize);
@@ -446,7 +452,7 @@ async fn runtime_status_normal_auth_strict_pair_and_no_filesystem_writes() {
         send(
             f.router(),
             "GET",
-            "/daemon/v1/runtime/status",
+            "/daemon/v1/runtime/staged-receipt",
             "",
             Body::empty()
         )
@@ -455,18 +461,18 @@ async fn runtime_status_normal_auth_strict_pair_and_no_filesystem_writes() {
         StatusCode::UNAUTHORIZED
     );
     for query in ["?manifest_digest=abc", "?selection_revision=1", "?manifest_digest=abc&selection_revision=1", "?selection_revision=0&manifest_digest=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "?activate=true"] {
-        assert_eq!(send(f.router(), "GET", &format!("/daemon/v1/runtime/status{query}"), &basic(), Body::empty()).await.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(send(f.router(), "GET", &format!("/daemon/v1/runtime/staged-receipt{query}"), &basic(), Body::empty()).await.status(), StatusCode::BAD_REQUEST);
     }
-    let r = send(
+    let retired = send(
         f.router(),
         "GET",
         "/daemon/v1/runtime/status",
-        "Bearer worker-token",
+        &basic(),
         Body::empty(),
     )
     .await;
-    assert_eq!(r.status(), StatusCode::OK);
-    let v = value(r).await;
+    assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+    let v = observed(&f, "Bearer worker-token").await;
     assert_eq!(v["status"]["selection_revision"], 0);
     assert_eq!(v["activation_supported"], false);
     assert_eq!(v["restart_dispatched"], false);
@@ -831,7 +837,7 @@ async fn runtime_real_core_resolve_stage_status_keeps_installed_and_workers_unch
             assert!(!f.dir.path().join("staging").exists());
         } else {
             let query = format!(
-                "/daemon/v1/runtime/status?manifest_digest={}&selection_revision=1",
+                "/daemon/v1/runtime/staged-receipt?manifest_digest={}&selection_revision=1",
                 v["staged"]["manifest_digest"].as_str().unwrap()
             );
             let status =
@@ -856,20 +862,7 @@ async fn runtime_status_actions_follow_native_credentials_and_platform_precedenc
         ("Basic Zm9yZWlnbjpwdw==".into(), false),
         (basic(), true),
     ] {
-        // Exercise the status handler independently of the outer read-auth middleware.
-        let router = routes()
-            .with_state((f.state.clone(), 0))
-            .layer(axum::Extension(f.core.clone()));
-        let r = send(
-            router,
-            "GET",
-            "/daemon/v1/runtime/status",
-            &auth,
-            Body::empty(),
-        )
-        .await;
-        assert_eq!(r.status(), StatusCode::OK);
-        let v = value(r).await;
+        let v = observed(&f, &auth).await;
         for action in ["select", "resolve", "stage"] {
             let supported = match action {
                 "select" => cfg!(unix),
@@ -894,20 +887,7 @@ async fn runtime_status_actions_follow_native_credentials_and_platform_precedenc
         assert_eq!(v["running_build"]["managed"], false);
     }
     Arc::get_mut(&mut f.state).unwrap().config.auth.enabled = false;
-    let router = routes()
-        .with_state((f.state.clone(), 0))
-        .layer(axum::Extension(f.core.clone()));
-    let v = value(
-        send(
-            router,
-            "GET",
-            "/daemon/v1/runtime/status",
-            "",
-            Body::empty(),
-        )
-        .await,
-    )
-    .await;
+    let v = observed(&f, "").await;
     assert_eq!(
         v["actions"]["resolve"],
         json!({"available":false,"reason":"auth_unconfigured"})
@@ -941,24 +921,14 @@ async fn runtime_remembers_only_successful_stage_and_explicit_key_wins() {
     assert_eq!(r.status(), StatusCode::OK);
     let staged = value(r).await;
     let digest = staged["staged"]["manifest_digest"].as_str().unwrap();
-    let status = value(
-        send(
-            f.router(),
-            "GET",
-            "/daemon/v1/runtime/status",
-            &basic(),
-            Body::empty(),
-        )
-        .await,
-    )
-    .await;
+    let status = observed(&f, &basic()).await;
     assert_eq!(status["status"]["staged"]["state"], "known");
     assert_eq!(
         status["status"]["staged"]["value"]["manifest_digest"],
         digest
     );
     let query = format!(
-        "/daemon/v1/runtime/status?manifest_digest={}&selection_revision=1",
+        "/daemon/v1/runtime/staged-receipt?manifest_digest={}&selection_revision=1",
         "0".repeat(64)
     );
     let explicit = value(send(f.router(), "GET", &query, &basic(), Body::empty()).await).await;
@@ -973,17 +943,7 @@ async fn runtime_remembers_only_successful_stage_and_explicit_key_wins() {
     )
     .await;
     assert_eq!(failed.status(), StatusCode::CONFLICT);
-    let after_failure = value(
-        send(
-            f.router(),
-            "GET",
-            "/daemon/v1/runtime/status",
-            &basic(),
-            Body::empty(),
-        )
-        .await,
-    )
-    .await;
+    let after_failure = observed(&f, &basic()).await;
     assert_eq!(
         after_failure["status"]["staged"],
         status["status"]["staged"]
@@ -993,17 +953,7 @@ async fn runtime_remembers_only_successful_stage_and_explicit_key_wins() {
             serde_json::from_value(json!({"expected_revision":1,"selection":selection()})).unwrap(),
         )
         .unwrap();
-    let reselected = value(
-        send(
-            f.router(),
-            "GET",
-            "/daemon/v1/runtime/status",
-            &basic(),
-            Body::empty(),
-        )
-        .await,
-    )
-    .await;
+    let reselected = observed(&f, &basic()).await;
     assert_eq!(reselected["status"]["staged"]["state"], "unknown");
     assert!(reselected["diagnostics"]
         .as_array()
@@ -1044,17 +994,7 @@ async fn runtime_stage_replaces_a_key_left_from_before_a_selection_reset() {
     let remembered = f.state.runtime_stage_key.lock().await.clone().unwrap();
     assert_eq!(remembered.manifest_digest, digest);
     assert_eq!(remembered.selection_revision, 1);
-    let status = value(
-        send(
-            f.router(),
-            "GET",
-            "/daemon/v1/runtime/status",
-            &basic(),
-            Body::empty(),
-        )
-        .await,
-    )
-    .await;
+    let status = observed(&f, &basic()).await;
     assert_eq!(status["status"]["staged"]["state"], "known");
     assert_eq!(
         status["status"]["staged"]["value"]["manifest_digest"],
@@ -1099,20 +1039,7 @@ async fn runtime_auth_configuration_requires_enabled_nonempty_user_and_password(
         auth.enabled = enabled;
         auth.username = username.map(String::from);
         auth.password = password.map(String::from);
-        let router = routes()
-            .with_state((f.state.clone(), 0))
-            .layer(axum::Extension(f.core.clone()));
-        let v = value(
-            send(
-                router,
-                "GET",
-                "/daemon/v1/runtime/status",
-                &basic(),
-                Body::empty(),
-            )
-            .await,
-        )
-        .await;
+        let v = observed(&f, &basic()).await;
         assert_eq!(v["actions"]["resolve"]["reason"], "auth_unconfigured");
         #[cfg(unix)]
         assert_eq!(v["actions"]["select"]["reason"], "auth_unconfigured");

@@ -9,6 +9,7 @@ refact-work-core = { path = "../refact-work-core" }
 chrono.workspace = true
 serde.workspace = true
 tokio.workspace = true
+tokio-util = { version = "0.7.12", features = ["rt"] }
 serde_json.workspace = true
 uuid.workspace = true
 tracing.workspace = true

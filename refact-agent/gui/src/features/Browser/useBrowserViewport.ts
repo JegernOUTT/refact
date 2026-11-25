@@ -1,10 +1,11 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import {
   browserApi,
   isProjectBrowserConflict,
   isProjectBrowserTabGone,
   projectBrowserErrorMessage,
   type ProjectBrowserViewport,
+  type ProjectBrowserStatus,
 } from "../../services/refact/browser";
 
 type PaneSize = ProjectBrowserViewport & { device_scale_factor: number };
@@ -13,9 +14,17 @@ export type AppliedPane = PaneSize & {
   tabId: string;
   toolOverride: boolean;
 };
+type ToolViewportResult =
+  | { kind: "ack"; overridden: boolean }
+  | { kind: "failed"; detail: string };
+export type ReconcileToolViewport = (
+  isCurrent: () => boolean,
+  onResult: (result: ToolViewportResult) => void,
+) => boolean;
 
 // A remounted view must not race a resize already sent by its predecessor.
 const resizeTails = new Map<string, Promise<void>>();
+const SPATIAL_REFRESH_INTERVAL_MS = 1000;
 function serializeResize(key: string, run: () => Promise<void>) {
   const tail = (resizeTails.get(key) ?? Promise.resolve()).then(run);
   resizeTails.set(key, tail);
@@ -30,11 +39,22 @@ export function useBrowserViewport(
   tabId: string,
   onGone: () => void,
   onInvalidate: () => void,
+  status: ProjectBrowserStatus | undefined,
 ) {
   const content = useRef<HTMLDivElement>(null);
   const [resize] = browserApi.useProjectBrowserResizeMutation();
   const [error, setError] = useState<string>();
   const [pane, setPane] = useState<AppliedPane>();
+  const retry = useRef<() => void>();
+  const refresh = useRef<(isCurrent: () => boolean) => void>();
+  const reconcile = useRef<ReconcileToolViewport>();
+  const refreshSpatialMapping = useCallback((isCurrent: () => boolean) => {
+    refresh.current?.(isCurrent);
+  }, []);
+  const reconcileToolViewport = useCallback<ReconcileToolViewport>(
+    (isCurrent, onResult) => reconcile.current?.(isCurrent, onResult) ?? false,
+    [],
+  );
   useLayoutEffect(() => {
     const element = content.current;
     setError(undefined);
@@ -43,10 +63,12 @@ export function useBrowserViewport(
     const lifetime = new AbortController();
     const key = JSON.stringify([runtimeId, tabId]);
     const stopped = () => lifetime.signal.aborted;
-    let timer: number | undefined;
     let desired: PaneSize | undefined;
+    let applied: PaneSize | undefined;
     let queued = false;
-    let retryMs = 500;
+    let failed = false;
+    let refreshing = false;
+    let lastRefreshAt = -Infinity;
     const flush = () => {
       if (queued || lifetime.signal.aborted) return;
       queued = true;
@@ -54,6 +76,7 @@ export function useBrowserViewport(
         queued = false;
         const size = desired;
         if (!size || lifetime.signal.aborted) return;
+        failed = false;
         try {
           const ack = await resize({
             ...size,
@@ -63,6 +86,7 @@ export function useBrowserViewport(
           if (stopped() || desired !== size) return;
           if (!ack.applied && !ack.toolOverride)
             throw new Error("The browser could not apply the pane size");
+          applied = size;
           setPane({
             ...size,
             runtimeId,
@@ -70,7 +94,6 @@ export function useBrowserViewport(
             toolOverride: ack.toolOverride,
           });
           setError(undefined);
-          retryMs = 500;
         } catch (cause) {
           if (stopped() || desired !== size) return;
           if (isProjectBrowserTabGone(cause)) onGone();
@@ -81,9 +104,69 @@ export function useBrowserViewport(
                   ? cause.message
                   : projectBrowserErrorMessage(cause),
               );
-            timer = window.setTimeout(flush, retryMs);
-            retryMs = Math.min(8000, retryMs * 2);
+            failed = true;
           }
+        }
+      });
+    };
+    retry.current = () => {
+      if (failed) flush();
+    };
+    reconcile.current = (isCurrent, onResult) => {
+      const size = applied;
+      if (!size || desired !== size || stopped()) return false;
+      const stillApplies = () => !stopped() && desired === size && isCurrent();
+      serializeResize(key, async () => {
+        try {
+          if (!stillApplies()) return;
+          const ack = await resize({
+            ...size,
+            tab_id: tabId,
+            runtime_id: runtimeId,
+          }).unwrap();
+          if (stillApplies())
+            onResult(
+              ack.applied || ack.toolOverride
+                ? { kind: "ack", overridden: ack.toolOverride }
+                : { kind: "failed", detail: "The pane size was not applied." },
+            );
+        } catch (cause) {
+          if (!stillApplies()) return;
+          if (isProjectBrowserTabGone(cause)) onGone();
+          else
+            onResult({
+              kind: "failed",
+              detail: projectBrowserErrorMessage(cause),
+            });
+        }
+      });
+      return true;
+    };
+    refresh.current = (isCurrent) => {
+      const size = applied;
+      if (
+        !size ||
+        desired !== size ||
+        refreshing ||
+        performance.now() - lastRefreshAt < SPATIAL_REFRESH_INTERVAL_MS
+      )
+        return;
+      const stillApplies = () => !stopped() && desired === size && isCurrent();
+      if (!stillApplies()) return;
+      refreshing = true;
+      serializeResize(key, async () => {
+        try {
+          if (!stillApplies()) return;
+          lastRefreshAt = performance.now();
+          await resize({
+            ...size,
+            tab_id: tabId,
+            runtime_id: runtimeId,
+          }).unwrap();
+        } catch (cause) {
+          if (stillApplies() && isProjectBrowserTabGone(cause)) onGone();
+        } finally {
+          refreshing = false;
         }
       });
     };
@@ -103,7 +186,6 @@ export function useBrowserViewport(
         w > 0 && h > 0
           ? { width, height, device_scale_factor: density }
           : undefined;
-      window.clearTimeout(timer);
       onInvalidate();
       setPane(undefined);
       if (desired) flush();
@@ -117,16 +199,23 @@ export function useBrowserViewport(
     observer.observe(element);
     window.addEventListener("resize", remeasure);
     return () => {
+      retry.current = undefined;
+      refresh.current = undefined;
+      reconcile.current = undefined;
       lifetime.abort();
       onInvalidate();
       observer.disconnect();
       window.removeEventListener("resize", remeasure);
-      window.clearTimeout(timer);
     };
   }, [enabled, runtimeId, resize, tabId, onGone, onInvalidate]);
+  useLayoutEffect(() => {
+    if (status?.connected && !status.busy) retry.current?.();
+  }, [status]);
   return {
     content,
     error,
+    refreshSpatialMapping,
+    reconcileToolViewport,
     pane:
       pane?.runtimeId === runtimeId && pane?.tabId === tabId ? pane : undefined,
   };

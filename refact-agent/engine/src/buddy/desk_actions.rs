@@ -234,6 +234,11 @@ pub fn actions_for_work(
             if prepared.spec_hash != hash || prepared.spec.project != work.value.project {
                 return Err(OperatorStoreError::ProjectMismatch);
             }
+            if prepared.spec.adapter == "project_code"
+                && prepared.spec.kind == "checkpoint_isolated_candidate"
+            {
+                continue;
+            }
             actions.push(DeskAction {
                 work_id: work_id.into(), spec: prepared.spec.clone(), spec_hash: hash.clone(),
                 work_revision: work.revision, artifact_id: id.clone(), artifact_revision: revision,
@@ -536,6 +541,38 @@ mod resource_origin_tests {
         assert_eq!(actions[1].spec.action_id, CHECK_SAVED_EVIDENCE);
         assert_eq!(actions[2].spec.action_id, DISMISS_NOT_A_PROBLEM);
         assert!(validate_resource_origin(&store, &hash).is_ok());
+
+        let mut legacy_spec = spec;
+        legacy_spec.adapter = "project_code".into();
+        legacy_spec.kind = "checkpoint_isolated_candidate".into();
+        let legacy_hash = action_spec_hash(&legacy_spec, &legacy_spec.parameter_ref);
+        let legacy_document = super::super::resource_execution::ResourceDocument {
+            schema_version: 1,
+            project: project.clone(),
+            payload: PreparedAction {
+                bound_parameter_ref: legacy_spec.parameter_ref.clone(),
+                spec: legacy_spec,
+                spec_hash: legacy_hash.clone(),
+            },
+        };
+        store
+            .put_document("prepared_action", &legacy_hash, &legacy_document, None)
+            .unwrap();
+        attach_resource_action(
+            &mut store,
+            WorkActionOrigin {
+                schema_version: 1,
+                project: project.clone(),
+                work_id: work.id.clone(),
+                work_revision: stored.revision,
+                artifact_id: artifact.artifact_id.clone(),
+                artifact_revision: artifact.revision,
+                spec_hash: legacy_hash,
+            },
+        )
+        .unwrap();
+        assert_eq!(actions_for_work(&store, &work.id).unwrap().len(), 3);
+
         work.title.push_str(" changed");
         store
             .upsert_work_item(&work, Some(stored.revision))

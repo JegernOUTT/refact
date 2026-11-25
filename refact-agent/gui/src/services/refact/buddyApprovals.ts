@@ -144,30 +144,6 @@ function failure(error: string) {
 }
 export const buddyApprovalsApi = buddyApi.injectEndpoints({
   endpoints: (builder) => ({
-    getBuddyNativeApprovals: builder.query<
-      NativeApprovalsSnapshot,
-      { endpoint_identity: string }
-    >({
-      queryFn: async (args, api, _options, baseQuery) => {
-        const state = api.getState() as State;
-        if (buddyOperatorIdentity(state) !== args.endpoint_identity)
-          return failure("Connection changed");
-        const result = await baseQuery(
-          buildApiUrlFromState(state, "/v1/buddy/approvals/current"),
-        );
-        if (
-          buddyOperatorIdentity(api.getState() as State) !==
-          args.endpoint_identity
-        )
-          return failure("Connection changed");
-        if (result.error) return { error: result.error };
-        try {
-          return { data: parseNativeApprovals(result.data) };
-        } catch {
-          return failure("Invalid native approval snapshot");
-        }
-      },
-    }),
     respondBuddyNativeApproval: builder.mutation<
       { queued: true },
       NativeApprovalRequest
@@ -201,7 +177,4 @@ export const buddyApprovalsApi = buddyApi.injectEndpoints({
     }),
   }),
 });
-export const {
-  useGetBuddyNativeApprovalsQuery,
-  useRespondBuddyNativeApprovalMutation,
-} = buddyApprovalsApi;
+export const { useRespondBuddyNativeApprovalMutation } = buddyApprovalsApi;

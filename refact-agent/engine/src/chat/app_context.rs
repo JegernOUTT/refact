@@ -113,13 +113,10 @@ mod tests {
     }
 
     fn request(id: &str, ids: Vec<String>) -> refact_chat_api::CommandRequest {
-        serde_json::from_value(serde_json::json!({
-            "client_request_id": id,
-            "type": "user_message",
-            "content": "hi",
-            "app_context_ids": ids,
-        }))
-        .unwrap()
+        crate::chat::queued_user_message(
+            id,
+            serde_json::json!({"content": "hi", "app_context_ids": ids}),
+        )
     }
 
     #[test]

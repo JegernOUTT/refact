@@ -2,6 +2,7 @@ import { isAnyOf, type ListenerMiddlewareInstance } from "@reduxjs/toolkit";
 import {
   setActiveSpeech,
   setBuddySnapshot,
+  setBuddyStateProjection,
   clearActiveSpeech,
 } from "./buddySlice";
 import type { BuddySpeechItem } from "./types";
@@ -34,7 +35,11 @@ export function registerBuddySpeechTtlListener(
   lm: ListenerMiddlewareInstance,
 ): void {
   lm.startListening({
-    matcher: isAnyOf(setActiveSpeech, setBuddySnapshot),
+    matcher: isAnyOf(
+      setActiveSpeech,
+      setBuddySnapshot,
+      setBuddyStateProjection,
+    ),
     effect: async (_action, listenerApi) => {
       // A new speech (or snapshot carrying one) should always cancel any
       // pending clear so we never fire a stale timer against a different

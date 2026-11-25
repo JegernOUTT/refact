@@ -46,6 +46,9 @@ function renderStatus(
 ) {
   const chat = createDefaultChatState();
   const threadId = chat.current_thread_id;
+  chat.threads[threadId].settings_revision = "r0";
+  chat.threads[threadId].admission_window =
+    "12345678123442348223123456789abc.12345678123442348223123456789abc";
   chat.threads[threadId].thread.messages =
     content === null
       ? [{ role: "assistant", content: "", tool_calls: [toolCall] }]
@@ -178,8 +181,12 @@ describe("AgentStatusContent", () => {
 
   it("dispatches action commands on button clicks", async () => {
     const onSubmitCommand = vi
-      .spyOn(chatCommands, "sendChatCommand")
-      .mockResolvedValue(undefined);
+      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+        settings_revision: "r0",
+      });
     renderStatus(COMPACT_OUTPUT);
     const outer = screen.getByTestId("transcript-toggle");
     fireEvent.click(outer);
@@ -189,13 +196,13 @@ describe("AgentStatusContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand("pulse", "T-1"),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand("pulse", "T-1"),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -204,13 +211,13 @@ describe("AgentStatusContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand("diff", "T-1"),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand("diff", "T-1"),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -223,17 +230,17 @@ describe("AgentStatusContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand(
+          "steer",
+          "T-1",
+          "Please check the failing test",
+        ),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand(
-            "steer",
-            "T-1",
-            "Please check the failing test",
-          ),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
 
@@ -244,17 +251,17 @@ describe("AgentStatusContent", () => {
     await waitFor(() => {
       expect(onSubmitCommand).toHaveBeenCalledWith(
         expect.any(String),
+        formatAgentActionCommand(
+          "cancel",
+          "T-1",
+          "Cancelled from agent status view.",
+        ),
         expect.anything(),
-        undefined,
-        {
-          type: "user_message",
-          content: formatAgentActionCommand(
-            "cancel",
-            "T-1",
-            "Cancelled from agent status view.",
-          ),
-        },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       );
     });
     expect(outer).toHaveAttribute("aria-expanded", "true");
@@ -284,8 +291,12 @@ describe("AgentStatusView transcript route", () => {
 
   it("keeps queued, parked and planner-paused A/B rows distinct without inventing approval", async () => {
     const send = vi
-      .spyOn(chatCommands, "sendChatCommand")
-      .mockResolvedValue(undefined);
+      .spyOn(chatCommands, "sendVersionedUserMessage")
+      .mockResolvedValue({
+        status: "queued",
+        client_request_id: "fixture",
+        settings_revision: "r0",
+      });
     const output = `⚠️  Alerts: 0 stuck, 0 failed, 1 needing approval, 1 needing attention
 
 Delta since seq 42
@@ -341,10 +352,13 @@ showing 3 of 8; pass offset=3 for next page
     await waitFor(() =>
       expect(send).toHaveBeenCalledWith(
         expect.any(String),
+        'agent_pulse(card_id="T-AB/a")',
         expect.anything(),
-        undefined,
-        { type: "user_message", content: 'agent_pulse(card_id="T-AB/a")' },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       ),
     );
     await user.click(screen.getByRole("button", { name: "Close" }));
@@ -352,10 +366,13 @@ showing 3 of 8; pass offset=3 for next page
     await waitFor(() =>
       expect(send).toHaveBeenLastCalledWith(
         expect.any(String),
+        'agent_diff(card_id="T-AB/b")',
         expect.anything(),
-        undefined,
-        { type: "user_message", content: 'agent_diff(card_id="T-AB/b")' },
-        true,
+        { revision: "r0" },
+        expect.objectContaining({
+          priority: true,
+          clientMessageId: expect.any(String) as unknown,
+        }),
       ),
     );
   });
@@ -566,8 +583,12 @@ T-AB: ⚠ needs attention: summary attention sentinel (since 2026-05-21T23:30:00
     "keeps empty, missing and malformed results distinct: %s",
     (content, failed, waiting, target, status, pillText) => {
       const send = vi
-        .spyOn(chatCommands, "sendChatCommand")
-        .mockResolvedValue(undefined);
+        .spyOn(chatCommands, "sendVersionedUserMessage")
+        .mockResolvedValue({
+          status: "queued",
+          client_request_id: "fixture",
+          settings_revision: "r0",
+        });
       renderStatus(content, failed, waiting);
       const outer = screen.getByTestId("transcript-toggle");
       expect(outer).toHaveAttribute("aria-expanded", "false");

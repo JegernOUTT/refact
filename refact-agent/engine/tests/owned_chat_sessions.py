@@ -1,7 +1,7 @@
 """Required owned chat protocol lane; no external worker or provider."""
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 import hashlib
 import json
 import os
@@ -13,6 +13,7 @@ import aiohttp
 import pytest
 import pytest_asyncio
 from aiohttp import web
+from event_bus_test_client import chat_bus, open_chat, post_chat_command, send_command, settings_command
 from owned_engine import MODEL, StubProvider, owned_engine, verified_copy
 
 
@@ -51,33 +52,41 @@ class Chat:
         self.engine, self.session = engine, session
         self.id = chat_id or "owned-chat-" + uuid.uuid4().hex
         self.events = []
+        self.mutations = {}
+        self.bus = self.feed = None
 
     async def command(self, kind, expected=202, request_id=None, **kwargs):
         request_id = request_id or uuid.uuid4().hex
-        async with self.session.post(f"{self.engine.base_url}/v1/chats/{self.id}/commands", json={
-            "client_request_id": request_id, "type": kind, **kwargs}) as response:
-            body = await response.json()
-            assert response.status == expected, (kind, response.status, body)
-            return body, request_id
+        if kind == "user_message_versioned":
+            revision, window = await open_chat(self.session, self.engine.base_url, self.id, send_identity=True)
+            payload = send_command(revision, window, request_id=request_id, **kwargs)
+            request_id = payload["client_request_id"]
+        elif kind == "set_params_versioned":
+            if request_id not in self.mutations:
+                revision = await open_chat(self.session, self.engine.base_url, self.id)
+                self.mutations[request_id] = settings_command(revision, kwargs["patch"], request_id)
+            payload = self.mutations[request_id]
+            assert payload["mutation"]["patch"] == kwargs["patch"]
+        else:
+            payload = {"client_request_id": request_id, "type": kind, **kwargs}
+        status, body = await post_chat_command(self.session, self.engine.base_url, self.id, payload)
+        assert status == expected, (kind, status, body)
+        return body, request_id
 
     async def next(self, kind, predicate=lambda event: True):
         async with asyncio.timeout(20):
-            while True:
-                line = await self.response.content.readline()
-                assert line, ("SSE closed", self.events)
-                if not line.startswith(b"data: "):
-                    continue
-                event = json.loads(line[6:])
+            async for event in self.feed:
                 self.events.append(event)
                 if event["type"] == kind and predicate(event):
                     return event
+        raise AssertionError(("event bus closed", self.events))
 
     async def configure(self, model=MODEL):
-        await self.command("set_params", expected=200, patch={"model": model, "mode": "NO_TOOLS"})
+        await self.command("set_params_versioned", expected=200, patch={"model": model, "mode": "NO_TOOLS"})
         await self.next("thread_updated", lambda e: e.get("model") == model)
 
     async def turn(self, content="Hello", **kwargs):
-        await self.command("user_message", content=content, **kwargs)
+        await self.command("user_message_versioned", content=content, **kwargs)
         user = (await self.next("message_added", lambda e: e["message"]["role"] == "user"))["message"]
         assert user["message_id"]
         start = await self.next("stream_started")
@@ -89,18 +98,23 @@ class Chat:
         return user
 
     @asynccontextmanager
-    async def subscribe(self, path=None):
-        url = path or f"/v1/chats/subscribe?chat_id={self.id}"
-        async with self.session.get(self.engine.base_url + url) as response:
-            assert response.status == 200
-            assert response.content_type == "text/event-stream"
-            self.response = response
-            yield self
+    async def subscribe(self):
+        assert self.bus is None, "chat already subscribed"
+        async with chat_bus(self.session, self.engine.base_url, self.id, timeout=300) as bus:
+            async with aclosing(bus.chat_events(self.id)) as feed:
+                self.bus, self.feed = bus, feed
+                try:
+                    yield self
+                finally:
+                    self.bus = self.feed = None
 
     async def snapshot(self):
-        other = Chat(self.engine, self.session, self.id)
-        async with other.subscribe():
-            return await other.next("snapshot")
+        if self.bus is None:
+            async with self.subscribe():
+                return await self.next("snapshot")
+        await self.bus.reset(("chat.thread", self.id))
+        revision = self.bus.revision
+        return await self.next("snapshot", lambda _: self.bus.last_record["subscription_revision"] == revision)
 
 
 @pytest_asyncio.fixture

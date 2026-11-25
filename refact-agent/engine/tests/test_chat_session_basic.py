@@ -12,8 +12,8 @@ async def test_subscribe_returns_snapshot(chat):
 
 
 async def test_send_command_accepted(chat):
-    body, request_id = await chat.command("user_message", content="Hello, world!")
-    assert body["status"] == "accepted"
+    body, request_id = await chat.command("user_message_versioned", content="Hello, world!")
+    assert body["status"] == "queued"
     ack = await chat.next("ack", lambda e: e["client_request_id"] == request_id)
     assert ack["accepted"] is True
     added = await chat.next("message_added", lambda e: e["message"]["role"] == "user")
@@ -21,10 +21,10 @@ async def test_send_command_accepted(chat):
 
 
 async def test_duplicate_command_detected(chat):
-    _, request_id = await chat.command("set_params", expected=200, patch={"model": MODEL})
-    body, _ = await chat.command("set_params", expected=200, request_id=request_id, patch={"model": MODEL})
-    assert body["status"] == "duplicate"
-    await chat.next("ack", lambda e: e["client_request_id"] == request_id and e.get("result", {}).get("duplicate") is True)
+    _, request_id = await chat.command("set_params_versioned", expected=200, patch={"model": MODEL})
+    body, _ = await chat.command("set_params_versioned", expected=200, request_id=request_id, patch={"model": MODEL})
+    assert body["status"] == "replayed"
+    await chat.next("ack", lambda e: e["client_request_id"] == request_id and e.get("result", {}).get("status") == "replayed")
 
 
 async def test_full_message_flow(chat):

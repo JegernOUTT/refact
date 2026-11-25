@@ -1,181 +1,260 @@
 import React from "react";
-import { describe, expect, it } from "vitest";
-import { renderHook, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, renderHook, waitFor } from "@testing-library/react";
 import { Provider } from "react-redux";
+import { act } from "react-dom/test-utils";
 import { http, HttpResponse } from "msw";
-
-import { setUpStore } from "../app/store";
+import { catalogEventBus } from "../__fixtures__/catalogEventBus";
+import { setUpStore, type AppStore } from "../app/store";
 import { EMPTY_CAPS_RESPONSE, STUB_CAPS_RESPONSE } from "../__fixtures__/caps";
 import { useGetCapsQuery } from "../hooks/useGetCapsQuery";
-import { capsApi } from "../services/refact";
+import { useGetCapsQuery as useServiceCapsQuery } from "../services/refact/caps";
+import { startEventBus, stopEventBus } from "../services/refact/eventBus/store";
+import {
+  topicKeyId,
+  type Topic,
+  type TopicKey,
+} from "../services/refact/eventBus/protocol";
 import { server } from "../utils/mockServer";
 import { updateConfig } from "../features/Config/configSlice";
-import { setBackendStatus } from "../features/Connection";
 
-function createWrapper() {
+const capsKey: TopicKey = {
+  topic: "catalog.caps",
+  scope: { kind: "project", project_id: "project-fixture" },
+};
+const stores: AppStore[] = [];
+
+function setup(config = {}) {
   const store = setUpStore({
     config: {
       apiKey: "test",
-      lspPort: 8001,
+      lspPort: 0,
       themeProps: {},
-      host: "vscode",
+      host: "web",
+      lspUrl: "https://engine.example/p/project-fixture/v1/ping",
+      ...config,
     },
   });
-  store.dispatch(setBackendStatus({ status: "online" }));
-
+  stores.push(store);
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <Provider store={store}>{children}</Provider>
   );
-
   return { store, wrapper };
 }
 
+function startBus(store: AppStore) {
+  act(() => {
+    store.dispatch(startEventBus());
+  });
+}
+
+function recordRequests() {
+  const requests: { method: string; path: string; auth: string | null }[] = [];
+  server.events.on("request:start", ({ request }) => {
+    requests.push({
+      method: request.method,
+      path: new URL(request.url).pathname,
+      auth: request.headers.get("authorization"),
+    });
+  });
+  return requests;
+}
+
+function nonBusRequests(requests: { method: string; path: string }[]) {
+  return requests
+    .filter(({ path }) => !/\/v1\/event-bus(\/control)?$/.test(path))
+    .map(({ method, path }) => `${method} ${path}`);
+}
+
+const capsSnapshot = (caps: unknown) => ({
+  schema_version: 1,
+  sections: { caps },
+});
+const capsChange = (value: unknown) => ({
+  schema_version: 1,
+  section: "caps",
+  value,
+});
+
+afterEach(() => {
+  cleanup();
+  for (const store of stores.splice(0)) store.dispatch(stopEventBus());
+  server.events.removeAllListeners();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
 describe("useGetCapsQuery", () => {
-  it("keeps retrying when caps loads before chat models are ready", async () => {
-    let capsRequests = 0;
-    server.use(
-      http.get("*/v1/ping", () => {
-        return HttpResponse.text("pong");
-      }),
-      http.get("*/v1/caps", () => {
-        capsRequests += 1;
-        if (capsRequests === 1) {
-          return HttpResponse.json(EMPTY_CAPS_RESPONSE);
-        }
-        return HttpResponse.json(STUB_CAPS_RESPONSE);
-      }),
+  it("shares push state with all caps consumers and never polls startup or empty caps", async () => {
+    const bus = catalogEventBus({ "catalog.caps": capsSnapshot(null) });
+    const requests = recordRequests();
+    const { store, wrapper } = setup();
+    const first = renderHook(() => useGetCapsQuery(), { wrapper });
+    const second = renderHook(() => useServiceCapsQuery(), { wrapper });
+    expect(first.result.current.isLoading).toBe(true);
+
+    startBus(store);
+    await waitFor(() =>
+      expect(
+        store.getState().eventBus.byKey[topicKeyId(capsKey)]?.frame,
+      ).toBeDefined(),
+    );
+    expect(first.result.current.isLoading).toBe(true);
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(1);
+    expect(bus.controls[0].replace?.map(({ topic }) => topic).sort()).toEqual([
+      "catalog.caps",
+      "worker.health",
+    ]);
+
+    act(() => {
+      bus.update("catalog.caps", capsChange(EMPTY_CAPS_RESPONSE));
+    });
+    await waitFor(() =>
+      expect(second.result.current.data?.chat_models).toEqual({}),
     );
 
-    const { store, wrapper } = createWrapper();
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+      ],
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("online"));
+      document.dispatchEvent(new Event("visibilitychange"));
+      store.dispatch(updateConfig({ themeProps: {} }));
+      await vi.advanceTimersByTimeAsync(15_000);
+      bus.heartbeat();
+      await vi.advanceTimersByTimeAsync(16_000);
+    });
+    vi.useRealTimers();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(1);
+    expect(nonBusRequests(requests)).toEqual([]);
 
+    act(() => {
+      bus.update("catalog.caps", capsChange(STUB_CAPS_RESPONSE));
+    });
+    await waitFor(() =>
+      expect(first.result.current.data?.chat_default_model).toBe("gpt-4o"),
+    );
+    expect(second.result.current.data).toEqual(first.result.current.data);
+    expect(first.result.current.data).not.toHaveProperty("endpoint_template");
+    expect(first.result.current.data?.chat_models["gpt-4o"]).not.toHaveProperty(
+      "tokenizer",
+    );
+    expect(
+      first.result.current.data?.chat_models["openai/gpt-4o"].pricing,
+    ).toEqual({ prompt: 2.5, generated: 10, cache_read: 1.25 });
+
+    act(() => {
+      bus.update("catalog.caps", capsChange({ status: "unavailable" }));
+    });
+    await waitFor(() => expect(first.result.current.isError).toBe(true));
+    expect(first.result.current.error).toBe(
+      "Model capabilities could not be loaded.",
+    );
+    expect(second.result.current.data).toBeUndefined();
+    expect(bus.opens).toHaveLength(1);
+    expect(bus.controls).toHaveLength(1);
+    expect(nonBusRequests(requests)).toEqual([]);
+  });
+
+  it("isolates project and API-key changes and retries with a scoped bus reset instead of HTTP", async () => {
+    const overrides: Partial<Record<Topic, unknown>> = {
+      "catalog.caps": capsSnapshot({
+        ...STUB_CAPS_RESPONSE,
+        chat_default_model: "project-one",
+      }),
+    };
+    const bus = catalogEventBus(overrides);
+    const requests = recordRequests();
+    server.use(
+      http.get("*/v1/event-bus", ({ request }) =>
+        request.headers.get("authorization") === "Bearer second-secret" &&
+        new URL(request.url).pathname.startsWith("/p/project-fixture/")
+          ? new HttpResponse(null, { status: 401 })
+          : undefined,
+      ),
+      http.get("*/v1/caps", () =>
+        HttpResponse.json({
+          ...STUB_CAPS_RESPONSE,
+          chat_default_model: "not-from-bus",
+        }),
+      ),
+    );
+    const { store, wrapper } = setup();
     const { result } = renderHook(() => useGetCapsQuery(), { wrapper });
+    startBus(store);
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.chat_default_model).toBe("project-one");
 
-    await waitFor(
-      () => {
-        expect(
-          Object.keys(result.current.data?.chat_models ?? {}),
-        ).toHaveLength(Object.keys(STUB_CAPS_RESPONSE.chat_models).length);
-      },
-      { timeout: 5000 },
-    );
-    expect(capsRequests).toBeGreaterThanOrEqual(2);
-
-    store.dispatch(capsApi.util.resetApiState());
-  });
-
-  it("uses canonical ping URLs for dev and engine-served web configs", async () => {
-    const pingUrls: string[] = [];
-    server.use(
-      http.get("/v1/ping", ({ request }) => {
-        pingUrls.push(new URL(request.url).pathname);
-        return HttpResponse.text("pong");
-      }),
-      http.get("/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
-    );
-
-    const store = setUpStore({
-      config: {
-        apiKey: "test",
-        lspPort: 8001,
-        themeProps: {},
-        host: "web",
-        dev: true,
-        lspUrl: "http://localhost:5173/v1/ping/Refact",
-      },
+    act(() => {
+      store.dispatch(updateConfig({ apiKey: "second-secret" }));
     });
-    store.dispatch(setBackendStatus({ status: "online" }));
-    const wrapper = ({ children }: { children: React.ReactNode }) => (
-      <Provider store={store}>{children}</Provider>
+    expect(result.current.data).toBeUndefined();
+    await waitFor(() =>
+      expect(result.current.connection.error?.status).toBe(401),
     );
+    expect(result.current.isAuthError).toBe(false);
+    expect(result.current.isError).toBe(false);
+    expect(result.current.data).toBeUndefined();
 
-    renderHook(() => useGetCapsQuery(), { wrapper });
-
-    await waitFor(() => {
-      expect(pingUrls).toEqual(["/v1/ping"]);
+    overrides["catalog.caps"] = capsSnapshot({
+      ...STUB_CAPS_RESPONSE,
+      chat_default_model: "project-two",
     });
-
-    store.dispatch(updateConfig({ dev: false, engineServed: true }));
-
-    await waitFor(() => {
-      expect(pingUrls).toEqual(["/v1/ping", "/v1/ping"]);
-    });
-
-    store.dispatch(capsApi.util.resetApiState());
-  });
-
-  it("sanitizes stale ping paths when building local fallback ping URLs", async () => {
-    let pingUrl = "";
-    server.use(
-      http.get("*/v1/ping", ({ request }) => {
-        pingUrl = request.url;
-        return HttpResponse.text("pong");
-      }),
-      http.get("*/v1/caps", () => HttpResponse.json(STUB_CAPS_RESPONSE)),
-    );
-
-    const store = setUpStore({
-      config: {
-        apiKey: "test",
-        lspPort: 8001,
-        themeProps: {},
-        host: "vscode",
-        lspUrl: "http://127.0.0.1:8001/v1/ping/Refact",
-      },
-    });
-    store.dispatch(setBackendStatus({ status: "online" }));
-    const wrapper = ({ children }: { children: React.ReactNode }) => (
-      <Provider store={store}>{children}</Provider>
-    );
-
-    renderHook(() => useGetCapsQuery(), { wrapper });
-
-    await waitFor(() => {
-      expect(pingUrl).toBe("http://127.0.0.1:8001/v1/ping");
-    });
-
-    store.dispatch(capsApi.util.resetApiState());
-  });
-
-  it("fetches ping and caps from a remote web lspUrl when lspPort is zero", async () => {
-    const pingUrls: string[] = [];
-    const capsUrls: string[] = [];
-    server.use(
-      http.get("https://remote.example.com/v1/ping", ({ request }) => {
-        pingUrls.push(request.url);
-        return HttpResponse.text("pong");
-      }),
-      http.get("https://remote.example.com/v1/caps", ({ request }) => {
-        capsUrls.push(request.url);
-        return HttpResponse.json(STUB_CAPS_RESPONSE);
-      }),
-    );
-
-    const store = setUpStore({
-      config: {
-        apiKey: "test",
-        lspPort: 0,
-        themeProps: {},
-        host: "web",
-        lspUrl: "https://remote.example.com/v1/ping",
-      },
-    });
-    store.dispatch(setBackendStatus({ status: "online" }));
-    const wrapper = ({ children }: { children: React.ReactNode }) => (
-      <Provider store={store}>{children}</Provider>
-    );
-
-    const { result } = renderHook(() => useGetCapsQuery(), { wrapper });
-
-    await waitFor(() => {
-      expect(result.current.data?.chat_models).toEqual(
-        STUB_CAPS_RESPONSE.chat_models,
+    act(() => {
+      store.dispatch(
+        updateConfig({ lspUrl: "https://engine.example/other/v1/ping" }),
       );
     });
-    expect(pingUrls).toContain("https://remote.example.com/v1/ping");
-    expect(capsUrls).toContain("https://remote.example.com/v1/caps");
+    expect(result.current.data).toBeUndefined();
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(result.current.data?.chat_default_model).toBe("project-two");
+    expect(result.current.isAuthError).toBe(false);
+    expect(JSON.stringify(store.getState().eventBus)).not.toContain(
+      "second-secret",
+    );
 
-    store.dispatch(capsApi.util.resetApiState());
+    act(() => {
+      bus.update("catalog.caps", { code: "unavailable" }, "unavailable");
+    });
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.isAuthError).toBe(false);
+    expect(result.current.data).toBeUndefined();
+
+    const controlsBeforeRetry = bus.controls.length;
+    overrides["catalog.caps"] = capsSnapshot({
+      ...STUB_CAPS_RESPONSE,
+      chat_default_model: "only-from-bus",
+    });
+    act(() => {
+      result.current.refetch();
+      result.current.refetch();
+    });
+    await waitFor(() =>
+      expect(result.current.data?.chat_default_model).toBe("only-from-bus"),
+    );
+    expect(bus.controls).toHaveLength(controlsBeforeRetry + 1);
+    const retry = bus.controls[controlsBeforeRetry];
+    expect(retry.replace).toBeUndefined();
+    expect(retry.reset).toEqual([capsKey]);
+    expect(
+      requests
+        .filter(({ method }) => method === "GET")
+        .map(({ path, auth }) => `${path}:${auth}`),
+    ).toEqual([
+      "/p/project-fixture/v1/event-bus:Bearer test",
+      "/p/project-fixture/v1/event-bus:Bearer second-secret",
+      "/other/v1/event-bus:Bearer second-secret",
+    ]);
+    expect(nonBusRequests(requests)).toEqual([]);
   });
 
   it("resets endpoint-bound state when lspUrl changes without a port change", () => {

@@ -1,25 +1,17 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { http, HttpResponse } from "msw";
-import { render, screen, fireEvent } from "../../../utils/test-utils";
-import { server } from "../../../utils/mockServer";
+import { describe, expect, it } from "vitest";
+import { act } from "react-dom/test-utils";
+import { screen, fireEvent } from "../../../utils/test-utils";
+import {
+  coordinationBusFixture,
+  renderOnBus,
+} from "../WorkPanel/coordinationBusTestFixture";
 import { MetricsPanel } from "./MetricsPanel";
 import type { MetricsPage } from "../../../services/refact/metricsTypes";
 
-afterEach(() => vi.restoreAllMocks());
+const renderPanel = () => renderOnBus(<MetricsPanel />);
 
-const renderPanel = () =>
-  render(<MetricsPanel />, {
-    preloadedState: {
-      config: {
-        host: "ide",
-        lspPort: 8001,
-        themeProps: { appearance: "dark" },
-      },
-    },
-  });
-
-function metricsHandler(page: Record<string, unknown> | MetricsPage) {
-  server.use(http.get("*/v1/metrics", () => HttpResponse.json(page)));
+function metricsHandler(payload: Record<string, unknown> | MetricsPage) {
+  return coordinationBusFixture([{ topic: "metrics.overview", payload }]);
 }
 
 const page = (overrides: Partial<MetricsPage> = {}): MetricsPage => ({
@@ -59,19 +51,19 @@ const explanation = {
 
 describe("Metrics panel", () => {
   it("renders an explicit unavailable state rather than an empty success", async () => {
-    server.use(
-      http.get("*/v1/metrics", () =>
-        HttpResponse.json({ code: "unauthorized" }, { status: 401 }),
-      ),
+    let ready = false;
+    coordinationBusFixture([], ({ topic }) =>
+      topic !== "metrics.overview"
+        ? undefined
+        : ready
+          ? { topic, payload: page() }
+          : { topic, type: "unavailable", payload: { code: "unavailable" } },
     );
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Metrics unavailable",
     );
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Authentication is required",
-    );
-    metricsHandler(page());
+    ready = true;
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(
       await screen.findByText("No metrics recorded yet"),
@@ -135,21 +127,20 @@ describe("Metrics panel", () => {
   });
 
   it("treats an unknown snapshot shape as unavailable", async () => {
-    metricsHandler({ ...page(), entries: [{ kind: "mystery" }] });
+    const bus = metricsHandler({ ...page(), entries: [{ kind: "mystery" }] });
     renderPanel();
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Metrics unavailable",
     );
     expect(screen.getByRole("alert")).toHaveTextContent("unreadable snapshot");
-    server.use(
-      http.get("*/v1/metrics", () =>
-        HttpResponse.json(
-          { code: "unavailable", message: "/private/secret" },
-          { status: 503 },
-        ),
-      ),
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await act(async () => {
+      bus.push({
+        topic: "metrics.overview",
+        type: "unavailable",
+        payload: { code: "unavailable" },
+      });
+      await Promise.resolve();
+    });
     expect(
       await screen.findByText(/not ready to provide this view/),
     ).toBeInTheDocument();

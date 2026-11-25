@@ -2,20 +2,19 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-use axum::extract::{Query, State};
-use axum::Json;
+use std::sync::Arc;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::files::{
     blocklisted_entry, hidden_or_heavy_directory, ResolvedPrivacyZone, TreePrivacyResolver,
 };
-use crate::app_state::AppState;
+use crate::global_context::GlobalContext;
 use crate::custom_error::ScratchError;
 use crate::file_index::{FileIndex, FileIndexState};
 use crate::files_blocklist::IndexingEverywhere;
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSort {
     #[default]
@@ -23,25 +22,24 @@ pub enum SearchSort {
     Type,
     Size,
 }
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SearchDirection {
     #[default]
     Asc,
     Desc,
 }
-#[derive(Default, Deserialize)]
-pub struct SearchQuery {
-    #[serde(default)]
-    q: String,
-    root: Option<String>,
-    limit: Option<usize>,
-    #[serde(default)]
-    sort: SearchSort,
-    #[serde(default)]
-    direction: SearchDirection,
-    #[serde(default)]
-    show_ignored: bool,
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SearchQuery {
+    pub q: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    pub sort: SearchSort,
+    pub direction: SearchDirection,
+    pub show_ignored: bool,
 }
 #[derive(Serialize)]
 pub struct SearchEntry {
@@ -235,17 +233,17 @@ fn search_inventory(
     }
 }
 
-pub async fn handle_v1_files_search(
-    State(app): State<AppState>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<SearchResponse>, ScratchError> {
+pub(crate) async fn project_files_search(
+    gcx: Arc<GlobalContext>,
+    query: SearchQuery,
+) -> Result<SearchResponse, ScratchError> {
     if query.q.chars().count() > 256 {
         return Err(ScratchError::new(
             StatusCode::BAD_REQUEST,
             "Search query exceeds 256 characters".into(),
         ));
     }
-    let configured = crate::files_correction::get_unscoped_project_dirs(app.gcx.clone()).await;
+    let configured = crate::files_correction::get_unscoped_project_dirs(gcx.clone()).await;
     let mut roots = Vec::new();
     for root in configured {
         let root = tokio::fs::canonicalize(&root).await.map_err(|_| {
@@ -276,15 +274,11 @@ pub async fn handle_v1_files_search(
         }
         roots.retain(|root| root == requested);
     }
-    let privacy = TreePrivacyResolver::new(app.gcx.clone()).await?;
-    let indexing =
-        crate::files_blocklist::reload_indexing_everywhere_if_needed(app.gcx.clone()).await;
-    let index = app.gcx.file_index.clone();
-    crate::files_in_workspace::recover_file_index_watcher_drops(app.gcx.clone()).await;
+    let privacy = TreePrivacyResolver::fresh(gcx.clone()).await?;
+    let indexing = crate::files_blocklist::reload_indexing_everywhere_now(gcx.clone()).await;
+    let index = gcx.file_index.clone();
     tokio::task::spawn_blocking(move || {
-        Json(search_inventory(
-            &index, &roots, &indexing, &privacy, &query,
-        ))
+        search_inventory(&index, &roots, &indexing, &privacy, &query)
     })
     .await
     .map_err(|_| {
@@ -349,8 +343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_rejects_explicit_nonmember_root_in_actual_route() {
-        use tower::ServiceExt;
+    async fn search_projection_rejects_explicit_nonmember_root() {
         let workspace = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         std::fs::write(outside.path().join("private.txt"), "exists").unwrap();
@@ -365,55 +358,29 @@ mod tests {
                 loaded_ts: u64::MAX / 2,
             });
         *gcx.privacy_policy_load.write().unwrap() = refact_privacy::PolicyLoad::default();
-        let app = AppState::from_gcx(gcx).await;
-        let router = crate::http::routers::make_refact_http_server(app);
-        let positive = router
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(format!(
-                        "/v1/files/search?{}",
-                        url::form_urlencoded::Serializer::new(String::new())
-                            .append_pair("root", &workspace.path().to_string_lossy())
-                            .finish()
-                    ))
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let positive_status = positive.status();
-        let positive_body = hyper::body::to_bytes(positive.into_body()).await.unwrap();
-        assert_eq!(
-            positive_status,
-            StatusCode::OK,
-            "{}",
-            String::from_utf8_lossy(&positive_body)
-        );
-        let uri = format!(
-            "/v1/files/search?{}",
-            url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("root", &outside.path().to_string_lossy())
-                .finish()
-        );
-        let response = router
-            .oneshot(
-                axum::http::Request::builder()
-                    .uri(uri)
-                    .body(axum::body::Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let body = hyper::body::to_bytes(response.into_body()).await.unwrap();
-        assert_eq!(
-            status,
-            StatusCode::FORBIDDEN,
-            "{}",
-            String::from_utf8_lossy(&body)
-        );
-        assert!(!String::from_utf8_lossy(&body).contains("private.txt"));
+        std::fs::write(gcx.config_dir.join("privacy.yaml"), "privacy_rules: {}\n").unwrap();
+        assert!(project_files_search(
+            gcx.clone(),
+            SearchQuery {
+                root: Some(workspace.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            }
+        )
+        .await
+        .is_ok());
+        let Err(error) = project_files_search(
+            gcx,
+            SearchQuery {
+                root: Some(outside.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+        )
+        .await
+        else {
+            panic!("outside root must not be projected")
+        };
+        assert_eq!(error.status_code, StatusCode::FORBIDDEN);
+        assert!(!error.message.contains("private.txt"));
     }
 
     #[tokio::test]

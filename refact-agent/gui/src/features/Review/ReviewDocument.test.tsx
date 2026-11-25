@@ -1,6 +1,6 @@
 import { screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { render } from "../../utils/test-utils";
+import { render } from "./authorizedReviewTestRender";
 import { ReviewDocument } from "./ReviewDocument";
 import { ReviewDocumentState, RichDiscussionContext } from "./ReviewRichBlocks";
 import { makeReview } from "./reviewFixtures";

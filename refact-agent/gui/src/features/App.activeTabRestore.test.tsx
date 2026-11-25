@@ -2,8 +2,9 @@ import { http, HttpResponse } from "msw";
 import { act } from "react-dom/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { appBus, taskMeta } from "../__tests__/appBusFixture";
 import { setUpStore } from "../app/store";
-import { setCurrentProjectInfo } from "./Chat/currentProject";
+import type { TaskMeta } from "../services/refact/tasks";
 import { setBackendStatus } from "./Connection";
 import { InnerApp } from "./App";
 import { selectFocusedWorkspaceSurfaceKey } from "./Workspace/workspaceSlice";
@@ -22,13 +23,7 @@ import {
   chatLinks,
   chatSessionAbort,
   chatSessionCommand,
-  chatSessionSubscribe,
-  emptyTasks,
-  goodCaps,
-  goodPing,
-  goodPrompts,
   goodTools,
-  goodUser,
   noCommandPreview,
   noCompletions,
   server,
@@ -81,21 +76,13 @@ const baseConfig = {
 };
 
 const appHandlers = [
-  goodPing,
-  goodUser,
-  goodCaps,
   goodTools,
-  goodPrompts,
   chatLinks,
-  chatSessionSubscribe,
   chatSessionCommand,
   chatSessionAbort,
-  emptyTasks,
+
   noCommandPreview,
   noCompletions,
-  http.get("*/v1/chat-modes", () =>
-    HttpResponse.json({ modes: [], errors: [] }),
-  ),
   http.get("*/v1/setup/status", () =>
     HttpResponse.json({
       configured: true,
@@ -108,18 +95,6 @@ const appHandlers = [
       },
     }),
   ),
-  http.get("*/v1/voice/status", () => HttpResponse.json({ available: false })),
-  http.get("*/v1/chats/:chatId/skills-status", () =>
-    HttpResponse.json({
-      skills_available: 0,
-      skills_included: [],
-      skills_enabled: false,
-      active_skill: null,
-    }),
-  ),
-  http.get("*/v1/buddy/opportunities", () =>
-    HttpResponse.json({ opportunities: [] }),
-  ),
   http.get("*/v1/worktrees", () =>
     HttpResponse.json({
       project_hash: "test",
@@ -128,75 +103,6 @@ const appHandlers = [
     }),
   ),
 ];
-
-function createSidebarSnapshotHandler(workspaceRoots: string[]) {
-  return http.get("*/v1/sidebar/subscribe", () => {
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream({
-      start(controller) {
-        const events = [
-          {
-            protocol_version: 2,
-            seq: 0,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "workspace",
-              status: "ready",
-              snapshot: { workspace_roots: workspaceRoots },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 1,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "chats",
-              status: "ready",
-              snapshot: { trajectories: [] },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 2,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "tasks",
-              status: "ready",
-              snapshot: { tasks: [] },
-            },
-          },
-          {
-            protocol_version: 2,
-            seq: 3,
-            subscription_id: "test-sidebar",
-            event: {
-              type: "section_snapshot",
-              section: "buddy",
-              status: "ready",
-              snapshot: { buddy: null },
-            },
-          },
-        ];
-        for (const event of events) {
-          controller.enqueue(
-            encoder.encode(`data: ${JSON.stringify(event)}\n\n`),
-          );
-        }
-      },
-    });
-
-    return new HttpResponse(stream, {
-      headers: {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache",
-        Connection: "keep-alive",
-      },
-    });
-  });
-}
 
 function namespaceFor(projectName: string, workspaceRoot: string) {
   setProjectStorageNamespaceFromProjectInfo({
@@ -262,10 +168,40 @@ function renderApp() {
     pages: [{ name: "history" }],
   });
   store.dispatch(setBackendStatus({ status: "online" }));
+  const roots = ["/tmp/project-a"];
+  const tasks: TaskMeta[] = [];
+  const bus = appBus({ roots, tasks });
+  bus.start(store);
 
   const view = render(<InnerApp />, { store });
 
-  return { ...view, store };
+  async function switchProject(
+    workspaceRoots: string[],
+    taskList: TaskMeta[] = [],
+  ) {
+    await waitFor(() => {
+      expect(store.getState().sidebar.sections.workspace.status).toBe("ready");
+      expect(store.getState().sidebar.sections.tasks.status).toBe("ready");
+    });
+
+    act(() => {
+      roots.splice(0, roots.length, ...workspaceRoots);
+      tasks.splice(0, tasks.length, ...taskList);
+      bus.push({
+        topic: "workspace.roots",
+        payload: { workspace_roots: roots, project_root: null },
+      });
+    });
+
+    await waitFor(() => {
+      expect(store.getState().current_project.workspaceRoots).toEqual(
+        workspaceRoots,
+      );
+      expect(store.getState().tasksUI.list).toEqual(taskList);
+    });
+  }
+
+  return { ...view, store, switchProject };
 }
 
 afterEach(() => {
@@ -277,30 +213,20 @@ afterEach(() => {
 
 describe("App active tab restore", () => {
   it("resets active-tab restore refs when the project namespace changes", async () => {
-    server.use(
-      ...appHandlers,
-      createSidebarSnapshotHandler(["/tmp/project-a"]),
-    );
+    server.use(...appHandlers);
     const namespaceA = saveProjectAState();
     saveProjectBState();
     setProjectStorageNamespace(undefined);
     sessionStorage.setItem(PROJECT_STORAGE_NAMESPACE_SESSION_KEY, namespaceA);
 
-    const { store } = renderApp();
+    const { store, switchProject } = renderApp();
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
       expect(store.getState().chat.current_thread_id).toBe("chat-a");
     });
 
-    act(() => {
-      store.dispatch(
-        setCurrentProjectInfo({
-          name: "project-b",
-          workspaceRoots: ["/tmp/project-b"],
-        }),
-      );
-    });
+    await switchProject(["/tmp/project-b"], [taskMeta("task-b", "Task B")]);
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
@@ -315,38 +241,26 @@ describe("App active tab restore", () => {
   });
 
   it("resets active-tab restore refs after untrusted transition to a different project", async () => {
-    server.use(
-      ...appHandlers,
-      createSidebarSnapshotHandler(["/tmp/project-a"]),
-    );
+    server.use(...appHandlers);
     const namespaceA = saveProjectAState();
     const namespaceB = saveProjectBState();
     setProjectStorageNamespace(undefined);
     sessionStorage.setItem(PROJECT_STORAGE_NAMESPACE_SESSION_KEY, namespaceA);
 
-    const { store } = renderApp();
+    const { store, switchProject } = renderApp();
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
       expect(store.getState().chat.current_thread_id).toBe("chat-a");
     });
 
-    act(() => {
-      store.dispatch(setCurrentProjectInfo({ name: "", workspaceRoots: [] }));
-    });
+    await switchProject([]);
 
     await waitFor(() => {
       expect(store.getState().chat.open_thread_ids).toEqual([]);
     });
 
-    act(() => {
-      store.dispatch(
-        setCurrentProjectInfo({
-          name: "project-b",
-          workspaceRoots: ["/tmp/project-b"],
-        }),
-      );
-    });
+    await switchProject(["/tmp/project-b"], [taskMeta("task-b", "Task B")]);
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
@@ -361,15 +275,12 @@ describe("App active tab restore", () => {
   });
 
   it("preserves active-tab restore refs after untrusted transition to the same project", async () => {
-    server.use(
-      ...appHandlers,
-      createSidebarSnapshotHandler(["/tmp/project-a"]),
-    );
+    server.use(...appHandlers);
     const namespaceA = saveProjectAState();
     setProjectStorageNamespace(undefined);
     sessionStorage.setItem(PROJECT_STORAGE_NAMESPACE_SESSION_KEY, namespaceA);
 
-    const { store } = renderApp();
+    const { store, switchProject } = renderApp();
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });
@@ -378,22 +289,13 @@ describe("App active tab restore", () => {
 
     writePersistedActiveTab(namespaceA, { type: "buddy" });
 
-    act(() => {
-      store.dispatch(setCurrentProjectInfo({ name: "", workspaceRoots: [] }));
-    });
+    await switchProject([]);
 
     await waitFor(() => {
       expect(store.getState().chat.open_thread_ids).toEqual([]);
     });
 
-    act(() => {
-      store.dispatch(
-        setCurrentProjectInfo({
-          name: "project-a",
-          workspaceRoots: ["/tmp/project-a"],
-        }),
-      );
-    });
+    await switchProject(["/tmp/project-a"]);
 
     await waitFor(() => {
       expect(store.getState().pages.at(-1)).toEqual({ name: "chat" });

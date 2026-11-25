@@ -5,17 +5,25 @@ import { Provider } from "react-redux";
 import { http, HttpResponse } from "msw";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { setUpStore } from "../app/store";
-import { selectAgentRosterSource } from "../features/AgentsPanel/agentsPanelSlice";
+import {
+  agentDisclosureDenied,
+  agentRecoveryRequested,
+  agentRosterSnapshotReceived,
+  selectAgentRosterSource,
+} from "../features/AgentsPanel/agentsPanelSlice";
 import { updateConfig } from "../features/Config/configSlice";
 import { server } from "../utils/mockServer";
 import { trajectoriesApi } from "../services/refact/trajectories";
-import { backgroundAgentsApi } from "../services/refact/backgroundAgents";
 import type { BackgroundAgentSummary } from "../services/refact";
+import { type TaskMeta, type TaskBoard } from "../services/refact/tasks";
 import {
-  tasksApi,
-  type TaskMeta,
-  type TaskBoard,
-} from "../services/refact/tasks";
+  busProjectionReceived,
+  eventBusSlice,
+  startEventBus,
+  stopEventBus,
+} from "../services/refact/eventBus/store";
+import { topicKeyId } from "../services/refact/eventBus/protocol";
+import { taskBusFixture } from "../features/Tasks/taskBusFixture";
 import { push } from "../features/Pages/pagesSlice";
 import { setProjectStorageNamespace } from "../utils/chatUiPersistence";
 import {
@@ -41,14 +49,49 @@ function deferred() {
   return { promise, resolve };
 }
 
-function setup(localTaskChatContext?: {
+type LocalTaskContext = {
   task: TaskMeta;
   board: TaskBoard;
   plannerChats: { id: string }[];
   pendingPlannerIds?: ReadonlySet<string>;
   deletedPlannerIds?: ReadonlySet<string>;
-}) {
-  const store = setUpStore();
+};
+const taskStores: ReturnType<typeof setUpStore>[] = [];
+function setup(
+  localTaskChatContext?: LocalTaskContext,
+  bus?: ReturnType<typeof taskBusFixture>,
+) {
+  const store = bus
+    ? setUpStore({
+        config: {
+          host: "web",
+          lspPort: 8001,
+          engineServed: true,
+          apiKey: null,
+          themeProps: {},
+        },
+      })
+    : setUpStore();
+  if (bus) {
+    server.use(...bus.handlers);
+    taskStores.push(store);
+    store.dispatch(startEventBus());
+  }
+  if (localTaskChatContext) {
+    store.dispatch(
+      eventBusSlice.actions.helloReceived({
+        kind: "worker",
+        instance_id: "worker-test",
+        project_id: "project-test",
+      }),
+    );
+    publishTaskProjection(
+      store,
+      "task.detail",
+      detail(localTaskChatContext.task, localTaskChatContext.plannerChats),
+    );
+    publishTaskProjection(store, "task.board", localTaskChatContext.board);
+  }
   const wrapper = ({ children }: { children: React.ReactNode }) => (
     <Provider store={store}>{children}</Provider>
   );
@@ -66,6 +109,7 @@ function setup(localTaskChatContext?: {
 }
 
 afterEach(() => {
+  for (const store of taskStores.splice(0)) store.dispatch(stopEventBus());
   vi.useRealTimers();
   setProjectStorageNamespace(undefined);
 });
@@ -90,6 +134,74 @@ function localContext() {
     owner_chat_id: "child",
   };
   return { task, board, plannerChats: [{ id: "child" }] };
+}
+
+function detail(
+  meta = localContext().task,
+  planners = localContext().plannerChats,
+) {
+  return {
+    meta,
+    board_summary: {},
+    planner_trajectories: planners,
+    agent_trajectories: [],
+  };
+}
+
+function publishTaskProjection(
+  store: ReturnType<typeof setUpStore>,
+  topic: "task.detail" | "task.board",
+  payload: unknown,
+) {
+  const key = {
+    topic,
+    scope: {
+      kind: "project" as const,
+      project_id: "project-test",
+      resource_id: "task-1",
+    },
+  };
+  store.dispatch(
+    busProjectionReceived({
+      id: topicKeyId(key),
+      projection: {
+        ready: true,
+        frame: {
+          ...key,
+          v: 1,
+          epoch: "test",
+          seq: "1",
+          subscription_revision: 1,
+          type: "snapshot",
+          payload,
+        },
+      },
+    }),
+  );
+}
+
+function taskNavigationBus({
+  board = localContext().board,
+  planners = localContext().plannerChats,
+  beforeBoard,
+}: {
+  board?: TaskBoard;
+  planners?: { id: string }[];
+  beforeBoard?: () => Promise<void>;
+} = {}) {
+  return taskBusFixture(({ topic, scope }) => {
+    if (scope.kind !== "project" || scope.resource_id !== "task-1") return;
+    if (topic === "task.detail")
+      return {
+        topic,
+        resource_id: "task-1",
+        payload: detail(localContext().task, planners),
+      };
+    if (topic === "task.board") {
+      const frame = { topic, resource_id: "task-1", payload: board };
+      return beforeBoard ? beforeBoard().then(() => frame) : frame;
+    }
+  });
 }
 
 describe("useInternalNavigation local task chats", () => {
@@ -118,12 +230,10 @@ describe("useInternalNavigation local task chats", () => {
       });
       await started.promise;
       await act(async () => {
-        await store.dispatch(
-          tasksApi.util.upsertQueryData(
-            "listTaskTrajectories",
-            { taskId: "task-1", role: "planner" },
-            [],
-          ),
+        publishTaskProjection(
+          store,
+          "task.detail",
+          detail(localContext().task, []),
         );
         if (change === "deleted") deletedPlannerIds.add("child");
         response.resolve();
@@ -136,7 +246,7 @@ describe("useInternalNavigation local task chats", () => {
   );
 
   it.each(["planner", "owner"])(
-    "rejects stale %s membership from query cache without a context render",
+    "rejects stale %s membership from bus projection without a context render",
     async (change) => {
       const started = deferred();
       const response = deferred();
@@ -162,20 +272,16 @@ describe("useInternalNavigation local task chats", () => {
       await started.promise;
       await act(async () => {
         if (change === "planner") {
-          await store.dispatch(
-            tasksApi.util.upsertQueryData(
-              "listTaskTrajectories",
-              { taskId: "task-1", role: "planner" },
-              [],
-            ),
+          publishTaskProjection(
+            store,
+            "task.detail",
+            detail(localContext().task, []),
           );
         } else {
-          await store.dispatch(
-            tasksApi.util.upsertQueryData("getBoard", "task-1", {
-              ...context.board,
-              owner_chat_id: "other",
-            }),
-          );
+          publishTaskProjection(store, "task.board", {
+            ...context.board,
+            owner_chat_id: "other",
+          });
         }
         response.resolve();
         expect(await navigation).toBe(false);
@@ -189,7 +295,6 @@ describe("useInternalNavigation local task chats", () => {
   it.each(["incomplete", "unknown", "generic"])(
     "keeps generic validation and feedback for %s context",
     async (kind) => {
-      const calls: string[] = [];
       const started = deferred();
       const response = deferred();
       server.use(
@@ -198,22 +303,14 @@ describe("useInternalNavigation local task chats", () => {
           await response.promise;
           return HttpResponse.json(metadata);
         }),
-        http.get("*/v1/tasks/task-1", () => {
-          calls.push("task");
-          return HttpResponse.json({ meta: localContext().task });
-        }),
-        http.get("*/v1/tasks/task-1/board", () => {
-          calls.push("board");
-          return HttpResponse.json(localContext().board);
-        }),
-        http.get("*/v1/tasks/task-1/trajectories/planner", () => {
-          calls.push("planner");
-          return HttpResponse.json([{ id: "child" }]);
-        }),
       );
+      const bus = taskNavigationBus();
       const context = localContext();
       if (kind === "unknown") context.plannerChats = [];
-      const { result } = setup(kind === "incomplete" ? undefined : context);
+      const { result } = setup(
+        kind === "incomplete" ? undefined : context,
+        bus,
+      );
       let navigation!: Promise<boolean>;
       act(() => {
         navigation =
@@ -229,7 +326,11 @@ describe("useInternalNavigation local task chats", () => {
         response.resolve();
         expect(await navigation).toBe(true);
       });
-      expect(calls).toEqual(["task", "board", "planner"]);
+      expect(
+        bus.controls
+          .flatMap((control) => control.replace ?? [])
+          .map(({ topic }) => topic),
+      ).toContain("task.board");
     },
   );
 
@@ -262,7 +363,7 @@ describe("useInternalNavigation local task chats", () => {
       target_files: [],
     };
     context.board.cards = [card];
-    const { result, rerender, store } = setup(context);
+    const { result, store } = setup(context);
     let navigation!: Promise<boolean>;
     act(() => {
       navigation = result.current.navigateLocalTaskChat(
@@ -272,12 +373,9 @@ describe("useInternalNavigation local task chats", () => {
       );
     });
     await started.promise;
-    rerender({
-      scope: "source",
-      context: {
-        ...context,
-        board: { ...context.board, cards: [{ ...card, id: "T-2" }] },
-      },
+    publishTaskProjection(store, "task.board", {
+      ...context.board,
+      cards: [{ ...card, id: "T-2" }],
     });
     await act(async () => {
       response.resolve();
@@ -314,21 +412,15 @@ describe("useInternalNavigation local task chats", () => {
       await started.promise;
       expect(result.current.pending).toBe(true);
       expect(result.current.showProgress).toBe(false);
-      rerender({
-        scope: "source",
-        context:
-          change === "context lost"
-            ? undefined
-            : {
-                ...context,
-                plannerChats:
-                  change === "planner removed" ? [] : context.plannerChats,
-                board: {
-                  ...context.board,
-                  owner_chat_id: change === "owner changed" ? "other" : "child",
-                },
-              },
-      });
+      if (change === "context lost")
+        rerender({ scope: "source", context: undefined });
+      else if (change === "planner removed")
+        publishTaskProjection(store, "task.detail", detail(context.task, []));
+      else
+        publishTaskProjection(store, "task.board", {
+          ...context.board,
+          owner_chat_id: "other",
+        });
       await act(async () => {
         response.resolve();
         expect(await navigation).toBe(false);
@@ -346,7 +438,22 @@ describe("useInternalNavigation local task chats", () => {
       if (failure === "card") {
         context.plannerChats = [];
         context.board.cards = [
-          { id: "T-1", agent_chat_id: "child" } as TaskBoard["cards"][number],
+          {
+            id: "T-1",
+            agent_chat_id: "child",
+            title: "Agent",
+            column: "doing",
+            priority: "P1",
+            depends_on: [],
+            instructions: "",
+            assignee: null,
+            status_updates: [],
+            final_report: null,
+            created_at: "",
+            started_at: null,
+            completed_at: null,
+            target_files: [],
+          },
         ];
       }
       server.use(
@@ -428,6 +535,20 @@ describe("useInternalNavigation local task chats", () => {
 });
 
 describe("useInternalNavigation direct agents", () => {
+  const setRoster = (
+    store: ReturnType<typeof setUpStore>,
+    chatId: string,
+    agents: BackgroundAgentSummary[],
+  ) => {
+    store.dispatch(updateConfig({ dev: true }));
+    store.dispatch(
+      agentRosterSnapshotReceived({
+        source: selectAgentRosterSource(store.getState()),
+        chatId,
+        agents,
+      }),
+    );
+  };
   const agent = {
     agent_id: "known-agent",
     child_chat_id: "child",
@@ -453,28 +574,19 @@ describe("useInternalNavigation direct agents", () => {
       const { store, result } = setup();
       const source = store.getState().chat.current_thread_id;
       const root = intent === "descendant" ? "ancestor" : "pane-parent";
-      await store.dispatch(
-        backgroundAgentsApi.util.upsertQueryData(
-          "getBackgroundAgents",
-          {
-            chatId: root,
-            source: selectAgentRosterSource(store.getState()),
-          },
-          [
-            ...(intent === "descendant"
-              ? [
-                  {
-                    ...agent,
-                    agent_id: "ancestor-agent",
-                    parent_chat_id: root,
-                    child_chat_id: "pane-parent",
-                  },
-                ]
-              : []),
-            ...(intent === "unknown" ? [] : [agent]),
-          ],
-        ),
-      );
+      setRoster(store, root, [
+        ...(intent === "descendant"
+          ? [
+              {
+                ...agent,
+                agent_id: "ancestor-agent",
+                parent_chat_id: root,
+                child_chat_id: "pane-parent",
+              },
+            ]
+          : []),
+        ...(intent === "unknown" ? [] : [agent]),
+      ]);
       let navigation!: Promise<boolean>;
       act(() => {
         navigation =
@@ -499,7 +611,15 @@ describe("useInternalNavigation direct agents", () => {
     },
   );
 
-  it.each(["removed", "parent", "child", "metadata parent", "404", "id"])(
+  it.each([
+    "removed",
+    "parent",
+    "child",
+    "revoked",
+    "metadata parent",
+    "404",
+    "id",
+  ])(
     "retains the source for stale or invalid direct agents: %s",
     async (change) => {
       const started = deferred();
@@ -518,44 +638,39 @@ describe("useInternalNavigation direct agents", () => {
         }),
       );
       const { store, result } = setup();
-      await store.dispatch(
-        backgroundAgentsApi.util.upsertQueryData(
-          "getBackgroundAgents",
-          {
-            chatId: "pane-parent",
-            source: selectAgentRosterSource(store.getState()),
-          },
-          [agent],
-        ),
-      );
+      setRoster(store, "pane-parent", [agent]);
       const source = store.getState().chat.current_thread_id;
       let navigation!: Promise<boolean>;
       act(() => {
         navigation = result.current.navigateKnownAgent("child", "pane-parent");
       });
       await started.promise;
-      if (["removed", "parent", "child"].includes(change)) {
-        await act(async () => {
-          await store.dispatch(
-            backgroundAgentsApi.util.upsertQueryData(
-              "getBackgroundAgents",
-              {
-                chatId: "pane-parent",
+      if (["removed", "parent", "child", "revoked"].includes(change)) {
+        act(() => {
+          if (change === "revoked") {
+            store.dispatch(
+              agentDisclosureDenied({
                 source: selectAgentRosterSource(store.getState()),
-              },
-              change === "removed"
-                ? []
-                : [
-                    {
-                      ...agent,
-                      parent_chat_id:
-                        change === "parent" ? "other" : agent.parent_chat_id,
-                      child_chat_id:
-                        change === "child" ? "other" : agent.child_chat_id,
-                      change_seq: 2,
-                    },
-                  ],
-            ),
+                error: { status: 403, data: null },
+              }),
+            );
+            store.dispatch(agentRecoveryRequested());
+          }
+          setRoster(
+            store,
+            "pane-parent",
+            change === "removed"
+              ? []
+              : [
+                  {
+                    ...agent,
+                    parent_chat_id:
+                      change === "parent" ? "other" : agent.parent_chat_id,
+                    child_chat_id:
+                      change === "child" ? "other" : agent.child_chat_id,
+                    change_seq: 2,
+                  },
+                ],
           );
         });
       }
@@ -569,8 +684,48 @@ describe("useInternalNavigation direct agents", () => {
     },
   );
 
+  it("does not infer agent metadata from a revoked roster during generic link preflight", async () => {
+    const started = deferred();
+    const response = deferred();
+    server.use(
+      http.get("*/v1/trajectories/child", async () => {
+        started.resolve();
+        await response.promise;
+        return HttpResponse.json({
+          id: "child",
+          title: "Linked child",
+          model: "test",
+          mode: "AGENT",
+        });
+      }),
+    );
+    const { store, result } = setup();
+    setRoster(store, "pane-parent", [agent]);
+    let navigation!: Promise<boolean>;
+    act(() => {
+      navigation = result.current.navigate("refact://chat/child", {
+        chatId: "pane-parent",
+      });
+    });
+    await started.promise;
+    await act(async () => {
+      store.dispatch(
+        agentDisclosureDenied({
+          source: selectAgentRosterSource(store.getState()),
+          error: { status: 403, data: null },
+        }),
+      );
+      response.resolve();
+      expect(await navigation).toBe(true);
+    });
+    const opened = store.getState().chat.threads.child?.thread;
+    expect(opened).toBeDefined();
+    expect(opened?.parent_id).toBeUndefined();
+    expect(opened?.link_type).toBeUndefined();
+  });
+
   it("does not bypass task membership verification for a known agent", async () => {
-    const calls: string[] = [];
+    const bus = taskNavigationBus({ planners: [] });
     server.use(
       http.get("*/v1/trajectories/child", () =>
         HttpResponse.json({
@@ -578,36 +733,19 @@ describe("useInternalNavigation direct agents", () => {
           task_meta: { task_id: "task-1", role: "agents", card_id: "T-1" },
         }),
       ),
-      http.get("*/v1/tasks/task-1", () => {
-        calls.push("task");
-        return HttpResponse.json({ meta: localContext().task });
-      }),
-      http.get("*/v1/tasks/task-1/board", () => {
-        calls.push("board");
-        return HttpResponse.json({ cards: [] });
-      }),
-      http.get("*/v1/tasks/task-1/trajectories/planner", () => {
-        calls.push("planner");
-        return HttpResponse.json([]);
-      }),
     );
-    const { store, result } = setup();
-    await store.dispatch(
-      backgroundAgentsApi.util.upsertQueryData(
-        "getBackgroundAgents",
-        {
-          chatId: "pane-parent",
-          source: selectAgentRosterSource(store.getState()),
-        },
-        [agent],
-      ),
-    );
+    const { store, result } = setup(undefined, bus);
+    setRoster(store, "pane-parent", [agent]);
     await act(async () => {
       expect(
         await result.current.navigateKnownAgent("child", "pane-parent"),
       ).toBe(false);
     });
-    expect(calls).toEqual(["task", "board", "planner"]);
+    expect(
+      bus.controls
+        .flatMap((control) => control.replace ?? [])
+        .map(({ topic }) => topic),
+    ).toContain("task.board");
     expect(result.current.error).toContain("not a current planner or agent");
     expect(store.getState().chat.threads.child).toBeUndefined();
   });
@@ -772,7 +910,6 @@ describe("useInternalNavigation metadata lifecycle", () => {
   it.each(["planner", "agents", "linked"])(
     "resolves %s task context using metadata without messages",
     async (role) => {
-      const calls: string[] = [];
       server.use(
         http.get("*/v1/trajectories/child", () =>
           HttpResponse.json({
@@ -784,39 +921,43 @@ describe("useInternalNavigation metadata lifecycle", () => {
             },
           }),
         ),
-        http.get("*/v1/tasks/task-1", () => {
-          calls.push("task");
-          return HttpResponse.json({ meta: { id: "task-1", name: "Task" } });
-        }),
-        http.get("*/v1/tasks/task-1/board", () => {
-          calls.push("board");
-          return HttpResponse.json({
-            cards:
-              role === "agents"
-                ? [
-                    {
-                      id: "T-1",
-                      agent_chat_id: "child",
-                      title: "Card",
-                      column: "doing",
-                      priority: "P1",
-                      depends_on: [],
-                      instructions: "Work",
-                    },
-                  ]
-                : [],
-          });
-        }),
-        http.get("*/v1/tasks/task-1/trajectories/planner", () => {
-          calls.push("planner");
-          return HttpResponse.json(role !== "agents" ? [{ id: "child" }] : []);
-        }),
       );
-      const { store, result } = setup();
+      const bus = taskNavigationBus({
+        board: {
+          ...localContext().board,
+          cards:
+            role === "agents"
+              ? [
+                  {
+                    id: "T-1",
+                    agent_chat_id: "child",
+                    title: "Card",
+                    column: "doing",
+                    priority: "P1",
+                    assignee: null,
+                    status_updates: [],
+                    final_report: null,
+                    created_at: "2026-04-30T00:00:00Z",
+                    started_at: null,
+                    completed_at: null,
+                    target_files: [],
+                    depends_on: [],
+                    instructions: "Work",
+                  },
+                ]
+              : [],
+        },
+        planners: role !== "agents" ? [{ id: "child" }] : [],
+      });
+      const { store, result } = setup(undefined, bus);
       await act(async () => {
         expect(await result.current.navigate("refact://chat/child")).toBe(true);
       });
-      expect(calls).toEqual(["task", "board", "planner"]);
+      expect(
+        bus.controls
+          .flatMap((control) => control.replace ?? [])
+          .map(({ topic }) => topic),
+      ).toContain("task.board");
       expect(store.getState().pages.at(-1)).toMatchObject({
         name: "task workspace",
         taskId: "task-1",
@@ -841,16 +982,14 @@ describe("useInternalNavigation metadata lifecycle", () => {
           task_meta: { task_id: "task-1", role: "planner" },
         });
       }),
-      http.get("*/v1/tasks/task-1", () =>
-        HttpResponse.json({ meta: { id: "task-1", name: "Task" } }),
-      ),
-      http.get("*/v1/tasks/task-1/board", async () => {
-        boardStarted.resolve();
-        await boardResponse.promise;
-        return HttpResponse.json({ cards: [] });
-      }),
     );
-    const { store, result } = setup();
+    const bus = taskNavigationBus({
+      beforeBoard: () => {
+        boardStarted.resolve();
+        return boardResponse.promise;
+      },
+    });
+    const { store, result } = setup(undefined, bus);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let navigation!: Promise<boolean>;
     act(() => {
